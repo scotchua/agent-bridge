@@ -1267,3 +1267,37 @@ class IsolatedDriftTests(unittest.TestCase):
 
 
 if __name__ == "__main__": unittest.main()
+
+class CodexNodeProbeTests(unittest.TestCase):
+    def test_env_node_launcher_with_isolated_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / "bin"; bin_dir.mkdir()
+            bare = root / "bare"; bare.mkdir()
+            codex = bin_dir / "codex"
+            codex.write_text("#!/usr/bin/env node\nignored\n")
+            codex.chmod(0o700)
+            node = bin_dir / "node"
+            node.write_text("#!/bin/sh\nprintf 'codex-cli 1.0\\n'\n")
+            node.chmod(0o700)
+            with mock.patch.dict(os.environ, {"HOME": str(root), "PATH": str(bare), "OPENAI_API_KEY": "secret"}):
+                self.assertEqual(drift._version(str(codex), drift._run), "codex-cli 1.0")
+                self.assertEqual(os.environ["PATH"], str(bare))
+                self.assertEqual(drift._probe_env(str(codex))["PATH"], str(bin_dir) + os.pathsep + str(bare))
+                node.unlink()
+                self.assertEqual(drift._help_has_flags(str(codex))["reason"], "codex_runtime_missing: node")
+                self.assertIsNone(drift._version(str(codex), drift._run))
+                old = {"path": str(codex), "version": "codex-cli 1.0", "sha256": "same", "native_kind": "vendor_tree_v1", "native_sha256": "proof"}
+                current = {**old, "version": None, "native_sha256": None, "runtime_missing": "node"}
+                self.assertTrue(drift._same_executable(current, old))
+                baseline = {"executables": {"codex": old, "claude": {}},
+                            "ollama": None, "gemma": {}, "paths": {}, "hooks": {}}
+                inventory = {**baseline, "executables": {"codex": current, "claude": {}}}
+                self.assertNotIn("codex", drift.changes(inventory, baseline))
+                with mock.patch.object(drift, "_desktop_notify") as notify:
+                    drift.report_attention(str(root), {"changed": drift.changes(inventory, baseline), "needs_you": []})
+                    notify.assert_not_called()
+                fallback = bare / "node"
+                fallback.write_text("#!/bin/sh\nprintf 'codex-cli 1.0\\n'\n")
+                fallback.chmod(0o700)
+                self.assertEqual(drift._version(str(codex), drift._run), "codex-cli 1.0")
