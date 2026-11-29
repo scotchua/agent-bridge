@@ -368,6 +368,14 @@ The event ledger records this verdict and the audit counts it under
 remain `gate_auto_decision_failed`; their events include a closed sanitized
 `failure_code`, without exception text.
 
+The gate retries an automatic decision once for `sqlite3.OperationalError`
+or `stage_not_owned_after_claim`, only while its judgment budget remains.
+Other failures and reconciliation holds are never retried. Failed decisions
+log the sanitized failure code, attempt count, elapsed milliseconds and
+repository count. The watchdog records a `gate_timeout` event for audit,
+waiting at most 100 ms for the ledger before exiting with its timeout deny
+even if the write fails or blocks.
+
 An unreadable stage router is **not** treated as overtaken. That stays a deny
 (`stage_db_unavailable`): fail closed, and never decide without the router.
 

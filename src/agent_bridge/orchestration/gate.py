@@ -360,7 +360,8 @@ class Decision:
     #: Extra fields merged into this decision's event-ledger record: a read
     #: gate's ``waiver_reason``, ``bytes_estimate`` and ``job_id``, present
     #: only where the design calls for them. Automatic failures carry a
-    #: sanitized ``failure_code``; routing bindings come from ``receipt``.
+    #: sanitized ``failure_code``, attempts, elapsed ms and repository count;
+    #: routing bindings come from ``receipt``.
     extra: dict[str, Any] = field(default_factory=dict)
     #: Other decisions ``record_event`` must also log as their own ledger
     #: line. A single call can name more than one gated-shape read (two
@@ -473,6 +474,11 @@ DECISION_LOCK_TIMEOUT_SECONDS = 3.0
 #: writes a deny itself and exits. Below the hook entry's 10 s timeout with
 #: room for interpreter start-up, so the host always reads a decision.
 HOOK_WATCHDOG_SECONDS = 8.0
+#: Allow at most 100 ms for a timeout ledger write before exiting, leaving
+#: the watchdog's margin below the host timeout even on a locked ledger.
+WATCHDOG_EVENT_TIMEOUT_SECONDS = 0.1
+#: Only these automatic failures may get one retry, within the same budget.
+TRANSIENT_AUTO_FAILURES = frozenset({sqlite3.OperationalError, "stage_not_owned_after_claim"})
 #: May only lower the watchdog (tests use it); a value that would raise it,
 #: or one that does not parse, is ignored.
 HOOK_WATCHDOG_ENV = "AGENT_BRIDGE_GATE_WATCHDOG_SECONDS"
@@ -506,19 +512,32 @@ def _watchdog_seconds() -> float:
     return min(requested, HOOK_WATCHDOG_SECONDS)
 
 
-def _arm_watchdog(out: _SingleDecision) -> threading.Timer:
-    deny = json.dumps(hook_output(Decision(
+def _arm_watchdog(out: _SingleDecision, event_context: Any = None) -> threading.Timer:
+    decision = Decision(
         "deny", "gate_timeout",
         "delegation-first gate: the routing judgment did not finish in time; it is denied "
-        "rather than left to the host's timeout, which would run the tool (retry the call)")),
-        sort_keys=True) + "\n"
+        "rather than left to the host's timeout, which would run the tool (retry the call)")
+    deny = json.dumps(hook_output(decision), sort_keys=True) + "\n"
+
+    def log_timeout() -> None:
+        try:
+            state_root, client, tool_name = event_context()
+            if state_root:
+                record_event(state_root, client, tool_name, decision)
+        except Exception:  # noqa: BLE001  the timeout deny stands without a ledger
+            pass
 
     def fire() -> None:
         if out.emit(deny):
-            # The decision is on stdout. Exit now so nothing the stuck
-            # judgment does later can reach the host; the kernel releases the
-            # decision locks with the process.
-            os._exit(0)
+            try:
+                writer = threading.Thread(target=log_timeout, daemon=True)
+                writer.start()
+                writer.join(timeout=WATCHDOG_EVENT_TIMEOUT_SECONDS)
+            finally:
+                # The decision is on stdout. Exit now so nothing the stuck
+                # judgment does later can reach the host; the kernel releases
+                # the decision locks with the process.
+                os._exit(0)
 
     timer = threading.Timer(_watchdog_seconds(), fire)
     timer.daemon = True
@@ -1955,6 +1974,7 @@ def judge_read(client: str, paths: list[str], cwd: str, *, state_root: str,
     if not in_repo:
         return Decision("allow", "outside_repository",
                         "no repository holds any target this read names", logged=False)
+    started = time.monotonic()
     try:
         policy = autoroute.load_policy(state_root)
     except autoroute.PolicyError as exc:
@@ -1964,7 +1984,9 @@ def judge_read(client: str, paths: list[str], cwd: str, *, state_root: str,
             f"delegation-first gate: the routing policy could not be read "
             f"({type(exc).__name__}); a gated-shape read cannot be judged until it can "
             f"[policy_unreadable]", repos, logged=True,
-            extra={"failure_code": type(exc).__name__})
+            extra={"failure_code": type(exc).__name__, "attempts": 1,
+                   "elapsed_ms": int((time.monotonic() - started) * 1000),
+                   "repo_count": len(repos)})
     decisions = []
     for path, _repo in in_repo:
         outcome = _judge_read_path(
@@ -2553,32 +2575,43 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
         """Make the missing decision and take up exactly what it wrote."""
         from .autodecide import AutoDecisionError, StageReconciliationRequired
 
-        try:
-            if alongside:
-                outcome = decide(repo, task_type, retained_alongside=True)
-            else:
-                outcome = decide(repo, task_type)
-        except StageReconciliationRequired as exc:
-            return None, Decision(
-                "deny", exc.code,
-                f"delegation-first gate: repository {repo} is held at item {exc.item_id}, "
-                f"stage {exc.stage}; an operator must confirm the previous owner is no "
-                "longer running and release it with agent-bridge-admin stage-reconcile. "
-                "Retrying or signing in will not release it", repos,
-                receipt={"item_id": exc.item_id, "stage": exc.stage})
-        except Exception as exc:  # noqa: BLE001  fail closed, name the class
-            # AutoDecisionError carries a fixed reason code this codebase
-            # wrote, so it is safe to repeat. Any other class's text is
-            # unvetted and is left out, the same rule ``errors.py`` applies
-            # to every caller-visible field.
-            named = getattr(exc, "args", ()) and type(exc).__name__ == "AutoDecisionError"
-            detail = f"{type(exc).__name__}: {exc}" if named else type(exc).__name__
-            return None, Decision(
-                "deny", "gate_auto_decision_failed",
-                f"delegation-first gate: the routing decision for {repo} could not be "
-                f"created ({detail}); nothing is implemented until it can be", repos,
-                extra={"failure_code": exc.code if isinstance(exc, AutoDecisionError)
-                       else type(exc).__name__})
+        started = monotonic()
+        for attempts in (1, 2):
+            try:
+                if alongside:
+                    outcome = decide(repo, task_type, retained_alongside=True)
+                else:
+                    outcome = decide(repo, task_type)
+                break
+            except StageReconciliationRequired as exc:
+                return None, Decision(
+                    "deny", exc.code,
+                    f"delegation-first gate: repository {repo} is held at item {exc.item_id}, "
+                    f"stage {exc.stage}; an operator must confirm the previous owner is no "
+                    "longer running and release it with agent-bridge-admin stage-reconcile. "
+                    "Retrying or signing in will not release it", repos,
+                    receipt={"item_id": exc.item_id, "stage": exc.stage})
+            except Exception as exc:  # noqa: BLE001  fail closed, name the class
+                transient = (sqlite3.OperationalError if isinstance(exc, sqlite3.OperationalError)
+                             else exc.code if isinstance(exc, AutoDecisionError) else None)
+                if (attempts == 1 and transient in TRANSIENT_AUTO_FAILURES
+                        and monotonic() < budget_ends):
+                    continue
+                # AutoDecisionError carries a fixed reason code this codebase
+                # wrote, so it is safe to repeat. Any other class's text is
+                # unvetted and is left out, the same rule ``errors.py`` applies
+                # to every caller-visible field.
+                named = getattr(exc, "args", ()) and type(exc).__name__ == "AutoDecisionError"
+                detail = f"{type(exc).__name__}: {exc}" if named else type(exc).__name__
+                return None, Decision(
+                    "deny", "gate_auto_decision_failed",
+                    f"delegation-first gate: the routing decision for {repo} could not be "
+                    f"created ({detail}); nothing is implemented until it can be", repos,
+                    extra={"failure_code": exc.code if isinstance(exc, AutoDecisionError)
+                           else type(exc).__name__,
+                           "attempts": attempts,
+                           "elapsed_ms": int((monotonic() - started) * 1000),
+                           "repo_count": len(repos)})
         receipt = written(outcome, repo)
         if receipt is None:
             # A decider that does not report what it wrote (only a test
@@ -3865,7 +3898,10 @@ def main(argv: list[str] | None = None) -> int:
     updated_input = None
     allowed_pilot_tasks = frozenset()
     out = _SingleDecision()
-    watchdog = _arm_watchdog(out)
+    payload = {}
+    watchdog = _arm_watchdog(out, lambda: (
+        state_root, args.client or "unknown",
+        payload.get("tool_name", "unknown") if isinstance(payload, dict) else "unknown"))
     try:
         if not args.client:
             raise ValueError("--client is required in hook mode")
