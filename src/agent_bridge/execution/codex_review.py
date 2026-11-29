@@ -233,7 +233,7 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
         "schema": 1, "status": "running", "repo": str(repo.resolve()),
         **{key: review[key] for key in ("base", "head", "merge_base", "tree", "paths", "diff_sha256")},
         "brief_sha256": hashlib.sha256(raw_brief).hexdigest(), "prompt_sha256": hashlib.sha256(prompt).hexdigest(),
-        "model_requested": model, "reasoning_effort_requested": reasoning_effort,
+        "model_requested": model, "model_resolved": model, "reasoning_effort_requested": reasoning_effort,
         "model_observed": "unverified", "reasoning_effort_observed": "unverified",
         "evidence_class": EVIDENCE_CLASS, "author_provider": author_provider,
         "reviewer_provider": reviewer_provider, "classification": classification,
@@ -260,7 +260,8 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
             if _git(worktree, "status", "--porcelain", env=env):
                 raise TaskError("review worktree is not clean")
             output = job / "codex-output.json"
-            result = codex_task._run(_review_command(executable, model, reasoning_effort, worktree, output),
+            argv = _review_command(executable, model, reasoning_effort, worktree, output)
+            result = codex_task._run(argv,
                                      cwd=worktree, env={**env, "CODEX_HOME": str(codex_home)},
                                      timeout=timeout, input_bytes=prompt)
             (job / "codex.stdout").write_bytes(result.stdout)
@@ -271,6 +272,17 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
             receipt["model_observed"] = _observed(events, "model")
             receipt["reasoning_effort_observed"] = _observed(events, "reasoning_effort")
             if result.returncode or errors:
+                rejection = codex_task.model_rejection.codex(
+                    result.stdout, result.stderr, result.returncode,
+                    argv[argv.index("-m") + 1] if "-m" in argv else None)
+                if rejection:
+                    receipt["model_rejection"] = rejection
+                    from agent_bridge import model_rejection_memory
+                    model_rejection_memory.record(rejection)
+                    receipt["response_metadata"] = {}
+                    receipt["model_observed"] = "unverified"
+                    receipt["reasoning_effort_observed"] = "unverified"
+                    raise codex_task.ModelUnavailable(codex_task.MODEL_UNAVAILABLE_DETAIL, rejection)
                 raise TaskError(codex_task._with_error_detail("Codex review failed", errors))
             output_bytes = output.read_bytes() if output.is_file() else b""
             if not output_bytes.strip():
@@ -450,7 +462,10 @@ def main(argv: list[str] | None = None) -> int:
             values = vars(args); del values["command"]
             result = run_review(**values)
     except (OSError, ValueError, TaskError, subprocess.SubprocessError) as exc:
-        print(json.dumps({"ok": False, "error": type(exc).__name__, "error_detail": str(exc)}, sort_keys=True))
+        failure = {"ok": False, "error": type(exc).__name__, "error_detail": str(exc)}
+        if isinstance(exc, codex_task.ModelUnavailable):
+            failure["model_rejection"] = exc.model_rejection
+        print(json.dumps(failure, sort_keys=True))
         return 1
     print(json.dumps({"ok": True, **result}, sort_keys=True))
     return 0

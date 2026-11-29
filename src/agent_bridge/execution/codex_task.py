@@ -53,20 +53,26 @@ from __future__ import annotations
 import argparse, hashlib, json, os, platform, re, shutil, stat, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
 try:
-    from .. import operator_settings, runner, send_binding, preflight, store, token_usage
+    from .. import model_rejection, operator_settings, runner, send_binding, preflight, store, token_usage
     from ..platform import platform as agent_platform
     from ..orchestration import windows_privacy as wpv
     from ..errors import BrokerError
     from . import codex_promotion, hostenv, job_source, verification_diagnostics, verify_policy
 except ImportError:  # The orchestration worker invokes this file directly.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from agent_bridge import operator_settings, runner, send_binding, preflight, store, token_usage
+    from agent_bridge import model_rejection, operator_settings, runner, send_binding, preflight, store, token_usage
     from agent_bridge.platform import platform as agent_platform
     from agent_bridge.orchestration import windows_privacy as wpv
     from agent_bridge.errors import BrokerError
     from agent_bridge.execution import codex_promotion, hostenv, job_source, verification_diagnostics, verify_policy
 
 class TaskError(RuntimeError): pass
+class ModelUnavailable(TaskError):
+    def __init__(self, detail, rejection):
+        super().__init__(detail)
+        self.model_rejection = rejection
+
+MODEL_UNAVAILABLE_DETAIL = "The requested model is unavailable."
 
 def _release_send(outbound:bytes,provider:str,classification:str,job:Path,routes,
                   exception_id:str|None=None)->None:
@@ -781,7 +787,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
     try: wpv.require_private_directory(job,root=task_root)
     except wpv.PrivacyError as exc: raise TaskError(f"execution job directory could not be protected [{exc.reason}]") from exc
     receipt={"schema":2,"job_id":job.name,"status":"running","route":"codex-subscription-cli","classification":classification,
-             "base_sha":base_sha,"brief_sha256":hashlib.sha256(raw).hexdigest(),"model_requested":model,
+             "base_sha":base_sha,"brief_sha256":hashlib.sha256(raw).hexdigest(),"model_requested":model,"model_resolved":model,
              "reasoning_effort_requested":reasoning_effort,
              "permission_to_land":False,"started_at":time.time(),"executable_realpath":str(codex_bin.resolve()),
              "executable_sha256":_sha(codex_bin.resolve()),"executable_version":version.stdout.decode("utf-8","replace").strip(),
@@ -830,7 +836,15 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
                                       "token_usage":token_usage.codex_turn_usage(
                                           events, cli_version=receipt["executable_version"],
                                           resumed=False)}
-        if failed: raise TaskError(_with_error_detail(f"Codex exited with status {r.returncode}",error_messages))
+        if failed:
+            rejection=model_rejection.codex(r.stdout,r.stderr,r.returncode,argv[argv.index("-m")+1] if "-m" in argv else None)
+            if rejection:
+                receipt["model_rejection"]=rejection
+                from agent_bridge import model_rejection_memory
+                model_rejection_memory.record(rejection)
+                receipt["response_metadata"]={}
+                raise ModelUnavailable(MODEL_UNAVAILABLE_DETAIL, rejection)
+            raise TaskError(_with_error_detail(f"Codex exited with status {r.returncode}",error_messages))
         if not thread_id: raise TaskError("Codex did not report a thread id")
         last_message=last_message_file.read_bytes() if last_message_file.is_file() else b""
         if not last_message.strip(): raise TaskError("Codex produced no final message")
@@ -985,6 +999,7 @@ def main(argv=None):
         # text is fixed, operator-safe diagnostics defined by this harness.
         failure={"ok":False,"error":type(exc).__name__}
         if isinstance(exc,TaskError): failure["error_detail"]=str(exc)
+        if isinstance(exc,ModelUnavailable): failure["model_rejection"]=exc.model_rejection
         print(json.dumps(failure,sort_keys=True)); return 1
     # A completed process is not a successful task. run_task returns normally
     # when the generated patch applied cleanly but the verification commands

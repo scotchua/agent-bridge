@@ -1,0 +1,13 @@
+{
+ "captured_with": "codex-cli 0.160.1",
+ "argv_tail": [
+  "exec",
+  "--json",
+  "-m",
+  "gpt-0-nonexistent-terra",
+  "-"
+ ],
+ "returncode": 1,
+ "stdout": "{\"type\":\"thread.started\",\"thread_id\":\"00000000-0000-4000-8000-000000000001\"}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"error\",\"message\":\"Model metadata for `gpt-0-nonexistent-terra` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.\"}}\n{\"type\":\"turn.started\"}\n{\"type\":\"error\",\"message\":\"{\\\"type\\\":\\\"error\\\",\\\"status\\\":400,\\\"error\\\":{\\\"type\\\":\\\"invalid_request_error\\\",\\\"message\\\":\\\"The 'gpt-0-nonexistent-terra' model is not supported when using Codex with a ChatGPT account.\\\",\\\"code\\\":\\\"model_not_found\\\",\\\"subreason\\\":\\\"model_not_in_accessible_catalog\\\"}}\"}\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"{\\\"type\\\":\\\"error\\\",\\\"status\\\":400,\\\"error\\\":{\\\"type\\\":\\\"invalid_request_error\\\",\\\"message\\\":\\\"The 'gpt-0-nonexistent-terra' model is not supported when using Codex with a ChatGPT account.\\\",\\\"code\\\":\\\"model_not_found\\\",\\\"subreason\\\":\\\"model_not_in_accessible_catalog\\\"}}\"}}\n",
+ "stderr": ""
+}

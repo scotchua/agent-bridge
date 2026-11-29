@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -25,7 +26,7 @@ from agent_bridge.bounded_capture import capture_process
 
 from ..execution import claude_config, verify_policy
 from ..execution import job_source
-from .. import claude_token, send_binding
+from .. import claude_token, send_binding, model_resolver, model_rejection_memory
 from ..capacity_router import RoutingError, StageRouter
 from . import windows_privacy as wpv
 
@@ -62,6 +63,10 @@ def _posix_job_sources_enabled() -> bool:
 
 class ExecutionAdmissionError(ValueError):
     """A dispatch request does not satisfy the execution-lane contract."""
+
+    def __init__(self, reason: str, *, suggested_model: str | None = None):
+        super().__init__(reason)
+        self.suggested_model = suggested_model
 
 
 @dataclass(frozen=True)
@@ -199,7 +204,7 @@ class SubprocessHarnessExecutor:
     records_provider_spawn = True
 
     def __init__(self, harnesses: Harnesses, *, client_derived_routes: frozenset[str] = frozenset(),
-                 capture_limit_bytes: int = HARNESS_CAPTURE_MAX_BYTES):
+                 capture_limit_bytes: int = HARNESS_CAPTURE_MAX_BYTES, state_root: str | None = None):
         # Construction stays portable so Windows MCP clients can submit and
         # inspect queue work. Actual execution is rejected in __call__ until a
         # Windows execution worker exists and has been tested.
@@ -216,6 +221,7 @@ class SubprocessHarnessExecutor:
         if directory is not None and not claude_config.is_ready(directory):
             raise ExecutionAdmissionError("claude_config_dir_unavailable")
         self.harnesses = harnesses
+        self.state_root = state_root
         self.client_derived_routes = client_derived_routes
         if isinstance(capture_limit_bytes, bool) or not isinstance(capture_limit_bytes, int) \
                 or capture_limit_bytes <= 0:
@@ -334,6 +340,8 @@ class SubprocessHarnessExecutor:
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                "HOME": str(Path.home()), "LANG": "C.UTF-8",
                "USER": account, "LOGNAME": account}
+        if self.state_root:
+            env["AGENT_BRIDGE_STATE_ROOT"] = self.state_root
         env.update(claude_token.disable_child_env())
         _append_step(job_dir, STEP_PROVIDER_SPAWNED, "begin", time.time(), _attempt_of(job_dir))
         process = subprocess.Popen(argv, cwd=job_dir if pinned_job_source else request["repo"], env=env,
@@ -475,6 +483,10 @@ def _harness_summary(stdout: bytes) -> dict[str, Any]:
             return _unreadable("receipt_not_an_object")
         status = parsed.get("status")
         diagnostics = _harness_diagnostics(parsed)
+        rejection = _safe_rejection(parsed.get("model_rejection"))
+        if rejection and diagnostics.get("error") == "ModelUnavailable":
+            diagnostics["model_rejection"] = rejection
+            diagnostics["error_detail"] = "The requested model is unavailable."
         if status not in HARNESS_STATUSES:
             if parsed.get("ok") is False and "error" in diagnostics:
                 # The harness refused before it had a job to give a status:
@@ -554,6 +566,22 @@ def _clean_diagnostic(value: object) -> str | None:
         return None
     text = "".join(char for char in value if char.isprintable())
     return text[:DIAGNOSTIC_LIMIT] or None
+
+
+def _safe_rejection(value: object) -> dict[str, str] | None:
+    if (isinstance(value, dict) and value.get("provider") in {"codex", "claude"}
+            and value.get("code") == "model_not_found"
+            and isinstance(value.get("model"), str) and value["model"]
+            and _clean_diagnostic(value["model"]) == value["model"]):
+        return {key: value[key] for key in ("provider", "model", "code")}
+    return None
+
+
+def _without_models(catalog, models):
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("models"), list):
+        return catalog
+    return {**catalog, "models": [row for row in catalog["models"]
+                                  if not isinstance(row, dict) or row.get("slug") not in models]}
 
 
 def _harness_diagnostics(parsed: Mapping[str, Any]) -> dict[str, Any]:
@@ -647,7 +675,9 @@ class ExecutionQueue:
                  model_reserved: Callable[[str], str | None],
                  client_derived_routes: frozenset[str] = frozenset(),
                  stage_router: StageRouter | None = None,
-                 require_stage_binding: bool = False):
+                 require_stage_binding: bool = False,
+                 state_root: str | None = None, home: str | None = None,
+                 model_catalog: Callable[[str], dict | None] | None = None):
         # A matcher, not a list, and resolved per call rather than captured
         # here. Not a list because the one implementation of what counts as a
         # reserved name lives in ``autoroute``, and two layers enforcing the
@@ -658,6 +688,9 @@ class ExecutionQueue:
         #
         # Required, with no default. See ``reserve_nothing`` for why.
         self._model_reserved = model_reserved
+        self._resolver_state_root = state_root
+        self._resolver_home = home
+        self._model_catalog = model_catalog
         # The standalone worker receives the same durable ledger the MCP
         # dispatcher used. It is absent only from status-only MCP processes
         # and reusable isolated queue fixtures; the configured worker always
@@ -820,6 +853,8 @@ class ExecutionQueue:
                     # Legacy requests have no provenance field. Preserve
                     # idempotent retries when their selected checks match.
                     comparison = dict(previous)
+                    comparison.setdefault("model_requested", previous.get("model"))
+                    comparison.setdefault("model_resolved", previous.get("model"))
                     comparison.setdefault("verification_default", "explicit" if previous.get("verify_argv") else "none")
                     if any(comparison.get(name) != value for name, value in identity.items()):
                         raise ExecutionAdmissionError("idempotency_conflict")
@@ -937,6 +972,25 @@ class ExecutionQueue:
         # is a convention. Checked again at spawn: see run_once.
         self._refuse_reserved_model(model)
         effort = self._clean_text(effort, "effort")
+        try:
+            catalog = self._model_catalog(provider) if self._model_catalog else None
+        except Exception:
+            catalog = None
+        remembered = model_rejection_memory.active(self._resolver_state_root, provider, self.clock())
+        rows = catalog.get("models") if isinstance(catalog, dict) else None
+        listed = isinstance(rows, list) and any(isinstance(row, dict) and row.get("slug") == model for row in rows)
+        filtered = _without_models(catalog, remembered)
+        resolved_model, outcome = model_resolver.resolve_for_lane(
+            provider, model, effort, catalog=filtered, home=self._resolver_home,
+            state_root=self._resolver_state_root)
+        if outcome.action != "requested" or (model in remembered and (catalog is None or listed)):
+            suggestion = outcome.model if outcome.action != "requested" else None
+            if suggestion:
+                try:
+                    self._refuse_reserved_model(suggestion)
+                except ExecutionAdmissionError:
+                    suggestion = None
+            raise ExecutionAdmissionError("model_unavailable", suggested_model=suggestion)
         item_id = self._clean_text(item_id, "item_id")
         stage = self._clean_text(stage, "stage")
         owner_id = self._clean_text(owner_id, "owner_id")
@@ -1001,6 +1055,7 @@ class ExecutionQueue:
         identity = {"caller": caller, "provider": provider, "repo": str(repo_path),
                     "brief": str(brief_path), "brief_sha256": hashlib.sha256(brief_bytes).hexdigest(),
                     "base": base, "classification": classification, "model": model,
+                    "model_requested": model, "model_resolved": resolved_model,
                     "effort": effort, "verify_argv": checks, "timeout_seconds": timeout_seconds,
                     "verify_timeout_seconds": verify_timeout_seconds,
                     "cleanup_timeout_seconds": cleanup_timeout_seconds,
@@ -1236,7 +1291,34 @@ class ExecutionQueue:
         receipt = _read_json(directory / "receipt.json")
         if receipt["state"] not in TERMINAL:
             raise ExecutionAdmissionError("execution_job_not_terminal")
-        return {**receipt, "receipt_path": str(directory / "receipt.json")}
+        answer = {**receipt, "receipt_path": str(directory / "receipt.json")}
+        harness = receipt.get("harness")
+        rejection = _safe_rejection(harness.get("model_rejection")) if isinstance(harness, Mapping) else None
+        if rejection and harness.get("error") == "ModelUnavailable":
+            answer["error"] = "model_unavailable"
+            answer["model_rejection"] = rejection
+            request = _read_json(directory / "request.json")
+            provider, model = rejection["provider"], rejection["model"]
+            suggestion = None
+            try:
+                catalog = self._model_catalog(provider) if self._model_catalog else None
+                catalog = _without_models(catalog, {model} | model_rejection_memory.active(self._resolver_state_root, provider, self.clock()))
+                _, outcome = model_resolver.resolve_for_lane(provider, model, request["effort"], catalog=catalog,
+                    home=self._resolver_home, state_root=self._resolver_state_root)
+                suggestion = outcome.model if outcome.action != "requested" else None
+            except Exception:
+                pass
+            if not suggestion and provider == "claude":
+                match = re.match(r"^claude-(opus|sonnet|haiku)-.+$", model)
+                suggestion = match.group(1) if match else None
+            if suggestion:
+                try:
+                    self._refuse_reserved_model(suggestion)
+                except ExecutionAdmissionError:
+                    pass
+                else:
+                    answer["suggested_model"] = suggestion
+        return answer
 
     def run_once(self, worker_id: str, *,
                  allowed_providers: set[str] | None = None) -> dict[str, Any] | None:
@@ -1307,6 +1389,7 @@ class ExecutionQueue:
             # root, could have supplied. A cross-provider review found this
             # gap: the worker was handed the matcher and never called it.
             self._refuse_reserved_model(request.get("model"))
+            self._refuse_reserved_model(request.get("model_resolved", request.get("model")))
             # A job can wait long enough for its stage to complete, be
             # reconciled and reassigned, or lose its lease.  The dispatch-time
             # check is therefore evidence only; this is the binding that may

@@ -37,6 +37,12 @@ class ConsentTests(unittest.TestCase):
         self.assertEqual(requalify_consent.read(self.sb.cfg), "declined")
         self.assertFalse(qualification.enabled(self.home.name, drift.schedule_path(self.home.name)))
 
+    def test_eof_leaves_consent_and_setting_absent(self):
+        with mock.patch.object(sys.stdin, "isatty", return_value=True), mock.patch("builtins.input", side_effect=EOFError):
+            packaged_setup.ask_requalification(self.sb.cfg, self.home.name)
+        self.assertIsNone(requalify_consent.read(self.sb.cfg))
+        self.assertFalse(os.path.exists(os.path.join(drift.paths(self.home.name)["root"], "settings.json")))
+
     def test_existing_disabled_setting_is_respected(self):
         settings = os.path.join(drift.paths(self.home.name)["root"], "settings.json")
         store.atomic_write_json(settings, {"auto_requalify": False})

@@ -346,7 +346,8 @@ def select_executor(cfg, *, os_name: str | None = None):
         python=cfg.python_executable,
         claude_config_dir=cfg.claude_config_dir,
         codex_review=Path(__file__).resolve().parents[1] / "execution" / "codex_review.py"),
-        client_derived_routes=cfg.client_derived_routes)
+        client_derived_routes=cfg.client_derived_routes,
+        state_root=str(cfg.state_root) if getattr(cfg, "state_root", None) is not None else None)
 
 
 def _configured_queue(config_path: str) -> ExecutionQueue:
@@ -366,9 +367,12 @@ def _configured_queue(config_path: str) -> ExecutionQueue:
         # itself fails so queued jobs become fixed-reason blocks, not an
         # unguarded provider invocation or a worker crash.
         stage_router = None
+    from .. import drift
     return ExecutionQueue(
         cfg.execution_queue_root, select_executor(cfg), recover_interrupted=True,
         model_reserved=autoroute.model_reserved_for(str(cfg.state_root)),
+        state_root=str(cfg.state_root),
+        model_catalog=drift.admission_model_catalog(),
         client_derived_routes=cfg.client_derived_routes,
         stage_router=stage_router, require_stage_binding=True)
 

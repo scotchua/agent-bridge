@@ -50,6 +50,9 @@ class ErrorCategory(str, enum.Enum):
     PEER_STRUCTURED_OUTPUT_EXHAUSTED = "peer_structured_output_exhausted"
     PEER_OUTPUT_TOO_LARGE = "peer_output_too_large"
     PEER_OUTPUT_INCOMPLETE = "peer_output_incomplete"
+    PEER_MODEL_UNAVAILABLE = "peer_model_unavailable"
+    MODEL_ACTIVATION_REFUSED = "model_activation_refused"
+    MODEL_RETIRED_START_NEW = "model_retired_start_new"
     PEER_SESSION_ID_MISSING = "peer_session_id_missing"
     PEER_SESSION_MIGRATED = "peer_session_migrated"
     PEER_CONTRACT_VERSION_MISMATCH = "peer_contract_version_mismatch"
@@ -98,6 +101,9 @@ DETERMINISTIC: frozenset[ErrorCategory] = frozenset({
     ErrorCategory.PEER_SESSION_MIGRATED,
     ErrorCategory.PEER_OUTPUT_INCOMPLETE,
     ErrorCategory.PEER_OUTPUT_TOO_LARGE,
+    ErrorCategory.PEER_MODEL_UNAVAILABLE,
+    ErrorCategory.MODEL_ACTIVATION_REFUSED,
+    ErrorCategory.MODEL_RETIRED_START_NEW,
     ErrorCategory.PEER_SESSION_ID_MISSING,
     ErrorCategory.GATE_TIMEOUT,
     ErrorCategory.CANCELLED,
@@ -117,6 +123,9 @@ CORRECTIVE: frozenset[ErrorCategory] = frozenset({
 })
 
 _HINTS: dict[ErrorCategory, str] = {
+    ErrorCategory.PEER_MODEL_UNAVAILABLE: "The Codex consultation model is unavailable; run setup_bridge.py doctor.",
+    ErrorCategory.MODEL_ACTIVATION_REFUSED: "The activated model cannot be used under the current model reservations.",
+    ErrorCategory.MODEL_RETIRED_START_NEW: "The conversation model has changed. Start a new conversation.",
     ErrorCategory.INPUT_SCHEMA_INVALID: "Request did not match the tool input schema.",
     ErrorCategory.INPUT_UNKNOWN_FIELD: "Request contained a field this tool does not accept.",
     ErrorCategory.INPUT_TOO_LARGE: "Request exceeded a configured size limit.",

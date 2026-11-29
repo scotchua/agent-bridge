@@ -32,6 +32,7 @@ import os
 from typing import Any
 
 from .. import preflight, runner, store, token_usage
+from .. import model_rejection
 from ..config import Config
 from ..errors import ErrorCategory
 from .base import PeerOutcome, auth_failure_reason, parse_single_object
@@ -57,6 +58,7 @@ def build_argv(
     thread_id: str | None,
     workspace: str,
     research: bool = False,
+    model_override: str | None = None,
 ) -> list[str]:
     spec = cfg.peer(PEER)
     sandbox = str(spec.get("sandbox_mode", "read-only"))
@@ -87,8 +89,9 @@ def build_argv(
     if not thread_id:
         # Only `exec` accepts these two; `exec resume` rejects them.
         argv += ["-s", sandbox, "-C", workspace]
-        if spec.get("model"):
-            argv += ["-m", str(spec["model"])]
+        model = model_override if model_override is not None else spec.get("model")
+        if model:
+            argv += ["-m", str(model)]
     return argv
 
 
@@ -148,6 +151,7 @@ def run_consultation(
     attempt_dir: str,
     deadline: float | None = None,
     research: bool = False,
+    model_override: str | None = None,
 ) -> PeerOutcome:
     spec = cfg.peer(PEER)
     codex_home = os.path.expanduser(str(spec.get("codex_home")))
@@ -163,6 +167,7 @@ def run_consultation(
         thread_id=thread_id,
         workspace=workspace,
         research=research,
+        model_override=model_override,
     )
     env = runner.scrubbed_env(
         {**cfg.peer_extra_env(PEER), "CODEX_HOME": codex_home}
@@ -247,6 +252,12 @@ def run_consultation(
     if result.descendant_held_pipes:
         outcome.category = ErrorCategory.PEER_OUTPUT_INCOMPLETE
         return outcome
+    rejection = model_rejection.codex(result.stdout, result.stderr, result.returncode, (argv[argv.index("-m") + 1] if "-m" in argv else spec.get("model")))
+    if rejection:
+        outcome.category = ErrorCategory.PEER_MODEL_UNAVAILABLE
+        outcome.notes["model_rejection"] = rejection
+        return outcome
+
     # Recoverable error events may precede a successful turn. Successful
     # output must not become an auth failure because stderr mentions login.
     failed = result.returncode not in (0, None) or any(

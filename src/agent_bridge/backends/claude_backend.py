@@ -26,6 +26,7 @@ import uuid
 from typing import Any
 
 from .. import claude_token, runner, token_usage
+from .. import model_rejection
 from ..config import Config
 from ..errors import ErrorCategory
 from .base import PeerOutcome, auth_failure_reason, parse_single_object
@@ -162,6 +163,12 @@ def run_consultation(
     # length of the drain window is secondary to whether the stream ended.
     if result.descendant_held_pipes:
         outcome.category = ErrorCategory.PEER_OUTPUT_INCOMPLETE
+        return outcome
+
+    rejection = model_rejection.claude(result.stdout, result.stderr, result.returncode, (argv[argv.index("--model") + 1] if "--model" in argv else spec.get("model")))
+    if rejection:
+        outcome.category = ErrorCategory.PEER_MODEL_UNAVAILABLE
+        outcome.notes["model_rejection"] = rejection
         return outcome
 
     try:

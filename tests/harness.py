@@ -19,6 +19,7 @@ from agent_bridge import broker, config, registry, store  # noqa: E402
 import platform_support  # noqa: E402,F401  (drops ACL-bypass privileges on import)
 
 FAKES = os.path.join(REPO, "tests", "fakes")
+_INITIAL_HOME = os.environ.get("HOME")
 
 # Mirror production: the MCP server and worker both set this.
 store.set_umask()
@@ -41,6 +42,9 @@ class Sandbox:
 
     def __init__(self, **overrides: Any):
         self.root = tempfile.mkdtemp(prefix="agent-bridge-test-")
+        self._previous_home = os.environ.get("HOME")
+        if self._previous_home == _INITIAL_HOME:
+            os.environ["HOME"] = self.root
         self.state = os.path.join(self.root, "state")
         os.makedirs(self.state, mode=0o700, exist_ok=True)
         base = json.load(open(os.path.join(REPO, "config", "broker.json")))
@@ -191,6 +195,10 @@ class Sandbox:
 
     def cleanup(self) -> None:
         self.clear_env()
+        if self._previous_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._previous_home
         shutil.rmtree(self.root, ignore_errors=True)
 
 

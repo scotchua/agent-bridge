@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
@@ -759,14 +760,236 @@ def _model_catalog(path: str | None, runner: Any = _run) -> dict[str, Any] | Non
     return value if isinstance(value, dict) and isinstance(value.get("models"), list) else None
 
 
+def admission_model_catalog(*, runner: Any = _run, clock: Any = time.monotonic):
+    """Read the configured consultation CLI's catalog, caching successes briefly."""
+    cache: dict[str, tuple[float, dict[str, Any]]] = {}
+    lock = threading.Lock()
+
+    def catalog(provider: str) -> dict[str, Any] | None:
+        if provider != "codex":
+            return None
+        bridge = _bridge()
+        if bridge is None:
+            return None
+        try:
+            configured = bridge.peer("codex").get("executable")
+        except (AttributeError, ValueError):
+            return None
+        if not isinstance(configured, str) or not configured:
+            return None
+        path = _executable("codex", bridge)
+        if not path:
+            return None
+        with lock:
+            now = clock()
+            cached = cache.get(path)
+            if cached is not None and now - cached[0] < 300:
+                return cached[1]
+            result = _model_catalog(path, runner)
+            if result is not None:
+                cache[path] = (clock(), result)
+            else:
+                cache.pop(path, None)
+            return result
+
+    return catalog
+
+
+def _resolver_catalog(catalog: dict[str, Any] | None) -> dict[str, list[str]] | None:
+    """Translate a readable CLI catalog; preserve unknown as unknown."""
+    if catalog is None:
+        return None
+    result: dict[str, list[str]] = {}
+    for item in catalog["models"]:
+        if not isinstance(item, dict) or not isinstance(item.get("slug"), str):
+            continue
+        levels = item.get("supported_reasoning_levels")
+        result[item["slug"]] = [level["effort"] for level in levels
+                                if isinstance(level, dict) and isinstance(level.get("effort"), str)] if isinstance(levels, list) else []
+    return result
+
+
+_RETIREMENT_MESSAGES = {
+    "no_eligible_replacement": "There is no eligible replacement model for the configured Codex model.",
+    "blocked_by_map": "There is no eligible replacement model for the configured Codex model.",
+    "successor_failed_qualification": "There is no eligible replacement model for the configured Codex model.",
+    "consent_missing": "Codex model replacement requires requalification consent.",
+    "settings_refused": "Codex model replacement settings could not be trusted.",
+    "qualification_refused": "Codex model replacement could not be qualified automatically.",
+}
+
+
+def model_retirement_state(cfg: Any, catalog: dict[str, Any] | None, *, state_root: str,
+                           home: str | None = None, config_path: str | None = None) -> dict[str, Any]:
+    from . import consultation_hold, model_activation, model_resolver
+    from .orchestration import autoroute, config as orchestration_config
+    models = _resolver_catalog(catalog)
+    if models is None:
+        return {"state": "unknown"}
+    configured = cfg.peer("codex").get("model")
+    effort = cfg.peer_reasoning_effort("codex")
+    active, source, _ = model_activation.lookup(state_root, lane="consultation", peer="codex",
+                                                 configured_model=configured, effort=effort)
+    if not configured or active in models:
+        return {"state": "ok"}
+    if source == "activated" and configured in models:
+        return {"state": "ok"}
+    try:
+        excluded, successors = model_resolver.load_resolver_settings(home=home)
+        failures = model_activation.failed_qualification(state_root, lane="consultation", peer="codex",
+                                                          configured_model=configured, effort=effort)
+        orchestration_path = discover_config(config_path, home=home)
+        reserved = ()
+        if orchestration_path:
+            orchestration = orchestration_config.load(orchestration_path)
+            reserved = autoroute.load_policy(str(orchestration.state_root)).reserved_models
+        decision = model_resolver.resolve("codex", active, effort, models, reserved, excluded, successors, failures)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return {"state": "held", "reason": "settings_refused"}
+    if decision.action == "candidate":
+        try:
+            if not consultation_hold.allowed(cfg, home=home):
+                return {"state": "held", "reason": "consent_missing"}
+        except (OSError, ValueError):
+            return {"state": "held", "reason": "consent_missing"}
+        return {"state": "candidate", "model": decision.model}
+    if decision.action == "keep":
+        return {"state": "ok"}
+    return {"state": "held", "reason": decision.reason if decision.reason in _RETIREMENT_MESSAGES else "no_eligible_replacement"}
+
+
+def without_rejected_model(catalog: dict[str, Any] | None, rejected_model: str) -> dict[str, Any] | None:
+    if catalog is None:
+        return None
+    return {**catalog, "models": [item for item in catalog["models"]
+                                  if not isinstance(item, dict) or item.get("slug") != rejected_model]}
+
+
+def note_job_time_rejection(cfg: Any, rejected_model: str, *, home: str | None = None,
+                            config_path: str | None = None) -> dict[str, Any]:
+    """Evaluate a service rejection with the same retirement eligibility rules."""
+    from . import model_activation, model_retirement
+    configured = cfg.peer("codex").get("model")
+    effort = cfg.peer_reasoning_effort("codex")
+    catalog = without_rejected_model(_model_catalog(_executable("codex", cfg)), rejected_model)
+    active, source, error = model_activation.lookup(cfg.state_root, lane="consultation", peer="codex",
+                                                    configured_model=configured, effort=effort)
+    if not error and source == "activated" and active == rejected_model:
+        model_activation.clear(cfg.state_root, lane="consultation", peer="codex")
+        _audit(_home(home), action="model_activation_cleared", model=active)
+    result = model_retirement_state(cfg, catalog, state_root=cfg.state_root, home=home, config_path=config_path)
+    model_retirement.write(cfg.state_root, configured_model=configured, effort=effort, state=result)
+    if result["state"] != "candidate" and result["state"] != "ok":
+        append_attention(home, _RETIREMENT_MESSAGES.get(result.get("reason"), _RETIREMENT_MESSAGES["no_eligible_replacement"]))
+    return result
+
+
+def model_upgrade_state(cfg: Any, catalog: dict[str, Any] | None, *, home: str | None = None,
+                        config_path: str | None = None) -> dict[str, Any]:
+    from . import model_activation, model_resolver, operator_settings
+    from .orchestration import autoroute, config as orchestration_config
+    models = _resolver_catalog(catalog)
+    if models is None:
+        return {"state": "unknown"}
+    configured = cfg.peer("codex").get("model")
+    effort = cfg.peer_reasoning_effort("codex")
+    current, _, error = model_activation.lookup(cfg.state_root, lane="consultation", peer="codex",
+                                                configured_model=configured, effort=effort)
+    if error or not current or current not in models:
+        return {"state": "unknown"}
+    try:
+        document, reason = operator_settings._read_document(operator_settings.settings_path(home))
+        if document is None and reason != operator_settings.REASON_ABSENT:
+            return {"state": "unknown"}
+        setting = (document or {}).get("auto_upgrade", True)
+        if type(setting) is not bool or not setting:
+            return {"state": "unknown"}
+        excluded, successors = model_resolver.load_resolver_settings(home=home)
+        failures = model_activation.failed_qualification(cfg.state_root, lane="consultation", peer="codex",
+                                                          configured_model=configured, effort=effort)
+        path = discover_config(config_path, home=home)
+        reserved = autoroute.load_policy(str(orchestration_config.load(path).state_root)).reserved_models if path else ()
+        decision = model_resolver.resolve("codex", current, effort, models, reserved, excluded,
+                                          successors, failures, mode="upgrade")
+    except (OSError, ValueError, TypeError, RecursionError):
+        return {"state": "unknown"}
+    if decision.action == "candidate":
+        current_version = model_resolver._versioned(current)
+        candidate_version = model_resolver._versioned(decision.model)
+        if current_version and candidate_version:
+            for failed in failures:
+                version = model_resolver._versioned(failed)
+                if (version and version[0] == current_version[0]
+                        and current_version[1] < version[1] <= candidate_version[1]):
+                    return {"state": "ineligible", "reason": "successor_failed_qualification"}
+        return {"state": "upgrade_candidate", "model": decision.model}
+    return {"state": "ineligible", "reason": decision.reason}
+
+
+def _record_retirement(cfg: Any, catalog: dict[str, Any] | None, home: str | None,
+                       config_path: str | None) -> dict[str, Any]:
+    from . import model_activation, model_retirement
+    result = model_retirement_state(cfg, catalog, state_root=cfg.state_root, home=home, config_path=config_path)
+    try:
+        configured = cfg.peer("codex").get("model")
+        effort = cfg.peer_reasoning_effort("codex")
+        models = _resolver_catalog(catalog)
+        active, source, error = model_activation.lookup(cfg.state_root, lane="consultation", peer="codex",
+                                                        configured_model=configured, effort=effort)
+        if models is not None and not error and source == "activated" and active not in models and configured in models:
+            model_activation.clear(cfg.state_root, lane="consultation", peer="codex")
+            _audit(_home(home), action="model_activation_cleared", model=active)
+        if result["state"] in {"ok", "unknown"}:
+            # Keep the flight's proposal until its outcome is checked against
+            # the latest catalog and settings, even if those have changed.
+            from . import qualification
+            pending = model_retirement.upgrade_candidate(cfg.state_root, configured_model=configured, effort=effort)
+            flight = qualification.flight(_home(home)) if pending else None
+            identity = (flight or {}).get("keys", {}).get("codex_model", {}).get("identity", {})
+            if (pending and identity.get("identity", {}).get("candidate_model") == pending
+                    and identity.get("identity", {}).get("configured_model") == configured
+                    and identity.get("identity", {}).get("effort") == effort):
+                result = {"state": "upgrade_candidate", "model": pending}
+            elif result["state"] == "ok":
+                upgrade = model_upgrade_state(cfg, catalog, home=home, config_path=config_path)
+                if upgrade["state"] == "upgrade_candidate":
+                    result = upgrade
+        model_retirement.write(cfg.state_root, configured_model=cfg.peer("codex").get("model"),
+                               effort=cfg.peer_reasoning_effort("codex"), state=result)
+        if result["state"] == "held":
+            append_attention(home, _RETIREMENT_MESSAGES[result["reason"]])
+    except (OSError, ValueError, TypeError, RecursionError):
+        pass
+    return result
+
+
 def _model_check(path: str | None, *, configured_model: str | None,
                  configured_effort: str | None, default_model: str | None,
-                 runner: Any = _run) -> dict[str, Any]:
+                 runner: Any = _run, bridge: Any | None = None, home: str | None = None,
+                 config_path: str | None = None) -> dict[str, Any]:
     catalog = _model_catalog(path, runner)
+    retirement = _record_retirement(bridge, catalog, home, config_path) if bridge else None
     if catalog is None:
         return {"ok": None, "status": "unknown", "reason": "model catalog unreadable"}
     models = {item.get("slug"): item for item in catalog["models"] if isinstance(item, dict) and isinstance(item.get("slug"), str)}
     missing = [model for model in (configured_model, default_model) if model and model not in models]
+    if retirement and retirement["state"] == "held":
+        reasons = [_RETIREMENT_MESSAGES[retirement["reason"]]]
+        if default_model and default_model not in models and default_model != configured_model:
+            reasons.append(f"Codex model {default_model} is not available in this CLI's model catalog.")
+        if configured_model in models and configured_effort:
+            levels = models[configured_model].get("supported_reasoning_levels", [])
+            if configured_effort not in {item.get("effort") for item in levels if isinstance(item, dict)}:
+                reasons.append(f"Codex model {configured_model} does not support reasoning effort {configured_effort}.")
+        return {"ok": False, "status": "needs_you", "reason": " ".join(reasons)}
+    if retirement and configured_model in missing:
+        state = retirement["state"]
+        if state == "candidate":
+            if default_model and default_model not in models:
+                return {"ok": False, "status": "needs_you", "reason": f"Codex model {default_model} is not available in this CLI's model catalog."}
+            return {"ok": None, "status": "pending", "reason": "Codex model replacement is pending qualification."}
+        if state in {"ok", "upgrade_candidate"}:
+            missing.remove(configured_model)
     unsupported = False
     if configured_model and configured_effort and configured_model in models:
         levels = models[configured_model].get("supported_reasoning_levels", [])
@@ -858,11 +1081,12 @@ def run_cli_check(name: str, entry: dict[str, Any], *, model: str | None = None,
     if not path: return {"ok": False, "reason": "executable_missing"}
     with tempfile.TemporaryDirectory(prefix="agent-bridge-doctor-") as directory:
         if name == "claude":
-            from . import contract_matrix
+            from . import contract_matrix, model_resolver
             from .execution import claude_task
             target = Path(directory, "doctor-word.txt")
             # Reuse the generation command and its permission mode exactly.
-            argv = claude_task._command(Path(path), model or "sonnet", "low")
+            resolved, _ = model_resolver.resolve_for_lane("claude", model or "sonnet", "low", catalog=None)
+            argv = claude_task._command(Path(path), resolved, "low")
             prompt = f"Create exactly {target.name} in the current directory containing the word DRIFT_DOCTOR_WORD."
             result = runner(argv, cwd=directory, text=prompt, env=claude_task._env(Path(claude_config_dir) if claude_config_dir else None))
             ok = bool(result and result.returncode == 0 and target.is_file() and "DRIFT_DOCTOR_WORD" in target.read_text(encoding="utf-8", errors="replace"))
@@ -972,7 +1196,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     checked["codex_models"] = _model_check(current["executables"]["codex"].get("path"),
                                              configured_model=codex_spec.get("model"),
                                              configured_effort=codex_effort,
-                                             default_model=current.get("codex_default_model"), runner=runner)
+                                             default_model=current.get("codex_default_model"), runner=runner, bridge=bridge, home=home, config_path=config_path)
     if checked["codex_models"].get("ok") is False:
         needs.append(str(checked["codex_models"]["reason"]))
         # F1 gates both paid Codex turns, even when this invocation would
@@ -991,15 +1215,15 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
         for consumer in mismatches:
             needs.append(_consumer_message(str(consumer.get("version")), installed))
     for name in sorted(to_check):
-        if name == "codex" and checked["codex_models"].get("ok") is False:
-            checked[name] = {"ok": False, "reason": "model_check_failed"}
+        if name == "codex" and (checked["codex_models"].get("ok") is False or checked["codex_models"].get("status") == "pending"):
+            checked[name] = {"ok": None, "reason": "model_check_pending"} if checked["codex_models"].get("status") == "pending" else {"ok": False, "reason": "model_check_failed"}
             continue
         claude_dir = current["paths"].get("claude_config_dir", {}).get("path")
         checked[name] = run_cli_check(name, current["executables"][name], model=peer(name).get("model"), claude_config_dir=claude_dir, codex_home=codex_spec.get("codex_home"), runner=runner)
         if checked[name].get("ok"): passed.add(name)
         elif name == "claude": needs.append("Claude Write was declined in permission mode auto or its synthetic check failed; repair Claude permissions and run setup_bridge.py doctor.")
         else: needs.append("Codex changed but its configured-model synthetic check failed; repair it and run setup_bridge.py doctor.")
-    if runtime_missing or checked["codex_models"].get("ok") is False:
+    if runtime_missing or checked["codex_models"].get("ok") is False or checked["codex_models"].get("status") == "pending":
         pass
     elif (("codex" in selected_live if selected_live is not None else
            (baseline is None or "codex" in changed or force_checks)) and not prequalified_codex):
@@ -1062,7 +1286,7 @@ def _quality_attention(config_path: str | None) -> list[str]:
 
 def quick_check(config_path: str | None = None, *, home: str | None = None,
                 force_refresh: bool = False) -> dict[str, Any]:
-    """Return the metadata-only drift check, optionally bypassing its cache.
+    """Return the bounded drift check, optionally bypassing its cache.
 
     A refresh deliberately only repeats the quick comparison.  In particular,
     it does not call ``doctor`` or write a baseline, so a repaired dependency
@@ -1114,6 +1338,24 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
             attention.append(_qualification_attention_line(item, baseline))
     except Exception:
         pass
+    bridge = _bridge()
+    if bridge and "codex" in current.get("executables", {}):
+        spec = bridge.peer("codex")
+        model_check = _model_check(current["executables"]["codex"].get("path"),
+                                   configured_model=spec.get("model"),
+                                   configured_effort=bridge.peer_reasoning_effort("codex"),
+                                   default_model=current.get("codex_default_model"), runner=_quick_run,
+                                   bridge=bridge, home=home, config_path=resolved)
+        from . import model_retirement
+        if model_retirement.upgrade_candidate(bridge.state_root, configured_model=spec.get("model"),
+                                              effort=bridge.peer_reasoning_effort("codex")):
+            try:
+                scoped = _model_qualification_inventory(bridge, current)
+                requalify_on_detect(resolved, {"changed": ["codex_model"], "inventory": scoped}, home=home, bridge=bridge)
+            except (OSError, ValueError, TypeError, KeyError, TimeoutError):
+                pass
+        if model_check.get("status") == "needs_you":
+            attention.append(model_check["reason"])
     result = {"ok": not names, "changed": sorted(set(names)), "moved": _moved(current, baseline), "inventory": current,
               "baseline": "missing" if baseline is None else "recorded",
               "attention": attention, "checked_at": time.time()}
@@ -1141,7 +1383,7 @@ NO_AUTO_REQUALIFY_ENV = "AGENT_BRIDGE_NO_AUTO_REQUALIFY"
 
 
 def _qualification_components(status: dict[str, Any]) -> list[str]:
-    return [name for name in ("claude", "codex", "ollama", "gemma_delegate", "gemma_validator")
+    return [name for name in ("claude", "codex", "codex_model", "ollama", "gemma_delegate", "gemma_validator")
             if name in set(status.get("changed", []))]
 
 
@@ -1172,8 +1414,21 @@ def _qualification_attention_line(item: dict[str, Any], baseline: dict[str, Any]
             "It tried the existing doctor checks. Next step: setup_bridge.py doctor.")
 
 
+def _model_qualification_inventory(bridge: Any, current: dict[str, Any]) -> dict[str, Any]:
+    from . import model_retirement
+    configured = bridge.peer("codex").get("model")
+    effort = bridge.peer_reasoning_effort("codex")
+    model = model_retirement.candidate(bridge.state_root, configured_model=configured, effort=effort)
+    if not model:
+        model = model_retirement.upgrade_candidate(bridge.state_root, configured_model=configured, effort=effort)
+    if not model:
+        raise ValueError("no candidate to qualify")
+    return {**current, "codex_model": {"lane": "consultation", "configured_model": configured,
+                                       "effort": effort, "candidate_model": model}}
+
+
 def requalify_on_detect(config_path: str | None, status: dict[str, Any], *, home: str | None = None,
-                        spawner: Any | None = None) -> dict[str, Any]:
+                        spawner: Any | None = None, bridge: Any | None = None) -> dict[str, Any]:
     """Start one detached existing-doctor run when the operator consented.
 
     This is intentionally a fail-closed scheduling hint.  The queue has
@@ -1198,6 +1453,15 @@ def requalify_on_detect(config_path: str | None, status: dict[str, Any], *, home
         return {"started": False, "reason": "no_qualifying_change"}
     if not qualification.enabled(actual_home, schedule_path(actual_home)):
         return {"started": False, "reason": "not_enabled"}
+    if "codex_model" in components:
+        from . import packaged, requalify_consent
+        if packaged.enabled():
+            try:
+                candidate_bridge = bridge or _bridge()
+                if not candidate_bridge or requalify_consent.read(candidate_bridge) != "granted":
+                    return {"started": False, "reason": "consent_missing"}
+            except (OSError, ValueError):
+                return {"started": False, "reason": "consent_missing"}
     inventory_value = status.get("inventory")
     if not isinstance(inventory_value, dict):
         return {"started": False, "reason": "inventory_unavailable"}
@@ -1205,12 +1469,18 @@ def requalify_on_detect(config_path: str | None, status: dict[str, Any], *, home
         reservation = qualification.reserve(actual_home, components, inventory_value)
     except Exception:
         return {"started": False, "reason": "state_unavailable"}
+    from . import model_retirement
+    upgrade = bool(bridge and model_retirement.upgrade_candidate(bridge.state_root, configured_model=bridge.peer("codex").get("model"), effort=bridge.peer_reasoning_effort("codex")))
     for skipped in reservation.get("skipped", []):
+        if upgrade and skipped.get("component") == "codex_model":
+            continue
         if skipped.get("reason") not in {"attempts_exhausted", "daily_budget_exhausted"}:
             continue
         try:
-            qualification.report_refusal(actual_home, str(skipped["component"]), inventory_value,
-                                         str(skipped["reason"]))
+            item = qualification.report_refusal(actual_home, str(skipped["component"]), inventory_value,
+                                                str(skipped["reason"]))
+            if item and skipped["component"] == "codex_model" and skipped["reason"] == "attempts_exhausted":
+                append_attention(actual_home, _RETIREMENT_MESSAGES["no_eligible_replacement"])
         except Exception:
             pass
     if not reservation.get("started"):
@@ -1238,13 +1508,16 @@ def requalify_on_detect(config_path: str | None, status: dict[str, Any], *, home
         # spend a provider turn, but remains conservatively eligible only
         # through the normal backoff path.
         try:
-            qualification.finish(actual_home, set())
+            finished = qualification.finish(actual_home, set())
+            if not upgrade and any(item.get("component") == "codex_model" for item in finished.get("attention", [])):
+                append_attention(actual_home, _RETIREMENT_MESSAGES["no_eligible_replacement"])
         except Exception:
             pass
         return {"started": False, "reason": "spawn_failed"}
 
 
-def _consultation_matrix(component: str, cfg: Any, candidate: dict[str, Any]) -> dict[str, Any] | None:
+def _consultation_matrix(component: str, cfg: Any, candidate: dict[str, Any], *,
+                         model_override: str | None = None) -> dict[str, Any] | None:
     """Run the real consultation adapter and evaluate that invocation's evidence."""
     from . import contract_matrix
     from .backends import claude_backend, codex_backend
@@ -1263,11 +1536,53 @@ def _consultation_matrix(component: str, cfg: Any, candidate: dict[str, Any]) ->
             schema_file = os.path.join(directory, "schema.json")
             store.atomic_write_json(schema_file, schema)
             outcome = backend.run_consultation(cfg, prompt='Return {"answer":"ok"}.', schema_file=schema_file,
-                                               thread_id=None, workspace=directory, attempt_dir=directory)
+                                               thread_id=None, workspace=directory, attempt_dir=directory,
+                                               **({"model_override": model_override} if model_override is not None else {}))
         if outcome.category != ErrorCategory.OK:
             return None
         return contract_matrix.evaluate(f"{component}_consultation", outcome.argv,
                                         {"stdout": outcome.raw_stdout, "last_message": outcome.raw_last_message})
+
+
+def _decide_upgrade(cfg: Any, inventory_value: dict[str, Any], outcome: dict[str, Any],
+                    *, home: str, config_path: str | None = None) -> None:
+    from . import config, model_activation, model_retirement, qualification, registry
+    with registry.admission_gate(cfg):
+        latest = config.load(cfg.path)
+        if os.path.realpath(latest.state_root) != os.path.realpath(cfg.state_root):
+            return
+        cfg = latest
+        configured = cfg.peer("codex").get("model")
+        effort = cfg.peer_reasoning_effort("codex")
+        candidate = model_retirement.upgrade_candidate(cfg.state_root, configured_model=configured, effort=effort)
+        if not candidate or outcome.get("candidate_model") != candidate:
+            return
+        scoped = _model_qualification_inventory(cfg, inventory_value)
+        if outcome.get("qualification_key") != qualification.key("codex_model", scoped):
+            return
+        if outcome.get("passed"):
+            path = inventory_value.get("executables", {}).get("codex", {}).get("path")
+            state = model_upgrade_state(cfg, _model_catalog(path), home=home, config_path=config_path)
+            if state.get("state") == "unknown":
+                return
+            if state.get("state") == "upgrade_candidate":
+                if state.get("model") != candidate:
+                    return
+                model_activation.activate(cfg.state_root, lane="consultation", peer="codex", configured_model=configured,
+                                          effort=effort, active_model=candidate, trigger="upgrade",
+                                          qualification_key=outcome["qualification_key"])
+                _audit(home, action="model_upgrade_activated", model=candidate, qualification_key=outcome["qualification_key"])
+            elif state.get("state") == "ineligible":
+                model_activation.record_failure(cfg.state_root, lane="consultation", peer="codex", configured_model=configured,
+                                                effort=effort, model=candidate)
+                _audit(home, action="model_upgrade_failed", model=candidate)
+            else:
+                return
+        else:
+            model_activation.record_failure(cfg.state_root, lane="consultation", peer="codex", configured_model=configured,
+                                            effort=effort, model=candidate)
+            _audit(home, action="model_upgrade_failed", model=candidate)
+        model_retirement.write(cfg.state_root, configured_model=configured, effort=effort, state={"state": "ok"})
 
 
 def automatic_requalify_child(config_path: str | None = None, *, home: str | None = None) -> dict[str, Any]:
@@ -1278,9 +1593,9 @@ def automatic_requalify_child(config_path: str | None = None, *, home: str | Non
     if not active:
         return {"ok": False, "needs_you": [], "automatic": "no_flight"}
     selected = set(active.get("components", []))
-    report = doctor(config_path, home=actual_home, live_components=selected)
+    report = doctor(config_path, home=actual_home, live_components=selected - {"codex_model"})
     requalified = set(report.get("requalified", []))
-    passed = {name for name in selected if name in requalified or
+    passed = {name for name in selected - {"codex_model"} if name in requalified or
               (name in {"ollama", "gemma_delegate", "gemma_validator"} and "gemma" in requalified)}
     candidate = report.get("inventory", {})
     matrices: dict[str, dict[str, Any]] = {}
@@ -1308,15 +1623,43 @@ def automatic_requalify_child(config_path: str | None = None, *, home: str | Non
         expected = {f"{name}_execution", f"{name}_consultation"}
         if set(outcomes) != expected or any(value.get("admissible") is not True for value in outcomes.values()):
             passed.discard(name)
+    upgrade_flight = False
+    if "codex_model" in selected and bridge:
+        try:
+            from . import model_retirement
+            upgrade_flight = bool(model_retirement.upgrade_candidate(bridge.state_root,
+                configured_model=bridge.peer("codex").get("model"), effort=bridge.peer_reasoning_effort("codex")))
+            if not packaged.enabled() or requalify_consent.read(bridge) == "granted":
+                from . import model_qualification
+                scoped = _model_qualification_inventory(bridge, candidate)
+                detail = active.get("keys", {}).get("codex_model", {})
+                if detail.get("identity") == qualification.identity("codex_model", scoped):
+                    scope = scoped["codex_model"]
+                    result = _consultation_matrix("codex", bridge, candidate, model_override=scope["candidate_model"])
+                    success = isinstance(result, dict) and result.get("admissible") is True
+                    model_qualification.write(bridge.state_root, configured_model=scope["configured_model"],
+                                              effort=scope["effort"], candidate_model=scope["candidate_model"],
+                                              passed=success, qualification_key=detail["key"])
+                    if success:
+                        passed.add("codex_model")
+                    if upgrade_flight:
+                        _decide_upgrade(bridge, candidate, {"candidate_model": scope["candidate_model"],
+                                        "qualification_key": detail["key"], "passed": success},
+                                        home=actual_home, config_path=config_path)
+        except Exception:
+            pass
     try:
-        qualification.finish(actual_home, passed, matrix_outcomes=matrices)
+        finished = qualification.finish(actual_home, passed, matrix_outcomes=matrices)
+        if not upgrade_flight and any(item.get("component") == "codex_model" for item in finished.get("attention", [])):
+            append_attention(actual_home, _RETIREMENT_MESSAGES["no_eligible_replacement"])
         for name in passed & set(matrices):
             if not bridge or not consultation_admission.activate(
                     actual_home, bridge.state_root, name, candidate,
                     lambda: inventory(config_path, home=actual_home, bridge=bridge)):
                 passed.discard(name)
-        if passed:
-            _audit(actual_home, action="automatic_requalification", components=sorted(passed), result="passed")
+        binary_passed = passed - {"codex_model"}
+        if binary_passed:
+            _audit(actual_home, action="automatic_requalification", components=sorted(binary_passed), result="passed")
             try:
                 from .orchestration.config import load as load_orchestration_config
                 from .orchestration.execution_worker import _request_drift_refresh
@@ -1328,6 +1671,12 @@ def automatic_requalify_child(config_path: str | None = None, *, home: str | Non
                 pass
     except Exception:
         pass
+    if bridge:
+        try:
+            from . import consultation_hold
+            consultation_hold.refresh(bridge)
+        except Exception:
+            pass
     return {**report, "automatic": True, "automatic_passed": sorted(passed)}
 
 
@@ -1356,7 +1705,7 @@ def scheduled_baseline(config_path: str | None = None, *, home: str | None = Non
             current["executables"]["codex"].get("path"),
             configured_model=peer("codex").get("model"),
             configured_effort=bridge.peer_reasoning_effort("codex") if bridge else None,
-            default_model=current.get("codex_default_model"), runner=runner),
+            default_model=current.get("codex_default_model"), runner=runner, bridge=bridge, home=home, config_path=config_path),
         "gemma_pins": {
             name: state.get("pin_matches")
             for name, state in current.get("gemma", {}).items()
@@ -1674,6 +2023,37 @@ def report_attention(home: str | None, report: dict[str, Any]) -> None:
         # optional notification state.
         return
     _desktop_notify("Run setup_bridge.py doctor", "agent-bridge needs attention")
+
+
+def append_attention(home: str | None, item: str) -> None:
+    """Append one item atomically to the shared drift attention report."""
+    locations = paths(home)
+    store.secure_mkdir(locations["root"])
+    with store.file_lock(locations["attention_lock"], timeout=2.0):
+        previous = store.read_json_or_none(locations["attention"])
+        report = dict(previous) if isinstance(previous, dict) else {}
+        items = report.get("attention", report.get("needs_you", []))
+        items = [value for value in items if isinstance(value, str)] if isinstance(items, list) else []
+        if item in items:
+            return
+        items.append(item)
+        changed = report.get("changed", [])
+        changed = changed if isinstance(changed, list) else []
+        report.update(attention=items, changed=changed,
+                      signature=json.dumps({"changed": sorted(changed), "needs_you": sorted(items)}, sort_keys=True),
+                      signature_since=time.time())
+        store.atomic_write_json(locations["attention"], report)
+        now = time.time()
+        alerts = store.read_json_or_none(locations["alerts"])
+        alerts = {key: value for key, value in alerts.items()
+                  if isinstance(value, (int, float)) and 0 <= now - value < ALERT_REPEAT_SECONDS
+                  } if isinstance(alerts, dict) else {}
+        notify = report["signature"] not in alerts
+        if notify:
+            alerts[report["signature"]] = now
+            store.atomic_write_json(locations["alerts"], alerts)
+    if notify:
+        _desktop_notify("Run setup_bridge.py doctor", "agent-bridge needs attention")
 
 
 def _notify_attention(home: str, report: dict[str, Any]) -> None:

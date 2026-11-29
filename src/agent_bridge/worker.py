@@ -67,6 +67,7 @@ def _run_peer(
     attempt_dir: str,
     deadline: float,
     research: bool = False,
+    model_override: str | None = None,
 ) -> PeerOutcome:
     # Backends accept text; their pipe writers encode UTF-8 without translation.
     if isinstance(prompt, bytes):
@@ -82,7 +83,7 @@ def _run_peer(
         cfg, prompt=prompt, schema_file=schema_file,
         thread_id=peer_session_id if resume else None,
         workspace=workspace, attempt_dir=attempt_dir,
-        deadline=deadline, research=research,
+        deadline=deadline, research=research, model_override=model_override,
     )
 
 
@@ -167,7 +168,7 @@ def execute(job_dir: str) -> int:
                 or broker.HANDOFF_FIELDS & set(request) or "redaction_handoff" in request):
             raise
         admitted = {}
-    if str(admitted.get("status", "")).startswith("waiting_on_dependency:"):
+    if registry.is_held(str(admitted.get("status", ""))):
         return 1  # A recovery poll returned this launch to the hold.
     while True:
         published = registry.write_status(
@@ -181,7 +182,7 @@ def execute(job_dir: str) -> int:
                 and published.get("worker_pid") in (None, os.getpid())):
             admitted = published  # The launcher attached our pid; retry the CAS.
             continue
-        if str(published.get("status", "")).startswith("waiting_on_dependency:"):
+        if registry.is_held(str(published.get("status", ""))):
             return 1
         break
     if published.get("status") != "running" or published.get("worker_pid") != os.getpid():
@@ -212,7 +213,9 @@ def execute(job_dir: str) -> int:
     started_at = store.utc_now()
     ownership_verified = False
     impl = provenance.collect(cfg.repo_root)
-    attempts_log: list[dict[str, Any]] = []
+    attempts_log: list[dict[str, Any]] = request.get("job_time_prior_attempts", [])
+    if not isinstance(attempts_log, list):
+        attempts_log = []
     retries_exhausted = False
     schema_sha: str | None = None
     peer_info: dict[str, Any] = {}
@@ -221,8 +224,30 @@ def execute(job_dir: str) -> int:
     size_details: dict[str, int | str] = {}
     validated: dict[str, Any] | None = None
     violations: list[str] = []
+    effective_codex_model = None
+    model_source = "configured"
 
     try:
+        if peer == "codex":
+            from . import model_retirement
+            if model_retirement.held(cfg.state_root, configured_model=cfg.peer(peer).get("model"),
+                                     effort=cfg.peer_reasoning_effort(peer)):
+                raise BrokerError(ErrorCategory.PEER_MODEL_UNAVAILABLE)
+            from . import consultation_hold, model_activation
+            configured = cfg.peer(peer).get("model")
+            effort = cfg.peer_reasoning_effort(peer)
+            candidate = model_retirement.candidate(cfg.state_root, configured_model=configured, effort=effort)
+            active, source, _ = model_activation.lookup(cfg.state_root, lane="consultation", peer=peer,
+                                                        configured_model=configured, effort=effort)
+            previous_scope = request.get("prior_model_hold_scope")
+            if (not candidate and source != "activated" and isinstance(previous_scope, list)
+                    and len(previous_scope) == 3 and previous_scope[:2] == [configured, effort]):
+                raise BrokerError(ErrorCategory.PEER_MODEL_UNAVAILABLE)
+            if candidate and (source != "activated" or candidate != active):
+                with registry.admission_gate(cfg):
+                    consultation_hold.mark(cfg, job_id, peer, model=True)
+                consultation_hold.schedule_waiter(cfg, job_id, peer, model=True)
+                return 0
         schema, schema_sha = cfg.load_schema()
         peer_info = preflight.check_peer(cfg, peer, deadline=deadline)
         workspace = store.secure_mkdir(cfg.workspace(peer, conversation_id))
@@ -244,6 +269,36 @@ def execute(job_dir: str) -> int:
         peer_session_id = conversation.get("peer_session_id")
         if resume and not peer_session_id:
             raise BrokerError(ErrorCategory.PEER_SESSION_ID_MISSING)
+        if peer == "codex":
+            from . import drift, model_activation
+            effective_codex_model, model_source, reason = model_activation.lookup(
+                cfg.state_root, lane="consultation", peer=peer,
+                configured_model=cfg.peer(peer).get("model"),
+                effort=cfg.peer_reasoning_effort(peer))
+            if reason:
+                try:
+                    drift.append_attention(drift._home(), "Model activation record is unreadable; using the configured model.")
+                except (OSError, ValueError, TypeError, RecursionError):
+                    pass
+            if model_source == "activated":
+                # Respect the operator's current reservations at use time.
+                from .orchestration import autoroute, config as orchestration_config
+                orchestration_path = drift.discover_config()
+                if orchestration_path:
+                    try:
+                        orchestration = orchestration_config.load(orchestration_path)
+                        policy = autoroute.load_policy(str(orchestration.state_root))
+                        reserved = autoroute.reserved_model_match(effective_codex_model, policy.reserved_models)
+                    except (OSError, ValueError, TypeError):
+                        reserved = True
+                    if reserved:
+                        raise BrokerError(ErrorCategory.MODEL_ACTIVATION_REFUSED)
+            if resume:
+                # Legacy conversations lack this field. They remain usable with
+                # configured settings, but an activation cannot safely resume one.
+                if (model_source == "activated" and
+                        ("start_model" not in conversation or conversation["start_model"] != effective_codex_model)):
+                    raise BrokerError(ErrorCategory.MODEL_RETIRED_START_NEW)
 
         prompt_text = (
             envelope.build_continuation(request["prompt"], cfg.contract_version)
@@ -259,7 +314,7 @@ def execute(job_dir: str) -> int:
             time.monotonic() - stage_started, 3)})
         stage_started = time.monotonic()
 
-        for attempt in range(1, MAX_ATTEMPTS + 1):
+        for attempt in range(len(attempts_log) + 1, MAX_ATTEMPTS + 1):
             if time.monotonic() >= deadline:
                 category = ErrorCategory.PEER_TIMEOUT
                 break
@@ -312,6 +367,7 @@ def execute(job_dir: str) -> int:
                 peer_session_id=peer_session_id, resume=resume,
                 workspace=workspace, attempt_dir=attempt_dir,
                 deadline=deadline, research=research,
+                **({"model_override": effective_codex_model} if peer == "codex" and model_source == "activated" else {}),
             )
             stages.extend({**stage, "attempt": attempt} for stage in outcome.elapsed_stages)
             validation_started = time.monotonic()
@@ -323,6 +379,51 @@ def execute(job_dir: str) -> int:
                 store.atomic_write_bytes(
                     os.path.join(attempt_dir, "stderr.bin"), outcome.raw_stderr
                 )
+
+            if category is ErrorCategory.PEER_MODEL_UNAVAILABLE and outcome.notes.get("model_rejection"):
+                from . import drift
+                rejection = outcome.notes["model_rejection"]
+                if peer == "codex" and (resume or not request.get("job_time_reresolved")):
+                    try:
+                        state = drift.note_job_time_rejection(cfg, rejection["model"])
+                    except (OSError, ValueError, TypeError, RecursionError, TimeoutError):
+                        state = {"state": "unknown"}
+                        try:
+                            drift.append_attention(None, drift._RETIREMENT_MESSAGES["no_eligible_replacement"])
+                        except (OSError, ValueError, TypeError, TimeoutError):
+                            pass
+                    if resume:
+                        category = ErrorCategory.MODEL_RETIRED_START_NEW
+                    elif state.get("state") == "candidate":
+                        _quarantine(cfg, job_dir, attempt, outcome)
+                        request["job_time_prior_attempts"] = attempts_log
+                        request["job_time_reresolved"] = True
+                        request["job_time_rejected_model"] = rejection["model"]
+                        store.atomic_write_json(os.path.join(job_dir, "request.json"), request)
+                        with registry.admission_gate(cfg):
+                            registry.assert_conversation_ownership(cfg, conversation_id, job_id)
+                            consultation_hold.mark(cfg, job_id, peer, model=True)
+                            # Commit the pre-output rejection before retiring its
+                            # marker; the held job retains the conversation claim.
+                            store.append_ledger(cfg.ledger_path, {
+                                "job_id": job_id, "conversation_id": conversation_id,
+                                "status": "waiting_on_model:codex:consultation",
+                                "error_category": ErrorCategory.PEER_MODEL_UNAVAILABLE.value,
+                                "model_rejection": rejection, "attempts": attempts_log,
+                            })
+                            registry.retire_attempt_markers(cfg, job_id)
+                        consultation_hold.schedule_waiter(cfg, job_id, peer, model=True)
+                        return 0
+                elif peer == "claude":
+                    import re
+                    match = re.fullmatch(r"claude-(opus|sonnet|haiku)-.+", rejection["model"])
+                    message = "The Claude consultation model is unavailable."
+                    if match:
+                        message += f" Consider the {match.group(1)} family alias."
+                    try:
+                        drift.append_attention(None, message)
+                    except (OSError, ValueError, TypeError, TimeoutError):
+                        pass
 
             if category is ErrorCategory.OK and not isinstance(outcome.payload, dict):
                 category = ErrorCategory.PEER_OUTPUT_MALFORMED
@@ -435,7 +536,7 @@ def execute(job_dir: str) -> int:
         status = "failed"
 
     finished_at = store.utc_now()
-    peer_session_id_final = final.peer_session_id if final else None
+    peer_session_id_final = (final.peer_session_id if final and not final.notes.get("model_rejection") else None)
     record: dict[str, Any] = {
         "job_id": job_id,
         "conversation_id": conversation_id,
@@ -473,7 +574,7 @@ def execute(job_dir: str) -> int:
         "peer_executable_realpath": peer_info.get("realpath"),
         "peer_auth_failure_reason": (final.notes.get("auth_failure_reason") if final else None),
         "peer_observed_version": peer_info.get("observed_version"),
-        "peer_requested_model": cfg.peer(peer).get("model"),
+        "peer_requested_model": effective_codex_model if peer == "codex" else cfg.peer(peer).get("model"),
         # Recorded whether set or not. A null here means "the CLI's own
         # default was used", which is a fact about the consultation and not an
         # absence of one.
@@ -528,9 +629,14 @@ def execute(job_dir: str) -> int:
     commit_succeeded = False
     try:
         changes: dict[str, Any] = {}
+        if (category is ErrorCategory.MODEL_RETIRED_START_NEW and final
+                and final.notes.get("model_rejection") and request["resume"]):
+            changes.update(closed=True, closed_at=finished_at)
         if peer_session_id_final and ownership_verified:
             changes["peer_session_id"] = peer_session_id_final
             changes["increment_turns"] = True
+            if peer == "codex" and not request["resume"]:
+                changes["start_model"] = effective_codex_model
         registry.release_conversation_slot(cfg, conversation_id, job_id, **changes)
         commit_succeeded = True
     except BrokerError as exc:
@@ -569,6 +675,7 @@ def execute(job_dir: str) -> int:
         worker_pid=None,
         receipt=receipt,
         **size_details,
+        **({"model_rejection": final.notes["model_rejection"]} if final and final.notes.get("model_rejection") else {}),
     )
     return 0 if status == "complete" else 1
 

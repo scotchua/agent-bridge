@@ -176,7 +176,10 @@ def ask_requalification(cfg: config.Config, home: str) -> None:
     if requalify_consent.read(cfg) is not None or not sys.stdin.isatty():
         return
     while True:
-        answer = input("May the bridge spend subscription turns to recheck itself after updates? [Y/n] ").strip().lower()
+        try:
+            answer = input("May the bridge spend subscription turns to recheck itself after updates? [Y/n] ").strip().lower()
+        except EOFError:
+            return
         if answer in {"", "y", "yes", "n", "no"}:
             break
         print("Please answer yes or no.")

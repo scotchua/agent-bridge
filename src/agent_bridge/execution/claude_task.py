@@ -4,18 +4,24 @@ from __future__ import annotations
 import argparse, hashlib, json, os, platform, re, shutil, stat, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
 try:
-    from .. import claude_token, operator_settings, runner, send_binding, token_usage
+    from .. import claude_token, model_rejection, operator_settings, runner, send_binding, token_usage
     from ..platform import platform as agent_platform
     from ..orchestration import windows_privacy as wpv
     from . import claude_config, hostenv, job_source, verification_diagnostics, verify_policy
 except ImportError:  # The orchestration worker invokes this file directly.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from agent_bridge import claude_token, operator_settings, runner, send_binding, token_usage
+    from agent_bridge import claude_token, model_rejection, operator_settings, runner, send_binding, token_usage
     from agent_bridge.platform import platform as agent_platform
     from agent_bridge.orchestration import windows_privacy as wpv
     from agent_bridge.execution import claude_config, hostenv, job_source, verification_diagnostics, verify_policy
 
 class TaskError(RuntimeError): pass
+class ModelUnavailable(TaskError):
+    def __init__(self, detail, rejection):
+        super().__init__(detail)
+        self.model_rejection = rejection
+
+MODEL_UNAVAILABLE_DETAIL = "The requested model is unavailable."
 
 def _release_send(outbound:bytes,provider:str,classification:str,job:Path,routes,
                   exception_id:str|None=None)->None:
@@ -736,7 +742,7 @@ def run_task(*,brief:Path,repo:Path,task_root:Path,claude_bin:Path,claude_config
     try: wpv.require_private_directory(job,root=task_root)
     except wpv.PrivacyError as exc: raise TaskError(f"execution job directory could not be protected [{exc.reason}]") from exc
     receipt={"schema":2,"job_id":job.name,"status":"running","route":"claude-subscription-cli","classification":classification,
-             "base_sha":base_sha,"brief_sha256":hashlib.sha256(raw).hexdigest(),"model_requested":model,"effort_requested":effort,
+             "base_sha":base_sha,"brief_sha256":hashlib.sha256(raw).hexdigest(),"model_requested":model,"model_resolved":model,"effort_requested":effort,
              "permission_to_land":False,"started_at":time.time(),"executable_realpath":str(claude_bin.resolve()),
              "claude_config_dir":str(claude_config_dir),"host_platform":platform.system(),
              "git_executable":str(_git_bin()),"verification_confinement":backend.name,
@@ -778,6 +784,13 @@ def run_task(*,brief:Path,repo:Path,task_root:Path,claude_bin:Path,claude_config
                                       "num_turns":response.get("num_turns") if response else None,"observed_models":sorted(usage_models) if isinstance(usage_models,dict) else [],
                                       "token_usage":token_usage.claude_model_usage(usage_models)}
         if r.returncode:
+            rejection=model_rejection.claude(r.stdout,r.stderr,r.returncode,model)
+            if rejection:
+                receipt["model_rejection"]=rejection
+                from agent_bridge import model_rejection_memory
+                model_rejection_memory.record(rejection)
+                receipt["response_metadata"]={}
+                raise ModelUnavailable(MODEL_UNAVAILABLE_DETAIL, rejection)
             raise TaskError(_with_result_detail(f"Claude exited with status {r.returncode}",r.stdout))
         if response is None: response=_json(r.stdout,"Claude output")
         if response.get("is_error") is not False or not isinstance(response.get("result"),str):
@@ -932,6 +945,7 @@ def main(argv=None):
         # early failure.
         failure={"ok":False,"error":type(exc).__name__}
         if isinstance(exc,TaskError): failure["error_detail"]=str(exc)
+        if isinstance(exc,ModelUnavailable): failure["model_rejection"]=exc.model_rejection
         print(json.dumps(failure,sort_keys=True)); return 1
     # A completed process is not a successful task. run_task returns normally
     # when the generated patch applied cleanly but the verification commands

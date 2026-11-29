@@ -42,6 +42,7 @@ import contextlib
 import errno
 import hashlib
 import io
+import importlib
 import json
 import os
 import re
@@ -2012,6 +2013,12 @@ def auth_probe_argv(provider: str, executable: str, *, workdir: str,
     """
 
     if provider == "claude":
+        # The image executes this file standalone; the package is available when
+        # the host imports it for inspection and tests.
+        model = "sonnet"
+        if __package__:
+            resolver = importlib.import_module("agent_bridge.model_resolver")
+            model, _ = resolver.resolve_claude_for_lane(model)
         return [executable, "-p", "--output-format", "json",
                 "--no-session-persistence", "--safe-mode",
                 "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
@@ -2019,7 +2026,7 @@ def auth_probe_argv(provider: str, executable: str, *, workdir: str,
                 "--setting-sources", "",
                 "--permission-mode", "auto",
                 "--tools", "",
-                "--model", "sonnet", "--effort", "low",
+                "--model", model, "--effort", "low",
                 "--system-prompt", "Answer exactly as instructed."]
     return [executable, "exec", "--json", "--ignore-user-config",
             "--ignore-rules", "--strict-config", "--skip-git-repo-check",
