@@ -139,7 +139,7 @@ _WRITE_PATTERNS = tuple(re.compile(pattern) for pattern in (
     # repository is how the nested-.git routing escape was manufactured: a
     # second receipt key inside a repository the caller was routed away from.
     # The trailing (\s|$) keeps ``git init-db-not-a-verb`` a read.
-    r"(^|[\s;&|('\"])git(\s+(-[Cc]\s+" + _WORD + r"|--[\w-]+(=" + _WORD + r")?))*\s+(commit|apply|am|push|checkout|switch|reset|merge|rebase|stash|cherry-pick|revert|clean|rm|mv|add|restore|init|clone|submodule|branch\s+-[dDmM])(\s|$)",
+    r"(^|[\s;&|('\"])git(\s+(-[Cc]\s+" + _WORD + r"|--[\w-]+(=" + _WORD + r")?))*\s+(commit|apply|am|push|checkout|switch|reset|merge|pull|fetch|rebase|stash|cherry-pick|revert|clean|rm|mv|add|restore|init|clone|submodule|branch\s+-[dDmM])(\s|$)",
     r"(^|[\s;&|('\"])(pip3?|npm|pnpm|yarn|cargo|go|uv|poetry|brew)\s+(install|add|remove|uninstall|update|upgrade|link)(\s|$)",
     r"(^|[\s;&|('\"])(python3?|node|ruby|perl|php)\s+-c\s",
     r"(^|[\s;&|('\"])(python3?|node|ruby|perl|bash|sh|zsh)\s+-\s*($|<)",
@@ -1281,6 +1281,18 @@ def _simple_shell_writes(words: list[str]) -> bool:
             normalized.extend((word[:2], word[2:]))
         else:
             normalized.append(word)
+    if name == "git":
+        index = 1
+        while index < len(normalized):
+            word = normalized[index]
+            if word == "-C":
+                index += 2
+                continue
+            # Config can replace a subcommand with an alias or select hooks
+            # and helpers; an executable override is equally opaque.
+            if word == "-c" or word.startswith("--exec"):
+                return True
+            break
     text = " ".join(word.split("=", 1)[0] + "=" + shlex.quote(word.split("=", 1)[1])
                     if word.startswith("--") and "=" in word else shlex.quote(word)
                     for word in normalized)
@@ -1431,10 +1443,68 @@ def _shell_write_targets(command: str, cwd: str) -> list[tuple[str, bool]] | Non
     return None if unresolved else targets
 
 
+def _git_landing_read(command: str) -> bool:
+    """Recognize one literal landing invocation, optionally beside old reads.
+
+    This deliberately accepts no quoting, expansion, config overrides or
+    wrappers. Unknown options and shell syntax retain the write heuristic.
+    Keep mutation detection in _simple_shell_writes so protected-target checks
+    still see writes that routing no longer treats as implementation.
+    """
+    if re.search(r"[^A-Za-z0-9_./:@=+,\- \t&]", command):
+        return False
+    parts = command.split("&&")
+    if any(not part.strip() or "&" in part for part in parts):
+        return False
+    landing = 0
+    for part in parts:
+        words = part.split()
+        if any(word == "-c" or word.startswith("--exec") for word in words):
+            return False
+        if _program_name(words[0]) != words[0] or words[0].lower() in _SHELLS:
+            return False
+        if words[0] == "cd" and (len(words) != 2 or words[1].startswith("-")):
+            return False
+        args = words[1:] if words[0] == "git" else []
+        if args[:1] == ["-C"]:
+            if len(args) < 3 or args[1].startswith("-"):
+                return False
+            args = args[2:]
+        safe = False
+        if args[:2] == ["merge", "--ff-only"] and len(args) == 3:
+            safe = bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_./-]*",
+                                     args[2]))
+        elif args[:1] == ["pull"]:
+            pull_args = [arg for arg in args[1:] if arg not in {"-q", "--quiet"}]
+            safe = (pull_args[:1] == ["--ff-only"] and len(pull_args) <= 3
+                    and all(not arg.startswith(("-", "+")) for arg in pull_args[1:])
+                    and all(":" not in arg for arg in pull_args[2:]))
+        elif args[:1] == ["fetch"]:
+            # A destination refspec could overwrite a local branch. Accept
+            # only an optional remote and source refs, never a destination.
+            fetch_args = [arg for arg in args[1:] if arg not in {
+                "-q", "--quiet", "-v", "--verbose", "-p", "--prune",
+                "--all", "--tags", "--no-tags"}]
+            safe = (all(not arg.startswith(("-", "+")) for arg in fetch_args)
+                    and all(":" not in arg for arg in fetch_args[1:]))
+        if safe:
+            landing += 1
+        elif _simple_shell_writes(words) or _shell_commands(part) is None:
+            return False
+        # Git aliases and global options are not established read commands.
+        elif words[0] == "git" and (not args or args[0] not in {
+                "status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree",
+                "branch", "tag", "worktree"}):
+            return False
+    return landing == 1
+
+
 def shell_writes(command: str) -> bool:
     """Whether ``command`` looks like it writes. A heuristic; see the module docstring."""
     if literal_records.targets(command) is not None or literal_records.is_attempt(command):
         return True
+    if _git_landing_read(command):
+        return False
     commands = _shell_commands(command)
     if commands is not None:
         return any(any(operator != "<" for operator, _ in redirects)
@@ -2644,6 +2714,22 @@ def judge(client: str, tool_name: str, tool_input: Any, cwd: str, *,
     if client not in CLIENTS:
         return Decision("deny", "client_invalid", "gate configured with an unknown client")
     if tool_name in SHELL_TOOLS[client]:
+        command = _command_text(tool_input)
+        if _git_landing_read(command):
+            # These calls still mutate Git/worktree state. Preserve the old
+            # protected-target check before the receipt-free read fast path.
+            targets = _shell_write_targets(command, cwd)
+            if targets is None:
+                return Decision("deny", "shell_targets_unresolved",
+                                "delegation-first gate: Git landing targets cannot be resolved")
+            matched = [(path, root) for path, tree in targets for root in protected
+                       if _reaches(path, root, through_ancestors=tree)]
+            if matched:
+                return Decision(
+                    "deny", "gate_state_protected",
+                    "delegation-first gate: the target is the gate's own state or a hook file; "
+                    "nothing may write them through this client" + _explain_protected(matched),
+                    tuple(sorted({root for _, root in matched})))
         # Before the isolated-receipt check, which would refuse this envelope.
         release = _judge_release_install(client, _command_text(tool_input), state_root=state_root,
                                          protected=protected, capacity_db=capacity_db,
