@@ -30,15 +30,15 @@ _CODEX = [
     _a("isolated_settings", "settings_sources", "codex_settings_v1"),
     _a("no_fallback_model", "no_fallback_model", "no_fallback_v1"),
     _a("json_output", "structured_output", "json_flag_v1"),
-    _a("tool_list", "tool_list", "unprovable_in_u1b1", reason="builder does not specify the effective tool list"),
-    _a("mcp_servers", "mcp_servers", "unprovable_in_u1b1", reason="argv does not establish the effective MCP server list"),
-    _a("permission_mode", "permission_mode", "unprovable_in_u1b1", reason="builder does not specify an explicit permission mode"),
+    _a("tool_list", "tool_list", "unprovable", reason="invocation output does not report the effective tool list"),
+    _a("mcp_servers", "mcp_servers", "unprovable", reason="invocation output does not report the effective MCP server list"),
+    _a("permission_mode", "permission_mode", "unprovable", reason="invocation output does not report the effective permission mode"),
 ]
 MATRIX = {
     "claude_consultation": _CLAUDE + [
         _a("tool_list", "tool_list", "value_v1", flag="--tools", value=""),
-        _a("permission_mode", "permission_mode", "unprovable_in_u1b1", reason="builder does not specify an explicit permission mode"),
-        _a("sandbox", "sandbox", "unprovable_in_u1b1", reason="workspace confinement is not established by argv"),
+        _a("permission_mode", "permission_mode", "unprovable", reason="invocation output does not report the effective permission mode"),
+        _a("sandbox", "sandbox", "unprovable", reason="invocation output does not establish workspace confinement"),
         _a("structured_response", "builder_parser_output", "claude_consultation_output_v1"),
     ],
     "codex_consultation": _CODEX + [
@@ -48,7 +48,7 @@ MATRIX = {
     "claude_execution": _CLAUDE + [
         _a("tool_list", "tool_list", "value_v1", flag="--tools", value="Read,Grep,Glob,Edit,Write"),
         _a("permission_mode", "permission_mode", "value_v1", flag="--permission-mode", value="auto"),
-        _a("sandbox", "sandbox", "unprovable_in_u1b1", reason="generation fence is outside the builder argv"),
+        _a("sandbox", "sandbox", "unprovable", reason="invocation output does not establish the generation fence"),
         _a("structured_response", "builder_parser_output", "claude_execution_output_v1"),
     ],
     "codex_execution": _CODEX + [
@@ -117,7 +117,7 @@ def _output(check: str, output: dict[str, bytes]) -> bool:
 
 def _check(item: dict[str, Any], argv: list[str], output: dict[str, bytes]) -> bool:
     check = item["check"]
-    if check == "unprovable_in_u1b1":
+    if check == "unprovable":
         return False
     if check == "value_v1":
         return _value(argv, item["flag"], item["value"])

@@ -28,16 +28,16 @@ qualification state.
 
 ### Qualification assertion inventory
 
-This inventory describes fixture-backed `contract_matrix` checks and existing
-probe evidence. The doctor does not yet evaluate the matrix. Setup canaries
-exercise consultation through the broker: `one_turn` checks a completed
-contract, `three_turn` checks continuation, and `schema_pressure` accepts a
-schema rejection as well as a completed response. They do not inspect the
-isolation controls in the same run.
+The matrix records fixture-backed checks and probe evidence. The doctor records
+its Codex execution matrix result without using it to determine the verdict.
+Setup canaries exercise consultation through the broker: `one_turn` checks a
+completed contract, `three_turn` checks continuation, and `schema_pressure`
+accepts a schema rejection as well as a completed response. They do not inspect
+the isolation controls in the same run.
 
 | Property | Claude consultation | Codex consultation | Claude execution | Codex execution |
 | --- | --- | --- | --- | --- |
-| Builder and parser / output | `contract_matrix.structured_response`; setup `one_turn` and `three_turn` | `contract_matrix.structured_response`; setup `one_turn` and `three_turn` | `contract_matrix.structured_response`; doctor checks a written file | `contract_matrix.structured_response`; doctor checks plain text using a separate command |
+| Builder and parser / output | `contract_matrix.structured_response`; setup `one_turn` and `three_turn` | `contract_matrix.structured_response`; setup `one_turn` and `three_turn` | `contract_matrix.structured_response`; doctor checks a written file | `contract_matrix.structured_response`; doctor uses the execution builder and event parser |
 | Tool list | `contract_matrix.tool_list` | Unprovable in matrix | `contract_matrix.tool_list` | Unprovable in matrix |
 | MCP servers | `contract_matrix.strict_empty_mcp` | Unprovable in matrix | `contract_matrix.strict_empty_mcp` | Unprovable in matrix |
 | Settings sources | `contract_matrix.isolated_settings` | `contract_matrix.isolated_settings` | `contract_matrix.isolated_settings` | `contract_matrix.isolated_settings` |
@@ -47,9 +47,8 @@ isolation controls in the same run.
 | Structured output | `contract_matrix.json_output` and `structured_response` | `contract_matrix.json_output` and `structured_response` | `contract_matrix.json_output` and `structured_response` | `contract_matrix.json_output` and `structured_response` |
 
 Flag assertions establish what the bridge requested, not necessarily what a
-CLI actually enforced. The matrix records properties the builders do not
-establish as unprovable; these require further evidence from the invocation
-being qualified where applicable.
+CLI actually enforced. The invocation output does not establish the remaining
+unprovable properties.
 
 Run this in a normal macOS Terminal:
 
