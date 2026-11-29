@@ -165,7 +165,8 @@ this setup against the isolated Codex peer home as though it were the normal
 interactive user's Codex configuration.
 
 Reload the selected hosts when needed. In a normal Codex session, confirm that
-`claude_start`, `claude_continue`, `claude_poll`, `claude_read` and `claude_close`
+`claude_start`, `claude_continue`, `claude_poll`, `claude_cancel` (cancels a
+consultation waiting on a dependency recheck), `claude_read` and `claude_close`
 are visible. In Claude Code, confirm the matching `codex_*` tools. For each
 requested direction, run an authorized synthetic question and a follow-up;
 verify that the reply is from the intended peer and the follow-up retained the

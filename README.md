@@ -142,6 +142,7 @@ portable guided commands, see [SETUP-WITH-AN-AGENT.md](docs/SETUP-WITH-AN-AGENT.
 Under the hood, each assistant connects to a local MCP server. The bridge
 launches the other provider's CLI, records its response, and returns it through
 the tool. Codex gets `claude_start`, `claude_continue`, `claude_poll`,
+`claude_cancel` (cancels a consultation waiting on a dependency recheck),
 `claude_read` and `claude_close`; Claude gets the matching `codex_*` tools.
 The bridge does not expose self-consultation tools to either caller.
 
