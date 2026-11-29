@@ -1,0 +1,41 @@
+"""Stable refusal codes for the standing-authority data layer."""
+
+
+class AuthorityError(ValueError):
+    code = "authority_error"
+
+
+class InvalidEnvelopeError(AuthorityError):
+    code = "invalid_envelope"
+
+
+class PolicyDirtyError(AuthorityError):
+    code = "policy_dirty"
+
+
+class StageConflictError(AuthorityError):
+    code = "stage_conflict"
+
+
+class ActionNotFoundError(AuthorityError):
+    code = "action_not_found"
+
+
+class InvalidStateError(AuthorityError):
+    code = "invalid_state"
+
+
+class StaleGenerationError(AuthorityError):
+    code = "stale_generation"
+
+
+class ExpiredEnvelopeError(AuthorityError):
+    code = "expired_envelope"
+
+
+class AttemptExistsError(AuthorityError):
+    code = "attempt_exists"
+
+
+class AttemptNotFoundError(AuthorityError):
+    code = "attempt_not_found"
