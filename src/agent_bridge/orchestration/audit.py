@@ -49,7 +49,7 @@ RETAINED_PREFIX = "retained_"
 #: about the work. Each one means the gate could not do its job and failed
 #: closed, which an operator needs to see separately from an ordinary deny.
 FAILURE_CODES = frozenset({
-    "gate_error", "gate_auto_decision_failed", "gate_state_unavailable",
+    "gate_error", "gate_auto_decision_failed", "gate_state_unavailable", "gate_timeout",
     "stage_db_unavailable", "hook_input_invalid", "client_invalid",
 })
 
