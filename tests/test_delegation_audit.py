@@ -185,6 +185,14 @@ class Bypasses(AuditCase):
 
 
 class Failures(AuditCase):
+    def test_watchdog_timeouts_count_as_mechanism_failures(self):
+        self.event(permission="deny", code="gate_timeout")
+        self.event(permission="deny", code="routed_elsewhere")
+        document = self.run_audit()
+        self.assertEqual(document["failures"]["gate"]["count"], 1)
+        self.assertEqual(document["failures"]["gate"]["by_code"], {"gate_timeout": 1})
+        self.assertEqual(document["gate_events"]["denials"], 2)
+
     def test_reconciliation_is_an_operator_hold_and_not_a_mechanism_failure(self):
         self.event(permission="deny", code="stage_reconciliation_required")
         self.event(permission="deny", code="gate_auto_decision_failed")

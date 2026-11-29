@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1725,6 +1726,105 @@ class AFailedDecisionSaysLittleAndDeniesAnyway(AutoCase):
                           str(self.repo), state_root=str(self.state),
                           capacity_db=str(self.db), decide=decider)
 
+    def test_each_transient_failure_is_retried_once_and_can_allow(self):
+        self.write_policy({})
+        self.observe("claude")
+        real_decider = gate.automatic_decider("claude", str(self.state), str(self.db))
+        for failure in (sqlite3.OperationalError("database is locked"),
+                        autodecide.AutoDecisionError("stage_not_owned_after_claim")):
+            with self.subTest(failure=type(failure).__name__):
+                Path(gate.receipt_path(str(self.state), str(self.repo))).unlink(missing_ok=True)
+                decider = mock.Mock(wraps=real_decider, side_effect=[failure, mock.DEFAULT])
+                decision = self.judge_with(decider)
+                self.assertTrue(decision.allowed, decision)
+                self.assertEqual(decider.call_count, 2)
+
+    def test_two_transient_failures_deny_with_unchanged_reason_and_metadata(self):
+        decider = mock.Mock(side_effect=sqlite3.OperationalError("PRIVATE_EXCEPTION_TEXT"))
+        decision = self.judge_with(decider)
+        self.assertEqual(decider.call_count, 2)
+        self.assertEqual((decision.permission, decision.code), ("deny", "gate_auto_decision_failed"))
+        self.assertEqual(decision.reason,
+                         f"delegation-first gate: the routing decision for {self.repo.resolve()} could not be "
+                         "created (OperationalError); nothing is implemented until it can be")
+        gate.record_event(str(self.state), "claude", "Edit", decision)
+        event = json.loads((self.state / "routing" / gate.EVENT_LEDGER).read_text())
+        self.assertEqual(event["failure_code"], "OperationalError")
+        self.assertEqual(event["attempts"], 2)
+        self.assertIs(type(event["elapsed_ms"]), int)
+        self.assertGreaterEqual(event["elapsed_ms"], 0)
+        self.assertEqual(event["repo_count"], 1)
+        self.assertNotIn("PRIVATE_EXCEPTION_TEXT", json.dumps(event))
+        self.assertEqual(set(decision.extra), {"failure_code", "attempts", "elapsed_ms", "repo_count"})
+
+    def test_no_retry_when_the_first_failure_consumes_the_budget(self):
+        now = [100.0]
+
+        def fail(repo, task_type):
+            now[0] += gate.JUDGMENT_BUDGET_SECONDS
+            raise sqlite3.OperationalError("database is locked")
+
+        decider = mock.Mock(side_effect=fail)
+        decision = gate._judge_write(
+            "claude", "edit", [str(self.repo / "app.py")], {}, str(self.repo),
+            state_root=str(self.state), clock=time.time, protected=(),
+            capacity_db=str(self.db), decide=decider, monotonic=lambda: now[0])
+        self.assertEqual(decision.code, "gate_auto_decision_failed")
+        self.assertEqual(decider.call_count, 1)
+        self.assertEqual(decision.extra["attempts"], 1)
+        self.assertEqual(decision.extra["elapsed_ms"], 7000)
+
+    def test_two_stage_claim_races_are_not_retried_a_third_time(self):
+        decider = mock.Mock(side_effect=autodecide.AutoDecisionError("stage_not_owned_after_claim:pending"))
+        decision = self.judge_with(decider)
+        self.assertEqual(decider.call_count, 2)
+        self.assertEqual(decision.code, "gate_auto_decision_failed")
+        self.assertEqual(decision.reason,
+                         f"delegation-first gate: the routing decision for {self.repo.resolve()} could not be "
+                         "created (AutoDecisionError: stage_not_owned_after_claim:pending); "
+                         "nothing is implemented until it can be")
+        self.assertEqual(decision.extra["attempts"], 2)
+        self.assertEqual(decision.extra["failure_code"], "stage_not_owned_after_claim")
+
+    def test_failure_metadata_counts_all_enclosing_repositories(self):
+        inner = git_repo(self.repo / "nested")
+        decider = mock.Mock(side_effect=autodecide.AutoDecisionError("policy_unreadable"))
+        decision = gate.judge("claude", "Edit", {"file_path": str(inner / "app.py")},
+                              str(inner), state_root=str(self.state),
+                              capacity_db=str(self.db), decide=decider)
+        self.assertEqual(decision.code, "gate_auto_decision_failed")
+        self.assertEqual(decision.extra["repo_count"], 2)
+        self.assertEqual(decision.extra["attempts"], 1)
+        self.assertEqual(decider.call_count, 1)
+
+    def test_read_policy_failures_also_record_attempts_and_elapsed_time(self):
+        Path(autoroute.policy_path(str(self.state))).write_text("{invalid", encoding="utf-8")
+        decision = gate.judge_read(
+            "claude", [str(self.repo / "app.py")], str(self.repo), state_root=str(self.state),
+            local_queue_root="", worker_executable="", protected=())
+        self.assertEqual(decision.code, "gate_auto_decision_failed")
+        gate.record_event(str(self.state), "claude", "Read", decision)
+        event = json.loads((self.state / "routing" / gate.EVENT_LEDGER).read_text())
+        self.assertEqual(event["failure_code"], "PolicyError")
+        self.assertEqual(event["attempts"], 1)
+        self.assertEqual(event["repo_count"], 1)
+        self.assertIs(type(event["elapsed_ms"]), int)
+        self.assertNotIn("{invalid", json.dumps(event))
+
+    def test_reconciliation_is_never_retried(self):
+        decider = mock.Mock(side_effect=autodecide.StageReconciliationRequired("item", "implementation"))
+        decision = self.judge_with(decider)
+        self.assertEqual((decision.permission, decision.code), ("deny", "stage_reconciliation_required"))
+        self.assertEqual(decider.call_count, 1)
+
+    def test_a_class_named_like_an_operational_error_is_not_transient(self):
+        OperationalError = type("OperationalError", (RuntimeError,), {})
+        decider = mock.Mock(side_effect=OperationalError("database is locked"))
+        decision = self.judge_with(decider)
+        self.assertEqual(decision.code, "gate_auto_decision_failed")
+        self.assertEqual(decider.call_count, 1)
+        self.assertEqual(decision.extra["attempts"], 1)
+
     def test_an_unexpected_exception_contributes_its_class_and_nothing_else(self):
         secret = "SENTINEL_TOKEN_sk_live_do_not_leak"
 
@@ -1745,8 +1845,7 @@ class AFailedDecisionSaysLittleAndDeniesAnyway(AutoCase):
         self.assertEqual(json.loads(ledger)["failure_code"], "Surprising")
 
     def test_our_own_reason_code_is_repeated_because_we_wrote_it(self):
-        def decider(repo, task_type):
-            raise autodecide.AutoDecisionError("policy_unreadable:ValueError")
+        decider = mock.Mock(side_effect=autodecide.AutoDecisionError("policy_unreadable:ValueError"))
 
         decision = self.judge_with(decider)
         self.assertEqual(decision.code, "gate_auto_decision_failed")
@@ -1757,6 +1856,8 @@ class AFailedDecisionSaysLittleAndDeniesAnyway(AutoCase):
             "created (AutoDecisionError: policy_unreadable:ValueError); nothing is "
             "implemented until it can be")
         self.assertEqual(decision.extra["failure_code"], "policy_unreadable")
+        self.assertEqual(decider.call_count, 1)
+        self.assertEqual(decision.extra["attempts"], 1)
 
     def test_failure_metadata_uses_only_the_closed_code(self):
         secret = "SENTINEL_COMMAND_AND_PATH"
@@ -1777,6 +1878,63 @@ class AFailedDecisionSaysLittleAndDeniesAnyway(AutoCase):
         decision = self.judge_with(lambda repo, task_type: None)
         self.assertEqual(decision.permission, "deny")
         self.assertEqual(decision.code, "no_routing_receipt")
+
+
+class ConcurrentAutomaticDecisions(AutoCase):
+    def test_nested_repository_hooks_share_one_capacity_database(self):
+        self.write_policy({})
+        self.observe("claude")
+        repos = [git_repo(git_repo(self.base / f"worker-{worker}") / "nested")
+                 for worker in range(3)]
+        barrier = self.base / "barrier"
+        barrier.mkdir()
+        script = '''
+import json, sys, time
+from pathlib import Path
+from agent_bridge.orchestration import gate
+state, db, repo, barrier, worker = sys.argv[1:]
+payload = {"tool_name": "Edit", "tool_input": {"file_path": str(Path(repo) / "app.py")}, "cwd": repo}
+for iteration in range(12):
+    for enclosing in gate.enclosing_repos(repo):
+        Path(gate.receipt_path(state, enclosing)).unlink(missing_ok=True)
+    Path(barrier, f"{iteration}-{worker}").touch()
+    deadline = time.monotonic() + 10
+    while len(list(Path(barrier).glob(f"{iteration}-*"))) != 3:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("test barrier timed out")
+        time.sleep(0.001)
+    decision = gate.run_hook("claude", state, payload, capacity_db=db,
+                             decide=gate.automatic_decider("claude", state, db))
+    print(json.dumps({"permission": decision.permission, "code": decision.code, **decision.extra}), flush=True)
+'''
+        processes = []
+        try:
+            for worker, repo in enumerate(repos):
+                processes.append(subprocess.Popen(
+                    [sys.executable, "-c", script, str(self.state), str(self.db),
+                     str(repo), str(barrier), str(worker)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env={**os.environ, "HOME": str(self.home), "PYTHONPATH": str(ROOT / "src")}))
+            outcomes = []
+            for process in processes:
+                stdout, stderr = process.communicate(timeout=60)
+                self.assertEqual(process.returncode, 0, stderr)
+                rows = [json.loads(line) for line in stdout.splitlines()]
+                self.assertEqual(len(rows), 12)
+                outcomes.extend(rows)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=5)
+        transient_denials = 0
+        for outcome in outcomes:
+            if outcome["permission"] == "deny":
+                self.assertTrue(outcome.get("failure_code"), outcome)
+                if (outcome["code"] == "gate_auto_decision_failed"
+                        and outcome["failure_code"] in {"OperationalError", "stage_not_owned_after_claim"}):
+                    transient_denials += 1
+        self.assertLessEqual(transient_denials, 1, outcomes)
 
 
 class TheOperatorsPolicyTakesEffectAtOnce(AutoCase):
@@ -3346,6 +3504,43 @@ class ARetainIsNotAClaimOnTheRepository(AutoCase):
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertTrue(reason.endswith("[gate_timeout]"), reason)
         self.assertEqual(completed.stdout.count(b"hookSpecificOutput"), 1)
+        events = [json.loads(line) for line in
+                  (self.state / "routing" / gate.EVENT_LEDGER).read_text().splitlines()]
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0]["permission"], events[0]["code"]), ("deny", "gate_timeout"))
+        self.assertEqual((events[0]["client"], events[0]["tool"]), ("claude", "Edit"))
+
+    def test_watchdog_exits_even_when_the_timeout_ledger_blocks_or_raises(self):
+        script = '''
+import sys, time
+from agent_bridge.orchestration import gate
+def write(*args):
+    if sys.argv[2] == "block":
+        time.sleep(60)
+    raise OSError("ledger unavailable")
+gate.record_event = write
+gate._watchdog_seconds = lambda: 0.05
+gate._arm_watchdog(gate._SingleDecision(), lambda: (sys.argv[1], "claude", "Edit"))
+time.sleep(60)
+'''
+        expected = gate.hook_output(gate.Decision(
+            "deny", "gate_timeout",
+            "delegation-first gate: the routing judgment did not finish in time; it is denied "
+            "rather than left to the host's timeout, which would run the tool (retry the call)"))
+        for behavior in ("block", "raise"):
+            with self.subTest(behavior=behavior):
+                started = time.monotonic()
+                completed = subprocess.run(
+                    [sys.executable, "-c", script, str(self.state), behavior],
+                    env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+                    capture_output=True, timeout=3)
+                # Include interpreter startup and scheduling slack around the
+                # fixed ledger wait; an unbounded writer would take 60 s.
+                self.assertLess(time.monotonic() - started,
+                                gate.WATCHDOG_EVENT_TIMEOUT_SECONDS + 1.0)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(json.loads(completed.stdout), expected)
+                self.assertEqual(completed.stdout.count(b"hookSpecificOutput"), 1)
 
     def test_the_watchdog_can_only_be_lowered(self):
         from unittest import mock
