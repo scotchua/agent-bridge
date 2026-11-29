@@ -26,6 +26,31 @@ consent it recorded. Set `AGENT_BRIDGE_NO_AUTO_REQUALIFY=1` to disable
 automatic requalification for that process without reading or writing its
 qualification state.
 
+### Qualification assertion inventory
+
+This inventory describes fixture-backed `contract_matrix` checks and existing
+probe evidence. The doctor does not yet evaluate the matrix. Setup canaries
+exercise consultation through the broker: `one_turn` checks a completed
+contract, `three_turn` checks continuation, and `schema_pressure` accepts a
+schema rejection as well as a completed response. They do not inspect the
+isolation controls in the same run.
+
+| Property | Claude consultation | Codex consultation | Claude execution | Codex execution |
+| --- | --- | --- | --- | --- |
+| Builder and parser / output | `contract_matrix.structured_response`; setup `one_turn` and `three_turn` | `contract_matrix.structured_response`; setup `one_turn` and `three_turn` | `contract_matrix.structured_response`; doctor checks a written file | `contract_matrix.structured_response`; doctor checks plain text using a separate command |
+| Tool list | `contract_matrix.tool_list` | Unprovable in matrix | `contract_matrix.tool_list` | Unprovable in matrix |
+| MCP servers | `contract_matrix.strict_empty_mcp` | Unprovable in matrix | `contract_matrix.strict_empty_mcp` | Unprovable in matrix |
+| Settings sources | `contract_matrix.isolated_settings` | `contract_matrix.isolated_settings` | `contract_matrix.isolated_settings` | `contract_matrix.isolated_settings` |
+| Permission mode | Unprovable in matrix | Unprovable in matrix | `contract_matrix.permission_mode` | Unprovable in matrix |
+| Sandbox | Unprovable in matrix; offline tests check workspace separation | `contract_matrix.sandbox` | Unprovable in matrix; offline tests check confinement separately | `contract_matrix.sandbox`; offline tests check confinement separately |
+| No fallback model | `contract_matrix.no_fallback_model` | `contract_matrix.no_fallback_model` | `contract_matrix.no_fallback_model` | `contract_matrix.no_fallback_model` |
+| Structured output | `contract_matrix.json_output` and `structured_response` | `contract_matrix.json_output` and `structured_response` | `contract_matrix.json_output` and `structured_response` | `contract_matrix.json_output` and `structured_response` |
+
+Flag assertions establish what the bridge requested, not necessarily what a
+CLI actually enforced. The matrix records properties the builders do not
+establish as unprovable; these require further evidence from the invocation
+being qualified where applicable.
+
 Run this in a normal macOS Terminal:
 
 ```sh

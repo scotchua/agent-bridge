@@ -13,7 +13,7 @@ import os
 import time
 from typing import Any
 
-from . import store
+from . import contract_matrix, store
 from .platform import platform as host_platform
 
 
@@ -53,7 +53,11 @@ def identity(component: str, inventory: dict[str, Any]) -> dict[str, Any]:
         value = inventory.get("gemma", {}).get("validator", {})
     else:
         raise ValueError("qualification_component_invalid")
-    return {"contract": CONTRACT, "component": component, "identity": value}
+    contract: Any = CONTRACT
+    if component in {"claude", "codex"}:
+        contract = {lane: contract_matrix.contract_identity(lane)
+                    for lane in (f"{component}_consultation", f"{component}_execution")}
+    return {"contract": contract, "component": component, "identity": value}
 
 
 def key(component: str, inventory: dict[str, Any]) -> str:
@@ -194,7 +198,8 @@ def flight(home: str) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def finish(home: str, passed: set[str], *, now: float | None = None) -> dict[str, Any]:
+def finish(home: str, passed: set[str], *, now: float | None = None,
+           matrix_outcomes: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     """Record a child result and return keys that now need one attention item."""
     now = time.time() if now is None else now
     locations = paths(home); attention: list[dict[str, Any]] = []
@@ -207,6 +212,16 @@ def finish(home: str, passed: set[str], *, now: float | None = None) -> dict[str
             if not isinstance(detail, dict) or not isinstance(detail.get("key"), str):
                 continue
             state = _read_state(home, detail["key"])
+            if matrix_outcomes is not None and component in matrix_outcomes:
+                outcomes = matrix_outcomes[component]
+                state["matrix_outcomes"] = outcomes
+                expected = {f"{component}_consultation", f"{component}_execution"}
+                if (component in {"claude", "codex"} and
+                    (set(outcomes) != expected or any(
+                        not isinstance(result, dict) or result.get("ok") is not True or
+                        result.get("contract") != detail.get("identity", {}).get("contract", {}).get(lane)
+                        for lane, result in outcomes.items()))):
+                    passed = passed - {component}
             if component in passed:
                 state.update({"last_result": "passed", "last_result_at": now})
             else:
