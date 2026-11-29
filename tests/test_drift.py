@@ -91,12 +91,49 @@ class IsolatedDriftTests(unittest.TestCase):
             if argv[-2:] == ["debug", "models"]:
                 return completed(json.dumps({"models": [{"slug": "good", "supported_reasoning_levels": [{"effort": "low"}]}]}))
             if len(argv) > 1 and argv[1] == "exec":
-                return completed("" if fail_staged and "codex-staging" in argv[0] else "DRIFT_DOCTOR_WORD")
+                return completed("" if fail_staged and "codex-staging" in argv[0] else '{"type":"thread.started","thread_id":"fixture"}\n{"type":"turn.completed","message":"DRIFT_DOCTOR_WORD"}')
             if argv[-1:] == ["--version"]:
                 version = live_versions.get(str(Path(argv[0]).parent.parent.resolve()), "1.0")
                 return completed("" if fail_post and version == "2.0" else version)
             return completed()
         return run
+
+    def test_codex_probe_uses_configured_and_default_home(self) -> None:
+        from agent_bridge.execution import codex_task
+        environments = []
+        def runner(argv, **kwargs):
+            environments.append(kwargs["env"])
+            return completed('{"type":"thread.started","thread_id":"fixture"}\n{"type":"turn.completed","message":"DRIFT_DOCTOR_WORD"}')
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "must-not-leak"}):
+            for configured in ("~/isolated-codex", None):
+                drift.run_cli_check("codex", {"path": "/fixture/codex"}, codex_home=configured, runner=runner)
+        self.assertEqual(environments[0]["CODEX_HOME"], str(self.home / "isolated-codex"))
+        self.assertEqual(environments[1]["CODEX_HOME"], str(codex_task.DEFAULT_CODEX_HOME))
+        for env in environments:
+            self.assertNotIn("OPENAI_API_KEY", env)
+
+    def test_doctor_and_staging_pass_configured_codex_home(self) -> None:
+        current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        bridge = self.bridge(self.home / "codex")
+        bridge.peer.return_value["codex_home"] = "~/configured-codex"
+        environments = []
+        def runner(argv, **kwargs):
+            if "debug" in argv:
+                return completed('{"models": [{"slug": "good", "supported_reasoning_levels": [{"effort": "low"}]}]}')
+            if "--help" in argv:
+                return completed(" ".join(drift.CODEX_FLAGS))
+            if len(argv) > 1 and argv[1] == "exec":
+                environments.append(kwargs["env"])
+                return completed('{"type":"thread.started","thread_id":"fixture"}\n{"type":"turn.completed","message":"DRIFT_DOCTOR_WORD"}')
+            return completed()
+        with mock.patch.object(drift, "inventory", side_effect=[current, current]), \
+             mock.patch.dict(os.environ, {"OPENAI_API_KEY": "must-not-leak"}):
+            drift.doctor(str(self.config), home=str(self.home), bridge=bridge, runner=runner, live_components={"codex"})
+            drift._staging_checks(str(self.home / "codex"), bridge=bridge, default_model=None, runner=runner)
+        self.assertEqual(len(environments), 4)
+        for env in environments:
+            self.assertEqual(env["CODEX_HOME"], str(self.home / "configured-codex"))
+            self.assertNotIn("OPENAI_API_KEY", env)
 
     def test_quarantine_selects_newest_stable_eligible_release(self) -> None:
         prefix, calls = self.prefix("one"), []
@@ -335,7 +372,7 @@ class IsolatedDriftTests(unittest.TestCase):
             if "--help" in argv:
                 return completed(" ".join(drift.CLAUDE_FLAGS if "claude" in argv[0] else drift.CODEX_FLAGS))
             if "codex" in argv[0] and "exec" in argv:
-                return completed("DRIFT_DOCTOR_WORD")
+                return completed('{"type":"thread.started","thread_id":"fixture"}\n{"type":"turn.completed","message":"DRIFT_DOCTOR_WORD"}')
             return completed()
         with mock.patch.object(drift, "inventory", side_effect=[current, current]):
             report = drift.doctor(str(self.config), home=str(self.home), bridge=self.bridge(self.home / "codex"),

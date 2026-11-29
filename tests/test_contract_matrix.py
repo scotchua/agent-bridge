@@ -1,5 +1,6 @@
 """Offline checks for the CLI contract definitions."""
 from __future__ import annotations
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
-from agent_bridge import contract_matrix as matrix, qualification
+from agent_bridge import contract_matrix as matrix, drift, qualification
 from agent_bridge.backends import claude_backend, codex_backend
 from agent_bridge.execution import claude_task, codex_task
 
@@ -58,7 +59,7 @@ class MatrixTests(unittest.TestCase):
     def test_matrix_and_fixture_identity_changes_key(self):
         inv = {'executables': {'claude': {'path': '/fixture/claude', 'version': '1', 'sha256': 'a'}}}
         original = qualification.key('claude', inv)
-        with mock.patch.dict(matrix.MATRIX, {'claude_consultation': matrix.MATRIX['claude_consultation'] + [matrix._a('new', 'test', 'unprovable_in_u1b1', reason='test')]}):
+        with mock.patch.dict(matrix.MATRIX, {'claude_consultation': matrix.MATRIX['claude_consultation'] + [matrix._a('new', 'test', 'unprovable', reason='test')]}):
             self.assertNotEqual(original, qualification.key('claude', inv))
         original_read = Path.read_bytes
         def changed(path):
@@ -104,7 +105,7 @@ class MatrixTests(unittest.TestCase):
     def test_passing_matrix_and_rejected_outcomes(self):
         inv = {'executables': {'claude': {'path': '/fixture/claude', 'version': '1', 'sha256': 'a'}}}
         lanes = ('claude_consultation', 'claude_execution')
-        passing = {lane: [item for item in matrix.MATRIX[lane] if item['check'] != 'unprovable_in_u1b1'] for lane in lanes}
+        passing = {lane: [item for item in matrix.MATRIX[lane] if item['check'] != 'unprovable'] for lane in lanes}
         for scenario in ('passed', 'mismatch', 'missing'):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as home:
                 old = qualification.reserve(home, ['claude'], inv, now=1000)
@@ -130,7 +131,34 @@ class MatrixTests(unittest.TestCase):
         for lane in matrix.MATRIX:
             result = matrix.evaluate(lane, self.argv(lane), self.output(lane))
             self.assertFalse(result['ok'])
-            self.assertTrue(any(item['name'] in result['failures'] for item in matrix.MATRIX[lane] if item['check'] == 'unprovable_in_u1b1'))
+            self.assertTrue(any(item['name'] in result['failures'] for item in matrix.MATRIX[lane] if item['check'] == 'unprovable'))
+
+    def test_probe_builder_parser_and_matrix_are_same_invocation(self):
+        raw = b'{"type":"thread.started","thread_id":"fixture"}\n{"type":"turn.completed","text":"DRIFT_DOCTOR_WORD"}\n'
+        calls = []
+        def run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, raw)
+        with mock.patch.object(codex_task, '_command', wraps=codex_task._command) as builder, \
+             mock.patch.object(codex_task, '_parse_events', wraps=codex_task._parse_events) as parser, \
+             mock.patch.object(matrix, 'evaluate', wraps=matrix.evaluate) as evaluate:
+            report = drift.run_cli_check('codex', {'path': '/fixture/codex'}, model='fixture', runner=run)
+        builder.assert_called_once()
+        self.assertEqual(calls[0][0], codex_task._command(*builder.call_args.args))
+        evaluate.assert_called_once_with('codex_execution', calls[0][0], {'stdout': raw})
+        parser.assert_any_call(raw)
+        self.assertTrue(report['ok'])
+        self.assertFalse(report['matrix']['ok'])
+        self.assertEqual(report['matrix'], matrix.evaluate('codex_execution', calls[0][0], {'stdout': raw}))
+        self.assertNotIn('OPENAI_API_KEY', calls[0][1]['env'])
+
+    def test_parser_rejection_has_named_reason(self):
+        for raw, reason in [(b'DRIFT_DOCTOR_WORD', 'codex_missing_thread_id'),
+                            (b'{"type":"thread.started","thread_id":"fixture"}\n{"type":"turn.failed"}\nDRIFT_DOCTOR_WORD', 'codex_turn_failed')]:
+            with self.subTest(reason=reason):
+                report = drift.run_cli_check('codex', {'path': '/fixture/codex'}, runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, raw))
+                self.assertFalse(report['ok'])
+                self.assertEqual(report['reason'], reason)
 
 
 if __name__ == '__main__':
