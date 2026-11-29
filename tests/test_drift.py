@@ -1303,7 +1303,6 @@ class IsolatedDriftTests(unittest.TestCase):
         return found["codex"], found["claude"]
 
 
-if __name__ == "__main__": unittest.main()
 
 class CodexNodeProbeTests(unittest.TestCase):
     def test_env_node_launcher_with_isolated_paths(self):
@@ -1338,3 +1337,7 @@ class CodexNodeProbeTests(unittest.TestCase):
                 fallback.write_text("#!/bin/sh\nprintf 'codex-cli 1.0\\n'\n")
                 fallback.chmod(0o700)
                 self.assertEqual(drift._version(str(codex), drift._run), "codex-cli 1.0")
+
+
+if __name__ == "__main__":
+    unittest.main()

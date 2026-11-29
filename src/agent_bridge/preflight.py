@@ -8,6 +8,7 @@ unpinned binary.
 from __future__ import annotations
 
 import os
+import hashlib
 import shutil
 import subprocess
 from typing import Any
@@ -100,8 +101,26 @@ def check_peer(cfg: Config, peer: str, *, deadline: float | None = None) -> dict
         deadline=deadline,
     )
     allowed = list(spec.get("allowed_versions") or [])
-    if allowed and version not in allowed:
-        raise BrokerError(ErrorCategory.PREFLIGHT_VERSION_MISMATCH)
+    # Once a version has an identity record, its version pin is no longer
+    # sufficient evidence for a different executable bearing the same string.
+    from . import consultation_admission
+    try:
+        admitted = [item for item in consultation_admission.records(cfg.state_root)
+                    if item.get("peer") == peer and item.get("version") == version]
+        matched = False
+        if admitted:
+            digest = hashlib.sha256()
+            with open(executable, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            matched = any(item.get("realpath") == os.path.realpath(executable)
+                          and item.get("sha256") == digest.hexdigest()
+                          and isinstance(item.get("qualification_key"), str)
+                          for item in admitted)
+        if (admitted and not matched) or (allowed and version not in allowed and not matched):
+            raise BrokerError(ErrorCategory.PREFLIGHT_VERSION_MISMATCH)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise BrokerError(ErrorCategory.PREFLIGHT_VERSION_MISMATCH) from exc
     return {
         "executable": executable,
         "observed_version": version,

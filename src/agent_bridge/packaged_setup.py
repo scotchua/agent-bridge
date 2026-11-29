@@ -12,7 +12,7 @@ import subprocess
 import sys
 from typing import Any
 
-from . import config, packaged, setup_cmd, store
+from . import config, packaged, requalify_consent, setup_cmd, store
 
 
 def _claude_config_paths(home: str) -> tuple[str, ...]:
@@ -163,6 +163,38 @@ def setup(*, home: str | None = None, verify: bool = False) -> None:
     _verify_result(results_path, candidate)
     packaged.write_json(packaged.config_path(home), overlay, home=home)
     packaged.record_verified(packaged.package_identity(), python=python, home=home)
+    consent_cfg = candidate
+    root = candidate.raw["state_root"]
+    if root == "~" or root.startswith("~/") or root.startswith("~\\"):
+        consent_raw = {**candidate.raw, "state_root": os.path.join(home, root[2:]) if len(root) > 1 else home}
+        consent_cfg = config.Config(consent_raw, candidate.path)
+    ask_requalification(consent_cfg, home)
+
+
+def ask_requalification(cfg: config.Config, home: str) -> None:
+    """Ask only on an interactive setup; this setup has no noninteractive defaults."""
+    if requalify_consent.read(cfg) is not None or not sys.stdin.isatty():
+        return
+    while True:
+        answer = input("May the bridge spend subscription turns to recheck itself after updates? [Y/n] ").strip().lower()
+        if answer in {"", "y", "yes", "n", "no"}:
+            break
+        print("Please answer yes or no.")
+    granted = answer in {"", "y", "yes"}
+    if granted:
+        # Respect an existing explicit automatic-requalification setting.
+        from . import drift
+        settings = os.path.join(drift.paths(home)["root"], "settings.json")
+        with store.file_lock(settings + ".lock"):
+            try:
+                current = store.read_json(settings)
+            except FileNotFoundError:
+                current = {}
+            if not isinstance(current, dict):
+                raise ValueError("invalid automatic requalification settings")
+            if "auto_requalify" not in current:
+                store.atomic_write_json(settings, {**current, "auto_requalify": True})
+    requalify_consent.record(cfg, granted)
 
 
 def main(argv: list[str] | None = None) -> int:

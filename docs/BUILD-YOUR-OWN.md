@@ -67,7 +67,8 @@ or any credential file. At the end, print the installation commands and stop.
 ## What it does
 
 - `--caller codex` exposes only tools for consulting Claude: `claude_start`,
-  `claude_continue`, `claude_poll`, `claude_read`, `claude_close`.
+  `claude_continue`, `claude_poll`, `claude_cancel` (cancels a consultation
+  waiting on a dependency recheck), `claude_read`, `claude_close`.
 - `--caller claude` exposes only the symmetric `codex_*` tools.
 - Neither caller can consult its own model. The tools for that must not exist in
   its session, which is stronger than refusing at call time.

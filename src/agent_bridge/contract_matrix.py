@@ -144,4 +144,12 @@ def evaluate(lane: str, argv: list[str], output: dict[str, bytes]) -> dict[str, 
     contract, available = _identity_and_availability(lane)
     if not available:
         failures.append("fixtures_unavailable")
-    return {"ok": not failures, "failures": failures, "contract": contract}
+    unprovable = [item["name"] for item in MATRIX[lane] if item["check"] == "unprovable"]
+    # Evaluate individual assertions here rather than comparing names: a
+    # duplicate name must never hide a failing, checkable assertion.
+    admissible = available and all(
+        item["check"] == "unprovable" or _check(item, argv, output)
+        for item in MATRIX[lane]
+    )
+    return {"ok": not failures, "failures": failures, "contract": contract,
+            "unprovable": unprovable, "admissible": admissible}

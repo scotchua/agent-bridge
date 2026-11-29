@@ -51,7 +51,10 @@ class LocalWorkerTests(unittest.TestCase):
         _Ollama.show_response = {"details": {"format": "gguf", "family": "synthetic"}}
         _Ollama.generate_response = {"model": "actual-model", "response": "local draft", "done": True}
         _Ollama.redirect_show = False
-        self.http = ThreadingHTTPServer(("127.0.0.1", 0), _Ollama)
+        try:
+            self.http = ThreadingHTTPServer(("127.0.0.1", 0), _Ollama)
+        except PermissionError:
+            self.skipTest("loopback bind is not permitted")
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.thread.start()
         self.endpoint = "http://127.0.0.1:%s" % self.http.server_port

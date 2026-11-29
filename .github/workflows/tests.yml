@@ -292,7 +292,7 @@ jobs:
               if msg.get("id") == 2:
                   names = {t["name"] for t in msg["result"]["tools"]}
           expected = {f"claude_{v}" for v in
-                      ("start", "continue", "poll", "read", "close")}
+                      ("start", "continue", "poll", "cancel", "read", "close")}
           assert names == expected, f"got {sorted(names)}"
           assert not any(n.startswith("codex_") for n in names), \
               "a caller must not be able to consult its own model"

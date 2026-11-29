@@ -20,6 +20,11 @@ from .platform import platform
 TERMINAL_STATUSES = ("complete", "failed", "timed_out", "cancelled")
 ALL_STATUSES = ("queued", "running", *TERMINAL_STATUSES)
 
+def _rank(status: str) -> int:
+    if status.startswith("waiting_on_dependency:"):
+        return 0
+    return _RANK[status]
+
 # Reconciliation is a polling path. Read only a small byte tail of a worker
 # log, then bound its decoded representation before adding it to status.
 WORKER_LOG_TAIL_BYTES = 1_600
@@ -209,6 +214,8 @@ def _job_still_running(cfg: Config, job_id: str, claimed_at: float | None = None
         return (now - claimed_at) < grace
     if status.get("status") in TERMINAL_STATUSES:
         return False
+    if str(status.get("status", "")).startswith("waiting_on_dependency:"):
+        return True
     pid = status.get("worker_pid")
     if pid is None:
         reference = claimed_at
@@ -347,7 +354,7 @@ def write_status(
     document, because the losing side of a benign race should not crash. With
     strict=True it raises, which the tests use to prove the rule is real.
     """
-    if status not in ALL_STATUSES:
+    if status not in ALL_STATUSES and status not in {"waiting_on_dependency:claude:consultation", "waiting_on_dependency:codex:consultation"}:
         raise ValueError(f"invalid status {status!r}")
     job_dir = store.secure_mkdir(cfg.job_dir(job_id))
     path = os.path.join(job_dir, "status.json")
@@ -361,11 +368,11 @@ def write_status(
             # worker then wrote its own terminal record and exited, the
             # reconciler saw the pid gone and rewrote the category. Same rank
             # is not the same fact.
-            if _RANK[current] == 2:
+            if _rank(current) == 2:
                 if strict:
                     raise IllegalTransition(f"{current} -> {status} (terminal is final)")
                 return previous
-            if _RANK[status] < _RANK[current]:
+            if _rank(status) < _rank(current) and not (current == "running" and status.startswith("waiting_on_dependency:")):
                 if strict:
                     raise IllegalTransition(f"{current} -> {status}")
                 return previous
@@ -386,7 +393,7 @@ def write_status(
         }
         for key in ("conversation_id", "peer", "caller", "worker_pid", "started_at",
                     "finished_at", "attempts", "label", "retries_exhausted",
-                    "orphaned_peers_reaped"):
+                    "orphaned_peers_reaped", "redaction_handoff"):
             if key in previous and key not in extra:
                 document[key] = previous[key]
         document.update(extra)
@@ -407,7 +414,7 @@ def attach_worker_pid(cfg: Config, job_id: str, pid: int) -> dict[str, Any]:
     path = os.path.join(job_dir, "status.json")
     with store.file_lock(os.path.join(job_dir, "status.lock")):
         document = store.read_json_or_none(path) or {}
-        if document.get("status") in TERMINAL_STATUSES:
+        if document.get("status") in TERMINAL_STATUSES or str(document.get("status", "")).startswith("waiting_on_dependency:"):
             return document
         document["worker_pid"] = pid
         document["seq"] = int(document.get("seq", 0)) + 1
@@ -578,7 +585,7 @@ def reconcile(cfg: Config, job_id: str) -> dict[str, Any]:
     rather than hanging as `running` forever.
     """
     status = read_status(cfg, job_id)
-    if status.get("status") in TERMINAL_STATUSES:
+    if status.get("status") in TERMINAL_STATUSES or str(status.get("status", "")).startswith("waiting_on_dependency:"):
         return status
     pid = status.get("worker_pid")
     if status.get("status") == "queued" and pid is None:
@@ -589,6 +596,13 @@ def reconcile(cfg: Config, job_id: str) -> dict[str, Any]:
         # tunable governing the spawn window rather than two that can diverge.
         if age < claim_grace(cfg):
             return status
+    if not pid_alive(pid) and status.get("status") == "queued" and status.get("resuming_from_hold"):
+        # The broker may have died between releasing the hold and publishing
+        # the worker pid. A late worker must win the status CAS before it runs.
+        return write_status(cfg, job_id, f"waiting_on_dependency:{status['peer']}:consultation",
+                            expected_seq=int(status.get("seq", 0)), worker_pid=None,
+                            hold_order=status.get("hold_order", 0),
+                            hold_remaining=status.get("hold_remaining", 0))
     if not pid_alive(pid):
         # Declaring a worker dead is a verdict, so record what it rests on.
         # An intermittent worker_died on Windows that reproduced in no isolated

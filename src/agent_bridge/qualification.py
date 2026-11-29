@@ -218,7 +218,7 @@ def finish(home: str, passed: set[str], *, now: float | None = None,
                 expected = {f"{component}_consultation", f"{component}_execution"}
                 if (component in {"claude", "codex"} and
                     (set(outcomes) != expected or any(
-                        not isinstance(result, dict) or result.get("ok") is not True or
+                        not isinstance(result, dict) or result.get("admissible") is not True or
                         result.get("contract") != detail.get("identity", {}).get("contract", {}).get(lane)
                         for lane, result in outcomes.items()))):
                     passed = passed - {component}
@@ -307,7 +307,7 @@ def attention(home: str, components: list[str], inventory: dict[str, Any]) -> li
             identity_key = key(component, inventory)
             state = _read_state(home, identity_key)
             reason = state.get("last_result")
-            if reason in {"attempts_exhausted", "daily_budget_exhausted"}:
+            if reason in {"attempts_exhausted", "daily_budget_exhausted", "admissions_unreadable"}:
                 answer.append({"component": component, "key": identity_key, "reason": reason,
                                "identity": state.get("identity", identity(component, inventory))})
     except Exception:

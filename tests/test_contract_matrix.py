@@ -10,6 +10,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 from agent_bridge import contract_matrix as matrix, drift, qualification
+from agent_bridge.backends.base import PeerOutcome
+from agent_bridge.errors import ErrorCategory
 from agent_bridge.backends import claude_backend, codex_backend
 from agent_bridge.execution import claude_task, codex_task
 
@@ -131,7 +133,24 @@ class MatrixTests(unittest.TestCase):
         for lane in matrix.MATRIX:
             result = matrix.evaluate(lane, self.argv(lane), self.output(lane))
             self.assertFalse(result['ok'])
+            self.assertTrue(result['admissible'])
+            self.assertEqual(result['unprovable'], [item['name'] for item in matrix.MATRIX[lane] if item['check'] == 'unprovable'])
             self.assertTrue(any(item['name'] in result['failures'] for item in matrix.MATRIX[lane] if item['check'] == 'unprovable'))
+
+    def test_admission_fails_for_checkable_failure_and_unavailable_fixtures(self):
+        lane = 'codex_consultation'
+        argv = self.argv(lane)
+        argv.remove('--strict-config')
+        self.assertFalse(matrix.evaluate(lane, argv, self.output(lane))['admissible'])
+        output = self.output(lane)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(matrix, 'FIXTURES', Path(tmp)):
+            self.assertFalse(matrix.evaluate(lane, self.argv(lane), output)['admissible'])
+
+    def test_unknown_check_with_unprovable_duplicate_name_still_blocks(self):
+        lane = 'codex_consultation'
+        extra = matrix._a('tool_list', 'test', 'unknown_check')
+        with mock.patch.dict(matrix.MATRIX, {lane: matrix.MATRIX[lane] + [extra]}):
+            self.assertFalse(matrix.evaluate(lane, self.argv(lane), self.output(lane))['admissible'])
 
     def test_probe_builder_parser_and_matrix_are_same_invocation(self):
         raw = b'{"type":"thread.started","thread_id":"fixture"}\n{"type":"turn.completed","text":"DRIFT_DOCTOR_WORD"}\n'
@@ -151,6 +170,20 @@ class MatrixTests(unittest.TestCase):
         self.assertFalse(report['matrix']['ok'])
         self.assertEqual(report['matrix'], matrix.evaluate('codex_execution', calls[0][0], {'stdout': raw}))
         self.assertNotIn('OPENAI_API_KEY', calls[0][1]['env'])
+
+    def test_consultation_evidence_uses_adapter_invocation(self):
+        lane = 'codex_consultation'
+        cfg = Config()
+        output = self.output(lane)
+        argv = self.argv(lane)
+        outcome = PeerOutcome(category=ErrorCategory.OK, argv=argv, raw_stdout=output['stdout'],
+                              raw_last_message=output['last_message'])
+        inv = {'executables': {'codex': {'path': '/fixture/codex'}}}
+        with mock.patch.object(codex_backend, 'run_consultation', return_value=outcome) as run:
+            result = drift._consultation_matrix('codex', cfg, inv)
+        run.assert_called_once()
+        self.assertEqual(result, matrix.evaluate(lane, argv, output))
+        self.assertTrue(result['admissible'])
 
     def test_parser_rejection_has_named_reason(self):
         for raw, reason in [(b'DRIFT_DOCTOR_WORD', 'codex_missing_thread_id'),

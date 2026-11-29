@@ -164,14 +164,25 @@ class QualificationTests(unittest.TestCase):
         child = type("Child", (), {"pid": os.getpid()})()
         with self.automatic_requalification_enabled():
             drift.requalify_on_detect(self.config, status, home=self.home, spawner=lambda *_a, **_k: child)
+        contracts = qualification.identity("claude", inventory())["contract"]
+        outcomes = {lane: {"admissible": True, "unprovable": ["sandbox"], "contract": contract}
+                    for lane, contract in contracts.items()}
         report = {"requalified": ["claude"], "inventory": inventory(), "ok": True,
-                  "changed": ["claude"], "needs_you": []}
+                  "changed": ["claude"], "needs_you": [],
+                  "checks": {"claude": {"matrix": outcomes["claude_execution"]}}}
+        bridge = type("Bridge", (), {"state_root": os.path.join(self.home, "state")})()
         with mock.patch.object(drift, "doctor", return_value=report), \
+             mock.patch.object(drift, "_bridge", return_value=bridge), \
+             mock.patch.object(drift, "_consultation_matrix", return_value=outcomes["claude_consultation"]), \
+             mock.patch.object(drift, "inventory", return_value=inventory()), \
              mock.patch("agent_bridge.orchestration.config.load", return_value=type("Cfg", (), {"execution_queue_root": "/tmp/queue"})()), \
              mock.patch("agent_bridge.orchestration.execution_worker._request_drift_refresh") as refresh:
             result = drift.automatic_requalify_child("/tmp/config", home=self.home)
         self.assertEqual(result["automatic_passed"], ["claude"])
         self.assertIsNone(qualification.flight(self.home))
+        from agent_bridge import consultation_admission
+        self.assertEqual(consultation_admission.records(bridge.state_root)[0]["unprovable"],
+                         {lane: ["sandbox"] for lane in contracts})
         self.assertIn('"action": "automatic_requalification"', Path(drift.paths(self.home)["audit"]).read_text())
         refresh.assert_called_once_with("/tmp/queue")
 

@@ -1,4 +1,4 @@
-"""Broker: the five operations behind the MCP tools.
+"""Broker operations behind the MCP tools.
 
 Every caller-visible failure is one ErrorCategory plus its constant hint.  No
 peer stdout, peer stderr, traceback, or filesystem path from a failed peer run
@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import claude_token, envelope, preflight, provenance, receipts, registry, send_binding, store
+from . import claude_token, consultation_hold, envelope, preflight, provenance, receipts, registry, send_binding, store
 from .config import Config, canonical_uuid
 from .errors import BrokerError, ErrorCategory, hint, is_retryable, category_from_status
 
@@ -58,6 +58,18 @@ def error_response(category: ErrorCategory, *, limit_chars: int | None = None,
             f"{operation} prompt is {actual_chars:,} characters; the limit is {limit_chars:,}."
         )
     return response
+
+
+def add_setup_notice(cfg: Config, payload: dict[str, Any]) -> None:
+    """Add the fixed setup hint once, at the caller-visible boundary."""
+    from . import packaged, requalify_consent
+    if payload.get("error_category") != ErrorCategory.PREFLIGHT_VERSION_MISMATCH.value or not packaged.enabled():
+        return
+    try:
+        if requalify_consent.notice_once(cfg):
+            payload["error_hint"] += " Run setup once so updates become automatic."
+    except (OSError, ValueError, TimeoutError):
+        pass
 
 
 def ok_response(**fields: Any) -> dict[str, Any]:
@@ -634,6 +646,8 @@ def _request_preflight(cfg: Config, peer: str, prompt: str,
     try:
         preflight.check_peer(cfg, peer, deadline=started + cfg.request_timeout(peer))
     except BrokerError as exc:
+        if exc.category is ErrorCategory.PREFLIGHT_VERSION_MISMATCH and consultation_hold.allowed(cfg):
+            return {"hold": True}
         if exc.category is not ErrorCategory.PEER_TIMEOUT:
             raise
         return _timeout_response(cfg, peer, prompt, started)
@@ -652,7 +666,7 @@ def start(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
     if handoff:
         validate_handoff(cfg, args, peer, conversation_id, peer_session_id, resume=False)
     failure = _request_preflight(cfg, peer, args["prompt"], budget_started)
-    if failure is not None:
+    if failure is not None and not failure.get("hold"):
         return failure
     cfg.load_schema()
 
@@ -692,11 +706,17 @@ def start(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
             })
             _prepare_job(cfg, caller, peer, conversation_id, job_id, args, resume=False,
                          budget_started=budget_started)
+            if failure and failure.get("hold"):
+                consultation_hold.mark(cfg, job_id, peer)
     except BrokerError as exc:
         _release_quietly(cfg, conversation_id, job_id)
         if exc.category is ErrorCategory.PEER_TIMEOUT:
             return _timeout_response(cfg, peer, args["prompt"], budget_started)
         raise
+    if failure and failure.get("hold"):
+        consultation_hold.schedule_waiter(cfg, job_id, peer)
+        return ok_response(job_id=job_id, conversation_id=conversation_id, peer=peer,
+                           status=f"waiting_on_dependency:{peer}:consultation")
     try:
         return _dispatch(cfg, peer, conversation_id, job_id)
     except BaseException:
@@ -722,7 +742,7 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
         validate_handoff(cfg, args, peer, conversation_id,
                          conversation.get("peer_session_id"), resume=True)
     failure = _request_preflight(cfg, peer, args["prompt"], budget_started)
-    if failure is not None:
+    if failure is not None and not failure.get("hold"):
         return failure
 
     # Global admission and the per-conversation claim are separate concerns:
@@ -741,11 +761,17 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
             )
             _prepare_job(cfg, caller, peer, conversation_id, job_id, args, resume=True,
                          budget_started=budget_started)
+            if failure and failure.get("hold"):
+                consultation_hold.mark(cfg, job_id, peer)
     except BrokerError as exc:
         _release_quietly(cfg, conversation_id, job_id)
         if exc.category is ErrorCategory.PEER_TIMEOUT:
             return _timeout_response(cfg, peer, args["prompt"], budget_started)
         raise
+    if failure and failure.get("hold"):
+        consultation_hold.schedule_waiter(cfg, job_id, peer)
+        return ok_response(job_id=job_id, conversation_id=conversation_id, peer=peer,
+                           status=f"waiting_on_dependency:{peer}:consultation")
     try:
         return _dispatch(cfg, peer, conversation_id, job_id)
     except BaseException:
@@ -817,6 +843,7 @@ def _prepare_job(
         "conversation_id": conversation_id,
         "caller": caller,
         "peer": peer,
+        "submission_order": consultation_hold.submission_order(cfg),
         "prompt": args["prompt"],
         "source_classification": args["source_classification"].strip().lower(),
         "label": args.get("label"),
@@ -880,9 +907,12 @@ def _size_details_from_status(category: ErrorCategory,
 def poll(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
     job_id = _validate_identifier_request(args, "job_id")
     _authorize_job_caller(cfg, caller, job_id)
-    status = registry.reconcile(cfg, job_id)
+    status = registry.read_status(cfg, job_id)
     if status.get("caller") != caller:
         raise BrokerError(ErrorCategory.JOB_NOT_FOUND)
+    if str(status.get("status", "")).startswith("waiting_on_dependency:"):
+        consultation_hold.refresh(cfg)
+    status = registry.reconcile(cfg, job_id)
     payload: dict[str, Any] = {
         "job_id": job_id,
         "conversation_id": status.get("conversation_id"),
@@ -899,6 +929,7 @@ def poll(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
         details = _size_details_from_status(enum_category, status)
         payload.update(details)
         payload["error_hint"] = error_response(enum_category, **details)["error_hint"]
+        add_setup_notice(cfg, payload)
         if status.get("retries_exhausted"):
             payload["retries_exhausted"] = True
         if status.get("receipt"):
@@ -960,6 +991,20 @@ def read(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
             "implementation": prov.get("implementation"),
         },
     )
+
+
+def cancel(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
+    job_id = _validate_identifier_request(args, "job_id")
+    _authorize_job_caller(cfg, caller, job_id)
+    with registry.admission_gate(cfg):
+        status = registry.read_status(cfg, job_id)
+        if status.get("caller") != caller:
+            raise BrokerError(ErrorCategory.JOB_NOT_FOUND)
+        if str(status.get("status", "")).startswith("waiting_on_dependency:"):
+            status = registry.write_status(cfg, job_id, "cancelled",
+                error_category=ErrorCategory.CANCELLED.value, finished_at=store.utc_now(), worker_pid=None)
+            _release_quietly(cfg, status["conversation_id"], job_id)
+        return ok_response(job_id=job_id, status=status["status"])
 
 
 def close(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
