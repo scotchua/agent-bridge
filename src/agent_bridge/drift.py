@@ -124,6 +124,30 @@ def _sha256(path: str | None) -> str | None:
         return None
 
 
+def _codex_node(path: str | None) -> tuple[bool, str | None]:
+    """Find the runtime for an env-node launcher without changing our PATH."""
+    if not path:
+        return False, None
+    try:
+        with open(path, "rb") as handle:
+            first = handle.readline(4096).decode("utf-8", "replace").strip()
+    except OSError:
+        return False, None
+    if not re.match(r"^#!\s*(?:\S*/)?env\s+node(?:\s|$)", first):
+        return False, None
+    return True, (shutil.which("node", path=str(Path(path).absolute().parent))
+                  or shutil.which("node", path=os.environ.get("PATH", "")))
+
+
+def _probe_env(path: str, env: dict[str, str] | None = None) -> dict[str, str] | None:
+    uses_node, node = _codex_node(path)
+    if not uses_node or not node:
+        return env
+    child = dict(os.environ if env is None else env)
+    child["PATH"] = str(Path(node).parent) + os.pathsep + child.get("PATH", "")
+    return child
+
+
 def _version(path: str | None, runner: Any | None = None) -> str | None:
     if not path:
         return None
@@ -133,7 +157,7 @@ def _version(path: str | None, runner: Any | None = None) -> str | None:
         else:
             completed = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       timeout=10, check=False, shell=False)
+                                       timeout=10, check=False, shell=False, env=_probe_env(path))
     except (OSError, subprocess.SubprocessError):
         return None
     if completed is None or completed.returncode != 0:
@@ -247,6 +271,8 @@ def _codex_native_identity(path: str | None, runner: Any | None = None) -> tuple
         return kind, None
     try:
         executable = Path(path)
+        if executable.is_symlink():
+            executable = executable.resolve()
         if _is_native_executable(str(executable)):
             kind = "file_v1"
             tree = _codex_native_tree(executable)
@@ -268,7 +294,7 @@ def _codex_native_identity(path: str | None, runner: Any | None = None) -> tuple
                 'path.join(__dirname, "..", "vendor")' not in source):
             return kind, None
         packages = json.loads(re.sub(r",\s*}", "}", mapping.group(1)))
-        node = shutil.which("node")
+        node = _codex_node(path)[1] or shutil.which("node", path=os.environ.get("PATH", ""))
         if not node:
             return kind, None
         argv = [node, "-e", _CODEX_NATIVE_PROBE, str(executable), json.dumps(packages)]
@@ -380,7 +406,8 @@ def _executable(name: str, bridge: Any | None) -> str | None:
         except (AttributeError, ValueError):
             configured = None
     value = os.path.expanduser(configured) if isinstance(configured, str) and configured else shutil.which(name)
-    return os.path.realpath(value) if value and os.path.isfile(value) else None
+    return (os.path.join(os.path.realpath(os.path.dirname(value)), os.path.basename(value))
+            if name == "codex" and os.path.islink(value) else os.path.realpath(value)) if value and os.path.isfile(value) else None
 
 
 def _normal_digest(value: Any) -> str | None:
@@ -474,6 +501,9 @@ def inventory(config_path: str | None = None, *, home: str | None = None,
         item.update(version=_version(item["path"], runner), sha256=_sha256(item["path"]))
         if name == "codex":
             item["native_kind"], item["native_sha256"] = _codex_native_identity(item["path"], runner)
+            uses_node, node = _codex_node(item["path"])
+            if uses_node and not node:
+                item["runtime_missing"] = "node"
         else:
             item["native_kind"] = "file_v1"
             item["native_sha256"] = item["sha256"] if _is_native_executable(item["path"]) else None
@@ -507,7 +537,9 @@ def _same_executable(current: Any, baseline: Any) -> bool:
     # baseline: unchanged paths may be recorded by doctor, moves need new proof.
     upgrading = ("native_kind" not in baseline and
                  current.get("native_kind") in ("file_v1", "vendor_tree_v1"))
-    ignored = {"path"}
+    ignored = {"path", "runtime_missing"}
+    if current.get("runtime_missing"):
+        ignored.update({"version", "native_kind", "native_sha256"})
     # An unavailable probe is no evidence of a version change. Keep comparing
     # every other field, including the hashes and relocation proof below.
     if current.get("version") is None:
@@ -542,6 +574,8 @@ def changes(current: dict[str, Any], baseline: dict[str, Any] | None) -> list[st
         return []
     answer: list[str] = []
     for name in ("claude", "codex"):
+        if name == "codex" and current["executables"].get(name, {}).get("runtime_missing"):
+            continue
         if not _same_executable(current["executables"].get(name), baseline.get("executables", {}).get(name)): answer.append(name)
     if current.get("ollama") != baseline.get("ollama"): answer.append("ollama")
     for name in ("delegate", "validator"):
@@ -662,7 +696,7 @@ def _merge_good_baseline(old: dict[str, Any] | None, current: dict[str, Any], pa
 def _run(argv: list[str], *, cwd: str, text: str, timeout: int = 20, env: dict[str, str] | None = None) -> subprocess.CompletedProcess | None:
     try:
         return subprocess.run(argv, cwd=cwd, input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=timeout, check=False, shell=False, env=env)
+                              timeout=timeout, check=False, shell=False, env=_probe_env(argv[0], env))
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -687,6 +721,9 @@ def _help_has_flags(path: str | None, runner: Any = _run) -> dict[str, Any]:
     """Free CLI compatibility check.  A missing executable is actionable."""
     if not path:
         return {"ok": False, "missing": ["executable"]}
+    uses_node, node = _codex_node(path)
+    if uses_node and not node:
+        return {"ok": False, "missing": [], "reason": "codex_runtime_missing: node"}
     codex = runner([path, "exec", "--help"], cwd=str(Path(path).parent), text="")
     resume = runner([path, "exec", "resume", "--help"], cwd=str(Path(path).parent), text="")
     text = _completed_text(codex) + "\n" + _completed_text(resume)
@@ -900,6 +937,10 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     to_check = ({"claude", "codex"} if baseline is None or force_checks else set(changed) & {"claude", "codex"})
     if selected_live is not None:
         to_check &= selected_live
+    runtime_missing = current["executables"]["codex"].get("runtime_missing")
+    if runtime_missing:
+        needs.append("codex_runtime_missing: node")
+        to_check.discard("codex")
     if prequalified_codex:
         to_check.discard("codex")
     bridge = _bridge() if bridge is None else bridge
@@ -943,7 +984,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
         if checked[name].get("ok"): passed.add(name)
         elif name == "claude": needs.append("Claude Write was declined in permission mode auto or its synthetic check failed; repair Claude permissions and run setup_bridge.py doctor.")
         else: needs.append("Codex changed but its configured-model synthetic check failed; repair it and run setup_bridge.py doctor.")
-    if checked["codex_models"].get("ok") is False:
+    if runtime_missing or checked["codex_models"].get("ok") is False:
         pass
     elif (("codex" in selected_live if selected_live is not None else
            (baseline is None or "codex" in changed or force_checks)) and not prequalified_codex):
@@ -1249,7 +1290,7 @@ def scheduled_baseline(config_path: str | None = None, *, home: str | None = Non
     }
     needs: list[str] = []
     if not checks["codex_flags"].get("ok"):
-        needs.append("Codex free flag check failed; repair or update Codex, then run setup_bridge.py doctor.")
+        needs.append(checks["codex_flags"].get("reason") or "Codex free flag check failed; repair or update Codex, then run setup_bridge.py doctor.")
     if not checks["claude_flags"].get("ok"):
         needs.append("Claude free flag check failed; repair or update Claude, then run setup_bridge.py doctor.")
     if checks["codex_models"].get("ok") is False:
