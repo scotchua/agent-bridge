@@ -815,7 +815,7 @@ def _eligible_release(npm: Path, prefix: Path, *, quarantine_hours: float, runne
 
 def run_cli_check(name: str, entry: dict[str, Any], *, model: str | None = None,
                   default_model: bool = False, claude_config_dir: str | None = None,
-                  runner: Any = _run) -> dict[str, Any]:
+                  codex_home: str | None = None, runner: Any = _run) -> dict[str, Any]:
     path = entry.get("path")
     if not path: return {"ok": False, "reason": "executable_missing"}
     with tempfile.TemporaryDirectory(prefix="agent-bridge-doctor-") as directory:
@@ -829,13 +829,25 @@ def run_cli_check(name: str, entry: dict[str, Any], *, model: str | None = None,
             ok = bool(result and result.returncode == 0 and target.is_file() and "DRIFT_DOCTOR_WORD" in target.read_text(encoding="utf-8", errors="replace"))
             return {"ok": ok, "reason": "permission_mode_auto_write_declined" if not ok else None,
                     "receipt_id": "claude-synthetic"}
-        argv = [path, "exec", "--skip-git-repo-check"]
-        if model and not default_model: argv += ["-m", model]
-        result = runner(argv, cwd=directory, text="Reply with exactly DRIFT_DOCTOR_WORD.")
+        from . import claude_token, contract_matrix, runner as peer_runner
+        from .execution import codex_task
+        workspace = Path(directory)
+        argv = codex_task._command(Path(path), None if default_model else model, None,
+                                  workspace, workspace / "last-message.txt")
+        env = peer_runner.scrubbed_env()
+        env.update(claude_token.disable_child_env())
+        env["CODEX_HOME"] = os.path.expanduser(codex_home) if codex_home else str(codex_task.DEFAULT_CODEX_HOME)
+        result = runner(argv, cwd=directory, text="Reply with exactly DRIFT_DOCTOR_WORD.", env=env)
+        stdout = result.stdout if result else b""
+        matrix = contract_matrix.evaluate("codex_execution", argv, {"stdout": stdout})
+        thread, _errors, events = codex_task._parse_events(stdout)
         output = result.stdout.decode("utf-8", "replace") if result else ""
-        ok = bool(result and result.returncode == 0 and "DRIFT_DOCTOR_WORD" in output)
+        parser_reason = ("codex_turn_failed" if any(event.get("type") == "turn.failed" for event in events)
+                         else "codex_missing_thread_id" if not thread else None)
+        ok = bool(result and result.returncode == 0 and "DRIFT_DOCTOR_WORD" in output and not parser_reason)
         rejected = bool(default_model and re.search(r"(?:HTTP.?400|not supported|unsupported model|model .* rejected)", output, re.I))
-        return {"ok": ok, "reason": "default_model_rejected" if rejected else ("synthetic_failed" if not ok else None),
+        reason = "default_model_rejected" if rejected else (parser_reason if result and result.returncode == 0 and parser_reason else "synthetic_failed" if not ok else None)
+        return {"ok": ok, "reason": reason, "matrix": matrix,
                 "output": output[:2000], "receipt_id": "codex-default" if default_model else "codex-synthetic"}
 
 
@@ -939,7 +951,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
             checked[name] = {"ok": False, "reason": "model_check_failed"}
             continue
         claude_dir = current["paths"].get("claude_config_dir", {}).get("path")
-        checked[name] = run_cli_check(name, current["executables"][name], model=peer(name).get("model"), claude_config_dir=claude_dir, runner=runner)
+        checked[name] = run_cli_check(name, current["executables"][name], model=peer(name).get("model"), claude_config_dir=claude_dir, codex_home=codex_spec.get("codex_home"), runner=runner)
         if checked[name].get("ok"): passed.add(name)
         elif name == "claude": needs.append("Claude Write was declined in permission mode auto or its synthetic check failed; repair Claude permissions and run setup_bridge.py doctor.")
         else: needs.append("Codex changed but its configured-model synthetic check failed; repair it and run setup_bridge.py doctor.")
@@ -947,7 +959,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
         pass
     elif (("codex" in selected_live if selected_live is not None else
            (baseline is None or "codex" in changed or force_checks)) and not prequalified_codex):
-        checked["codex_default"] = run_cli_check("codex", current["executables"]["codex"], default_model=True, runner=runner)
+        checked["codex_default"] = run_cli_check("codex", current["executables"]["codex"], default_model=True, codex_home=codex_spec.get("codex_home"), runner=runner)
         if checked["codex_default"].get("reason") == "default_model_rejected":
             model = current.get("codex_default_model") or "(unset)"
             needs.append(f"Your Codex default model {model} is rejected by this Codex version; pick another in Codex settings or update Codex.")
@@ -1367,9 +1379,9 @@ def _staging_checks(executable: str, *, bridge: Any | None, default_model: str |
     flags = _help_has_flags(executable, runner)
     # A catalog that cannot be read is unknown, not a failed qualification.
     synthetic = {"ok": False, "reason": "model_check_failed"} if models.get("ok") is False else run_cli_check(
-        "codex", {"path": executable}, model=spec.get("model"), runner=runner)
+        "codex", {"path": executable}, model=spec.get("model"), codex_home=spec.get("codex_home"), runner=runner)
     default = {"ok": False, "reason": "model_check_failed"} if models.get("ok") is False else run_cli_check(
-        "codex", {"path": executable}, default_model=True, runner=runner)
+        "codex", {"path": executable}, default_model=True, codex_home=spec.get("codex_home"), runner=runner)
     return {"models": models, "flags": flags, "codex": synthetic, "codex_default": default,
             "ok": bool(flags.get("ok") and synthetic.get("ok") and default.get("ok") and models.get("ok") is not False)}
 
