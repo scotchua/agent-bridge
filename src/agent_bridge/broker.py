@@ -910,7 +910,7 @@ def poll(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
     status = registry.read_status(cfg, job_id)
     if status.get("caller") != caller:
         raise BrokerError(ErrorCategory.JOB_NOT_FOUND)
-    if str(status.get("status", "")).startswith("waiting_on_dependency:"):
+    if registry.is_held(str(status.get("status", ""))):
         consultation_hold.refresh(cfg)
     status = registry.reconcile(cfg, job_id)
     payload: dict[str, Any] = {
@@ -926,6 +926,8 @@ def poll(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
     if status.get("status") in registry.TERMINAL_STATUSES and category and category != "ok":
         enum_category = category_from_status(status)
         payload["error_category"] = enum_category.value
+        if isinstance(status.get("model_rejection"), dict):
+            payload["model_rejection"] = status["model_rejection"]
         details = _size_details_from_status(enum_category, status)
         payload.update(details)
         payload["error_hint"] = error_response(enum_category, **details)["error_hint"]
@@ -951,6 +953,8 @@ def read(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
             category, job_id=job_id, conversation_id=status.get("conversation_id"),
             status=status.get("status"), **_size_details_from_status(category, status),
         )
+        if isinstance(status.get("model_rejection"), dict):
+            response["model_rejection"] = status["model_rejection"]
         if status.get("retries_exhausted"):
             response["retries_exhausted"] = True
         if status.get("receipt"):
@@ -1000,7 +1004,7 @@ def cancel(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
         status = registry.read_status(cfg, job_id)
         if status.get("caller") != caller:
             raise BrokerError(ErrorCategory.JOB_NOT_FOUND)
-        if str(status.get("status", "")).startswith("waiting_on_dependency:"):
+        if registry.is_held(str(status.get("status", ""))):
             status = registry.write_status(cfg, job_id, "cancelled",
                 error_category=ErrorCategory.CANCELLED.value, finished_at=store.utc_now(), worker_pid=None)
             _release_quietly(cfg, status["conversation_id"], job_id)

@@ -229,9 +229,12 @@ def main(argv: list[str] | None = None) -> int:
         # process. Desktop app sandboxes can deny Keychain access.  This
         # surface only admits requests and reads durable status/receipts; the
         # standalone execution worker consumes the same queue.
+        from .. import drift
         execution = ExecutionQueue(
             cfg.execution_queue_root, None, recover_interrupted=False,
             model_reserved=autoroute.model_reserved_for(str(cfg.state_root)),
+            state_root=str(cfg.state_root),
+            model_catalog=drift.admission_model_catalog(),
             client_derived_routes=cfg.client_derived_routes,
             stage_router=router)
     # The same protected list the delegation-first hook computes, so

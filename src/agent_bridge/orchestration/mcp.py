@@ -149,7 +149,10 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             return {"ok": True, **(value or {})}
         except (AdmissionError, ExecutionAdmissionError, JobNotFound,
                 RoutingError, TypeError, ValueError) as exc:
-            return {"ok": False, "error": str(exc) or type(exc).__name__}
+            result = {"ok": False, "error": str(exc) or type(exc).__name__}
+            if isinstance(exc, ExecutionAdmissionError) and exc.suggested_model:
+                result["suggested_model"] = exc.suggested_model
+            return result
 
     # Fixed vocabularies, so a caller sees the accepted values before it
     # guesses (4 of the first 15 plausible units were refused for a risk
@@ -875,6 +878,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     "client_derived_admitted": repo_policy.classification == "client_derived"})
             except (RoutingError, TypeError, ValueError) as exc:
                 return {"ok": False, "error": str(exc) or type(exc).__name__}
+            if result.get("error") == "model_unavailable":
+                result["error"] = "execution_dispatch_refused:model_unavailable"
             if result.get("ok") and state_root is not None:
                 # The gate wrote a dispatch intent when it routed this
                 # repository away from its caller. The job now exists, so the
@@ -983,6 +988,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     "client_derived_admitted": repo_policy.classification == "client_derived", **args})
             except (RoutingError, TypeError, ValueError) as exc:
                 return {"ok": False, "error": str(exc) or type(exc).__name__}
+            if result.get("error") == "model_unavailable":
+                result["error"] = "review_dispatch_refused:model_unavailable"
             return result
 
         verify_review = _schema({

@@ -26,6 +26,9 @@ from git_fixture import make_git_repo
 
 class ExecutionWorkerTests(unittest.TestCase):
     def setUp(self):
+        quick = mock.patch("agent_bridge.drift.quick_check", return_value={"changed": [], "needs_you": []})
+        quick.start()
+        self.addCleanup(quick.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
 

@@ -37,14 +37,25 @@ def _canonical(value: Any) -> str:
 
 def identity(component: str, inventory: dict[str, Any]) -> dict[str, Any]:
     """Return the complete stable identity for one qualifying component."""
-    if component in {"claude", "codex"}:
-        entry = dict(inventory.get("executables", {}).get(component, {}))
+    if component in {"claude", "codex", "codex_model"}:
+        executable = "codex" if component == "codex_model" else component
+        entry = dict(inventory.get("executables", {}).get(executable, {}))
         path = entry.get("path")
         entry["path"] = os.path.realpath(path) if isinstance(path, str) else path
         value: Any = {"path": entry.get("path"), "version": entry.get("version"),
                       "sha256": entry.get("sha256")}
         if "native_sha256" in entry:
             value["native_sha256"] = entry["native_sha256"]
+        if component == "codex_model":
+            scope = inventory.get("codex_model")
+            if (not isinstance(scope, dict) or scope.get("lane") != "consultation"
+                    or not all(isinstance(scope.get(k), str) and scope[k]
+                               for k in ("configured_model", "candidate_model"))
+                    or "effort" not in scope
+                    or (scope["effort"] is not None and not isinstance(scope["effort"], str))):
+                raise ValueError("qualification_model_identity_invalid")
+            value = {"binary": value, **{k: scope[k] for k in
+                     ("lane", "configured_model", "effort", "candidate_model")}}
     elif component == "ollama":
         value = inventory.get("ollama", {})
     elif component == "gemma_delegate":
@@ -65,7 +76,7 @@ def key(component: str, inventory: dict[str, Any]) -> str:
 
 
 def provider(component: str) -> str:
-    return component if component in {"claude", "codex"} else "local"
+    return "codex" if component == "codex_model" else component if component in {"claude", "codex"} else "local"
 
 
 def _settings(home: str) -> dict[str, Any]:
@@ -226,7 +237,7 @@ def finish(home: str, passed: set[str], *, now: float | None = None,
                 state.update({"last_result": "passed", "last_result_at": now})
             else:
                 exhausted = int(state.get("attempts", 0)) >= limit
-                state.update({"last_result": "attempts_exhausted" if exhausted else "failed", "last_result_at": now,
+                state.update({"last_result": "attempts_exhausted" if exhausted and component != "codex_model" else "failed", "last_result_at": now,
                               "next_eligible_at": now + backoff})
                 if exhausted and not state.get("attention_reported"):
                     state["attention_reported"] = True
@@ -247,7 +258,7 @@ def report_refusal(home: str, component: str, inventory: dict[str, Any], reason:
     with store.file_lock(locations["lock"], timeout=2.0):
         state = _read_state(home, identity_key)
         if state.get("attention_reported"):
-            if state.get("last_result") != reason:
+            if state.get("last_result") != reason and not (component == "codex_model" and reason == "attempts_exhausted"):
                 state.update({"component": component, "key": identity_key,
                               "identity": identity(component, inventory), "last_result": reason})
                 store.atomic_write_json(_state_path(home, identity_key), state)
