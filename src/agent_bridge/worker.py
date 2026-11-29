@@ -167,12 +167,23 @@ def execute(job_dir: str) -> int:
                 or broker.HANDOFF_FIELDS & set(request) or "redaction_handoff" in request):
             raise
         admitted = {}
-    published = registry.write_status(
-        cfg, job_id, "running", worker_pid=os.getpid(), started_at=store.utc_now(),
-        conversation_id=conversation_id, peer=peer, caller=caller, attempts=0,
-        **({"redaction_handoff": admitted["redaction_handoff"]}
-           if "redaction_handoff" in admitted else {}),
-    )
+    if str(admitted.get("status", "")).startswith("waiting_on_dependency:"):
+        return 1  # A recovery poll returned this launch to the hold.
+    while True:
+        published = registry.write_status(
+            cfg, job_id, "running", worker_pid=os.getpid(), started_at=store.utc_now(),
+            conversation_id=conversation_id, peer=peer, caller=caller, attempts=0,
+            expected_seq=int(admitted.get("seq", 0)) if admitted.get("resuming_from_hold") else None,
+            **({"redaction_handoff": admitted["redaction_handoff"]}
+               if "redaction_handoff" in admitted else {}),
+        )
+        if (admitted.get("resuming_from_hold") and published.get("status") == "queued"
+                and published.get("worker_pid") in (None, os.getpid())):
+            admitted = published  # The launcher attached our pid; retry the CAS.
+            continue
+        if str(published.get("status", "")).startswith("waiting_on_dependency:"):
+            return 1
+        break
     if published.get("status") != "running" or published.get("worker_pid") != os.getpid():
         store.atomic_write_json(os.path.join(job_dir, "abandoned.json"), {
             "reason": ErrorCategory.JOB_ALREADY_TERMINAL.value,
@@ -396,6 +407,13 @@ def execute(job_dir: str) -> int:
             _quarantine(cfg, job_dir, len(attempts_log), final)
 
     except BrokerError as exc:
+        if exc.category is ErrorCategory.PREFLIGHT_VERSION_MISMATCH:
+            from . import consultation_hold
+            if consultation_hold.allowed(cfg):
+                with registry.admission_gate(cfg):
+                    consultation_hold.mark(cfg, job_id, peer)
+                consultation_hold.schedule_waiter(cfg, job_id, peer)
+                return 0
         category = exc.category
         size_details = exc.size_details()
     except Exception:  # noqa: BLE001 - worker must always land somewhere

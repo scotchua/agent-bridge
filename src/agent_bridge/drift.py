@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -857,6 +858,7 @@ def run_cli_check(name: str, entry: dict[str, Any], *, model: str | None = None,
     if not path: return {"ok": False, "reason": "executable_missing"}
     with tempfile.TemporaryDirectory(prefix="agent-bridge-doctor-") as directory:
         if name == "claude":
+            from . import contract_matrix
             from .execution import claude_task
             target = Path(directory, "doctor-word.txt")
             # Reuse the generation command and its permission mode exactly.
@@ -864,7 +866,8 @@ def run_cli_check(name: str, entry: dict[str, Any], *, model: str | None = None,
             prompt = f"Create exactly {target.name} in the current directory containing the word DRIFT_DOCTOR_WORD."
             result = runner(argv, cwd=directory, text=prompt, env=claude_task._env(Path(claude_config_dir) if claude_config_dir else None))
             ok = bool(result and result.returncode == 0 and target.is_file() and "DRIFT_DOCTOR_WORD" in target.read_text(encoding="utf-8", errors="replace"))
-            return {"ok": ok, "reason": "permission_mode_auto_write_declined" if not ok else None,
+            matrix = contract_matrix.evaluate("claude_execution", argv, {"stdout": result.stdout if result else b""})
+            return {"ok": ok, "reason": "permission_mode_auto_write_declined" if not ok else None, "matrix": matrix,
                     "receipt_id": "claude-synthetic"}
         from . import claude_token, contract_matrix, runner as peer_runner
         from .execution import codex_task
@@ -1159,6 +1162,8 @@ def _qualification_attention_line(item: dict[str, Any], baseline: dict[str, Any]
         new = str(value.get("sha256") or "unknown checksum")[:16]
         name = component.removeprefix("gemma_")
         old = str((baseline or {}).get("gemma", {}).get(name, {}).get("sha256") or old)[:16]
+    if item.get("reason") == "admissions_unreadable":
+        return f"Automatic requalification for {component} cannot read consultation admissions. Next step: setup_bridge.py doctor."
     if item.get("reason") == "daily_budget_exhausted":
         return (f"Automatic requalification for {component} changed from {old} to {new}. "
                 f"The bridge tried automatic requalification, but today's automatic limit for {component if component in {'claude', 'codex'} else 'local'} is used up; it will try again tomorrow. "
@@ -1239,9 +1244,35 @@ def requalify_on_detect(config_path: str | None, status: dict[str, Any], *, home
         return {"started": False, "reason": "spawn_failed"}
 
 
+def _consultation_matrix(component: str, cfg: Any, candidate: dict[str, Any]) -> dict[str, Any] | None:
+    """Run the real consultation adapter and evaluate that invocation's evidence."""
+    from . import contract_matrix
+    from .backends import claude_backend, codex_backend
+    from .errors import ErrorCategory
+    backend = claude_backend if component == "claude" else codex_backend
+    expected = candidate.get("executables", {}).get(component, {}).get("path")
+    if not expected or os.path.realpath(backend._executable(cfg)) != os.path.realpath(expected):
+        return None
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}},
+              "required": ["answer"], "additionalProperties": False}
+    with tempfile.TemporaryDirectory(prefix="agent-bridge-consultation-check-") as directory:
+        if component == "claude":
+            outcome = backend.run_consultation(cfg, prompt='Return {"answer":"ok"}.', schema=schema,
+                                               session_id=str(uuid.uuid4()), resume=False, workspace=directory)
+        else:
+            schema_file = os.path.join(directory, "schema.json")
+            store.atomic_write_json(schema_file, schema)
+            outcome = backend.run_consultation(cfg, prompt='Return {"answer":"ok"}.', schema_file=schema_file,
+                                               thread_id=None, workspace=directory, attempt_dir=directory)
+        if outcome.category != ErrorCategory.OK:
+            return None
+        return contract_matrix.evaluate(f"{component}_consultation", outcome.argv,
+                                        {"stdout": outcome.raw_stdout, "last_message": outcome.raw_last_message})
+
+
 def automatic_requalify_child(config_path: str | None = None, *, home: str | None = None) -> dict[str, Any]:
     """Run by the detached child, using exactly the normal doctor checks."""
-    from . import qualification
+    from . import consultation_admission, packaged, qualification, requalify_consent
     actual_home = _home(home)
     active = qualification.flight(actual_home)
     if not active:
@@ -1251,8 +1282,39 @@ def automatic_requalify_child(config_path: str | None = None, *, home: str | Non
     requalified = set(report.get("requalified", []))
     passed = {name for name in selected if name in requalified or
               (name in {"ollama", "gemma_delegate", "gemma_validator"} and "gemma" in requalified)}
+    candidate = report.get("inventory", {})
+    matrices: dict[str, dict[str, Any]] = {}
+    bridge = _bridge()
+    for name in selected & {"claude", "codex"}:
+        if packaged.enabled():
+            try:
+                if not bridge or requalify_consent.read(bridge) != "granted":
+                    continue
+            except (OSError, ValueError):
+                continue
+        outcomes: dict[str, Any] = {}
+        execution = report.get("checks", {}).get(name, {}).get("matrix")
+        if isinstance(execution, dict):
+            outcomes[f"{name}_execution"] = execution
+        try:
+            reserved = active.get("keys", {}).get(name, {}).get("identity")
+            if name in passed and bridge and reserved == qualification.identity(name, candidate):
+                consultation = _consultation_matrix(name, bridge, candidate)
+                if consultation is not None:
+                    outcomes[f"{name}_consultation"] = consultation
+        except Exception:
+            pass
+        matrices[name] = outcomes
+        expected = {f"{name}_execution", f"{name}_consultation"}
+        if set(outcomes) != expected or any(value.get("admissible") is not True for value in outcomes.values()):
+            passed.discard(name)
     try:
-        qualification.finish(actual_home, passed)
+        qualification.finish(actual_home, passed, matrix_outcomes=matrices)
+        for name in passed & set(matrices):
+            if not bridge or not consultation_admission.activate(
+                    actual_home, bridge.state_root, name, candidate,
+                    lambda: inventory(config_path, home=actual_home, bridge=bridge)):
+                passed.discard(name)
         if passed:
             _audit(actual_home, action="automatic_requalification", components=sorted(passed), result="passed")
             try:

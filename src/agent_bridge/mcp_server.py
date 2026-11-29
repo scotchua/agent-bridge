@@ -233,6 +233,11 @@ def build_tools(caller: str, cfg: Config | None = None) -> dict[str, dict[str, A
             "inputSchema": _job_schema("poll"),
             "handler": broker.poll,
         },
+        f"{peer}_cancel": {
+            "description": "Cancel a consultation waiting on a dependency.",
+            "inputSchema": _job_schema("cancel"),
+            "handler": broker.cancel,
+        },
         f"{peer}_read": {
             "description": (
                 f"Read the validated {peer} response and provenance, or a non-success "
@@ -356,6 +361,7 @@ class Server:
             payload = broker.error_response(exc.category, **exc.size_details())
         except Exception:  # noqa: BLE001
             payload = broker.error_response(ErrorCategory.INTERNAL_ERROR)
+        broker.add_setup_notice(self.cfg, payload)
         return self._content(payload, is_error=not payload.get("ok", False))
 
     @staticmethod

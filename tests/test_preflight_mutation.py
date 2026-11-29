@@ -65,10 +65,14 @@ class DiscoverExecutableTests(unittest.TestCase):
 
 
 class CheckPeerTests(unittest.TestCase):
-    @staticmethod
-    def config(executable: str, allowed: list[str] | None = None) -> SimpleNamespace:
+    def setUp(self) -> None:
+        self.state_root = tempfile.TemporaryDirectory()
+        self.addCleanup(self.state_root.cleanup)
+
+    def config(self, executable: str, allowed: list[str] | None = None) -> SimpleNamespace:
         return SimpleNamespace(peer=lambda peer: {"executable": executable,
                                                   "allowed_versions": allowed or []},
+                               state_root=self.state_root.name,
                                peer_extra_env=lambda peer: {})
 
     def test_missing_executable_is_refused_before_version_probe(self) -> None:

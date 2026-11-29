@@ -80,7 +80,7 @@ class RevisionTests(unittest.TestCase):
                 server = ConsultationServer("codex", cfg)
             self.assertEqual(set(server.tools),
                              {"claude_start", "claude_continue", "claude_poll",
-                              "claude_read", "claude_close"})
+                              "claude_cancel", "claude_read", "claude_close"})
 
 
 if __name__ == "__main__":

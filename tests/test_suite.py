@@ -293,8 +293,8 @@ def test_tool_exposure() -> None:
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
             ])
             names = {t["name"] for t in out[-1]["result"]["tools"]}
-            check(f"--caller {caller} exposes all five {peer}_* tools",
-                  names == {f"{peer}_{v}" for v in ("start", "continue", "poll", "read", "close")},
+            check(f"--caller {caller} exposes all six {peer}_* tools",
+                  names == {f"{peer}_{v}" for v in ("start", "continue", "poll", "cancel", "read", "close")},
                   str(sorted(names)))
             check(f"--caller {caller} exposes no {caller}_* self-consultation tool",
                   not any(n.startswith(f"{caller}_") for n in names), str(sorted(names)))
