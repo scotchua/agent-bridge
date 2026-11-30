@@ -67,3 +67,13 @@ class GrantRevocationError(AuthorityError):
 
 class ReservedListError(AuthorityError):
     code = "reserved_list"
+
+
+class ActionGateError(AuthorityError):
+    """Execution refusal with a closed code supplied by the gate."""
+
+    code = "action_gate_refused"
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)

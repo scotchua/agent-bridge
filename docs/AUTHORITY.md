@@ -2,8 +2,9 @@
 
 This package is not yet wired into anything. It records action descriptions
 and attempts, binds receipts, and records approval consumption. Its pure grant
-evaluator decides whether a standing grant could authorize an envelope. It
-executes nothing and does not count grant attempts.
+evaluator decides whether a standing grant could authorize an envelope. The
+opt-in `ActionGate` authorizes and records execution through injected executors
+and reconcilers; no production execution integration is installed.
 
 `ActionEnvelope` is a frozen record of the action type, target, source and
 destination commits, named input and artifact SHA-256 digests, effective policy
@@ -32,8 +33,8 @@ and `CONSUMED`. `stage(envelope, on_staged)` inserts a `STAGED` row and invokes
 a duplicate stage is refused without calling the callback. The callback must
 not commit external side effects that need rollback: SQLite cannot roll back
 another database or service. Lifecycle integration must account for that
-boundary. `void(digest, note)` changes a `STAGED` row to `VOID`. `CONSUMED` is
-reserved for later execution integration; no operation here sets it.
+boundary. `void(digest, note)` changes a `STAGED` row to `VOID`. `ActionGate`
+sets `CONSUMED` after confirmed execution; the low-level store does not set it.
 
 `begin_attempt(digest, attempt_key, mode, current_generation)` requires an
 unexpired `STAGED` action with exactly the supplied lease generation. A stale
@@ -152,3 +153,76 @@ no I/O or mutation. It validates every changed path, then applies these rules:
 Non-authorizing decisions carry no grant digest or evidence. Invalid changed
 paths raise `ReservedListError`; they are never treated as harmless nonmatches.
 The evaluator consumes supplied attempt counts and never increments them.
+
+## Execution boundary, Mode A and Mode B
+
+`ActionGate(db_path, policy_dir, reserved_patterns)` is the authorization and
+execution boundary. It never verifies or binds receipts. It creates only the
+additional `attempt_authorizations`, `frozen_targets`, and `incidents` tables;
+the earlier store, binder, and pure evaluator APIs retain their behavior.
+Those low-level APIs are building blocks, not substitutes for this boundary.
+Nothing is wired into hooks, the existing gate, services, or configuration.
+
+`authorize_and_record(digest, mode, current_generation, attempt_key, artifacts,
+now, receipt_id=None, mode_b_request=None, grants=())` acquires a SQLite
+`BEGIN IMMEDIATE` write lock. It reconstructs the stored envelope and checks
+its digest, STAGED state, expiry, generation, target freeze, and uniqueness of
+both envelope and attempt key. It hashes the policy and reads every named input
+and artifact through `ArtifactSource.read(name)`. The source supplies bytes;
+input and artifact names share that namespace. `now` is a caller-supplied aware
+datetime, and generation remains caller-supplied lifecycle context.
+
+Mode A requires an already-bound receipt for the envelope or a containing
+batch. Consumption and the new INTENT attempt commit together, using the
+binder's single-use semantics. Mode B accepts raw `Grant` payloads and refreshes
+`GrantAssociations.snapshot` on the authorization transaction's own connection.
+Caller-built association objects are ignored. Counts come from persisted
+`attempt_authorizations`, replacing request counts, and include every recorded
+attempt regardless of its later result. Evaluation uses step 3's decisions:
+STAGE and REFUSE leave the envelope STAGED and execute nothing. For example,
+no live grant and forbidden effects stage; per-grant failures follow
+`on_missing_evidence`. Reserved paths and dependency changes always stage.
+A passing grant records its digest, canonical required-evidence JSON, and
+`cap_count_after` alongside INTENT in the same transaction. The write lock
+serializes approval consumption, revocation, cap accounting, and attempt
+insertion across processes. Neither a failed attempt nor UNKNOWN refunds a cap.
+
+A changed or unreadable policy, input, or artifact returns RESTAGE and sets the
+action VOID. The note contains only changed field names (`inputs`, `artifacts`,
+`effective_policy_digest`). In Mode A, every bound approval use for that member
+is permanently burned with a `void:` marker in the existing consumption fields;
+other batch members retain their independent uses. New content needs a newly
+staged envelope and fresh authorization. Malformed or tampered envelope JSON,
+stale generations, expired actions, frozen targets, duplicate attempts, and
+unavailable approvals raise `ActionGateError` with a fixed reason code and
+roll back all writes. An outcome exposes `outcome` and `reason`; successful
+authorization returns an immutable `Authorization` containing the attempt ID,
+key, mode, receipt ID, grant digest, evidence JSON, and cap count.
+
+`run(authorization, envelope, executor, reconciler)` checks the durable
+credentials and envelope identity, then commits an execution-started marker in
+the INTENT attempt's `result_json` before calling `Executor.execute` once.
+Repeated `run` calls are refused, including after a crash between the marker
+and the external effect. A normal JSON-serializable result confirms the
+attempt and consumes the staged action. Executors must enforce their own
+operation timeouts and raise on uncertainty; this synchronous interface does
+not interrupt an executor that never returns. An exception, including a timeout
+exception, triggers `Reconciler.read_back`. CONFIRMED records the read-back
+result and consumes the action. UNKNOWN, invalid read-back, or a reconciliation
+exception records UNKNOWN, freezes the target, and inserts an incident with
+fixed synthetic detail. An unserializable result is conservatively UNKNOWN.
+
+`resume(attempt_key, envelope, reconciler)` only reconciles an existing INTENT
+or UNKNOWN attempt. It never calls an executor, and claims unstarted INTENTs
+against later execution. A confirmed read-back clears only a freeze belonging
+to that exact attempt and target; unrelated freezes and historical incidents
+remain. UNKNOWN can be reconciled again. A fresh authorization for the original
+envelope or attempt key is always refused. Callers must keep input, artifact,
+and policy content stable from verification through use: SQLite cannot lock
+external files or atomically commit an external side effect. A crash or process
+interruption leaves the durable attempt for reconciliation on recovery.
+
+`git_cas_update_ref(repo, ref, expected_old, new)` invokes Git's atomic
+`update-ref` comparison with the expected old value. A moved ref or command
+failure raises `git_cas_refused`; there is no unconditional fallback. Concrete
+merge executors can use this helper later.
