@@ -1,8 +1,8 @@
 # Standing-authority data layer
 
 This package is not yet wired into anything. It records action descriptions
-and attempts; it does not evaluate grants, bind receipts, authorize actions,
-or execute them.
+and attempts, binds receipts, and records approval consumption; it does not
+evaluate grants, authorize actions, or execute them.
 
 `ActionEnvelope` is a frozen record of the action type, target, source and
 destination commits, named input and artifact SHA-256 digests, effective policy
@@ -44,3 +44,27 @@ processes. Attempt keys are also globally unique. Attempts begin as `INTENT`;
 Both are terminal and continue to prevent retries. Mode is an opaque caller
 label, not an authorization decision. Refusal classes live in `errors.py` and
 each exposes a fixed `code` string.
+
+## Approval binding and consumption
+
+`Receipt` is a frozen value containing its ID, owner text, opaque origin stamp,
+the digest shown to the owner, and creation time. `ApprovalBinder(path)` shares
+the staged-action database. `bind(receipt, verifier)` requires the injected
+`ReceiptVerifier.verify_origin` to return exactly `True`; exceptions refuse the
+binding. Owner text must match the closed affirmative list after trimming,
+case folding, and removing trailing punctuation. Questions, negations, and
+qualifications are refused. A receipt ID can be bound only once, to a `STAGED`
+envelope or a recorded batch whose members are all still `STAGED`.
+
+`record_batch(batch_envelope)` persists the fixed canonical member list, checks
+that every member is `STAGED`, and refuses a different list for a stored digest.
+`consume(receipt_id, envelope_digest, attempt_id)` records one use of an envelope
+approval, or one use per distinct member digest of a batch approval. Duplicate
+batch members do not grant extra uses. Envelope approvals record the attempt in
+`approvals.consumed_attempt_id`; batch approvals use `approval_uses` and leave
+that column null. Checks and writes share a `BEGIN IMMEDIATE` transaction, so
+concurrent consumers have exactly one winner for each receipt/envelope pair.
+Refusals leave rows unchanged. There is no unconsume operation. Attempt IDs are
+opaque caller labels here; consumption neither creates an execution attempt nor
+changes action state. Origin verification and execution integration remain the
+caller's responsibility.

@@ -39,3 +39,15 @@ class AttemptExistsError(AuthorityError):
 
 class AttemptNotFoundError(AuthorityError):
     code = "attempt_not_found"
+
+
+class ApprovalBindingError(AuthorityError):
+    code = "approval_binding"
+
+
+class BatchConflictError(AuthorityError):
+    code = "batch_conflict"
+
+
+class ApprovalConsumptionError(AuthorityError):
+    code = "approval_consumption"
