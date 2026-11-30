@@ -51,3 +51,19 @@ class BatchConflictError(AuthorityError):
 
 class ApprovalConsumptionError(AuthorityError):
     code = "approval_consumption"
+
+
+class GrantSchemaError(AuthorityError):
+    code = "grant_schema"
+
+
+class GrantAssociationError(AuthorityError):
+    code = "grant_association"
+
+
+class GrantRevocationError(AuthorityError):
+    code = "grant_revocation"
+
+
+class ReservedListError(AuthorityError):
+    code = "reserved_list"

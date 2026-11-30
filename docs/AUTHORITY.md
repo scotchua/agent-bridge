@@ -1,8 +1,9 @@
 # Standing-authority data layer
 
 This package is not yet wired into anything. It records action descriptions
-and attempts, binds receipts, and records approval consumption; it does not
-evaluate grants, authorize actions, or execute them.
+and attempts, binds receipts, and records approval consumption. Its pure grant
+evaluator decides whether a standing grant could authorize an envelope. It
+executes nothing and does not count grant attempts.
 
 `ActionEnvelope` is a frozen record of the action type, target, source and
 destination commits, named input and artifact SHA-256 digests, effective policy
@@ -68,3 +69,86 @@ Refusals leave rows unchanged. There is no unconsume operation. Attempt IDs are
 opaque caller labels here; consumption neither creates an execution attempt nor
 changes action state. Origin verification and execution integration remain the
 caller's responsibility.
+
+## Standing grants and separate associations
+
+`parse_grant(raw_bytes)` accepts only UTF-8 JSON with exactly these required
+fields: `id`, `issuer`, `action`, `resource`, `allowed_effects`,
+`forbidden_effects`, `requires`, `caps`, `expires`, and `on_missing_evidence`.
+IDs, issuer labels, resources, effects, and requirement names are strings;
+`action` uses the envelope's closed action types. The three lists must already
+be sorted. `caps` contains only `max_attempts`, a nonnegative integer (booleans
+are refused). Expiry is UTC ISO 8601, using the envelope's timestamp rules.
+`on_missing_evidence` is `stage` or `refuse`. Unknown fields, including receipt
+references, missing or mistyped fields, duplicate keys at any depth, invalid
+encoding, and unknown actions raise `GrantSchemaError`. The frozen grant copies
+its lists and caps. Its payload digest uses the same canonical JSON function as
+envelopes; whitespace and object key order do not change it. The issuer is an
+informational label and supplies no authority.
+
+`GrantAssociations(path)` shares the staged-action SQLite database. Its
+`grant_associations` table stores `grant_digest` (primary key), `receipt_id`
+(unique and non-null), `issued_at`, and nullable `revoked_at`.
+`issue(grant, receipt, verifier)` is the only association-creation API. It
+requires origin verification returning exactly `True`, unambiguous affirmative
+text, and a receipt naming the grant's canonical payload digest. Exceptions or
+other verifier results refuse. Within one write transaction, issuance checks
+that the digest has never been associated and that the receipt ID has never
+been used by either a grant association or the step 2 approvals table.
+Issuance refusal leaves rows unchanged and raises `GrantAssociationError`.
+The step 2 approval binder remains unchanged; this cross-table receipt check
+is performed by grant issuance.
+
+`revoke(digest, note)` sets the revocation time once. Unknown or revoked digests
+raise `GrantRevocationError`. The note is accepted as caller context but is not
+stored in the fixed association schema. Revoked digests and receipt IDs remain
+occupied; no API revives a grant. `is_live(grant, now)` requires a matching,
+unrevoked association and `now < expires`, where `now` is an aware datetime.
+
+`snapshot(grants)` returns immutable `GrantAssociation` read records for the
+persisted associations of the supplied grants. Supply these records to the
+pure evaluator; raw grant payloads are insufficient. A snapshot is trusted
+caller-supplied evaluation data, not an independently verifiable credential.
+It cannot observe later revocations. Execution integration must refresh it at
+the decision boundary and handle concurrent revocation; this step provides no
+execution authorization lock or attempt accounting.
+
+## Reserved paths and pure Mode B evaluation
+
+`load_reserved(policy_dir)` reads `reserved-paths.txt`, with one POSIX glob per
+line and `#` comments. The exact relative path `reserved-paths.txt` must appear
+as an entry, even if a wildcard also matches it. Paths are relative to the
+policy directory for this self-entry check; callers must use a consistent
+relative root for changed paths and patterns. Missing, unreadable, malformed,
+or non-UTF-8 lists raise `ReservedListError`. `is_reserved` uses case-sensitive
+`fnmatch` semantics (including `*` matching `/`). It rejects absolute paths,
+paths containing `..`, backslashes, NULs, and empty paths. Redundant POSIX
+separators and `.` components are normalized before matching.
+
+`EvaluationRequest` copies effects, paths, evidence, and attempt counts.
+`evaluate_mode_b(envelope, request, snapshots, now, reserved_patterns)` performs
+no I/O or mutation. It validates every changed path, then applies these rules:
+
+1. Reserved changes stage with `reserved_path`; dependency changes stage with
+   `dependency_change`, regardless of grants.
+2. Select live associations whose grant action and resource exactly match the
+   envelope. No match stages with `no_live_grant`.
+3. Any selected grant forbidding a classified effect stages with
+   `forbidden_effect`, even when another grant would pass or the denying grant
+   has exhausted its cap.
+4. In payload-digest order, evaluate each grant independently. Every classified
+   effect must be allowed (`effect_not_allowed`). Each required evidence name
+   must be present (`missing_evidence`), contain a SHA-256 hex digest
+   (`invalid_evidence`), and have that exact digest among the envelope's input
+   or artifact values (`evidence_not_in_envelope`). Grants never combine their
+   effects or evidence requirements. Attempt counts default to zero, must be
+   nonnegative integers (`invalid_attempts_used`), and must be below the cap
+   (`attempt_cap_reached`).
+5. The first passing grant returns `AUTHORIZE`, `grant_authorized`, its payload
+   digest, and a read-only mapping of the required evidence digests used. If
+   all fail, return the first grant's failing reason and `STAGE` or `REFUSE`
+   according to that grant's `on_missing_evidence`, for any per-grant failure.
+
+Non-authorizing decisions carry no grant digest or evidence. Invalid changed
+paths raise `ReservedListError`; they are never treated as harmless nonmatches.
+The evaluator consumes supplied attempt counts and never increments them.
