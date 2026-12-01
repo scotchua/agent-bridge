@@ -252,11 +252,11 @@ def main():
         from .service.privileged import review_request
         review_request(args.value, args.request, os.getuid())
         command = privileged_command(args.value, args.request)
-        subprocess.run(["/usr/bin/sudo", "-k"], check=True)
+        subprocess.run(["/usr/bin/sudo", "-k"], check=True, shell=False)
         try:
-            result = subprocess.run(command, check=False)
+            result = subprocess.run(command, check=False, shell=False)
         finally:
-            subprocess.run(["/usr/bin/sudo", "-k"], check=False)
+            subprocess.run(["/usr/bin/sudo", "-k"], check=False, shell=False)
         raise SystemExit(result.returncode)
     else:
         from .service.privileged import privileged_apply
