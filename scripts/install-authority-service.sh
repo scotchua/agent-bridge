@@ -94,6 +94,19 @@ if not code.exists():
     code.chmod(0o555)
 else:
     protected(code)
+# Pin the approved interpreter independently of whichever Python invokes apply.
+record = code / 'interpreter'
+if record.exists() or record.is_symlink():
+    protected(record)
+    if not record.is_file() or record.read_text() != str(interpreter) + '\n':
+        raise SystemExit('Existing interpreter record differs')
+else:
+    descriptor = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
+    with os.fdopen(descriptor, 'w') as handle:
+        handle.write(str(interpreter) + '\n')
+        handle.flush()
+        os.fsync(handle.fileno())
+    record.chmod(0o444)
 with tempfile.TemporaryDirectory() as temporary:
     stage = Path(temporary) / 'release'
     package = stage / 'agent_bridge'

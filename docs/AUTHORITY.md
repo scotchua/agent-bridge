@@ -265,6 +265,7 @@ Installed layout:
 | Location | Owner and permissions | Purpose |
 | --- | --- | --- |
 | `/usr/local/libexec/agent-bridge-authority/<release-digest>/` | root; directories 555, files 444 | Content-addressed Python source and entrypoints |
+| `/usr/local/libexec/agent-bridge-authority/interpreter` | root, 444 | Installer-pinned interpreter path used by apply |
 | `/usr/local/libexec/agent-bridge-authority/current` | root-owned pointer | Next daemon launch uses this release |
 | `/Library/Application Support/agent-bridge-authority/` | `agentauthority`; directories 700, files private | Policy, credentials, artifacts, SQLite ledger, associations, nonces and audit |
 | `/var/run/agent-bridge-authority/` | `agentauthority`, 755 | Public traversal and socket connection only |
@@ -315,7 +316,7 @@ read-back on a confirmed attempt without running its executor again. Status
 includes the original attempt key/state/mode alongside the staged action state
 or job WAITING state.
 
-Kernel `getpeereid()` UID/GID values are audited for every accepted request,
+Kernel `LOCAL_PEERCRED` xucred UID/GID values are audited for every accepted request,
 including malformed/denied requests and nonce registrations. Valid action
 requests additionally record the operation name. Unsupported credential APIs
 refuse rather than trusting a claimed UID. Query results can be read by any
@@ -323,10 +324,10 @@ connecting account, so envelopes must follow the configured data-class rules.
 
 `StoredReceiptVerifier` implements the existing verifier interface by matching
 all receipt fields against the protected `credentials/receipts.json` mapping,
-keyed by receipt ID. An empty/missing file refuses everything. A trusted owner
-receipt source must populate this private file outside the action API; the
-service has no receipt-minting operation. Claimed origin stamps, copied IDs,
-and modified receipts supply no trust. Valid receipts remain single-use through
+keyed by receipt ID. An empty/missing file refuses everything. Populate it with
+an authenticated `receipt_record` administrative change, described below. The
+service socket has no operation that writes receipt records. Claimed origin
+stamps, copied IDs, and modified receipts supply no trust. Valid receipts remain single-use through
 the existing binder. Grant issuance also rejects receipts used by approvals;
 the service rejects approval linking of a grant-associated receipt.
 
@@ -355,7 +356,13 @@ Payloads have closed schemas:
 | `policy` | `directory_digest` using `effective_policy_digest`, and `files` mapping relative paths to base64 content |
 | `grant_issue` | `grant` payload, its `grant_digest`, and complete verified `receipt` (including receipt ID) |
 | `grant_revoke` | `grant_digest` |
+| `receipt_record` | Complete `receipt`: `receipt_id`, `typed_text`, `origin_stamp`, `named_digest`, `created_at` |
 | `exceptions`, `ceilings` | base64 `content` and its SHA-256 `digest` |
+
+Apply reads only the installer's root-owned `interpreter` record to choose the
+privileged Python; it never uses the invoking interpreter. Before sudo, it checks
+the record, interpreter and every ancestor through `/`: root ownership, no
+symlinks, and no group/world write permissions. A failed check names the path.
 
 Apply invalidates sudo credentials before and after invocation, and also uses
 `sudo -k` on that exact command to require fresh authentication despite races. The root backend independently requires a controlling terminal and
@@ -367,9 +374,16 @@ timestamps are never treated as proof of fresh authentication. This assumes
 the system PAM policy and root administrator are trusted.
 
 The privileged supervisor re-reads a regular request file owned by the invoking
-account and verifies its digest before authentication. It re-reads the file
-after authentication and refuses a changed payload, then keeps that exact
-snapshot through apply. After authentication it forks and permanently drops
+account and verifies its digest before authentication. It displays the kind and
+change contents: grant id, effects, caps and receipt id for issue/revoke; ceiling
+values; exception list; policy file list and digest; or release digest. Revocation
+details come from the protected grant and association matching the requested
+digest. It requires the owner to type the first eight digest characters on a
+controlling terminal before PAM. Any other answer refuses. The unprivileged
+apply command also reviews the verified file and requires confirmation before
+sudo's password prompt; protected revocation details are shown by the backend.
+The backend re-reads the file after authentication and refuses a changed payload,
+then keeps that exact snapshot through apply. After authentication it forks and permanently drops
 supplementary groups/GID/UID to `agentauthority` for service-storage changes.
 The nonce and stored canonical request must match; the nonce is consumed before
 side effects, and a digest-bearing STARTED/APPLIED/FAILED audit record is kept.
@@ -377,6 +391,25 @@ One in-process authentication capability can consume only one exact digest.
 Reused nonces, edited files, digest mismatches and a second change using the
 same capability refuse. Failure or a crash can burn a nonce; prepare a new
 request and authenticate again. There is no automatic retry with reused auth.
+
+`receipt_record` is a separate change so both grant receipts and action approval
+receipts can enter the protected store without adding an action API writer.
+Each change gets one fresh per-change authentication capability; the existing
+sudo/PAM prompt behavior is unchanged. Record a grant receipt, issue that grant,
+then record a distinct action receipt and submit it for approval linking. These
+are separate changes; a grant-associated receipt cannot approve an action.
+
+For receipt recording the terminal shows every receipt field, explicitly asking
+the owner to attest its origin and approval. After confirmation and fresh PAM,
+the supervisor supplies the exact attested receipt to the existing
+`StoredReceiptVerifier`. Its `verify_origin` method matches all receipt fields
+against that attestation before the admin writer stores anything. False results
+or verification errors refuse. Without this authenticated attestation the writer
+defaults to protected-file verification and cannot import an unknown receipt. This bootstraps the
+first receipt from an owner attestation, rather than treating an agent-supplied
+origin stamp as evidence. The verifier accepts only the attested fields, and
+receipt IDs cannot be overwritten. Grant issuance and approval linking continue
+to use `StoredReceiptVerifier` and the existing single-use checks.
 
 Release activation additionally needs the root supervisor to replace the
 root-owned `current` pointer after service-user nonce consumption. It validates
@@ -396,7 +429,10 @@ do not bypass the existing gate's deny rules.
 `internal-code-change-v1` grant. The gate generates this evidence itself,
 scanning every bound artifact (diff artifacts must be UTF-8), including removed
 lines. Generic patterns flag home paths, email addresses, local hostnames,
-IPv4/IPv6 addresses and long decimal runs. Literal policy terms cover names,
+IPv4/IPv6 addresses and long decimal runs. Public host detection uses a short
+explicit DNS suffix list, so dotted Python identifiers such as `os.path.exists`
+can scan clean; internal/local host suffixes remain detected. Source-file
+extensions never exempt literals or comments from scanning. Literal policy terms cover names,
 client identifiers and other private machine details. Any hit, missing/empty
 term list, decoding/read/scanner error or absent diff stages for the owner.
 No finding text or deny term is returned or logged. Clean evidence records the

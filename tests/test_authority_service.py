@@ -13,7 +13,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -130,10 +130,14 @@ class ServiceTests(unittest.TestCase):
             validate_tree(self.root, 4242, owner=lambda info: 4242)
 
     def test_getpeereid_uses_kernel_values(self):
+        # Keep the kernel-value mock test, replacing the nonexistent socket API.
+        import socket
+        import struct
         connection = Mock()
-        connection.getpeereid.return_value = (51, 52)
-        self.assertEqual(peer_credentials(connection), (51, 52))
-        connection.getpeereid.assert_called_once_with()
+        connection.getsockopt.return_value = struct.pack('@IIh2x16I', 0, 51, 1, 52, *([0] * 15))
+        with patch.object(socket, 'LOCAL_PEERCRED', 1, create=True):
+            self.assertEqual(peer_credentials(connection), (51, 52))
+        connection.getsockopt.assert_called_once_with(getattr(socket, 'SOL_LOCAL', 0), 1, 76)
 
     def test_reservation_and_gate_commit_or_roll_back_together(self):
         from agent_bridge.authority import Receipt

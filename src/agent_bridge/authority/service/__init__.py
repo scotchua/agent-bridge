@@ -37,11 +37,16 @@ class StoredReceiptVerifier:
 
     Empty or absent records refuse all receipts. A claimed stamp is never trust.
     """
-    def __init__(self, root):
+    def __init__(self, root, *, owner_attestation=None):
         self.path = Path(root) / "credentials" / "receipts.json"
+        # Only the privileged supervisor supplies this exact receipt, after
+        # terminal review and fresh PAM. Socket callers never supply attestations.
+        self.owner_attestation = owner_attestation
 
     def verify_origin(self, receipt):
         try:
+            if self.owner_attestation is not None:
+                return asdict(receipt) == asdict(self.owner_attestation)
             records = json.loads(self.path.read_text())
             return records.get(receipt.receipt_id) == asdict(receipt)
         except (OSError, ValueError, TypeError):

@@ -1,5 +1,6 @@
 """Prepared, digest-bound changes; deliberately absent from the action API."""
 import base64
+from dataclasses import asdict
 import hashlib
 import json
 import os
@@ -8,7 +9,6 @@ import re
 import secrets
 import shutil
 import subprocess
-import sys
 import tempfile
 
 from .envelope import _canonical
@@ -20,7 +20,7 @@ from .service import StoredReceiptVerifier, service_lock
 from .store import StagedActionStore, _now
 
 
-KINDS = {"release", "policy", "grant_issue", "grant_revoke", "exceptions", "ceilings"}
+KINDS = {"release", "policy", "grant_issue", "grant_revoke", "exceptions", "ceilings", "receipt_record"}
 
 
 def change_digest(request):
@@ -39,7 +39,8 @@ def validate_request(request):
 
 
 class PreparedChanges:
-    def __init__(self, root):
+    def __init__(self, root, receipt_verifier=None):
+        self.receipt_verifier = receipt_verifier or StoredReceiptVerifier(root)
         self.root = Path(root)
         self.store = StagedActionStore(self.root / "authority.sqlite3")
         with self.store._write() as db:
@@ -82,7 +83,28 @@ class PreparedChanges:
             db.execute("UPDATE admin_audit SET state=?,at=? WHERE digest=?", (state, _now(), digest))
 
     def _apply_payload(self, kind, payload):
-        if kind == "grant_issue":
+        if kind == "receipt_record":
+            if set(payload) != {"receipt"}:
+                raise ValueError("invalid receipt record")
+            receipt = Receipt(**payload["receipt"])
+            try:
+                verified = self.receipt_verifier.verify_origin(receipt) is True
+            except Exception as exc:
+                raise ValueError("receipt origin verification failed") from exc
+            if not verified:
+                raise ValueError("receipt origin is unverified")
+            from .receipts import is_unambiguous_yes
+            if (not all(isinstance(value, str) and value for value in asdict(receipt).values())
+                    or not is_unambiguous_yes(receipt.typed_text)
+                    or re.fullmatch("[0-9a-f]{64}", receipt.named_digest) is None):
+                raise ValueError("invalid approval receipt")
+            path = self.root / "credentials" / "receipts.json"
+            records = json.loads(path.read_text()) if path.exists() else {}
+            if receipt.receipt_id in records:
+                raise ValueError("receipt already recorded")
+            records[receipt.receipt_id] = asdict(receipt)
+            self._replace(path, _canonical(records).encode())
+        elif kind == "grant_issue":
             if set(payload) != {"grant", "grant_digest", "receipt"}:
                 raise ValueError("invalid grant change")
             grant = parse_grant(_canonical(payload["grant"]).encode())
@@ -197,6 +219,18 @@ def prepare(kind, payload, path, register):
     return digest
 
 
+INTERPRETER_RECORD = Path("/usr/local/libexec/agent-bridge-authority/interpreter")
+
+
+def privileged_command(digest, request_path):
+    from .service.security import validate_root_path
+    record = validate_root_path(INTERPRETER_RECORD)
+    interpreter = validate_root_path(Path(record.read_text().strip()), executable=True)
+    return ["/usr/bin/sudo", "-k", "--", str(interpreter), "-I", "-S", "-B",
+            "/usr/local/libexec/agent-bridge-authority/current/admin-entry.py",
+            "_privileged_apply", digest, "--request", str(Path(request_path).absolute())]
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
@@ -215,9 +249,9 @@ def main():
             raise ValueError("invoke apply from the administrator account")
         # -k ON the command forces fresh authentication even if another timestamp exists.
         # Backend independently authenticates, so calling it via cached sudo cannot bypass.
-        command = ["/usr/bin/sudo", "-k", "--", sys.executable, "-I", "-S", "-B",
-                   "/usr/local/libexec/agent-bridge-authority/current/admin-entry.py",
-                   "_privileged_apply", args.value, "--request", str(Path(args.request).absolute())]
+        from .service.privileged import review_request
+        review_request(args.value, args.request, os.getuid())
+        command = privileged_command(args.value, args.request)
         subprocess.run(["/usr/bin/sudo", "-k"], check=True)
         try:
             result = subprocess.run(command, check=False)

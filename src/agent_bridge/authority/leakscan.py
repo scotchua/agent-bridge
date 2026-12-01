@@ -11,8 +11,10 @@ from .envelope import _canonical
 PATTERNS = (
     r"(?:/Users/|/home/|[A-Za-z]:\\Users\\)[^\s/\\]+",
     r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}",
-    r"\b[\w-]+\.(?:local|internal|lan)\b",
-    r"\b(?:[A-Za-z0-9][A-Za-z0-9-]*\.){2,}[A-Za-z]{2,}\b",
+    r"(?i)\b[\w-]+\.(?:local|internal|lan)\b",
+    # Known DNS suffixes avoid treating os.path.exists as a hostname.
+    # Scan literals, comments and identifiers alike; a .py suffix is no exemption.
+    r"\b(?:[A-Za-z0-9][A-Za-z0-9-]*\.){2,}(?i:com|org|net|edu|gov|io|dev|app|co|uk|invalid)\b",
     r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
     r"(?<![\w:])(?:[0-9a-fA-F]{0,4}:){2,}[0-9a-fA-F]{0,4}(?![\w:])",
     r"\b\d{9,}\b",

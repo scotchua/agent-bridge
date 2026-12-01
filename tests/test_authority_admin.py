@@ -32,6 +32,16 @@ class AdminTests(unittest.TestCase):
         storage(self.root)
         self.changes = PreparedChanges(self.root)
         self.request_path = self.root.parent / 'change.json'
+        # Isolate the new interactive and installed-host seams; assertions below
+        # still exercise fresh authentication and request re-reading.
+        confirmation = patch('agent_bridge.authority.service.privileged.confirm_change')
+        confirmation.start()
+        self.addCleanup(confirmation.stop)
+        command = patch('agent_bridge.authority.admin.privileged_command',
+                        side_effect=lambda digest, path: ['/usr/bin/sudo', '-k', '--',
+                            '/trusted/python3', digest, '--request', str(path)])
+        command.start()
+        self.addCleanup(command.stop)
 
     def prepared(self, content=b'[]', kind='exceptions', payload=None):
         value = payload or {'content': base64.b64encode(content).decode(), 'digest': hashlib.sha256(content).hexdigest()}

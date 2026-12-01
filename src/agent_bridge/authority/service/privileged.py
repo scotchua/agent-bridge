@@ -1,5 +1,7 @@
 """Root-only supervisor with fresh PAM authentication before dropping identity."""
 import ctypes
+import base64
+import hashlib
 import getpass
 import json
 import os
@@ -7,7 +9,7 @@ from pathlib import Path
 import re
 import stat
 
-from ..admin import Authentication, PreparedChanges, change_digest
+from ..admin import Authentication, PreparedChanges, change_digest, validate_request
 from .security import validate_tree
 
 SERVICE_ROOT = Path("/Library/Application Support/agent-bridge-authority")
@@ -131,16 +133,88 @@ def _read_request(request_path, uid):
         return json.loads(content)
 
 
+def change_summary(request, storage_root=None):
+    """Render only verified snapshot content (and protected revocation records)."""
+    kind, payload = request["kind"], request["payload"]
+    lines = ["Change kind: " + kind]
+
+    def show(label, value):
+        # Escape terminal controls in caller-provided strings.
+        lines.append(label + ": " + json.dumps(value, sort_keys=True, ensure_ascii=True))
+
+    if kind in ("grant_issue", "grant_revoke"):
+        show("Grant digest", payload["grant_digest"])
+        if kind == "grant_issue":
+            grant = payload["grant"]
+            receipt_id = payload["receipt"]["receipt_id"]
+        elif storage_root is not None:
+            from ..grants import parse_grant
+            from contextlib import closing
+            import sqlite3
+            digest = payload["grant_digest"]
+            if re.fullmatch("[0-9a-f]{64}", digest) is None:
+                raise ValueError("invalid grant digest")
+            grant_value = parse_grant((Path(storage_root) / "policy" / "grants" / (digest + ".json")).read_bytes())
+            if grant_value.payload_digest() != digest:
+                raise ValueError("stored grant digest mismatch")
+            grant = json.loads(grant_value.canonical_json())
+            with closing(sqlite3.connect((Path(storage_root) / "authority.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+                row = db.execute("SELECT receipt_id FROM grant_associations WHERE grant_digest=?", (digest,)).fetchone()
+            if row is None:
+                raise ValueError("unknown grant association")
+            receipt_id = row[0]
+        else:
+            lines.append("Grant details will be read from protected storage before administrator authentication.")
+            return "\n".join(lines)
+        for label, key in (("Grant id", "id"), ("Allowed effects", "allowed_effects"),
+                           ("Forbidden effects", "forbidden_effects"), ("Caps", "caps"),
+                           ("Action", "action"), ("Resource", "resource"),
+                           ("Requires", "requires"), ("Expires", "expires")):
+            show(label, grant[key])
+        show("Receipt id", receipt_id)
+    elif kind in ("ceilings", "exceptions"):
+        content = base64.b64decode(payload["content"], validate=True)
+        if hashlib.sha256(content).hexdigest() != payload["digest"]:
+            raise ValueError("policy digest mismatch")
+        show("Ceiling values" if kind == "ceilings" else "Exceptions", json.loads(content))
+    elif kind == "policy":
+        show("Policy files", sorted(payload["files"]))
+        show("Policy digest", payload["directory_digest"])
+    elif kind == "release":
+        show("Release digest", payload["release_digest"])
+    elif kind == "receipt_record":
+        show("Owner attests receipt origin and approval", payload["receipt"])
+    return "\n".join(lines)
+
+
+def confirm_change(digest, request, storage_root=None):
+    # A controlling terminal prevents piped or agent-written stdin confirmation.
+    with open("/dev/tty", "r+") as terminal:
+        if not os.isatty(terminal.fileno()):
+            raise PermissionError("interactive owner confirmation required")
+        terminal.write(change_summary(request, storage_root) + "\nChange digest: " + digest + "\n")
+        terminal.write("Type " + digest[:8] + " to confirm this change: ")
+        terminal.flush()
+        if terminal.readline().rstrip("\r\n") != digest[:8]:
+            raise PermissionError("owner confirmation refused")
+
+
+def review_request(digest, request_path, uid, storage_root=None):
+    request = _read_request(request_path, uid)
+    validate_request(request)
+    if change_digest(request) != digest:
+        raise ValueError("prepared request digest mismatch")
+    confirm_change(digest, request, storage_root)
+    return request
+
+
 def privileged_apply(digest, request_path):
     import pwd
     if os.geteuid() != 0:
         raise PermissionError("privileged backend requires administrator authentication")
     uid = int(os.environ.get("SUDO_UID", "0"))
-    request = _read_request(request_path, uid)
-    if change_digest(request) != digest:
-        raise ValueError("prepared request digest mismatch")
+    request = review_request(digest, request_path, uid, SERVICE_ROOT)
     target = _release_target(request["payload"]["release_digest"]) if request["kind"] == "release" else None
-    print("Authenticate prepared change: " + digest, flush=True)
     authenticate_admin(uid)
     reread = _read_request(request_path, uid)
     if reread != request or change_digest(reread) != digest:
@@ -163,7 +237,13 @@ def privileged_apply(digest, request_path):
         if status != 0:
             raise ValueError("administrative change refused; inspect service audit")
 
-    as_service(lambda: PreparedChanges(SERVICE_ROOT).apply(digest, request, Authentication(digest)))
+    # The receipt verifier attests only the snapshot reviewed above, after PAM.
+    from . import StoredReceiptVerifier
+    from ..receipts import Receipt
+    attestation = Receipt(**request["payload"]["receipt"]) if request["kind"] == "receipt_record" else None
+    receipt_verifier = StoredReceiptVerifier(SERVICE_ROOT, owner_attestation=attestation)
+    as_service(lambda: PreparedChanges(SERVICE_ROOT, receipt_verifier=receipt_verifier).apply(
+        digest, request, Authentication(digest)))
     if target is not None:
         from . import service_lock
         try:

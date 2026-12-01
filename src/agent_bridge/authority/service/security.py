@@ -1,6 +1,8 @@
 """Filesystem and peer checks, with injectable ownership only for offline tests."""
 from pathlib import Path
 import stat
+import socket
+import struct
 
 
 class SecurityError(ValueError):
@@ -38,7 +40,36 @@ def validate_socket_dir(path, uid):
 
 
 def peer_credentials(connection):
-    # macOS/BSD kernel credentials, never any UID supplied by the request.
-    if not hasattr(connection, "getpeereid"):
-        raise SecurityError("getpeereid is required on the installed host")
-    return connection.getpeereid()
+    # Darwin struct xucred: u_int version, uid_t uid, short ngroups,
+    # alignment padding, gid_t groups[16]. XUCRED_VERSION is zero.
+    if not hasattr(socket, "LOCAL_PEERCRED"):
+        raise SecurityError("LOCAL_PEERCRED is required on the installed host")
+    layout = struct.Struct("@IIh2x16I")
+    try:
+        raw = connection.getsockopt(getattr(socket, "SOL_LOCAL", 0),
+                                    socket.LOCAL_PEERCRED, layout.size)
+        version, uid, ngroups, *groups = layout.unpack(raw)
+    except (OSError, struct.error) as exc:
+        raise SecurityError("cannot read LOCAL_PEERCRED xucred") from exc
+    if version != 0 or not 1 <= ngroups <= 16:
+        raise SecurityError("unsupported xucred version or group count")
+    return uid, groups[0]
+
+
+def validate_root_path(path, *, executable=False, lookup=None):
+    """Refuse links and unsafe ownership/modes along the entire absolute chain."""
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise SecurityError("unsafe protected path: " + str(path))
+    lookup = lookup or Path.lstat
+    for candidate in (path, *path.parents):
+        try:
+            info = lookup(candidate)
+        except OSError as exc:
+            raise SecurityError("cannot inspect protected path: " + str(candidate)) from exc
+        expected = stat.S_ISREG if candidate == path else stat.S_ISDIR
+        if (not expected(info.st_mode) or info.st_uid != 0
+                or info.st_mode & 0o022
+                or (candidate == path and executable and not info.st_mode & 0o111)):
+            raise SecurityError("unsafe protected path: " + str(candidate))
+    return path
