@@ -1,0 +1,12 @@
+{
+  "id": "internal-code-change-v1",
+  "issuer": "<owner>",
+  "action": "merge_and_release_internal",
+  "resource": "internal/release",
+  "allowed_effects": ["publish", "write"],
+  "forbidden_effects": ["client_data", "credentials"],
+  "requires": ["checks", "leak_scan_clean"],
+  "caps": {"max_attempts": 2},
+  "expires": "2999-01-01T00:00:00Z",
+  "on_missing_evidence": "stage"
+}

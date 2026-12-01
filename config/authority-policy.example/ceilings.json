@@ -1,0 +1,8 @@
+{
+  "monthly_usd": "180",
+  "daily_usd": "15",
+  "job_usd": "5",
+  "job_seconds": 2700,
+  "input_usd_per_million": "5",
+  "output_usd_per_million": "25"
+}

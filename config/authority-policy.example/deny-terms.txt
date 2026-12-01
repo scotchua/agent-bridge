@@ -1,0 +1,3 @@
+# Operator configuration only. Populate a private copy outside the repository.
+# Include private names, client identifiers, paths and machine identifiers.
+# A missing or empty list stages every action requiring leak_scan_clean.
