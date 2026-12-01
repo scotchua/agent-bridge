@@ -164,8 +164,17 @@ def _version(path: str | None, runner: Any | None = None) -> str | None:
         return None
     if completed is None or completed.returncode != 0:
         return None
-    text = _completed_text(completed).strip()
-    return text.splitlines()[0] if text else None
+    client_version = None
+    for line in _completed_text(completed).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if not line.startswith("Warning:"):
+            return line
+        match = re.fullmatch(r"Warning: client version is (\S+)", line)
+        if match and client_version is None:
+            client_version = match.group(1)
+    return f"ollama version is {client_version}" if client_version else None
 
 
 # Use the launcher's Node runtime for process.arch (including emulation) and

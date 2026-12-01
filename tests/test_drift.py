@@ -98,6 +98,50 @@ class IsolatedDriftTests(unittest.TestCase):
             return completed()
         return run
 
+    def test_ollama_version_is_stable_when_server_stops(self) -> None:
+        executable = str(self.bin / "ollama")
+        server_up = mock.Mock(return_value=completed("ollama version is 0.40.18\n"))
+        server_down = mock.Mock(return_value=completed(
+            "Warning: could not connect to a running Ollama instance\n"
+            "Warning: client version is 0.40.18\n"))
+        up_version = drift._version(executable, server_up)
+        down_version = drift._version(executable, server_down)
+        self.assertEqual(up_version, "ollama version is 0.40.18")
+        self.assertEqual(down_version, up_version)
+        baseline = self.inventory()
+        baseline["ollama"] = {"version": up_version}
+        current = {**baseline, "ollama": {"version": down_version}}
+        self.assertNotIn("ollama", drift.changes(current, baseline))
+
+    def test_version_with_only_warnings_without_client_version_is_unknown(self) -> None:
+        for output in (
+            "Warning: could not connect to a running Ollama instance\n",
+            "\n Warning: could not connect to a running Ollama instance\n"
+            "Warning: client version is \n",
+            "Warning: client version is multiple tokens\n",
+        ):
+            with self.subTest(output=output):
+                runner = mock.Mock(return_value=completed(output))
+                self.assertIsNone(drift._version(str(self.bin / "ollama"), runner))
+
+    def test_version_uses_first_nonempty_nonwarning_line(self) -> None:
+        for output in (
+            "\nollama version is 0.40.18\nsecond line\n",
+            " Warning: could not connect to a running Ollama instance\n"
+            "\nollama version is 0.40.18\n",
+            "Warning: client version is 0.40.17\nollama version is 0.40.18\n",
+        ):
+            with self.subTest(output=output):
+                runner = mock.Mock(return_value=completed(output))
+                self.assertEqual(drift._version(str(self.bin / "ollama"), runner),
+                                 "ollama version is 0.40.18")
+
+    def test_version_preserves_normal_codex_and_claude_output(self) -> None:
+        for name, version in (("codex", "codex-cli 1.0"), ("claude", "1.0 (Claude Code)")):
+            with self.subTest(name=name):
+                runner = mock.Mock(return_value=completed(version + "\n"))
+                self.assertEqual(drift._version(str(self.bin / name), runner), version)
+
     def test_codex_probe_uses_configured_and_default_home(self) -> None:
         from agent_bridge.execution import codex_task
         environments = []
