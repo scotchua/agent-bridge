@@ -20,6 +20,7 @@ class EvaluationRequest:
     dependency_changed: bool
     evidence: Mapping[str, str]
     attempts_used: Mapping[str, int]
+    leak_scan: object = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "classified_effects", frozenset(self.classified_effects))
@@ -70,6 +71,13 @@ def evaluate_mode_b(envelope: ActionEnvelope, request: EvaluationRequest,
             reason = "effect_not_allowed"
         else:
             for name in grant.requires:
+                if name == "leak_scan_clean":
+                    from .leakscan import ScanEvidence, artifact_binding
+                    proof = request.leak_scan
+                    if not isinstance(proof, ScanEvidence) or not proof.matches(envelope):
+                        return Decision("STAGE", "leak_scan_missing_or_failed")
+                    used_evidence[name] = artifact_binding(envelope)
+                    continue
                 digest = request.evidence.get(name)
                 if digest is None:
                     reason = "missing_evidence"

@@ -1,0 +1,6 @@
+reserved-paths.txt
+policy/*
+config/authority-policy.example/*
+src/agent_bridge/authority/*
+scripts/install-authority-service.sh
+config/com.agent-bridge.authority.plist.example

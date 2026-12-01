@@ -138,7 +138,8 @@ class ActionGate:
 
     def authorize_and_record(self, digest, mode, current_generation, attempt_key,
                              artifacts: ArtifactSource, now: datetime,
-                             receipt_id=None, mode_b_request=None, grants=()):
+                             receipt_id=None, mode_b_request=None, grants=(),
+                             spend_reservation=None):
         if mode not in ("A", "B"):
             _refuse("invalid_mode")
         if not isinstance(attempt_key, str) or not attempt_key:
@@ -191,6 +192,12 @@ class ActionGate:
                 if mode == "A":
                     self._invalidate_approvals(connection, digest)
                 return Outcome("RESTAGE", "digest_mismatch")
+            # Reserve in the authorization transaction. A later refusal rolls it back.
+            if spend_reservation is not None:
+                ledger, amount, seconds, ceilings = spend_reservation
+                if not ledger.reserve(attempt_key, envelope.job_id, amount, seconds,
+                                      ceilings, now, connection):
+                    return Outcome("WAITING", "spend_ceiling")
             attempt_id = uuid.uuid4().hex
             grant_digest = evidence_json = cap_count_after = None
             if mode == "A":
@@ -207,10 +214,17 @@ class ActionGate:
                 counts = dict(connection.execute(
                     "SELECT grant_digest, COUNT(*) FROM attempt_authorizations "
                     "WHERE grant_digest IS NOT NULL GROUP BY grant_digest").fetchall())
+                if any("leak_scan_clean" in item.grant.requires for item in snapshots):
+                    from .leakscan import scan
+                    mode_b_request = replace(mode_b_request, leak_scan=scan(
+                        envelope, artifacts, self.policy_dir))
                 decision = evaluate_mode_b(
                     envelope, replace(mode_b_request, attempts_used=counts),
                     snapshots, now, self.reserved_patterns)
                 if decision.outcome != "AUTHORIZE":
+                    if spend_reservation is not None:
+                        connection.execute("DELETE FROM spend WHERE attempt_key=? AND charged IS NULL",
+                                           (attempt_key,))
                     return Outcome(decision.outcome, decision.reason)
                 grant_digest = decision.grant_digest
                 evidence_json = _canonical(dict(decision.evidence_digests))
