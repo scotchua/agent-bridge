@@ -320,6 +320,9 @@ class Policy:
     #: relying on it should check the flag is set rather than trusting the
     #: file's location.
     reserved_models: tuple[str, ...] = ()
+    attended_apps: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: {
+        "claude": ("/Applications/Claude.app",),
+        "codex": ("/Applications/ChatGPT.app",)})
 
     def for_repo(self, repo: str) -> RepoPolicy:
         """The entry for ``repo``, matched on the real path, else the default."""
@@ -484,8 +487,20 @@ CODES = frozenset({
     "retained_review_independence",
     "routed_local_mechanical",
     "routed_peer_implementation",
+    "routed_peer_client_over_ceiling",
     "routed_peer_review_independence",
 })
+
+
+def handoff_peer_allowed(signal: Signal, policy: Policy) -> bool:
+    """Whether the peer may receive an over-ceiling handoff now."""
+    peer = PEER_FOR_CLIENT[signal.client]
+    repo_policy = policy.for_repo(signal.repo)
+    classifications = policy.route_classifications.get(peer, policy.peer_classifications)
+    return (peer in repo_policy.allowed_routes
+            and repo_policy.classification in classifications
+            and repo_policy.classification != "client_derived"
+            and not (signal.is_review and signal.author_route == peer))
 
 
 def decide(signal: Signal, policy: Policy, *, fresh_routes: frozenset[str],
@@ -524,6 +539,7 @@ def decide(signal: Signal, policy: Policy, *, fresh_routes: frozenset[str],
                 if route in policy.route_classifications
                 else "execution" in policy.client_derived_routes)),
         "fresh_routes": sorted(fresh_routes),
+        "client_fresh": signal.client in fresh_routes,
         "load_per_core": load.busy_at,
         "cpu_idle_ratio": cpu_idle_ratio if idle_known else None,
         "is_review": signal.is_review,
@@ -650,6 +666,10 @@ def decide(signal: Signal, policy: Policy, *, fresh_routes: frozenset[str],
     if peer_allowed and peer in fresh_routes:
         if signal.client in repo_policy.allowed_routes and \
                 _prefers(policy, signal.client, peer):
+            if signal.client not in fresh_routes and handoff_peer_allowed(signal, policy):
+                return Decision(peer, "routed_peer_client_over_ceiling",
+                                f"{signal.client} has no fresh capacity on its own route; "
+                                f"{peer} is allowed and has fresh capacity", considered)
             return retain(
                 "retained_is_the_policy",
                 f"both {signal.client} and {peer} are eligible and the policy "
@@ -827,7 +847,7 @@ def parse_policy(document: object) -> Policy:
                                                   "declared_available", "local_first",
                                                   "route_classifications",
                                                   "client_derived_routes",
-                                                  "reserved_models"}
+                                                  "reserved_models", "attended_apps"}
     if unknown_top:
         raise PolicyError("routing policy has unknown keys: "
                           + ", ".join(sorted(unknown_top)))
@@ -835,6 +855,21 @@ def parse_policy(document: object) -> Policy:
     if (not isinstance(reserved, list)
             or any(not isinstance(m, str) or not m.strip() for m in reserved)):
         raise PolicyError("reserved_models must be a list of non-empty strings")
+    raw_apps = document.get("attended_apps", {})
+    if not isinstance(raw_apps, dict):
+        raise PolicyError("attended_apps must be an object with claude and/or codex keys")
+    unknown = set(raw_apps) - {"claude", "codex"}
+    if unknown:
+        raise PolicyError(f"attended_apps.{sorted(unknown)[0]} is unknown")
+    apps = {"claude": ("/Applications/Claude.app",),
+            "codex": ("/Applications/ChatGPT.app",)}
+    for client, values in raw_apps.items():
+        if (not isinstance(values, list) or len(values) > 16
+                or any(not isinstance(value, str) or not value.strip() or value != value.strip()
+                       or len(value) > 1024 or not value.startswith("/")
+                       or not value.endswith(".app") or ".." in value.split("/") for value in values)):
+            raise PolicyError(f"attended_apps.{client} must be a list of at most 16 absolute app bundle paths")
+        apps[client] = tuple(dict.fromkeys(values))
     local_first = _parse_local_first(document.get("local_first", {}))
     return Policy(repos=repos, local_classifications=LOCAL_CLASSIFICATIONS,
                   peer_classifications=peer_classes,
@@ -842,7 +877,7 @@ def parse_policy(document: object) -> Policy:
                   route_classifications=route_classifications,
                   max_local_load_ratio=float(ceiling), prefer=tuple(prefer),
                   declared_routes=tuple(dict.fromkeys(declared)),
-                  local_first=local_first,
+                  local_first=local_first, attended_apps=apps,
                   reserved_models=tuple(dict.fromkeys(
                       m.strip().casefold() for m in reserved)))
 

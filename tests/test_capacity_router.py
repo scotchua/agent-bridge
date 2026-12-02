@@ -38,6 +38,29 @@ class CapacityRouterTests(unittest.TestCase):
             route, self.clock(), self.clock() + lifetime, available, "test-feed"),
             trusted=trusted)
 
+    def test_handoff_marker_requires_exact_unarchived_assignment(self):
+        self.capacity("codex")
+        self.router.register("a", "build", allowed_routes=["codex"])
+        row = self.router.assign("a", "build", owner_id="gate-auto:claude",
+                                 lease_seconds=30, expected_revision=0)
+        for owner, route, assignment in (("other", "codex", row["assignment"]),
+                                          ("gate-auto:claude", "claude", row["assignment"]),
+                                          ("gate-auto:claude", "codex", row["assignment"] + 1)):
+            with self.assertRaisesRegex(RoutingError, "handoff_assignment_mismatch"):
+                self.router.mark_handoff("a", "build", owner_id=owner, route=route,
+                                         expected_assignment=assignment)
+        marked = self.router.mark_handoff("a", "build", owner_id="gate-auto:claude", route="codex",
+                                          expected_assignment=row["assignment"])
+        self.assertEqual(marked["handoff_assignment"], row["assignment"])
+        self.router.mark_handoff("a", "build", owner_id="gate-auto:claude", route="codex",
+                                 expected_assignment=row["assignment"])
+        with self.router._db() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE event='handoff_marked'").fetchone()[0], 1)
+            db.execute("UPDATE stages SET archived_at=1 WHERE item_id='a'")
+        with self.assertRaisesRegex(RoutingError, "handoff_assignment_mismatch"):
+            self.router.mark_handoff("a", "build", owner_id="gate-auto:claude", route="codex",
+                                     expected_assignment=row["assignment"])
+
     def test_unknown_and_stale_capacity_never_grant_assignment(self):
         self.router.register("a", "build", allowed_routes=["codex"])
         blocked = self.router.assign("a", "build", owner_id="worker-a",

@@ -25,6 +25,18 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+
+def setUpModule():
+    global _gate_environment
+    clean = {key: value for key, value in os.environ.items()
+             if key not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}
+    _gate_environment = mock.patch.dict(os.environ, clean, clear=True)
+    _gate_environment.start()
+
+
+def tearDownModule():
+    _gate_environment.stop()
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
@@ -103,6 +115,9 @@ def package_release_files() -> tuple[str, dict[str, bytes]]:
 @unittest.skipUnless(os.name == "posix", "the release installer is POSIX-only")
 class ReleaseInstallCase(unittest.TestCase):
     def setUp(self):
+        lookup = mock.patch.object(gate, "_process_parent", side_effect=OSError("test process table"))
+        lookup.start()
+        self.addCleanup(lookup.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(os.path.realpath(temp.name)) / "home"

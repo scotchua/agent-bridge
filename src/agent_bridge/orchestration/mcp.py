@@ -143,6 +143,23 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
     if caller not in {"claude", "codex"}:
         raise ValueError("caller_invalid")
 
+    def reserved_owner(args: dict[str, Any]) -> bool:
+        owner = args.get("owner_id")
+        return isinstance(owner, str) and owner.strip().casefold().startswith("gate-auto:")
+
+    def stage_call(method: Callable[..., dict[str, Any] | None], args: dict[str, Any],
+                   schema: dict[str, Any], *, reserve: bool = False) -> dict[str, Any]:
+        if set(args) - set(schema["properties"]):
+            return {"ok": False, "error": "unknown_argument"}
+        if reserve and reserved_owner(args):
+            return {"ok": False, "error": "owner_reserved"}
+        return call(method, args)
+
+    def claim_stage(args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("paid_fallback", False) is not False:
+            return {"ok": False, "error": "paid_fallback_forbidden"}
+        return stage_call(router.assign, {**args, "paid_fallback": False}, claim_assign, reserve=True)
+
     def call(method: Callable[..., dict[str, Any] | None], args: dict[str, Any]) -> dict[str, Any]:
         try:
             value = method(**args)
@@ -233,6 +250,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         "lease_seconds": {"type": "number", "exclusiveMinimum": 0},
         "expected_revision": {"type": "integer", "minimum": 0},
     }, ["item_id", "stage", "owner_id", "lease_seconds", "expected_revision"])
+    claim_assign = _schema({**claim["properties"], "paid_fallback": {"type": "boolean"}},
+                           ["item_id", "stage", "owner_id", "lease_seconds", "expected_revision"])
     complete = _schema({
         **identity, "owner_id": {"type": "string"},
         "expected_revision": {"type": "integer", "minimum": 0},
@@ -680,28 +699,26 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         "stage_register": {
             "description": "Register one durable stage and its permitted routes before claiming it.",
             "inputSchema": register,
-            "handler": lambda args: call(router.register, {
-                "preferred_routes": None, "is_review": False,
-                "author_owner": None, "author_route": None, **args}),
+            "handler": lambda args: stage_call(router.register, args, register, reserve=True),
         },
         "stage_claim": {
             "description": "Claim one registered stage on the first fresh eligible route. Paid fallback is never available.",
-            "inputSchema": claim,
-            "handler": lambda args: call(router.assign, {**args, "paid_fallback": False}),
+            "inputSchema": claim_assign,
+            "handler": claim_stage,
         },
         "stage_renew": {
             "description": "Renew a stage lease only for its current owner and revision.",
             "inputSchema": claim,
-            "handler": lambda args: call(router.renew, args),
+            "handler": lambda args: stage_call(router.renew, args, claim, reserve=True),
         },
         "stage_complete": {
             "description": "Mark an owned stage complete using the current owner and revision.",
             "inputSchema": complete,
-            "handler": lambda args: call(router.complete, args),
+            "handler": lambda args: stage_call(router.complete, args, complete),
         },
         "stage_status": {
             "description": "Read one stage's ownership, route, state and revision.",
-            "inputSchema": status, "handler": lambda args: call(router.get, args),
+            "inputSchema": status, "handler": lambda args: stage_call(router.get, args, status),
         },
         "orchestration_status": {
             "description": "Read aggregate stage, capacity and local queue status. Contains no task content.",

@@ -339,7 +339,7 @@ class SubprocessHarnessExecutor:
         account = pwd.getpwuid(os.getuid()).pw_name
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                "HOME": str(Path.home()), "LANG": "C.UTF-8",
-               "USER": account, "LOGNAME": account}
+               "USER": account, "LOGNAME": account, "AGENT_BRIDGE_UNATTENDED": "1"}
         if self.state_root:
             env["AGENT_BRIDGE_STATE_ROOT"] = self.state_root
         env.update(claude_token.disable_child_env())

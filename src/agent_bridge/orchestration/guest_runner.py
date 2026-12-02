@@ -266,7 +266,7 @@ ALLOWED_WORKDIR_PREFIXES = ("/root/", "/home/", "/tmp/", "/workspace/")
 #: The only environment a child ever sees. Not derived from this process's
 #: environment: the host controls what reaches the guest, and inheriting would
 #: let anything already set in the guest leak into a delegated job.
-CHILD_ENV_KEYS = ("HOME", "PATH", "LANG", "LC_ALL", "TERM", "AGENT_BRIDGE_JOB_ID")
+CHILD_ENV_KEYS = ("HOME", "PATH", "LANG", "LC_ALL", "TERM", "AGENT_BRIDGE_JOB_ID", "AGENT_BRIDGE_UNATTENDED")
 
 DEFAULT_CHILD_ENV = {
     "HOME": "/home/agent-bridge-job",
@@ -274,6 +274,7 @@ DEFAULT_CHILD_ENV = {
     "LANG": "C.UTF-8",
     "LC_ALL": "C.UTF-8",
     "TERM": "dumb",
+    "AGENT_BRIDGE_UNATTENDED": "1",
 }
 
 # The runner is the narrow privileged supervisor: it mounts the in-memory
@@ -1253,6 +1254,7 @@ def build_child_env(overrides: dict[str, str]) -> dict[str, str]:
 
     env = dict(DEFAULT_CHILD_ENV)
     env.update(overrides)
+    env["AGENT_BRIDGE_UNATTENDED"] = "1"
     return env
 
 

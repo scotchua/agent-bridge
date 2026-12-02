@@ -228,7 +228,7 @@ def _spawn_detail(argv:list[str])->str:
 
 def _env():
     e={"PATH":os.environ.get("PATH","/usr/bin:/bin"),"HOME":str(Path.home()),"LANG":"C.UTF-8",
-       "GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_SYSTEM":"/dev/null","GIT_TERMINAL_PROMPT":"0",
+       "AGENT_BRIDGE_UNATTENDED":"1","GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_SYSTEM":"/dev/null","GIT_TERMINAL_PROMPT":"0",
        **CACHE_PREVENTION_ENV}
     for k in ("USER","LOGNAME"):
         if os.environ.get(k): e[k]=os.environ[k]

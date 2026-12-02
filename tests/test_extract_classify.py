@@ -14,6 +14,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+
+def setUpModule():
+    global _gate_environment
+    clean = {key: value for key, value in os.environ.items()
+             if key not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}
+    _gate_environment = mock.patch.dict(os.environ, clean, clear=True)
+    _gate_environment.start()
+
+
+def tearDownModule():
+    _gate_environment.stop()
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_bridge.localq import gemma_child
@@ -43,6 +55,9 @@ class HealthGate:
 
 class ExtractClassifyTests(unittest.TestCase):
     def setUp(self):
+        lookup = mock.patch.object(gate, "_process_parent", side_effect=OSError("test process table"))
+        lookup.start()
+        self.addCleanup(lookup.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

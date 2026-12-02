@@ -44,6 +44,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -163,6 +164,9 @@ class Workflow(unittest.TestCase):
                 f"execution lanes refuse by design: {exc.code}") from None
 
     def setUp(self):
+        process_patch = mock.patch.object(gate, "_process_parent", side_effect=OSError("test process table"))
+        process_patch.start()
+        self.addCleanup(process_patch.stop)
         # Repo-default verification now discovers this workflow inside an
         # already-confined job. Probe and record unsupported nested/loopback
         # capabilities using the same helpers as the other harness suites.
@@ -277,7 +281,7 @@ class Workflow(unittest.TestCase):
             available=True, source="e2e-operator-observation"), trusted=True)
 
     def env(self):
-        return {**os.environ, "HOME": str(self.home),
+        return {**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "HOME": str(self.home),
                 "CODEX_HOME": str(self.codex_home),
                 "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
                 "PYTHONPATH": str(ROOT / "src")}
