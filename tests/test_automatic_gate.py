@@ -3735,6 +3735,7 @@ class RunnerEnvironmentIsolation(AutoCase):
                                 decide=gate.automatic_decider("claude", str(self.state), str(self.db)))
         self.assertEqual(result.code, "routed_elsewhere")
 
+    @unittest.skipUnless(os.name == "posix", "attestation is macOS-only; ntpath resolves /Applications to a drive path")
     def test_in_process_judge_attests_codex_desktop_runner(self):
         self.write_policy({str(self.repo): {"classification": "internal_nonclient",
                           "allowed_routes": ["claude", "codex"]}}, prefer=["codex"])
