@@ -53,11 +53,19 @@ def git_repo(path: Path) -> Path:
 
 class AutoCase(unittest.TestCase):
     def setUp(self):
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}
+        env_patch = mock.patch.dict(os.environ, clean_env, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        lookup_patch = mock.patch.object(gate, "_process_parent", side_effect=OSError("test process table"))
+        lookup_patch.start()
+        self.addCleanup(lookup_patch.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.home = self.base / "home"
         self.home.mkdir()
+        os.environ["CODEX_HOME"] = str(self.home / ".codex")
         self.state = self.base / "state"
         (self.state / "routing").mkdir(parents=True)
         os.chmod(self.state, 0o700)
@@ -113,7 +121,7 @@ class AutoCase(unittest.TestCase):
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate",
              "--client", client, "--config", str(self.config), *args],
             input=json.dumps(payload).encode("utf-8"), capture_output=True,
-            timeout=120, env={**os.environ, "HOME": str(self.home),
+            timeout=120, env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"),
                               "PYTHONPATH": str(ROOT / "src")})
         elapsed = time.monotonic() - started
         self.assertEqual(completed.returncode, 0, completed.stderr)
@@ -1731,7 +1739,7 @@ class AFailedDecisionSaysLittleAndDeniesAnyway(AutoCase):
         self.observe("claude")
         real_decider = gate.automatic_decider("claude", str(self.state), str(self.db))
         for failure in (sqlite3.OperationalError("database is locked"),
-                        autodecide.AutoDecisionError("stage_not_owned_after_claim")):
+                        autodecide.AutoDecisionError("stage_renew_conflict")):
             with self.subTest(failure=type(failure).__name__):
                 Path(gate.receipt_path(str(self.state), str(self.repo))).unlink(missing_ok=True)
                 decider = mock.Mock(wraps=real_decider, side_effect=[failure, mock.DEFAULT])
@@ -1774,16 +1782,16 @@ class AFailedDecisionSaysLittleAndDeniesAnyway(AutoCase):
         self.assertEqual(decision.extra["attempts"], 1)
         self.assertEqual(decision.extra["elapsed_ms"], 7000)
 
-    def test_two_stage_claim_races_are_not_retried_a_third_time(self):
+    def test_stage_claim_failure_is_not_retried(self):
         decider = mock.Mock(side_effect=autodecide.AutoDecisionError("stage_not_owned_after_claim:pending"))
         decision = self.judge_with(decider)
-        self.assertEqual(decider.call_count, 2)
+        self.assertEqual(decider.call_count, 1)
         self.assertEqual(decision.code, "gate_auto_decision_failed")
         self.assertEqual(decision.reason,
                          f"delegation-first gate: the routing decision for {self.repo.resolve()} could not be "
                          "created (AutoDecisionError: stage_not_owned_after_claim:pending); "
                          "nothing is implemented until it can be")
-        self.assertEqual(decision.extra["attempts"], 2)
+        self.assertEqual(decision.extra["attempts"], 1)
         self.assertEqual(decision.extra["failure_code"], "stage_not_owned_after_claim")
 
     def test_failure_metadata_counts_all_enclosing_repositories(self):
@@ -1914,7 +1922,7 @@ for iteration in range(12):
                     [sys.executable, "-c", script, str(self.state), str(self.db),
                      str(repo), str(barrier), str(worker)],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    env={**os.environ, "HOME": str(self.home), "PYTHONPATH": str(ROOT / "src")}))
+                    env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"), "PYTHONPATH": str(ROOT / "src")}))
             outcomes = []
             for process in processes:
                 stdout, stderr = process.communicate(timeout=60)
@@ -3703,6 +3711,49 @@ time.sleep(60)
         intent.write_text(json.dumps({"version": 1, "route": "local"}), encoding="utf-8")
         self.assertAllowed(self.hook("codex", self.repo))
         self.assertTrue(intent.exists())
+
+
+class RunnerEnvironmentIsolation(AutoCase):
+    def test_ovr_d2_runner_environment_is_scrubbed(self):
+        self.write_policy({str(self.repo): {"classification": "internal_nonclient",
+                          "allowed_routes": ["claude", "codex"]}}, prefer=["claude"])
+        self.observe("claude", False, source="quota:over-ceiling")
+        self.observe("codex")
+        for ambient in ({}, {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop"},
+                        {"AGENT_BRIDGE_UNATTENDED": "1"}):
+            with mock.patch.dict(os.environ, ambient, clear=True):
+                self.assertDenied(self.hook("claude", self.repo), "routed_elsewhere")
+
+    def test_in_process_judge_ignores_desktop_runner(self):
+        self.write_policy({str(self.repo): {"classification": "internal_nonclient",
+                          "allowed_routes": ["claude", "codex"]}}, prefer=["claude"])
+        self.observe("claude", False, source="quota:over-ceiling")
+        self.observe("codex")
+        with mock.patch.object(gate.sys, "platform", "darwin"), mock.patch.dict(os.environ, {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop"}):
+            result = gate.judge("claude", "Edit", {"file_path": str(self.repo / "app.py")}, str(self.repo),
+                                state_root=str(self.state), capacity_db=str(self.db),
+                                decide=gate.automatic_decider("claude", str(self.state), str(self.db)))
+        self.assertEqual(result.code, "routed_elsewhere")
+
+    def test_in_process_judge_attests_codex_desktop_runner(self):
+        self.write_policy({str(self.repo): {"classification": "internal_nonclient",
+                          "allowed_routes": ["claude", "codex"]}}, prefer=["codex"])
+        self.observe("codex", False, source="quota:over-ceiling")
+        self.observe("claude")
+        with mock.patch.object(gate.sys, "platform", "darwin"):
+            app = "/Applications/ChatGPT.app"
+            table = {10: ("/usr/bin/python3", 11), 11: (app + "/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex", 12),
+                     12: (app + "/Contents/MacOS/ChatGPT", 1)}
+            with mock.patch.object(gate.os, "getpid", return_value=10), \
+                 mock.patch.object(gate, "_app_main", return_value=table[12][0]):
+                self.assertEqual(gate._attended("codex", autoroute.parse_policy({"version": 1}),
+                                                lookup=table.__getitem__), "codex-desktop")
+                # The in-process judge sees this same attested chain.
+                with mock.patch.object(gate, "_process_parent", side_effect=table.__getitem__):
+                    result = gate.judge("codex", "apply_patch", {"input": "*** Begin Patch\n*** Update File: app.py\n@@\n-x = 1\n+x = 2\n*** End Patch\n"}, str(self.repo),
+                                        state_root=str(self.state), capacity_db=str(self.db),
+                                        decide=gate.automatic_decider("codex", str(self.state), str(self.db)))
+            self.assertEqual(result.code, "own_ceiling_override_attended")
 
 
 if __name__ == "__main__":

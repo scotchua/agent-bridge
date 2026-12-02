@@ -168,6 +168,8 @@ class ClaudeTokenChildIsolationTests(unittest.TestCase):
         absent = observed({"PATH": os.defpath})
         self.assertEqual(enabled[claude_token.DISABLE_ENV], "1")
         self.assertNotIn(claude_token.DISABLE_ENV, absent)
+        self.assertEqual(enabled["AGENT_BRIDGE_UNATTENDED"], "1")
+        self.assertEqual(absent["AGENT_BRIDGE_UNATTENDED"], "1")
 
     def test_local_bridge_adapter_passes_the_disable_switch_only_when_present(self):
         command = [sys.executable, "-c", "import json; print(json.dumps({'ok': True}))"]

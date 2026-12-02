@@ -14,6 +14,18 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+
+def setUpModule():
+    global _gate_environment
+    clean = {key: value for key, value in os.environ.items()
+             if key not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}
+    _gate_environment = mock.patch.dict(os.environ, clean, clear=True)
+    _gate_environment.start()
+
+
+def tearDownModule():
+    _gate_environment.stop()
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
@@ -49,6 +61,14 @@ def owned_stage(**changes):
 
 class GateCase(unittest.TestCase):
     def setUp(self):
+        clean = {key: value for key, value in os.environ.items()
+                 if key not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}
+        environment = mock.patch.dict(os.environ, clean, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+        lookup = mock.patch.object(gate, "_process_parent", side_effect=OSError("test process table"))
+        lookup.start()
+        self.addCleanup(lookup.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
@@ -443,7 +463,7 @@ class HookProcessTests(GateCase):
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate",
              "--client", client, "--config", str(config), *args],
             input=json.dumps(payload).encode("utf-8"), capture_output=True, timeout=60,
-            env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         return completed
 
     def write_config(self):
@@ -506,7 +526,7 @@ class HookProcessTests(GateCase):
         # The launcher's supported explicit setting names the interpreter
         # running this test, so the fixture never depends on what PATH or a
         # recorded launcher choice offers inside an isolated verifier.
-        env = {**os.environ, "AGENT_BRIDGE_PYTHON": sys.executable}
+        env = {**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "AGENT_BRIDGE_PYTHON": sys.executable}
         denied = subprocess.run(command, shell=True, input=json.dumps({
             "tool_name": "Write", "tool_input": {"file_path": str(self.other / "b.py")},
             "cwd": str(self.other)}).encode(), capture_output=True, timeout=60, env=env)
@@ -524,7 +544,7 @@ class HookProcessTests(GateCase):
         completed = subprocess.run(
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "codex",
              "--config", str(config)], input=b"not json", capture_output=True, timeout=60,
-            env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(completed.returncode, 0)
         out = json.loads(completed.stdout)
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
@@ -536,13 +556,13 @@ class HookProcessTests(GateCase):
     def test_unusable_arguments_still_produce_a_deny(self):
         completed = subprocess.run(
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "nobody"],
-            input=b"{}", capture_output=True, timeout=60, env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            input=b"{}", capture_output=True, timeout=60, env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(completed.returncode, 0)
         out = json.loads(completed.stdout)
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertIn("[gate_error]", out["hookSpecificOutput"]["permissionDecisionReason"])
         usage = subprocess.run([sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "install"],
-                               capture_output=True, timeout=60, env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+                               capture_output=True, timeout=60, env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(usage.returncode, 2)         # a person at the terminal still sees usage
 
     def test_input_without_a_tool_name_is_a_logged_deny(self):
@@ -557,7 +577,7 @@ class HookProcessTests(GateCase):
         completed = subprocess.run(
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "codex",
              "--config", str(config)], input=b"[1, 2]", capture_output=True, timeout=60,
-            env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertIn("[gate_error]", json.loads(completed.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
         events = (self.state / "routing" / "gate-events.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual(json.loads(events[-1])["code"], "gate_error")
@@ -569,7 +589,7 @@ class HookProcessTests(GateCase):
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "claude",
              "--config", str(config)],
             input=json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(self.repo / "a")}}).encode(),
-            capture_output=True, timeout=60, env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            capture_output=True, timeout=60, env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(json.loads(completed.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_a_missing_config_denies(self):
@@ -577,7 +597,7 @@ class HookProcessTests(GateCase):
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "claude",
              "--config", str(self.base / "absent.json")],
             input=json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(self.repo / "a")}}).encode(),
-            capture_output=True, timeout=60, env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            capture_output=True, timeout=60, env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(completed.returncode, 0)
         self.assertEqual(json.loads(completed.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
 
@@ -1020,7 +1040,7 @@ class TheHookPayloadIsUtf8WhateverTheLocaleSays(unittest.TestCase):
             {"hook_event_name": "PreToolUse", "tool_name": "Edit",
              "tool_input": {"file_path": str(self.repo / "app.py")},
              "cwd": str(self.repo)}, ensure_ascii=False).encode("utf-8")
-        environment = {**os.environ, "PYTHONPATH": str(ROOT / "src"),
+        environment = {**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src"),
                        "PYTHONIOENCODING": encoding}
         environment.pop("PYTHONUTF8", None)
         completed = self.run_gate(payload, environment)
@@ -1056,13 +1076,13 @@ class TheHookPayloadIsUtf8WhateverTheLocaleSays(unittest.TestCase):
              "tool_input": {"file_path": str(self.repo / "app.py")},
              "cwd": str(self.repo)}).encode("utf-8")
         completed = self.run_gate(
-            payload, {**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            payload, {**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(self.code(json.loads(completed.stdout)), "routed_elsewhere")
 
     def test_bytes_that_are_not_utf8_are_a_deny_rather_than_a_guess(self):
         completed = self.run_gate(
             b"\xff\xfe{not even close}",
-            {**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            {**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(self.code(json.loads(completed.stdout)), "gate_error")
 
     def test_a_signal_death_is_retried_once(self):
@@ -1108,7 +1128,7 @@ class TheLauncherNeverFailsOpen(unittest.TestCase):
                                + (".cmd" if os.name == "nt" else ""))
 
     def run_launcher(self, *args, python: str | None = None):
-        environment = dict(os.environ)
+        environment = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}
         if python is not None:
             environment["AGENT_BRIDGE_PYTHON"] = python
         argv = [str(self.launcher()), *args]
@@ -2527,7 +2547,7 @@ class PostToolUseHookModeTests(GateCase):
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "claude",
              "--config", str(config), "--event", "PostToolUse"],
             input=json.dumps(payload).encode(), capture_output=True, timeout=60,
-            env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
 
     def test_a_matching_call_is_measured_and_the_reply_is_empty(self):
         completed = self.run_post({"tool_name": "Bash", "tool_input": {"command": "pytest -q"},
@@ -2545,7 +2565,7 @@ class PostToolUseHookModeTests(GateCase):
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "claude",
              "--config", str(self.write_config()), "--event", "PostToolUse"],
             input=b"not json", capture_output=True, timeout=60,
-            env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(completed.stdout.strip(), b"{}")
         self.assertNotIn(b"Traceback", completed.stdout)
@@ -2559,7 +2579,7 @@ class PostToolUseHookModeTests(GateCase):
              "--config", str(config)],
             input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "pytest -q"},
                               "cwd": str(self.repo)}).encode(),
-            capture_output=True, timeout=60, env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            capture_output=True, timeout=60, env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(completed.returncode, 0, completed.stderr)
         out = json.loads(completed.stdout)
         # A PreToolUse judgment happened (some hookSpecificOutput-shaped
@@ -2576,7 +2596,7 @@ class PostToolUseHookModeTests(GateCase):
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "nobody",
              "--config", str(self.write_config()), "--event", "PostToolUse"],
             input=b"{}", capture_output=True, timeout=60,
-            env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(completed.stdout.strip(), b"{}")
 
@@ -2587,7 +2607,7 @@ class PostToolUseHookModeTests(GateCase):
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "nobody",
              "--config", str(self.write_config())],
             input=b"{}", capture_output=True, timeout=60,
-            env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+            env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(completed.returncode, 0, completed.stderr)
         out = json.loads(completed.stdout)
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")

@@ -158,6 +158,10 @@ class StageRouter:
             if "archived_at" not in {row["name"] for row in
                                       db.execute("PRAGMA table_info(stages)")}:
                 db.execute("ALTER TABLE stages ADD COLUMN archived_at REAL")
+            if "handoff_owner" not in {row["name"] for row in db.execute("PRAGMA table_info(stages)")}:
+                db.execute("ALTER TABLE stages ADD COLUMN handoff_owner TEXT")
+            if "handoff_assignment" not in {row["name"] for row in db.execute("PRAGMA table_info(stages)")}:
+                db.execute("ALTER TABLE stages ADD COLUMN handoff_assignment INTEGER")
             db.execute("""CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL,
                 stage TEXT NOT NULL, at REAL NOT NULL, event TEXT NOT NULL,
@@ -217,6 +221,24 @@ class StageRouter:
                     raise RoutingError("stage_archived") from exc
                 raise RoutingError("stage_exists") from exc
             self._event(db, item_id, stage, "registered", None, {})
+            db.execute("COMMIT")
+        return self.get(item_id, stage)
+
+    def mark_handoff(self, item_id: str, stage: str, *, owner_id: str,
+                     route: str, expected_assignment: int) -> dict:
+        """Mark only the exact live assignment made by the gate."""
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = self._row(db, item_id, stage)
+            result = db.execute("""UPDATE stages SET handoff_owner=?, handoff_assignment=assignment
+                WHERE item_id=? AND stage=? AND state='owned' AND owner_id=?
+                AND owner_route=? AND assignment=? AND archived_at IS NULL""",
+                (owner_id, item_id, stage, owner_id, route, expected_assignment))
+            if result.rowcount != 1:
+                db.execute("ROLLBACK")
+                raise RoutingError("handoff_assignment_mismatch")
+            if (existing["handoff_owner"], existing["handoff_assignment"]) != (owner_id, expected_assignment):
+                self._event(db, item_id, stage, "handoff_marked", None, {})
             db.execute("COMMIT")
         return self.get(item_id, stage)
 
@@ -616,7 +638,8 @@ class StageRouter:
                     # rather than dropped: an operator should be able to see
                     # that something claimed a route was up.
                     status = "untrusted"
-                capacities[row["route"]] = {"status": status, "observed_at": row["observed_at"],
+                capacities[row["route"]] = {"status": status, "available": row["available"],
+                                            "observed_at": row["observed_at"],
                                             "fresh_until": row["fresh_until"], "source": row["source"],
                                             "trusted": bool(row["trusted"])}
             blocked = [dict(row) for row in db.execute(

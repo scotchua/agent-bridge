@@ -39,6 +39,46 @@ class MCPMutationTests(unittest.TestCase):
         return mcp.build_tools("codex", self.router, self.queue, self.intake,
                                execution=execution, state_root=state_root)
 
+    def test_automatic_owner_is_reserved_for_claim_and_renew(self):
+        tools = self.tools()
+        args = {"item_id": "item", "stage": "implementation", "owner_id": "gate-auto:claude", "lease_seconds": 60}
+        for name in ("stage_claim", "stage_renew"):
+            self.assertEqual(tools[name]["handler"](args), {"ok": False, "error": "owner_reserved"})
+        args["owner_id"] = " Gate-Auto:claude"
+        for name in ("stage_claim", "stage_renew"):
+            self.assertEqual(tools[name]["handler"](args), {"ok": False, "error": "owner_reserved"})
+        registered = self.router.register("item", "implementation", allowed_routes=("codex",))
+        from agent_bridge.capacity_router import CapacityObservation
+        self.router.observe_capacity(CapacityObservation("codex", 100, 160, True, "test"), trusted=True)
+        args["owner_id"] = "normal-owner"
+        args["expected_revision"] = registered["revision"]
+        claimed = tools["stage_claim"]["handler"](args)
+        self.assertTrue(claimed["ok"])
+        args["expected_revision"] = claimed["revision"]
+        self.assertTrue(tools["stage_renew"]["handler"](args)["ok"])
+
+    def test_stage_tools_reject_marker_and_undocumented_arguments(self):
+        tools = self.tools()
+        args = {"item_id": "item", "stage": "implementation", "allowed_routes": ["codex"],
+                "handoff_owner": "gate-auto:claude"}
+        self.assertEqual(tools["stage_register"]["handler"](args)["error"], "unknown_argument")
+        for name in ("stage_claim", "stage_renew", "stage_complete", "stage_status"):
+            self.assertEqual(tools[name]["handler"]({"handoff_owner": "gate-auto:claude"})["error"], "unknown_argument")
+        args.pop("handoff_owner")
+        args["author_owner"] = " Gate-Auto:claude"
+        self.assertTrue(tools["stage_register"]["handler"](args)["ok"])
+
+    def test_claim_paid_fallback_allowlist(self):
+        tools = self.tools()
+        self.router.register("item", "build", allowed_routes=["codex"])
+        from agent_bridge.capacity_router import CapacityObservation
+        self.router.observe_capacity(CapacityObservation("codex", 100, 160, True, "test"), trusted=True)
+        args = {"item_id": "item", "stage": "build", "owner_id": "worker",
+                "lease_seconds": 30, "expected_revision": 0, "paid_fallback": True}
+        self.assertEqual(tools["stage_claim"]["handler"](args)["error"], "paid_fallback_forbidden")
+        args["paid_fallback"] = False
+        self.assertTrue(tools["stage_claim"]["handler"](args)["ok"])
+
     def test_schema_disallows_unknown_properties(self):
         self.assertIs(mcp._schema({"account": {"type": "string"}}, ["account"])
                       ["additionalProperties"], False)

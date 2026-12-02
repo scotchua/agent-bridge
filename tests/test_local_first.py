@@ -23,6 +23,18 @@ import verification_capabilities
 from pathlib import Path
 from unittest import mock
 
+
+def setUpModule():
+    global _gate_environment
+    clean = {key: value for key, value in os.environ.items()
+             if key not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}
+    _gate_environment = mock.patch.dict(os.environ, clean, clear=True)
+    _gate_environment.start()
+
+
+def tearDownModule():
+    _gate_environment.stop()
+
 ROOT = Path(__file__).resolve().parents[1]
 FAKES = Path(__file__).resolve().parent / "fakes"
 sys.path.insert(0, str(ROOT / "src"))
@@ -1177,6 +1189,11 @@ class ProtectedLauncherTests(unittest.TestCase):
     """The bridge's own state-changing launchers must be refused to a covered
     client through the protected-path rule, and nothing else must start
     matching just because these patterns were added."""
+
+    def setUp(self):
+        lookup = mock.patch.object(gate, "_process_parent", side_effect=OSError("test process table"))
+        lookup.start()
+        self.addCleanup(lookup.stop)
 
     def test_the_verify_launcher_is_classified_as_a_write(self):
         for command in (

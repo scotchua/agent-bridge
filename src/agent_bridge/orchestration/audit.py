@@ -55,6 +55,7 @@ FAILURE_CODES = frozenset({
 
 #: Expected holds needing an operator, rather than failures of the mechanism.
 OPERATOR_HOLD_CODES = frozenset({"stage_reconciliation_required"})
+CAPACITY_HOLD_CODES = frozenset({"gate_own_route_refused"})
 
 #: Codes that refuse a write aimed at the gate's own state or hook files.
 #: Counted apart from other denials: one of these is an attempt to disable the
@@ -490,6 +491,7 @@ def report(state_root: str, *, home: str | None = None,
     denials = [event for event in events if event.get("permission") == "deny"]
     failures = [event for event in denials if event.get("code") in FAILURE_CODES]
     holds = [event for event in denials if event.get("code") in OPERATOR_HOLD_CODES]
+    capacity_holds = [event for event in denials if event.get("code") in CAPACITY_HOLD_CODES]
     tamper = [event for event in denials if event.get("code") in TAMPER_CODES]
 
     capacity_db = None
@@ -608,6 +610,10 @@ def report(state_root: str, *, home: str | None = None,
             "by_code": _histogram(event.get("code") for event in holds),
         },
 
+        "attended_overrides": {"count": sum(1 for event in events if event.get("code") == "own_ceiling_override_attended")},
+        "capacity_holds": {"count": len(capacity_holds),
+                           "by_code": _histogram(event.get("code") for event in capacity_holds)},
+
         "gate_events": {
             "count": len(events),
             "by_code": _histogram(event.get("code") for event in events),
@@ -667,6 +673,10 @@ def render(document: dict[str, Any]) -> str:
     holds = document.get("operator_holds", {})
     lines.append(f"  operator holds: {holds.get('count', 0)} "
                  f"{holds.get('by_code') or ''}")
+    lines.append(f"  attended overrides: {document.get('attended_overrides', {}).get('count', 0)}")
+    capacity_holds = document.get("capacity_holds", {})
+    lines.append(f"  capacity holds: {capacity_holds.get('count', 0)} "
+                 f"{capacity_holds.get('by_code') or ''}")
     for name in ("execution_queue", "local_queue"):
         queue = document["failures"][name]
         if queue.get("present"):

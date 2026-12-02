@@ -16,6 +16,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+
+def setUpModule():
+    global _gate_environment
+    clean = {key: value for key, value in os.environ.items()
+             if key not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}
+    _gate_environment = mock.patch.dict(os.environ, clean, clear=True)
+    _gate_environment.start()
+
+
+def tearDownModule():
+    _gate_environment.stop()
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_bridge.localq import backend_select, gemma_child, worker_child
@@ -79,6 +91,9 @@ def config_doc(root: Path, fx: dict[str, Path], backend: str = "gemma_certified"
 
 class ConfigAndSelectionTests(unittest.TestCase):
     def setUp(self):
+        lookup = mock.patch.object(gate, "_process_parent", side_effect=OSError("test process table"))
+        lookup.start()
+        self.addCleanup(lookup.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)

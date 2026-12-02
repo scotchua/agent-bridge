@@ -62,6 +62,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from typing import Any
 
 from .. import python_runtime, store
@@ -478,7 +479,7 @@ HOOK_WATCHDOG_SECONDS = 8.0
 #: the watchdog's margin below the host timeout even on a locked ledger.
 WATCHDOG_EVENT_TIMEOUT_SECONDS = 0.1
 #: Only these automatic failures may get one retry, within the same budget.
-TRANSIENT_AUTO_FAILURES = frozenset({sqlite3.OperationalError, "stage_not_owned_after_claim"})
+TRANSIENT_AUTO_FAILURES = frozenset({sqlite3.OperationalError, "stage_renew_conflict"})
 #: May only lower the watchdog (tests use it); a value that would raise it,
 #: or one that does not parse, is ignored.
 HOOK_WATCHDOG_ENV = "AGENT_BRIDGE_GATE_WATCHDOG_SECONDS"
@@ -798,6 +799,13 @@ def capacity_digest(capacity_db: str, now: float) -> str | None:
 _STAGE_OWNER_EXPIRED = "stage_owner_expired"
 
 
+def _receipt_repair_advice(receipt: dict[str, Any], automatic_on: bool) -> str:
+    if str(receipt.get("owner_id", "")).strip().casefold().startswith("gate-auto:"):
+        return ("Retry automatic routing to replace this stage" if automatic_on else
+                "Enable automatic routing to renew or replace this stage")
+    return "Claim or renew the stage (stage_renew), then call routing_decide again"
+
+
 def stage_binding(capacity_db: str, receipt: dict[str, Any], now: float) -> str | None:
     """None when the stage router still shows the receipt's stage owned by
     the receipt's owner on its route with an unexpired lease; otherwise the
@@ -815,7 +823,9 @@ def stage_binding(capacity_db: str, receipt: dict[str, Any], now: float) -> str 
         return "stage_db_unavailable"
     try:
         db.row_factory = sqlite3.Row
-        row = db.execute("SELECT state, owner_id, owner_route, revision, lease_until FROM stages "
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(stages)")}
+        archived = "archived_at" if "archived_at" in columns else "NULL AS archived_at"
+        row = db.execute("SELECT state, owner_id, owner_route, revision, lease_until, " + archived + " FROM stages "
                          "WHERE item_id=? AND stage=?", (receipt["item_id"], receipt["stage"])).fetchone()
     except sqlite3.Error:
         return "stage_db_unavailable"
@@ -823,7 +833,7 @@ def stage_binding(capacity_db: str, receipt: dict[str, Any], now: float) -> str 
         db.close()
     if row is None:
         return "stage_not_found"
-    if row["state"] != "owned":
+    if row["state"] != "owned" or row["archived_at"] is not None:
         return "stage_not_owned"
     if row["owner_id"] != receipt["owner_id"] or row["owner_route"] != receipt["owner_route"]:
         return "stage_reassigned"
@@ -1710,7 +1720,8 @@ def automatic_receipt_overtaken(receipt: dict[str, Any], now: float,
             and receipt.get("policy_fingerprint") != policy_fingerprint):
         return True
     if (capacity_fingerprint is not None
-            and receipt.get("capacity_fingerprint") != capacity_fingerprint):
+            and receipt.get("capacity_fingerprint") != capacity_fingerprint
+            and receipt.get("code") != "routed_peer_client_over_ceiling"):
         return True
     if str(receipt.get("stage", "")).split("#")[0] != task_type:
         return True
@@ -2468,11 +2479,199 @@ def _judge_task_records(client: str, paths: list[str], capacity_db: str | None,
                     "task evidence follows its existing ownership outside repositories")
 
 
+def _returned_job_worktree(path: str) -> bool:
+    """Whether a path is in a codex-bridge task's linked worktree."""
+    root = os.path.realpath(os.path.expanduser("~/.codex-bridge/tasks"))
+    try:
+        relative = os.path.relpath(os.path.realpath(path), root)
+    except ValueError:
+        return False
+    parts = relative.split(os.sep)
+    return len(parts) >= 2 and parts[0] not in ("", ".", "..") and parts[1] == "worktree"
+
+
+def _process_parent(pid: int) -> tuple[str, int]:
+    """Read the executable and parent from macOS libproc, never argv."""
+    import ctypes
+    import ctypes.util
+
+    class BSDInfo(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint32) for name in (
+            "flags", "status", "xstatus", "pid", "ppid", "uid", "gid", "ruid",
+            "rgid", "svuid", "svgid", "rfu_1")] + [
+            ("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32)] + [
+            (name, ctypes.c_uint32) for name in
+            ("nfiles", "pgid", "pjobc", "e_tdev", "e_tpgid", "nice")] + [
+            ("start_sec", ctypes.c_uint64), ("start_usec", ctypes.c_uint64)]
+
+    lib = ctypes.CDLL(ctypes.util.find_library("proc"), use_errno=True)
+    lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    lib.proc_pidpath.restype = ctypes.c_int
+    lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                 ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pidinfo.restype = ctypes.c_int
+    path = ctypes.create_string_buffer(4096)
+    info = BSDInfo()
+    if lib.proc_pidpath(pid, path, len(path)) <= 0:
+        raise OSError(ctypes.get_errno(), "proc_pidpath")
+    if lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info):
+        raise OSError(ctypes.get_errno(), "proc_pidinfo")
+    return os.fsdecode(path.value), info.ppid
+
+
+def _app_main(app: str) -> str:
+    import plistlib
+    try:
+        with open(os.path.join(app, "Contents", "Info.plist"), "rb") as stream:
+            executable = plistlib.load(stream).get("CFBundleExecutable")
+    except FileNotFoundError:
+        executable = None
+    if executable is None:
+        executable = os.path.basename(app)[:-4]
+    if not isinstance(executable, str) or not executable or os.path.basename(executable) != executable:
+        raise ValueError("invalid bundle executable")
+    return os.path.realpath(os.path.join(app, "Contents", "MacOS", executable))
+
+
+def _attended(client: str, policy: Any, *, lookup: Any = None) -> str | None:
+    """Attest the host and every ancestor through the app's launchd child."""
+    if ("AGENT_BRIDGE_UNATTENDED" in os.environ or sys.platform != "darwin"
+            or not policy.attended_apps.get(client)):
+        return None
+    lookup = lookup or _process_parent
+    entry = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "") if client == "claude" else "codex-desktop"
+    if client == "claude" and entry not in ("claude-desktop", "claude-vscode"):
+        return None
+    try:
+        apps = []
+        for app in policy.attended_apps[client]:
+            if client == "claude" and not (
+                app.endswith("/Claude.app") and entry == "claude-desktop" or
+                app.endswith("/Visual Studio Code.app") and entry == "claude-vscode"):
+                continue
+            root = os.path.realpath(app)
+            apps.append((root, _app_main(root)))
+        pid = os.getpid()
+        seen = set()
+        launchers = {"/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash", "/usr/bin/env"}
+        host = None
+        candidates = apps
+        for depth in range(32):
+            if pid <= 1 or pid in seen:
+                return None
+            seen.add(pid)
+            path, parent = lookup(pid)
+            if (not isinstance(path, str) or not os.path.isabs(path)
+                    or any(part in ("", ".", "..") for part in path.split("/")[1:])
+                    or not isinstance(parent, int) or parent <= 0):
+                return None
+            name = os.path.basename(path)
+            if depth == 0:
+                pid = parent
+                continue
+            if host is None:
+                if path in launchers:
+                    pid = parent
+                    continue
+                if name not in (("claude",) if client == "claude" else ("codex", "codex-code-mode-host")):
+                    return None
+                host = name
+                if client == "codex":
+                    candidates = [(root, main) for root, main in candidates if path.startswith(root + "/")]
+                    if not candidates:
+                        return None
+            else:
+                candidates = [(root, main) for root, main in candidates if path.startswith(root + "/")]
+                if not candidates:
+                    return None
+                if name in ("claude", "codex", "codex-code-mode-host"):
+                    if client != "codex" or host != "codex-code-mode-host" or name != "codex":
+                        return None
+                    host = "codex"
+                elif host == "codex-code-mode-host":
+                    return None
+                if any(path == main for _, main in candidates):
+                    return entry if parent == 1 else None
+            pid = parent
+    except Exception:  # Process inspection is a fail-closed boundary.
+        return None
+    return None
+
+
+def _attended_ceiling_override(client: str, repo: str, task_type: str, state_root: str,
+                               capacity_db: str, now: float, local_queue_root: str = "") -> Decision | None:
+    """A one-call permission: never write a stage, receipt, or capacity observation."""
+    from . import autodecide, capacity_feed
+    from ..capacity_router import StageRouter
+
+    if "AGENT_BRIDGE_UNATTENDED" in os.environ or sys.platform != "darwin":
+        return None
+    try:
+        policy = autoroute.load_policy(state_root)
+    except (OSError, ValueError):
+        return None
+    if not policy.attended_apps.get(client) or not os.path.isfile(capacity_db):
+        return None
+    router = StageRouter(capacity_db, clock=lambda: now, read_only=True)
+    report = router.report()
+    row = report.get("capacity", {}).get(client, {})
+    if (row.get("status") != "unavailable" or row.get("source") != capacity_feed.FEED_SOURCE
+            or row.get("observed_at", float("inf")) > now + 1):
+        return None
+    entry = _attended(client, policy)
+    if entry is None:
+        return None
+    repo_policy = policy.for_repo(repo)
+    # An explicit route restriction must not be turned into permission.
+    if repo_policy.allowed_routes and client not in repo_policy.allowed_routes:
+        return None
+    available = set(autodecide.fresh_routes(router, report)) | {client}
+    for route, observed in report.get("capacity", {}).items():
+        if (route != client and route not in policy.declared_routes
+                and observed.get("source") == autodecide.DECLARED_SOURCE):
+            available.discard(route)
+    for declared in policy.declared_routes:
+        if declared == client:
+            continue
+        existing = report.get("capacity", {}).get(declared, {})
+        if not (existing.get("trusted") and not existing.get("available")
+                and existing.get("fresh_until", 0) >= now):
+            available.add(declared)
+    signal = autoroute.Signal(client=client, repo=repo, task_type=task_type)
+    selected = autoroute.decide(signal, policy, fresh_routes=frozenset(available),
+                                load=autoroute.probe_load(),
+                                cpu_idle_ratio=autodecide._measured_cpu_idle_ratio(local_queue_root or None))
+    if (selected.route != autoroute.RETAIN
+            and not (_returned_job_worktree(repo) and selected.route == autoroute.PEER_FOR_CLIENT[client])):
+        return None
+    item = autodecide.item_id_for(repo)
+    # Never step over a live assignment, including an existing handoff.
+    own_stage = None
+    for candidate, stage in autodecide.scan_generations(router, item, task_type):
+        if stage is None:
+            break
+        if (stage.get("archived_at") is None and stage.get("state") == "reconcile_required"):
+            return None
+        if stage.get("archived_at") is None and stage.get("state") == "owned":
+            lease = stage.get("lease_until")
+            if not isinstance(lease, (int, float)) or not math.isfinite(lease):
+                return None
+            if lease > now:
+                if (stage.get("owner_route") != client
+                        or stage.get("owner_id") != autodecide.owner_id_for(client)):
+                    return None
+                own_stage = candidate
+    return Decision("allow", "own_ceiling_override_attended",
+                    "The attended session may continue under its own quota override.",
+                    (repo,), receipt={"item_id": item, "stage": own_stage, "owner_route": client},
+                    extra={"entry_point": entry})
+
+
 def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd: str, *,
                  state_root: str, clock: Any, protected: tuple[str, ...],
                  capacity_db: str | None, decide: Any,
                  config_path: str | None = None, monotonic: Any = time.monotonic,
-                 session_id: Any = None) -> Decision:
+                 session_id: Any = None, local_queue_root: str = "") -> Decision:
     """The write/edit-side judgment for an ``"edit"`` or ``"shell"``
     classification: protected paths, then routing receipts. Split out of
     ``judge`` so a Codex shell command that both writes and reads a file
@@ -2573,7 +2772,7 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
 
     def decide_now(repo: str, alongside: bool) -> tuple[dict[str, Any] | None, Decision | None]:
         """Make the missing decision and take up exactly what it wrote."""
-        from .autodecide import AutoDecisionError, StageReconciliationRequired
+        from .autodecide import AutoDecisionError, OwnRouteRefused, StageReconciliationRequired
 
         started = monotonic()
         for attempts in (1, 2):
@@ -2583,6 +2782,38 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                 else:
                     outcome = decide(repo, task_type)
                 break
+            except OwnRouteRefused as exc:
+                until = "for now"
+                if exc.fresh_until is not None and exc.fresh_until > now:
+                    try:
+                        lift = datetime.fromtimestamp(exc.fresh_until, timezone.utc)
+                        stamp = lift.strftime("%Y-%m-%d %H:%M:%S UTC")
+                        until = ("until " + stamp if exc.lift_known else
+                                 "until at least " + stamp + " (the limit is rechecked then)")
+                    except (OverflowError, OSError, ValueError):
+                        pass
+                client_state = ("is over its usage ceiling" if exc.refusal_source == "quota_over_ceiling"
+                                else "has no fresh capacity")
+                peer_text = {"not_allowed": "the peer is not allowed for this repository or kind of work",
+                             "not_fresh": "the peer has no fresh capacity",
+                             "other": "the peer cannot take this work"}[exc.peer_state]
+                if exc.refused_route == "peer":
+                    peer_text = f"{exc.route} {client_state} {until}"
+                    client_state = "cannot start this route"
+                    until = "for now"
+                elif exc.peer_state == "other":
+                    peer_text = "the peer has fresh capacity"
+                waiting = ("New work starts when either has capacity" if exc.both_refused else
+                           f"New work in {repo} waits")
+                return None, Decision(
+                    "deny", "gate_own_route_refused",
+                    f"delegation-first gate: {client} {client_state} {until}; {peer_text}. "
+                    f"{waiting}, and work in repositories {client} already holds continues.",
+                    repos, extra={"failure_code": exc.code, "refusal_source": exc.refusal_source,
+                                  "fresh_until": int(exc.fresh_until) if exc.fresh_until is not None else None, "lift_known": int(exc.lift_known),
+                                  "peer_state": exc.peer_state, "refused_route": exc.refused_route, "attempts": attempts,
+                                  "elapsed_ms": int((monotonic() - started) * 1000),
+                                  "repo_count": len(repos)})
             except StageReconciliationRequired as exc:
                 return None, Decision(
                     "deny", exc.code,
@@ -2609,6 +2840,8 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                     f"created ({detail}); nothing is implemented until it can be", repos,
                     extra={"failure_code": exc.code if isinstance(exc, AutoDecisionError)
                            else type(exc).__name__,
+                           **({"failure_detail": exc.detail_code}
+                              if isinstance(exc, AutoDecisionError) and exc.detail_code else {}),
                            "attempts": attempts,
                            "elapsed_ms": int((monotonic() - started) * 1000),
                            "repo_count": len(repos)})
@@ -2621,11 +2854,35 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
 
     def judge_held() -> Decision:
         governing: dict[str, dict[str, Any]] = {}
+        overrides: list[Decision] = []
         for repo in repos:
             if monotonic() >= budget_ends:
                 return out_of_time()
             try:
                 receipt, alongside = effective(repo)
+                if decide is not None and capacity_db is not None and (receipt is None or receipt.get("owner_route") == client):
+                    try:
+                        override = _attended_ceiling_override(client, repo, task_type, state_root, capacity_db, now, local_queue_root)
+                    except Exception as exc:
+                        # The ordinary decision owns the retry and failure reporting.
+                        if receipt is None:
+                            receipt, failure = decide_now(repo, alongside)
+                            if failure is not None:
+                                return failure
+                        else:
+                            if isinstance(exc, sqlite3.OperationalError) and monotonic() < budget_ends:
+                                try:
+                                    override = _attended_ceiling_override(client, repo, task_type, state_root, capacity_db, now, local_queue_root)
+                                except Exception:
+                                    override = None
+                                else:
+                                    if override is not None:
+                                        overrides.append(override)
+                                        continue
+                        override = None
+                    if override is not None:
+                        overrides.append(override)
+                        continue
                 if receipt is None and decide is not None:
                     if monotonic() >= budget_ends:
                         return out_of_time()
@@ -2651,8 +2908,8 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                 return Decision(
                     "deny", "routing_receipt_expired",
                     f"delegation-first gate: the routing receipt for {repo} (stage "
-                    f"{receipt.get('item_id')}/{receipt.get('stage')}) expired. Renew the stage "
-                    f"(stage_renew) and call routing_decide again.", repos, receipt)
+                    f"{receipt.get('item_id')}/{receipt.get('stage')}) expired. "
+                    f"{_receipt_repair_advice(receipt, decide is not None)}.", repos, receipt)
             if receipt["owner_route"] != client:
                 route = receipt["owner_route"]
                 call = "work_route_local" if route == "local" else "execution_dispatch"
@@ -2677,8 +2934,12 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                         f"delegation-first gate: the routing receipt for {repo} names stage "
                         f"{receipt.get('item_id')}/{receipt.get('stage')}, but the stage router no longer "
                         f"shows it owned by {receipt.get('owner_id')} on route {receipt.get('owner_route')} "
-                        f"({stale}). Claim or renew the stage, then call routing_decide again.", repos, receipt)
+                        f"({stale}). {_receipt_repair_advice(receipt, decide is not None)}.", repos, receipt)
             governing[repo] = receipt
+        if overrides:
+            first, *rest = overrides
+            return Decision(first.permission, first.code, first.reason, first.repos, first.receipt,
+                            extra=first.extra, also_log=tuple(rest))
         receipt = governing[repos[0]]
         return Decision("allow", "routing_receipt_valid",
                         f"stage {receipt.get('item_id')}/{receipt.get('stage')} is owned by this route",
@@ -2790,7 +3051,8 @@ def judge(client: str, tool_name: str, tool_input: Any, cwd: str, *,
                           allowed_pilot_tasks=allowed_pilot_tasks, disabled_tasks=disabled_tasks)
     write_decision = _judge_write(client, kind, paths, tool_input, cwd, state_root=state_root,
                                   clock=clock, protected=protected, capacity_db=capacity_db,
-                                  decide=decide, config_path=config_path, session_id=session_id)
+                                  decide=decide, config_path=config_path, session_id=session_id,
+                                  local_queue_root=local_queue_root)
     if kind == "shell" and write_decision.allowed:
         command = _command_text(tool_input)
         if _shell_commands(command) is None and literal_records.targets(command) is None:
@@ -2838,7 +3100,12 @@ def judge(client: str, tool_name: str, tool_input: Any, cwd: str, *,
             # repository, not gated-shape) has nothing the audit needs, and
             # returning it here would discard routing_receipt_valid's own
             # receipt-bearing record for no reason.
-            if not read_decision.allowed or read_decision.logged:
+            if not read_decision.allowed:
+                return read_decision
+            if read_decision.logged:
+                if write_decision.code == "own_ceiling_override_attended":
+                    return replace(read_decision, also_log=(*read_decision.also_log, write_decision,
+                                                            *write_decision.also_log))
                 return read_decision
     return write_decision
 
@@ -2929,6 +3196,14 @@ def record_event(state_root: str, client: str, tool_name: str, decision: Decisio
     just the one call site treats as its overall outcome (``judge_read``'s
     own docstring)."""
     for entry in (decision, *decision.also_log):
+        if entry.code == "own_ceiling_override_attended":
+            receipt = entry.receipt or {}
+            record = {"at": float(clock()), "client": client, "permission": "allow",
+                      "code": entry.code, "item_id": receipt.get("item_id"),
+                      "stage": receipt.get("stage"), "owner_route": receipt.get("owner_route"),
+                      "entry_point": entry.extra["entry_point"]}
+            store.append_ledger(os.path.join(receipt_dir(state_root), EVENT_LEDGER), record)
+            continue
         record = {"at": float(clock()), "client": client, "tool": tool_name,
                   "permission": entry.permission, "code": entry.code,
                   "repos": list(entry.repos)}

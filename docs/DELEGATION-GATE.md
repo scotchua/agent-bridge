@@ -2,7 +2,7 @@
 
 The gate makes the routing decision come first. Neither Claude Code nor the
 Codex CLI can edit a repository through its editing tools until a durable
-routing receipt names the route that owns the work. A client whose route
+routing receipt names the route that owns the work, except for the attended quota override described below. A client whose route
 does not own it is told to dispatch instead of editing. This is enforced by
 the host's own hook mechanism: the tool call is refused by Claude Code or
 Codex when the hook says deny, not by a sentence in an instruction file.
@@ -49,7 +49,7 @@ Covered, with the hook installed and trusted:
   writes are denied (`shell_targets_unresolved`). A client
   cannot write itself a receipt, replace the database the live check
   trusts, or unhook itself with a covered tool.
-* Live ownership. On every allow the hook re-reads the stage router's
+* Live ownership. On receipt-based allows the hook re-reads the stage router's
   database read-only and requires the receipt's stage to be owned, now, by
   the receipt's owner on the receipt's route with an unexpired lease
   (`stage_not_found`, `stage_not_owned`, `stage_reassigned`,
@@ -260,10 +260,11 @@ in five ordinary cases:
 
 * **the policy changed.** Every automatic receipt records a fingerprint of
   the policy it was decided under, so editing `routing-policy.json` takes
-  effect on the very next gated call. Without this, classifying a repository
+  effect on the very next gated call, subject to the handoff rule below. Without this, classifying a repository
   changed nothing until the receipt happened to expire, up to four hours
   later, which makes your own document look inert.
-* **the set of routes with capacity changed.** Recorded the same way, and for
+* **the set of routes with capacity changed.** Except for a live over-ceiling
+  handoff described below, this is recorded the same way, and for
   the same reason: a receipt saying "the peer has no fresh capacity" is
   exactly the one that should stop being true the moment the peer appears.
 
@@ -368,8 +369,95 @@ The event ledger records this verdict and the audit counts it under
 remain `gate_auto_decision_failed`; their events include a closed sanitized
 `failure_code`, without exception text.
 
+**Attended quota override.** When the operator uses an attended session, the
+current assistant can continue even when its own usage ceiling is reached.
+Unattended work continues to respect the ceiling.
+
+The hook stores no attendance state. On macOS, it reads executable paths and
+parent IDs from the kernel, walking at most 32 processes. Between the hook and
+its host it accepts only the hook and known shell and env launchers. Above the
+host every process must be inside an allowed app bundle, ending at that app's
+main executable as a direct child of launchd. Other hosts and intervening shells in the inspected chain fail closed, as do
+lookup errors and unsupported systems. The Claude host itself is matched by
+name at any path; the Codex host must be inside an allowed bundle; its code-mode host may sit directly below the Codex host.
+
+The `attended_apps` policy maps clients to lists of at most 16 absolute `.app`
+paths per client, each at most 1024 characters. Defaults are Claude.app for Claude and ChatGPT.app for Codex. Claude also requires the matching
+`CLAUDE_CODE_ENTRYPOINT`: `claude-desktop` for `Claude.app` or `claude-vscode`
+for `Visual Studio Code.app`; other bundle names cannot attest for Claude.
+Terminal sessions are not enabled by default. The execution queue and bridge
+workers set `AGENT_BRIDGE_UNATTENDED` in their children; any value, including
+empty, disables the override. Other codex-bridge harnesses are covered only
+where they set the marker.
+
+Sessions started by the desktop app itself, including scheduled and spawned
+tasks, count as attended as accepted by the operator. The operator also accepts
+these residuals: a host reached by `exec` from an app's built-in terminal
+(including Claude's Terminal panel or VS Code's integrated terminal), a VS Code
+process-type task, any process inside the app bundle (an extension, plugin, MCP
+server or app helper such as Claude Helper) starting Claude or Codex directly
+without a shell, and an in-bundle host binary
+started directly by the outer Codex host without a shell. Adding VS Code to the
+allowlist also admits its main executable run as Node with
+`ELECTRON_RUN_AS_NODE=1`. PID reuse between lookups and replacement of app files
+on disk are accepted by the operator; app signatures are not checked. The
+routing policy shares the gate's documented path-match protection limit;
+filesystem `chflags schg` is the protection against edits. No prompt content is read or stored.
+
+Only a fresh trusted `quota:over-ceiling` refusal of the deciding client's own
+route is disregarded. Policy, classification, other refusals, peer capacity,
+and existing live assignments still apply. Each override records an
+`own_ceiling_override_attended` gate event, including only the allowlisted
+entry-point value and routing identifiers; the delegation audit counts these
+separately. A stage identifier is null if no live own stage of this client exists. The check is
+repeated for every judged call and cannot authorize a later call by itself.
+For a codex-bridge task worktree, attended quota-overridden work stays local;
+an unattended call will not create a peer stage that cannot claim that worktree.
+Read-only inspection and existing owned work follow normal routing.
+
+When the client has no fresh capacity, an eligible fresh peer can receive new
+work even if policy prefers the client. If the chosen route has no fresh
+capacity and the client does not already own the stage, the gate denies new
+work with `gate_own_route_refused`, without registering a stage. Existing
+owned work can continue to renew. A peer stage handed off because the client
+was over its ceiling remains on the peer when capacity changes, while its
+current lease remains live, at most until that lease ends. Later attended calls
+also remain routed to that peer while the lease is live. If the peer retains its own live stage in the repository, the override also fails closed. A durable marker in
+the stage ledger identifies the handoff independently of the shared receipt.
+It ends when the stage becomes terminal or archived, its lease lapses, or this
+repository's policy changes so the peer is no longer allowed, effective at the
+original client's next gated call in that repository. When that policy
+change occurs while the client is still refused, the gate completes the peer
+stage before refusing, without claiming another generation. An ordinary peer
+stage is likewise completed when a new decision changes its route, even if
+the client is unfresh. A peer losing
+capacity does not release it early; the operator has not decided that case.
+`client_derived` work is excluded from this over-ceiling handoff. Privacy and
+review independence still apply. MCP claims and renewals reserve the
+`gate-auto:` owner prefix (`owner_reserved`). Stage tool arguments use an explicit
+allowlist: a claim accepts `paid_fallback: false` and rejects `true`. A review
+stage may name an automatic author through `author_owner`.
+The gate does not pass a review signal; review independence in automatic
+decisions applies to direct callers that supply one. If the peer already owns
+its own automatic stage in the repository, this handoff can create a second
+peer-route stage, as with `routed_peer_implementation`. An over-ceiling
+decision that reuses a peer-route stage held by its own gate owner marks that
+assignment as a handoff. If policy disallows and then reallows the peer inside
+one lease, a peer call in between can delete the dispatch intent while the
+client's handoff remains live.
+
+Refusal events contain `refusal_source` (quota_over_ceiling or other),
+`fresh_until` (epoch seconds or null), `lift_known` (0 or 1), `refused_route`
+(client or peer), and `peer_state`
+(not_allowed, not_fresh, or other). A capped freshness time is a recheck time,
+not a promised reset. Automatic failure events may contain `failure_detail`,
+a fixed state or state and blocked-reason code. The audit counts capacity holds
+separately from failures. Capacity is checked again immediately before a new
+stage is registered, but capacity can still change between registration and
+assignment; assignment is outside this gate's transaction.
+
 The gate retries an automatic decision once for `sqlite3.OperationalError`
-or `stage_not_owned_after_claim`, only while its judgment budget remains.
+or `stage_renew_conflict`, only while its judgment budget remains.
 Other failures and reconciliation holds are never retried. Failed decisions
 log the sanitized failure code, attempt count, elapsed milliseconds and
 repository count. The watchdog records a `gate_timeout` event for audit,

@@ -185,6 +185,20 @@ class Bypasses(AuditCase):
 
 
 class Failures(AuditCase):
+    def test_attended_override_is_counted_separately(self):
+        self.event(permission="allow", code="own_ceiling_override_attended")
+        document = self.run_audit()
+        self.assertEqual(document["attended_overrides"], {"count": 1})
+        self.assertEqual(document["failures"]["gate"]["count"], 0)
+        self.assertIn("attended overrides: 1", audit.render(document))
+
+    def test_capacity_hold_is_counted_separately(self):
+        self.event(permission="deny", code="gate_own_route_refused")
+        document = self.run_audit()
+        self.assertEqual(document["capacity_holds"], {"count": 1, "by_code": {"gate_own_route_refused": 1}})
+        self.assertEqual(document["failures"]["gate"]["count"], 0)
+        self.assertIn("capacity holds: 1", audit.render(document))
+
     def test_watchdog_timeouts_count_as_mechanism_failures(self):
         self.event(permission="deny", code="gate_timeout")
         self.event(permission="deny", code="routed_elsewhere")

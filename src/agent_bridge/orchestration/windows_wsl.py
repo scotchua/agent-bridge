@@ -324,6 +324,7 @@ ALLOWED_GUEST_ENV_KEYS = frozenset(
         "LC_ALL",
         "TERM",
         "AGENT_BRIDGE_JOB_ID",
+        "AGENT_BRIDGE_UNATTENDED",
     }
 )
 

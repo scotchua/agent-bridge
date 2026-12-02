@@ -62,9 +62,9 @@ from typing import Any
 
 from .. import store
 from ..capacity_router import (CapacityObservation, DECLARED_SOURCE, PRESENCE_SOURCE,
-                               RoutingError, StageRouter,
+                               RoutingError, StageRouter, MAX_FRESHNESS_SECONDS,
                                capacity_fingerprint as _fingerprint)
-from . import autoroute, gate, localfirst
+from . import autoroute, gate, localfirst, capacity_feed
 
 #: How long an automatically claimed stage is leased for. Long enough that an
 #: ordinary editing session does not re-decide on every call, short enough
@@ -98,10 +98,33 @@ INTENT_VERSION = 1
 class AutoDecisionError(RuntimeError):
     """The decision could not be created. The gate turns this into a deny."""
 
+    def __init__(self, message: str, *, detail_code: str | None = None):
+        super().__init__(message)
+        self.detail_code = detail_code if detail_code in AUTO_FAILURE_DETAILS else None
+
     @property
     def code(self) -> str:
         candidate = str(self).split(":", 1)[0]
         return candidate if candidate in AUTO_FAILURE_CODES else "AutoDecisionError"
+
+
+STAGE_STATES = frozenset({"owned", "complete", "blocked", "reconcile_required",
+                          "pending", "unknown"})
+BLOCKED_REASONS = frozenset({"no_fresh_eligible_route",
+                             "no_fresh_eligible_route:harness_probe_failed"})
+AUTO_FAILURE_DETAILS = frozenset(STAGE_STATES | {"other"}) | frozenset(
+    f"{state}:{reason}" for state in STAGE_STATES | {"other"}
+    for reason in BLOCKED_REASONS | {"other"})
+
+
+def stage_failure_detail(record: dict[str, Any]) -> str:
+    state = record.get("state")
+    state = state if state in STAGE_STATES else "other"
+    reason = record.get("blocked_reason")
+    if reason is not None:
+        reason = reason if reason in BLOCKED_REASONS else "other"
+        return f"{state}:{reason}"
+    return state
 
 
 #: Only these fixed prefixes may enter event metadata; details stay out.
@@ -112,7 +135,27 @@ AUTO_FAILURE_CODES = frozenset({
     "stage_generations_exhausted", "stage_not_owned_after_claim",
     "stage_owned_by_another_owner", "stage_owned_by_another_route",
     "receipt_write_failed", "intent_write_failed", "stage_reconciliation_required",
+    "own_route_refused", "stage_renew_conflict",
 })
+
+
+class OwnRouteRefused(AutoDecisionError):
+    def __init__(self, route: str, row: dict[str, Any] | None, *, now: float, peer_state: str = "other", both_refused: bool = False, refused_route: str = "client"):
+        super().__init__("own_route_refused")
+        self.route = route
+        self.refused_route = refused_route if refused_route in {"client", "peer"} else "client"
+        self.refusal_source = ("quota_over_ceiling"
+                               if row and row.get("source") == capacity_feed.FEED_SOURCE
+                               else "other")
+        value = row.get("fresh_until") if row else None
+        self.fresh_until = (value if isinstance(value, (int, float))
+                            and not isinstance(value, bool) and math.isfinite(value) else None)
+        observed = row.get("observed_at") if row else None
+        self.capped = (self.fresh_until is not None and isinstance(observed, (int, float))
+                       and self.fresh_until - observed >= MAX_FRESHNESS_SECONDS - 1)
+        self.lift_known = bool(self.fresh_until is not None and self.fresh_until > now and not self.capped)
+        self.peer_state = peer_state if peer_state in {"not_allowed", "not_fresh"} else "other"
+        self.both_refused = both_refused
 
 
 class StageReconciliationRequired(AutoDecisionError):
@@ -158,16 +201,19 @@ def owner_id_for(client: str) -> str:
     return f"gate-auto:{client}"
 
 
-def fresh_routes(router: StageRouter) -> frozenset[str]:
+def fresh_routes(router: StageRouter, report: dict[str, Any] | None = None) -> frozenset[str]:
     """Routes the router holds a fresh, available observation for.
 
     Read through ``report()`` rather than the table, so the definition of
     fresh stays the router's and is not restated here. ``report`` already
     grades a stale observation as stale, which is never eligible.
     """
-    capacity = router.report().get("capacity", {})
+    capacity = (router.report() if report is None else report).get("capacity", {})
+    now = float(router.clock())
     return frozenset(route for route, value in capacity.items()
-                     if value.get("status") == "available")
+                     if (value.get("status") == "available" and value.get("available") == 1
+                         and value.get("observed_at", float("inf")) <= now + 1
+                         and value.get("fresh_until", float("-inf")) >= now))
 
 
 def _observe_client_presence(router: StageRouter, client: str) -> None:
@@ -256,7 +302,13 @@ def _own_stage(router: StageRouter, *, item_id: str, stage: str, route: str,
                                     expected_revision=current["revision"])
             except RoutingError as exc:
                 if str(exc) == "revision_conflict":
-                    return router.get(item_id, stage)
+                    current = router.get(item_id, stage)
+                    if (current.get("state") == "owned" and current.get("owner_id") == owner_id
+                            and current.get("owner_route") == route):
+                        return current
+                    state = current.get("state")
+                    state = state if state in STAGE_STATES else "other"
+                    raise AutoDecisionError(f"stage_renew_conflict:{state}") from None
                 raise AutoDecisionError(f"stage_renew_failed:{exc}") from None
         # Somebody else owns it. Not taken, not renewed: reported.
         return current
@@ -282,8 +334,23 @@ def _own_stage(router: StageRouter, *, item_id: str, stage: str, route: str,
 MAX_STAGE_GENERATIONS = 1000
 
 
+def scan_generations(router: StageRouter, item_id: str, task_type: str):
+    """Read each generation once; an absent name ends the scan."""
+    for generation in range(1, MAX_STAGE_GENERATIONS + 1):
+        candidate = task_type if generation == 1 else f"{task_type}#{generation}"
+        try:
+            current = router.get(item_id, candidate)
+        except RoutingError as exc:
+            if str(exc) != "stage_not_found":
+                raise AutoDecisionError("stage_unreadable", detail_code="other") from None
+            yield candidate, None
+            return
+        yield candidate, current
+
+
 def stage_name(router: StageRouter, item_id: str, task_type: str, *,
-               route: str | None = None, owner_id: str | None = None) -> str:
+               route: str | None = None, owner_id: str | None = None,
+               generations=None) -> str:
     """The stage this decision should use: the first generation it can own.
 
     A stage is a unit of work, and work completes. Reusing one name per
@@ -305,16 +372,25 @@ def stage_name(router: StageRouter, item_id: str, task_type: str, *,
     therefore skipped, and one this decider owns itself is completed on the
     way past so it does not linger holding a lease.
     """
-    for generation in range(1, MAX_STAGE_GENERATIONS + 1):
-        candidate = task_type if generation == 1 else f"{task_type}#{generation}"
-        try:
-            current = router.get(item_id, candidate)
-        except RoutingError:
-            return candidate          # never registered: free
+    for candidate, current in (generations if generations is not None else
+                               scan_generations(router, item_id, task_type)):
+        if current is None:
+            return candidate
         if current.get("archived_at") is not None:
             # Archival removes a stage from live counts, not from history.
             # Treat its name exactly like a completed generation so a later
             # decision can never recreate an old receipt binding.
+            continue
+        if (current.get("handoff_owner") == owner_id and owner_id is not None
+                and current.get("state") == "owned" and current.get("owner_id") == owner_id
+                and current.get("assignment") == current.get("handoff_assignment")
+                and isinstance(current.get("lease_until"), (int, float))
+                and current["lease_until"] <= float(router.clock())):
+            try:
+                router.complete(item_id, candidate, owner_id=owner_id,
+                                expected_revision=current["revision"])
+            except RoutingError:
+                pass
             continue
         if current.get("state") == "reconcile_required":
             raise StageReconciliationRequired(item_id, candidate)
@@ -505,7 +581,8 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
     # A guard, not a value: every time below comes from the same clock, and a
     # non-finite one would produce a receipt whose validity window means
     # nothing. Refuse before anything is written rather than after.
-    if not math.isfinite(float(clock())):
+    now = float(clock())
+    if not math.isfinite(now):
         raise AutoDecisionError("clock_invalid")
 
     try:
@@ -516,7 +593,8 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
         policy, policy_digest = autoroute.load_policy_and_fingerprint(state_root)
     except (OSError, ValueError, autoroute.PolicyError) as exc:
         # An unreadable policy is never a permissive one.
-        raise AutoDecisionError(f"policy_unreadable:{type(exc).__name__}") from None
+        raise AutoDecisionError(f"policy_unreadable:{type(exc).__name__}" +
+                                (f":{exc}" if isinstance(exc, autoroute.PolicyError) and str(exc).startswith("attended_apps") else "")) from None
 
     try:
         router = StageRouter(capacity_db, clock=clock)
@@ -538,7 +616,63 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
     except Exception as exc:  # noqa: BLE001  RoutingError, sqlite and OS alike
         raise AutoDecisionError(f"capacity_record_failed:{type(exc).__name__}") from None
 
-    decision = autoroute.decide(signal, policy, fresh_routes=fresh_routes(router),
+    capacity_report = router.report()
+    available = fresh_routes(router, capacity_report)
+    # The marker is stamped on the claimed assignment, independent of the shared receipt.
+    # Its recorded assignment belongs to the original decider; later assignments
+    # cannot inherit the handoff.
+    item_id = item_id_for(repo_root)
+    previous = gate.read_receipt(state_root, repo_root, grace=False)
+    generations = list(scan_generations(router, item_id, task_type))
+    for candidate, held in generations:
+        if held is None:
+            break
+        owner = held.get("handoff_owner")
+        original = owner.removeprefix("gate-auto:") if isinstance(owner, str) else ""
+        # The lease check is defence in depth; dropping it is an equivalent mutant
+        # because record_decision also rejects an expired lease.
+        if (original not in autoroute.PEER_FOR_CLIENT or owner != owner_id_for(original)
+                or held.get("owner_id") != owner or held.get("assignment") != held.get("handoff_assignment")
+                or held.get("owner_route") != autoroute.PEER_FOR_CLIENT[original]
+                or held.get("state") != "owned" or held.get("archived_at") is not None
+                or not isinstance(held.get("lease_until"), (int, float))
+                or not math.isfinite(held["lease_until"]) or held["lease_until"] <= now):
+            continue
+        handoff_signal = autoroute.Signal(client=original, repo=repo_root, task_type=task_type,
+                                         is_review=is_review, author_route=author_route)
+        if not autoroute.handoff_peer_allowed(handoff_signal, policy):
+            continue
+        prior = (previous if previous and previous.get("item_id") == item_id
+                 and previous.get("stage") == candidate
+                 and previous.get("code") == "routed_peer_client_over_ceiling" else {})
+        reason = (prior.get("reason") or
+                  f"{original} has no fresh capacity on its own route; {held['owner_route']} is allowed and has fresh capacity")
+        decision = autoroute.Decision(held["owner_route"], "routed_peer_client_over_ceiling",
+                                      reason, autoroute.decide(handoff_signal, policy, fresh_routes=available,
+                                          load=reading, cpu_idle_ratio=cpu_idle_ratio).considered)
+        try:
+            receipt = gate.record_decision(
+                state_root, caller=original, stage_record=held, repo=repo_root,
+                reason=reason[:gate.MAX_REASON], ttl_seconds=int(ttl_seconds), clock=clock,
+                code=decision.code, considered=dict(decision.considered), automatic=True,
+                policy_fingerprint=policy_digest, capacity_fingerprint=capacity_fingerprint(router))
+        except RoutingError as exc:
+            if str(exc) == "stage_lease_expired":
+                break
+            raise AutoDecisionError(f"receipt_write_failed:{type(exc).__name__}") from None
+        except (OSError, ValueError) as exc:
+            raise AutoDecisionError(f"receipt_write_failed:{type(exc).__name__}") from None
+        return Outcome(decision=decision, receipt=receipt, intent=read_intent(state_root, repo_root))
+    peer = autoroute.PEER_FOR_CLIENT[client]
+    peer_allowed = autoroute.handoff_peer_allowed(signal, policy)
+    peer_state = "not_allowed" if not peer_allowed else ("not_fresh" if peer not in available else "other")
+    def refused(target: str, report: dict[str, Any]) -> OwnRouteRefused:
+        rows = report.get("capacity", {})
+        peer_row = rows.get(peer, {})
+        return OwnRouteRefused(target, rows.get(target), now=now, peer_state=peer_state,
+                               both_refused=(peer_state == "not_fresh" and peer_row.get("status") == "unavailable"),
+                               refused_route="client" if target == client else "peer")
+    decision = autoroute.decide(signal, policy, fresh_routes=available,
                                 load=reading, cpu_idle_ratio=cpu_idle_ratio)
     # Read after the decision, from the same ledger the decision read, so the
     # receipt records the capacity it was actually made under.
@@ -546,12 +680,81 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
     route = client if decision.route == autoroute.RETAIN else decision.route
     item_id = item_id_for(repo_root)
     owner = owner_id_for(client)
-    stage = stage_name(router, item_id, task_type, route=route, owner_id=owner)
+    stage = None
+    preserve_client = decision.code == "routed_peer_client_over_ceiling"
+    if route not in available or preserve_client:
+        # Existing work can still renew; inspect generations without registering one.
+        held_route = client if preserve_client else route
+        for candidate, current in generations:
+            if current is None:
+                break
+            if current.get("archived_at") is not None:
+                continue
+            if current.get("state") == "reconcile_required":
+                raise StageReconciliationRequired(item_id, candidate)
+            if (current.get("state") == "owned"
+                    and current.get("owner_id") == owner and current.get("owner_route") == held_route):
+                stage = candidate
+                break
+        if stage is not None and preserve_client:
+            route = client
+            decision = autoroute.Decision(
+                autoroute.RETAIN, "retained_is_the_policy",
+                f"{client} already owns this work and may continue renewing it",
+                {**decision.considered, "existing_client_stage": True})
+        elif stage is None and route not in available:
+            if route == client:
+                for candidate, current in generations:
+                    if current is None:
+                        break
+                    if (current.get("state") == "owned" and current.get("archived_at") is None
+                            and current.get("owner_id") == owner and current.get("owner_route") == peer
+                            and isinstance(current.get("lease_until"), (int, float))
+                            and current["lease_until"] > now):
+                        try:
+                            router.complete(item_id, candidate, owner_id=owner,
+                                            expected_revision=current["revision"])
+                        except RoutingError as exc:
+                            if str(exc) != "revision_conflict":
+                                raise AutoDecisionError("stage_unreadable", detail_code="other") from None
+                            try:
+                                latest_stage = router.get(item_id, candidate)
+                                if (latest_stage.get("state") == "owned"
+                                        and latest_stage.get("archived_at") is None
+                                        and latest_stage.get("owner_id") == owner
+                                        and latest_stage.get("owner_route") == peer
+                                        and isinstance(latest_stage.get("lease_until"), (int, float))
+                                        and latest_stage["lease_until"] > now):
+                                    router.complete(item_id, candidate, owner_id=owner,
+                                                    expected_revision=latest_stage["revision"])
+                            except RoutingError:
+                                raise AutoDecisionError("stage_unreadable", detail_code="other") from None
+            raise refused(route, capacity_report)
+    own_row = capacity_report.get("capacity", {}).get(client, {})
+    if (stage is None and route == peer and gate._returned_job_worktree(repo_root)
+            and own_row.get("status") == "unavailable"
+            and own_row.get("source") == capacity_feed.FEED_SOURCE
+            and own_row.get("observed_at", float("inf")) <= now + 1
+            and not any(current and current.get("archived_at") is None
+                        and current.get("state") == "owned"
+                        and current.get("owner_id") == owner
+                        and current.get("owner_route") == peer
+                        and isinstance(current.get("lease_until"), (int, float))
+                        and current["lease_until"] > now for _, current in generations)):
+        raise refused(client, capacity_report)
+    if stage is None:
+        # This must precede stage_name, which may complete a superseded stage.
+        latest = router.report()
+        if route not in fresh_routes(router, latest):
+            raise refused(route, latest)
+        stage = stage_name(router, item_id, task_type, route=route, owner_id=owner,
+                           generations=generations)
 
     record = _own_stage(router, item_id=item_id, stage=stage, route=route,
                         owner_id=owner, lease_seconds=lease_seconds)
     if record.get("state") != "owned":
-        raise AutoDecisionError(f"stage_not_owned_after_claim:{record.get('state')}")
+        raise AutoDecisionError(f"stage_not_owned_after_claim:{record.get('state')}",
+                                detail_code=stage_failure_detail(record))
     if record.get("owner_id") != owner:
         # A stage owned on the right route by somebody else is not this
         # decision's to speak for: a receipt naming a foreign owner points at
@@ -567,6 +770,12 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
         # the next call decides again.
         raise AutoDecisionError(
             f"stage_owned_by_another_route:{record.get('owner_route')}")
+    if decision.code == "routed_peer_client_over_ceiling":
+        try:
+            record = router.mark_handoff(item_id, stage, owner_id=owner, route=route,
+                                         expected_assignment=record["assignment"])
+        except RoutingError as exc:
+            raise AutoDecisionError(f"stage_claim_failed:{exc}") from None
     reason = decision.reason[:gate.MAX_REASON]
     alongside = retained_alongside and decision.route == autoroute.RETAIN
     try:

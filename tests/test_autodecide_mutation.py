@@ -34,10 +34,11 @@ class ItemIdFor(unittest.TestCase):
 
 class FreshRoutes(unittest.TestCase):
     def test_only_available_routes_are_eligible(self):
-        router = SimpleNamespace(report=lambda: {"capacity": {
-            "claude": {"status": "available"},
-            "codex": {"status": "stale"},
-            "local": {"status": "unavailable"},
+        router = SimpleNamespace(clock=lambda: 100.0, report=lambda: {"capacity": {
+            "claude": {"status": "available", "available": 1, "observed_at": 90, "fresh_until": 110},
+            "codex": {"status": "stale", "available": 1, "observed_at": 90, "fresh_until": 99},
+            "local": {"status": "unavailable", "available": 0, "observed_at": 90, "fresh_until": 110},
+            "zero": {"status": "available", "available": 0, "observed_at": 90, "fresh_until": 110},
         }})
         self.assertEqual(autodecide.fresh_routes(router), frozenset({"claude"}))
 

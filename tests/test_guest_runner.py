@@ -386,6 +386,8 @@ class ExecutionTests(unittest.TestCase):
         self._execute(request=_request(env={"AGENT_BRIDGE_JOB_ID": "job-1"}), runner=runner)
         self.assertEqual(set(seen), set(gr.DEFAULT_CHILD_ENV) | {"AGENT_BRIDGE_JOB_ID"})
         self.assertEqual(seen["PATH"], "/usr/local/bin:/usr/bin:/bin")
+        self.assertEqual(seen["AGENT_BRIDGE_UNATTENDED"], "1")
+        self.assertEqual(gr.build_child_env({"AGENT_BRIDGE_UNATTENDED": ""})["AGENT_BRIDGE_UNATTENDED"], "1")
 
     def test_input_reaches_the_child_only_through_its_stdin(self):
         seen = {}
