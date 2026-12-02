@@ -2,11 +2,11 @@
 
 ## Goal
 
-Make the optional Grok queue safe, explicitly opt-in, and reviewable so PR #20 can proceed to Scott's final review. Agent Bridge itself must continue to make no xAI or Grok API call.
+Make the optional Grok queue safe, explicitly opt-in, and reviewable so PR #20 can proceed to the operator's final review. Agent Bridge itself must continue to make no xAI or Grok API call.
 
 ## Scope
 
-This design addresses every open item from Scott's September 30 review that belongs in PR #20:
+This design addresses every open item from the operator's September 30 review that belongs in PR #20:
 
 1. New rooms must select only built-in providers by default. Optional `hermes` and `grok` providers appear only after a person selects them.
 2. The CLI helper's default queue must be outside the default room state root, matching the launcher's separation rule.

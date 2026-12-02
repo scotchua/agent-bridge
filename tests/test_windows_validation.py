@@ -140,7 +140,7 @@ class MisbehavingCheckTests(unittest.TestCase):
         runners = every_runner()
 
         def explode():
-            raise RuntimeError("C:\\Users\\scott\\secret")
+            raise RuntimeError("C:\\Users\\example\\secret")
 
         runners["features"] = explode
         row = {r["id"]: r for r in wv.run_checks(runners)}["features"]
@@ -151,11 +151,11 @@ class MisbehavingCheckTests(unittest.TestCase):
         runners = every_runner()
 
         def explode():
-            raise RuntimeError("C:\\Users\\scott\\secret")
+            raise RuntimeError("C:\\Users\\example\\secret")
 
         runners["features"] = explode
         rendered = wv.render(wv.build_report(wv.run_checks(runners)))
-        self.assertNotIn("scott", rendered)
+        self.assertNotIn("example", rendered)
         self.assertNotIn("secret", rendered)
 
     def test_a_check_returning_a_truthy_object_is_a_failure(self):
@@ -179,7 +179,7 @@ class MisbehavingCheckTests(unittest.TestCase):
     def test_a_fact_that_is_a_path_is_refused(self):
         with self.assertRaises(wv.ValidationError):
             wv.validate_observation("x", wv.Observation(
-                wv.PASS, "ok", {"root": "C:\\Users\\scott"}))
+                wv.PASS, "ok", {"root": "C:\\Users\\example"}))
 
     def test_a_fact_that_is_a_nested_object_is_refused(self):
         with self.assertRaises(wv.ValidationError):
@@ -479,7 +479,7 @@ class GuestRoundTripTests(unittest.TestCase):
 
     def test_a_reason_carrying_a_path_is_reduced_to_a_token(self):
         trip = wv.GuestRoundTrip(
-            lambda: self._Result(ok=False, reason="C:\\Users\\scott\\x failed"))
+            lambda: self._Result(ok=False, reason="C:\\Users\\example\\x failed"))
         reason = trip.round_trip_check().reason
         self.assertNotIn("\\", reason)
         self.assertLessEqual(len(reason), wv.MAX_FACT_CHARS)

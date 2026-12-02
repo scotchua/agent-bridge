@@ -13,7 +13,7 @@ from .spool import ResourceSnapshot
 
 CommandRunner = Callable[[list[str]], str]
 
-# Scott's operating preference is intentionally aggressive: use the local
+# The operator's operating preference is intentionally aggressive: use the local
 # machine first and tighten admission only after measured user-visible impact.
 # Ten percent still leaves a hard memory-pressure stop, but does not reserve
 # one fifth of unified memory before the worker may start.

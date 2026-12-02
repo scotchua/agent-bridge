@@ -1,6 +1,6 @@
 # Gemma receipt gate repair — proposed, not installed
 
-Scott authorized Gemma ownership reconciliation and preparation of an
+The operator authorized Gemma ownership reconciliation and preparation of an
 independently reviewed gate repair on November 15, 2026. Login remains his
 responsibility. This proposal does not change routing policy, gate state,
 credentials, source/model settings, nightly admission, or launch authority.

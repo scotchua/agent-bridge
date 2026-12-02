@@ -37,7 +37,7 @@ from .spool import (ALLOWED_CLASSIFICATIONS, MECHANICAL_TASKS, COORDINATOR_CHORE
 
 
 #: Recognized but not refused: this intake feeds only the on-device model, so
-#: client-derived text never leaves the host (Scott, 2026-09-24).
+#: client-derived text never leaves the host (operator, 2026-09-24).
 PERMITTED_FLAGS = frozenset({"client_derived"})
 
 PROHIBITED_FLAGS = frozenset({

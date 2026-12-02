@@ -2251,7 +2251,7 @@ class MeasuredCpuIdleRatioForAutomaticRouting(unittest.TestCase):
 
 
 class ClientDerivedWorkGoesOnlyToTheLocalModel(unittest.TestCase):
-    """Scott, 2026-09-24: the on-device model is the safest processor of
+    """Operator, 2026-09-24: the on-device model is the safest processor of
     client data. Mechanical client-derived work goes local; nothing
     client-derived ever goes to a peer."""
 

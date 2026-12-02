@@ -146,7 +146,7 @@ def _start_schema(peer: str, allowed: tuple[str, ...] | None = None) -> dict[str
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{1,64}$",
                 "description": (
-                    "Optional id of an identifier exception Scott approved for this "
+                    "Optional id of an identifier exception the operator approved for this "
                     "exact prompt. Covers one send only."
                 ),
             },

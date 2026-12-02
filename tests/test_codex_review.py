@@ -137,7 +137,7 @@ class CodexReviewTests(unittest.TestCase):
         receipt = self.receipt([finding])
         with self.assertRaises(codex_review.TaskError):
             self.verify(receipt, [])
-        result = self.verify(receipt, [{"file": "one.txt", "line": 1, "claim": "bad", "disposition": "waived", "approval_reference": "SCOTT-1"}])
+        result = self.verify(receipt, [{"file": "one.txt", "line": 1, "claim": "bad", "disposition": "waived", "approval_reference": "OPERATOR-1"}])
         self.assertTrue(result["ok"])
 
     def test_verify_recomputes_receipt_evidence_and_head_tree(self) -> None:
