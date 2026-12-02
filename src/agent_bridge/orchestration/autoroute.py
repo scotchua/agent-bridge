@@ -68,7 +68,7 @@ CLIENT_DERIVED_ROUTES = frozenset({"peer", "execution"})
 #: What the local worker accepts, matching ``localq.spool`` exactly. Wider
 #: than the peers' set: the local model runs on this machine, so client-derived
 #: text sent to it never leaves the host, and a local digest keeps it out of a
-#: provider's context rather than adding to it (Scott, 2026-09-24).
+#: provider's context rather than adding to it (operator, 2026-09-24).
 LOCAL_CLASSIFICATIONS = frozenset({"synthetic", "public", "internal_nonclient", "client_derived"})
 
 #: Work shapes the gate can tell apart from a tool call. Deliberately coarse:
@@ -81,7 +81,7 @@ TASK_TYPES = ("implementation", "mechanical", "review", "unknown")
 #: this is the routing-time equivalent, so work is not sent to a lane that
 #: will immediately defer it.
 # Deliberately aggressive local-first policy. A load average can remain high
-# after useful work ends, and Scott prefers starting locally then dialing back
+# after useful work ends, and the operator prefers starting locally then dialing back
 # only after measured user-visible impact. The queue still independently stops
 # for memory pressure, thermal pressure, or near-saturated CPU.
 DEFAULT_MAX_LOCAL_LOAD = 1.25

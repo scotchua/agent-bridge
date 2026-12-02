@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Make PR #20's optional Grok queue safe, explicitly opt-in, lifecycle-clean, and ready for Scott's final review.
+**Goal:** Make PR #20's optional Grok queue safe, explicitly opt-in, lifecycle-clean, and ready for the operator's final review.
 
 **Architecture:** Keep `RoomStore` responsible for room state and add a narrow dispatcher cleanup hook for any provider job cancelled by room deletion. Keep Grok as a private local file queue: the helper reads one job and writes a reply through standard input; Agent Bridge never calls xAI or Grok directly.
 
@@ -16,7 +16,7 @@
 - Agent Bridge must make no direct xAI/Grok API calls and must never send unattended replies.
 - Grok's queue directory must be private and outside the Agent Room state directory.
 - The helper's documented and manifest-declared commands must exactly match its actual interface.
-- Do not invent the Bot product/version/tool list; Scott supplies those factual fields before PR review.
+- Do not invent the Bot product/version/tool list; the operator supplies those factual fields before PR review.
 
 ## Review Focus
 
@@ -225,7 +225,7 @@ git commit -m "fix: exclude Grok from MCP peer rounds"
 ### Task 6: Validate the complete PR and prepare the review handoff
 
 **Files:**
-- Modify: PR description only after Scott supplies factual Bot product/version/tool information.
+- Modify: PR description only after the operator supplies factual Bot product/version/tool information.
 
 - [ ] **Step 1: Run the focused Grok and chat suites**
 
@@ -245,6 +245,6 @@ Run: `git diff upstream/main...HEAD --check` and the approved GitHub PR-check co
 
 Expected: no whitespace errors and every required check passing.
 
-- [ ] **Step 4: Update the PR description only with factual Bot details supplied by Scott**
+- [ ] **Step 4: Update the PR description only with factual Bot details supplied by the operator**
 
-Add the exact approved product name, version, tools, and launch-time limitation. Keep the PR a draft until that information and Scott's final review are complete.
+Add the exact approved product name, version, tools, and launch-time limitation. Keep the PR a draft until that information and the operator's final review are complete.

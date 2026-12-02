@@ -41,7 +41,7 @@ from typing import Any
 
 from .capacity_feed import MAX_EPOCH, SOURCES, _number, load_snapshot, usable_buckets
 
-#: Scott, 2026-10-28: no more than 10% burned overnight without his approval,
+#: Operator, 2026-10-28: no more than 10% burned overnight without the operator's approval,
 #: and never past 90% used.
 OVERNIGHT_BURN_PERCENT = 10.0
 OVERNIGHT_MAX_PERCENT = 90.0
@@ -104,7 +104,7 @@ def plan_batch(snapshot_dir: Path, provider: str, reserve_percent: float, *,
                overnight_start_percent: float | None = None, now: float) -> dict:
     """One provider's report.  ``decision`` is one of:
 
-    ``ask_scott``          the batch has no written limit
+    ``ask_operator``       the batch has no written limit
     ``stop``               a limit has passed, or ends before the next reset
     ``hold``               capacity unknown: no usable or complete snapshot
     ``wait_for_reset``     a window is at or over the effective ceiling
@@ -128,7 +128,7 @@ def plan_batch(snapshot_dir: Path, provider: str, reserve_percent: float, *,
                               "reserve_percent": reserve_percent,
                               "effective_ceiling_percent": ceiling, "limits": limits}
     if not limits:
-        report.update(decision="ask_scott", reason="no_written_limit")
+        report.update(decision="ask_operator", reason="no_written_limit")
         return report
     if "until" in limits and limits["until"] <= now:
         report.update(decision="stop", reason="time_limit_passed")

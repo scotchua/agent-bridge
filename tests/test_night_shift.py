@@ -32,10 +32,10 @@ class NightShiftTests(unittest.TestCase):
         kwargs.setdefault("max_units", 5)
         return night_shift.plan_batch(self.dir, provider, reserve, now=NOW, **kwargs)
 
-    def test_no_written_limit_asks_scott(self):
+    def test_no_written_limit_asks_operator(self):
         self.write("codex", snapshot("codex", [codex_bucket(10)]))
         report = self.plan(max_units=None)
-        self.assertEqual((report["decision"], report["reason"]), ("ask_scott", "no_written_limit"))
+        self.assertEqual((report["decision"], report["reason"]), ("ask_operator", "no_written_limit"))
 
     def test_headroom_under_the_reserve_line(self):
         self.write("codex", snapshot("codex", [codex_bucket(50), codex_bucket(30, scope="secondary",
@@ -73,7 +73,7 @@ class NightShiftTests(unittest.TestCase):
         self.assertEqual(report["headroom_percent"], 1)
 
     def test_overnight_cap_alone_is_a_written_limit(self):
-        # OC-F2: the cap with no other limit does not ask Scott.
+        # OC-F2: the cap with no other limit does not ask the operator.
         self.write("codex", snapshot("codex", [codex_bucket(10), codex_bucket(
             10, scope="secondary", resets_in=7200)]))
         report = self.plan(reserve=0, max_units=None, overnight_start_percent=10)

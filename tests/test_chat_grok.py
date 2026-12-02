@@ -25,7 +25,7 @@ class GrokTests(StorageTests):
             'product': 'Grok Bot', 'version': 'fixture',
             'tools': ['grok_room.py next --wait', 'grok_room.py reply <job-id>'],
             'allowlist': ['grok_room.py next --wait', 'grok_room.py reply <job-id>'],
-            'approved_by': 'Scott'}), encoding='utf-8')
+            'approved_by': 'operator'}), encoding='utf-8')
         return adapter
 
     @unittest.skipIf(os.name == 'nt', 'Windows queue privacy is verified by ACL tests')
@@ -140,7 +140,7 @@ class GrokTests(StorageTests):
             'product': 'Grok Bot', 'version': 'fixture',
             'tools': ['grok_room.py next --wait', 'grok_room.py reply <job-id>'],
             'allowlist': ['grok_room.py next --wait', 'grok_room.py reply <job-id>'],
-            'approved_by': 'Scott',
+            'approved_by': 'operator',
         }
         (root / 'bot-manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
         self.assertEqual(adapter.status()['state'], 'ready')

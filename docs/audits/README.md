@@ -41,7 +41,7 @@ Disposition, 2026-08-30:
   version along with the executable, so the gate stays ACTIVE.
 - VERIFY-06. `--skip-timeout-canary` produced a PASS with the timeout and orphan
   control never exercised. A skipped control now reports INCOMPLETE and names
-  itself. Scott ruled this forward-looking only; prior canary records were not
+  itself. the operator ruled this forward-looking only; prior canary records were not
   re-audited.
 
 **FIXED, 2026-09-04:**

@@ -673,7 +673,7 @@ class LocalLane(Workflow):
             self.assertEqual(decision["caller"], caller)
 
     def test_client_derived_material_is_refused_on_the_private_worker(self):
-        # Scott, 2026-09-24: the on-device model takes client data, but only
+        # Operator, 2026-09-24: the on-device model takes client data, but only
         # through the certified Gemma backend once the Ollama safety check
         # passes (ollama-gate design v3, section 1a). This harness runs the
         # private worker, so client-derived work is refused at admission.

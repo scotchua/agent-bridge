@@ -131,7 +131,7 @@ def _validate_common(cfg: Config, args: dict[str, Any], allowed: set[str],
         if len(label) > cfg.limit("label_max_chars"):
             raise BrokerError(ErrorCategory.INPUT_TOO_LARGE)
 
-    # U3: names one Scott-approved identifier exception file; the worker
+    # U3: names one operator-approved identifier exception file; the worker
     # checks it against the exact bytes it sends.
     if "exception_id" in args and not send_binding.valid_exception_id(args["exception_id"]):
         raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)

@@ -17,7 +17,7 @@ covers it, and an expiry. It refuses when:
 
 * the operator settings do not enable this route for client-derived content;
 * the body holds an SSN, EIN, account or card number, email address or
-  phone number, unless Scott granted an exception for this exact payload.
+  phone number, unless the operator granted an exception for this exact payload.
 
 A clean payload on an enabled route binds automatically (D1). The decision is
 logged with the hash, length, route and identifier CLASSES, never the content
@@ -29,7 +29,7 @@ capability, the expiry, the exact body hash, the destination and the current
 settings revision, then spends the capability. A second release, a changed
 byte, a different destination or a settings change in between all refuse.
 
-Identifier exceptions (D3) cover one payload only. Each is a JSON file Scott
+Identifier exceptions (D3) cover one payload only. Each is a JSON file the operator
 writes under ``<state home>/identifier-exceptions/<id>.json``:
 
     {"exception_id": "...", "approval_ref": "...", "body_sha256": "...",
