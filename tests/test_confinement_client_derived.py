@@ -248,13 +248,15 @@ class RealMacosIsolationCanaries(unittest.TestCase):
         self.assertFalse(target.exists())
 
     def test_network_denied(self):
-        # Only a permission errno counts; a timeout or unreachable host
-        # (an offline runner) must not pass as sandbox denial.
+        # Only a permission errno counts. A timeout, an unreachable host or an
+        # unavailable address (an offline or misconfigured runner) must not
+        # pass as sandbox denial.
         code = ("import errno,socket,sys\n"
                 "try:\n"
                 "    socket.create_connection(('1.1.1.1', 443), timeout=3)\n"
                 "except OSError as e:\n"
-                "    sys.exit(0 if e.errno in (errno.EPERM, errno.EACCES, errno.EADDRNOTAVAIL) else 8)\n"
+                "    print('errno', e.errno, file=sys.stderr)\n"
+                "    sys.exit(0 if e.errno in (errno.EPERM, errno.EACCES) else 8)\n"
                 "sys.exit(9)\n")
         result = self._run(code)
         self.assertEqual(result.returncode, 0, result.stderr[:400])
