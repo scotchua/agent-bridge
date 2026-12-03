@@ -330,7 +330,7 @@ def _source_integrity_reasons(before,after):
                                   ("content","dirty_content_changed"))
             if before.get(key)!=after.get(key)]
 
-def _require_confinement(classification:str)->hostenv.Confinement:
+def _require_confinement(classification:str,*,client_derived_opt_in:bool=False)->hostenv.Confinement:
     """The verification confinement this host will apply, or a named refusal.
 
     Only the verification step needs confinement: generation runs under the
@@ -340,7 +340,7 @@ def _require_confinement(classification:str)->hostenv.Confinement:
     Checked up front rather than after generation, because Claude
     verification is mandatory, so a host that cannot confine it can never
     complete a job and should say so before spending a provider turn."""
-    try: return hostenv.confinement(classification)
+    try: return hostenv.confinement(classification,client_derived_opt_in=client_derived_opt_in)
     except hostenv.HostCapabilityError as exc: raise TaskError(str(exc)) from None
 
 def _atomic_json(path:Path,value:dict):
@@ -729,7 +729,10 @@ def run_task(*,brief:Path,repo:Path,task_root:Path,claude_bin:Path,claude_config
     # reported the host refusal and buried the real mistake, which broke a
     # pre-existing test and would have misdirected anybody reading the
     # receipt. Validate what was asked, then interrogate the machine.
-    backend=_require_confinement(classification)
+    # The opt-in is the same resolved operator setting the admission check
+    # above used; client-derived material gets no backend without it.
+    backend=_require_confinement(classification,client_derived_opt_in=(
+        classification == "client_derived" and "execution" in client_derived_routes))
     base_sha=manifest["commit"] if manifest is not None else _git(repo,"rev-parse","--verify",f"{base}^{{commit}}",env=env)
     version=_run([str(claude_bin),"--version"],cwd=claude_bin.parent,env=env,timeout=30)
     if version.returncode: raise TaskError("could not identify Claude executable")

@@ -187,7 +187,9 @@ class ClaudeTaskTests(unittest.TestCase):
                          "delivered patch changed during verification")
 
     def test_refuses_client_material_before_dispatch(self):
-        with self.assertRaises(TaskError):
+        # Pin the opt-out: the host's own operator settings may enable it.
+        with mock.patch("agent_bridge.operator_settings.client_derived_routes",
+                        return_value=frozenset()), self.assertRaises(TaskError):
             run_task(brief=self.brief, repo=self.repo,
                      task_root=self.root / "tasks", claude_bin=self.fake,
                      claude_config_dir=self.store,

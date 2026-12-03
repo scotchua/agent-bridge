@@ -58,6 +58,9 @@ MACOS_SANDBOX_EXEC = "macos-sandbox-exec"
 #: material only. Not independently reviewed.
 LINUX_USERNS = "linux-userns-write-confined"
 
+#: Carried only under an explicit operator opt-in on a fully isolated backend.
+CLIENT_DERIVED = "client_derived"
+
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 UNSHARE = "/usr/bin/unshare"
 
@@ -352,8 +355,46 @@ class Confinement:
     #: Whether an independent review has examined the boundary itself.
     independently_verified: bool = False
 
-    def permits(self, classification: str) -> bool:
-        return classification in self.classifications
+    def fully_isolated(self) -> bool:
+        """Reads, writes and network all confined, and the boundary reviewed."""
+        return (self.confines_reads and self.confines_writes
+                and self.denies_network and self.independently_verified)
+
+    def refusal(self, classification: str, *,
+                client_derived_opt_in: bool = False) -> str | None:
+        """Why this backend refuses ``classification``, or ``None`` if it permits it.
+
+        ``client_derived`` is never in a static ``classifications`` set. It is
+        carried only when the operator's explicit execution opt-in is on AND
+        the backend is a full, reviewed boundary, so a caller that forgets to
+        pass the opt-in still refuses.
+        """
+        if classification == CLIENT_DERIVED:
+            if not client_derived_opt_in:
+                return ("the operator's execution opt-in for client-derived "
+                        "material is not enabled")
+            missing = [label for label, held in (
+                ("confines reads", self.confines_reads),
+                ("confines writes", self.confines_writes),
+                ("denies network", self.denies_network),
+                ("is independently verified", self.independently_verified),
+            ) if not held]
+            if missing:
+                return (f"client-derived material needs full verified isolation; "
+                        f"the {self.name} backend does not: {', '.join(missing)}")
+            return None
+        if classification in self.classifications:
+            return None
+        if not self.confines_reads:
+            return (f"the {self.name} backend confines no reads, and the worktree "
+                    f"becomes the returned patch, so it carries only synthetic "
+                    f"material; {classification!r} needs a host with full confinement")
+        return (f"the {self.name} backend does not carry {classification!r}; it "
+                f"carries {', '.join(sorted(self.classifications))}")
+
+    def permits(self, classification: str, *, client_derived_opt_in: bool = False) -> bool:
+        return self.refusal(classification,
+                            client_derived_opt_in=client_derived_opt_in) is None
 
 
 MACOS_CONFINEMENT = Confinement(
@@ -367,7 +408,8 @@ LINUX_CONFINEMENT = Confinement(
     classifications=frozenset({"synthetic"}))
 
 
-def confinement(classification: str, *, system: str | None = None) -> Confinement:
+def confinement(classification: str, *, system: str | None = None,
+                client_derived_opt_in: bool = False) -> Confinement:
     """The backend for ``classification`` on this host, or a named refusal.
 
     macOS with ``sandbox-exec`` is the verified backend and carries every
@@ -382,6 +424,11 @@ def confinement(classification: str, *, system: str | None = None) -> Confinemen
     Windows is not served here. Its lane runs verification inside the WSL
     guest (``orchestration/guest_runner.py``), which is a different mechanism
     with its own evidence.
+
+    ``client_derived`` is carried only when ``client_derived_opt_in`` is true
+    (the caller has already resolved the operator's execution opt-in for this
+    request) and the backend confines reads, writes and network and has been
+    independently verified. Today that is macOS ``sandbox-exec`` only.
     """
     name = system or platform.system()
     if name == "Darwin" and os.path.isfile(SANDBOX_EXEC):
@@ -398,16 +445,14 @@ def confinement(classification: str, *, system: str | None = None) -> Confinemen
         raise HostCapabilityError(
             "verification_confinement_unavailable",
             f"this host cannot confine verification commands: {missing}")
-    if not backend.permits(classification):
-        raise HostCapabilityError(
-            "verification_confinement_insufficient",
-            f"the {backend.name} backend confines no reads, and the worktree "
-            f"becomes the returned patch, so it carries only synthetic "
-            f"material; {classification!r} needs a host with full confinement")
+    reason = backend.refusal(classification, client_derived_opt_in=client_derived_opt_in)
+    if reason is not None:
+        raise HostCapabilityError("verification_confinement_insufficient", reason)
     return backend
 
 
-def describe(classification: str, *, system: str | None = None) -> dict[str, object]:
+def describe(classification: str, *, system: str | None = None,
+             client_derived_opt_in: bool = False) -> dict[str, object]:
     """What this host can and cannot do, for a preflight or a status report.
 
     Never raises: a caller asking what is supported wants the answer, not an
@@ -421,7 +466,8 @@ def describe(classification: str, *, system: str | None = None) -> dict[str, obj
         report["git"] = None
         report["git_refusal"] = exc.code
     try:
-        backend = confinement(classification, system=name)
+        backend = confinement(classification, system=name,
+                              client_derived_opt_in=client_derived_opt_in)
     except HostCapabilityError as exc:
         report["confinement"] = None
         report["confinement_refusal"] = exc.code
