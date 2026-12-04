@@ -1198,7 +1198,8 @@ _SHELL_TOKEN = re.compile(
     r'''(?:'[^']*'|"(?:\\.|[^"\\])*"|\\[^\n]|[^\s;&|<>()'"\\])+|[;&|<>()]+|\n''')
 
 
-def _shell_commands(command: str, *, preserve_quotes: bool = False
+def _shell_commands(command: str, *, preserve_quotes: bool = False,
+                    separators: list[str] | None = None
                     ) -> list[tuple[list[str], list[tuple[str, str]]]] | None:
     """Simple commands and their redirects; None keeps the conservative legacy
     heuristic for syntax we cannot resolve (substitution, eval, here-docs).
@@ -1225,6 +1226,8 @@ def _shell_commands(command: str, *, preserve_quotes: bool = False
             if pending:
                 return None
             commands.append((words, redirects))
+            if separators is not None:
+                separators.append(raw)
             words, redirects = [], []
         elif raw in ("<", ">", ">>", "<>", ">|", "&>", "&>>", ">&", "<&"):
             if pending:
@@ -1342,7 +1345,8 @@ def _shell_write_targets(command: str, cwd: str) -> list[tuple[str, bool]] | Non
     records = literal_records.targets(command)
     if records is not None:
         return [(path, False) for path in records]
-    commands = _shell_commands(command, preserve_quotes=True)
+    separators: list[str] = []
+    commands = _shell_commands(command, preserve_quotes=True, separators=separators)
     if commands is None:
         return None
     targets: list[tuple[str, bool]] = []
@@ -1354,7 +1358,7 @@ def _shell_write_targets(command: str, cwd: str) -> list[tuple[str, bool]] | Non
         unresolved |= _shell_target_expands(raw)
         targets.extend((path, tree) for path in _command_paths(shlex.quote(word), current))
 
-    for raw_words, redirects in commands:
+    for command_index, (raw_words, redirects) in enumerate(commands):
         words = [_shell_words(raw)[0] for raw in raw_words]
         for operator, target in redirects:
             if operator != "<":
@@ -1372,6 +1376,12 @@ def _shell_write_targets(command: str, cwd: str) -> list[tuple[str, bool]] | Non
                     break
             continue
         if name == "cd":
+            # A pipeline member cannot change the parent shell's directory.
+            # Across any other non-&& separator, a later command can run even
+            # if this cd failed. Keep the conservative whole-command scan.
+            if ((command_index and separators[command_index - 1] == "|")
+                    or any(separator != "&&" for separator in separators[command_index:])):
+                return None
             if len(words) != 2 or _shell_target_expands(raw_words[1]):
                 return None
             resolved = _command_paths(shlex.quote(words[1]), current)
@@ -1438,35 +1448,76 @@ def _shell_write_targets(command: str, cwd: str) -> list[tuple[str, bool]] | Non
         if name in {"echo", "printf"}:
             continue                    # only their redirects write
         if name == "git":
-            # Only these subcommands take -m/--message as literal content.
-            # For example, checkout -m still has a pathspec after the flag.
-            subcommand = None
+            base = current
+            git_dir = work_tree = None
             index = 0
             while index < len(args):
                 word = args[index]
-                if word in {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}:
-                    index += 2
-                    continue
-                if not word.startswith("-"):
-                    subcommand = word
+                if word == "-C" or (word.startswith("-C") and len(word) > 2):
+                    raw = raw_args[index]
+                    value = word[2:]
+                    if not value:
+                        index += 1
+                        if index >= len(args):
+                            return None
+                        value, raw = args[index], raw_args[index]
+                    if _shell_target_expands(raw):
+                        return None
+                    resolved = _command_paths(shlex.quote(value), base)
+                    if len(resolved) != 1:
+                        return None
+                    base = resolved[0]
+                elif word in {"--git-dir", "--work-tree"} or word.startswith(
+                        ("--git-dir=", "--work-tree=")):
+                    option, _, value = word.partition("=")
+                    raw = raw_args[index]
+                    if not value:
+                        if "=" in word:
+                            return None
+                        index += 1
+                        if index >= len(args):
+                            return None
+                        value, raw = args[index], raw_args[index]
+                    if _shell_target_expands(raw):
+                        return None
+                    if option == "--git-dir":
+                        git_dir = value
+                    else:
+                        work_tree = value
+                elif word.startswith("-"):
+                    # Config overrides and unrecognized global options may
+                    # change where or how git writes.
+                    return None
+                else:
                     break
                 index += 1
-            messages = subcommand in {"commit", "tag", "merge", "notes", "stash"}
-            cleaned = [words[0]]
-            cleaned_raw = [raw_words[0]]
-            skip = False
-            for word, raw in zip(args, raw_args):
-                if skip:
-                    skip = False
-                elif messages and word in ("-m", "--message"):
-                    skip = True
-                elif not (messages and word.startswith("--message=")):
-                    cleaned.append(word)
-                    cleaned_raw.append(raw)
-            words = cleaned
-            raw_words = cleaned_raw
+            if index >= len(args):
+                return None
+            subcommand = args[index]
+            if subcommand == "checkout":
+                # Checkout operands can be branches or paths, and checkout
+                # can write the latter. Keep the conservative operand scan.
+                return None
+            if any(_shell_target_expands(raw) for raw in raw_args[index + 1:]):
+                return None
+            # Unless both locations are explicit, git may discover its
+            # metadata or worktree from the invocation directory.
+            if work_tree is None or git_dir is None:
+                targets.append((base, False))
+            for value in (git_dir, work_tree):
+                if value is not None:
+                    resolved = _command_paths(shlex.quote(value), base)
+                    if len(resolved) != 1:
+                        return None
+                    targets.append((resolved[0], False))
+            if subcommand in {"init", "clone", "worktree", "submodule"}:
+                # These can create or modify a second tree outside the repo.
+                targets.extend((path, True) for path in
+                               _command_paths(shlex.join(args[index + 1:]), base))
+            continue
         if any(_shell_target_expands(raw) for raw in raw_words[1:]):
             return None
+        targets.append((current, False))
         tree = bool(_TREE_VERBS.match(" ".join([name, *words[1:]])))
         targets.extend((path, tree) for path in _command_paths(shlex.join(words[1:]), current))
     return None if unresolved else targets
@@ -1648,7 +1699,7 @@ def _read_tool_paths(tool_input: Any, cwd: str) -> list[str]:
 
 def classify(client: str, tool_name: str, tool_input: Any, cwd: str) -> tuple[str, list[str]]:
     """``("edit", paths)``, ``("read", paths)`` for a whole-file read,
-    ``("shell", [cwd, *named paths])`` for a writing command, ``("shell_read",
+    ``("shell", targets)`` for a writing command, ``("shell_read",
     [])`` for one that neither writes nor reads a file whole, or
     ``("other", [])``."""
     if tool_name in EDIT_TOOLS[client]:
@@ -1658,15 +1709,10 @@ def classify(client: str, tool_name: str, tool_input: Any, cwd: str) -> tuple[st
     if tool_name in SHELL_TOOLS[client]:
         command = _command_text(tool_input)
         if shell_writes(command):
-            # The command runs in cwd, and may name files elsewhere (git -C
-            # /other commit, cd /other && ..., cp x /other/y). Every named
-            # mutation target counts as a place the command may write, so
-            # each repository among them needs its own receipt. Unresolved
-            # command syntax retains the conservative operand scan.
             targets = _shell_write_targets(command, cwd)
-            named = (_command_paths(command, cwd) if targets is None
-                     else [path for path, _ in targets])
-            return "shell", [cwd, *named]
+            if targets is None:
+                return "shell", [cwd, *_command_paths(command, cwd)]
+            return "shell", [path for path, _ in targets]
         # The whole-file-read heuristic is Codex-only: Claude has its own
         # deterministic Read tool (matched above), and design section 2.1
         # states the two clients' read gates as separate mechanisms rather
