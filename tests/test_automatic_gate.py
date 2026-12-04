@@ -2147,7 +2147,9 @@ class RestartAndReuse(AutoCase):
         self.assertIsNone(self.receipt_for(self.repo))
         receipt = self.receipt_for(other)
         self.assertIsNotNone(receipt)
-        with sqlite3.connect(self.db) as db:
+        import contextlib
+        # closing(): on Windows an unclosed connection keeps the temp dir.
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
             items = {row[0] for row in db.execute("SELECT item_id FROM stages")}
         self.assertEqual(items, {receipt["item_id"]})
 
