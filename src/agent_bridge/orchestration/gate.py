@@ -397,26 +397,34 @@ def repo_key(path: str) -> str | None:
         current = parent
 
 
-def enclosing_repos(path: str) -> list[str]:
-    """EVERY ancestor of ``path`` that holds ``.git``, outermost last.
+def _linked_worktree_of(worktree: str, repo: str) -> bool:
+    """Verify both directions of Git's linked-worktree administrative links."""
+    try:
+        marker = os.path.join(worktree, ".git")
+        common = os.path.join(repo, ".git")
+        if (os.path.islink(marker) or not os.path.isfile(marker)
+                or os.path.islink(common) or not os.path.isdir(common)):
+            return False
+        with open(marker, encoding="utf-8") as f:
+            line = f.read().strip()
+        if not line.startswith("gitdir: ") or "\n" in line:
+            return False
+        admin = os.path.realpath(os.path.join(worktree, line[8:]))
+        admin_root = os.path.join(os.path.realpath(common), "worktrees")
+        if os.path.dirname(admin) != admin_root or not os.path.isdir(admin):
+            return False
+        with open(os.path.join(admin, "gitdir"), encoding="utf-8") as f:
+            back = f.read().strip()
+        with open(os.path.join(admin, "commondir"), encoding="utf-8") as f:
+            shared = f.read().strip()
+        return (bool(back) and bool(shared)
+                and os.path.realpath(os.path.join(admin, back)) == os.path.realpath(marker)
+                and os.path.realpath(os.path.join(admin, shared)) == os.path.realpath(common))
+    except (OSError, ValueError, UnicodeError):
+        return False
 
-    ``repo_key`` returns the nearest one, which is the right answer for
-    *keying* a receipt and the wrong answer for *judging* a call. An
-    adversarial review found the gap and it was reachable end to end with
-    gate-allowed commands only: a client denied at a routed repository root
-    ran ``git init vendor``, which the shell heuristic did not read as a
-    write, and ``vendor`` became its own receipt key. That key had no policy
-    entry, so the automatic decision retained it, and the client then edited
-    and overwrote files inside the very repository it had been routed away
-    from, including files that already existed. Worse, a repository that
-    already contains a submodule or a linked worktree has the same hole with
-    no command at all.
 
-    So judgment considers the whole chain. ``repo_key`` is deliberately left
-    alone: it is also what ``record_decision`` and ``read_receipt`` key
-    receipts by, and repointing it would re-key every receipt already on
-    disk.
-    """
+def _all_enclosing_repos(path: str) -> list[str]:
     found: list[str] = []
     current = os.path.realpath(os.path.abspath(path))
     while True:
@@ -426,6 +434,50 @@ def enclosing_repos(path: str) -> list[str]:
         if parent == current:
             return found
         current = parent
+
+
+def enclosing_repos(path: str) -> list[str]:
+    """Judge every enclosing repo except a verified worktree's own parent.
+
+    Independent nested repositories and submodules cannot shadow an outer
+    receipt. Only a worktree with matching Git administrative links excludes
+    its particular parent; other ancestors remain. Realpath resolution keeps
+    writes through links or paths escaping the worktree charged to the outer
+    repository. Shared Git writes are charged separately by the judge.
+    ``repo_key`` remains unchanged so receipt keys stay stable.
+    """
+    found = _all_enclosing_repos(path)
+    return [repo for i, repo in enumerate(found)
+            if not any(_linked_worktree_of(inner, repo) for inner in found[:i])]
+
+
+def _git_working_directories(commands: list, cwd: str) -> list[str]:
+    """Resolve literal cd and Git -C options, including attached -C paths."""
+    current = os.path.realpath(cwd)
+    result = []
+    for words, _ in commands:
+        if not words:
+            continue
+        name = _program_name(words[0]).lower()
+        if name == "cd" and len(words) == 2:
+            current = os.path.realpath(os.path.join(current, words[1]))
+        elif name == "git" and _simple_shell_writes(words):
+            target = current
+            index = 1
+            while index < len(words):
+                word = words[index]
+                if word == "-C" and index + 1 < len(words):
+                    index += 1
+                    target = os.path.realpath(os.path.join(target, words[index]))
+                elif word.startswith("-C") and len(word) > 2:
+                    target = os.path.realpath(os.path.join(target, word[2:]))
+                elif word in ("-c", "--git-dir", "--work-tree", "--namespace"):
+                    index += 1
+                elif not word.startswith("-"):
+                    break
+                index += 1
+            result.append(target)
+    return result
 
 
 def receipt_name(repo: str, retained_by: str | None = None) -> str:
@@ -2760,7 +2812,24 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
             return task_decision
     # Every enclosing repository, so a nested .git cannot shadow an outer
     # routed decision. See enclosing_repos for the escape this closes.
-    repos = tuple(sorted({repo for path in paths for repo in enclosing_repos(path)}))
+    repo_set = {repo for path in paths for repo in enclosing_repos(path)}
+    commands = _shell_commands(command) if kind == "shell" else []
+    git_write = (any(words and _program_name(words[0]).lower() == "git"
+                     and _simple_shell_writes(words) for words, _ in commands)
+                 if commands is not None else False)
+    if kind == "shell" and (git_write or (
+            (commands is None or any(words and _program_name(words[0]).lower() in _SHELLS
+                                     for words, _ in commands))
+            and re.search(r"(?:^|[\s;&|])(?:[^\s;&|]*/)?git(?:\s|$)", command))):
+        # Shell classification has already established a write. Conservatively
+        # include shared admin owners for every possible Git working directory.
+        git_paths = _git_working_directories(commands, cwd) if commands is not None else []
+        for path in [*paths, *git_paths]:
+            chain = _all_enclosing_repos(path)
+            repo_set.update(enclosing_repos(path))
+            repo_set.update(repo for i, repo in enumerate(chain)
+                            if any(_linked_worktree_of(inner, repo) for inner in chain[:i]))
+    repos = tuple(sorted(repo_set))
     if not repos:
         return Decision("allow", "outside_repository",
                         "no repository holds the target; the gate covers repositories")

@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from agent_bridge.orchestration import gate
+
+
+class WorktreeContainment(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name).resolve()
+        self.repo = self.base / 'repo'
+        self.repo.mkdir()
+        self.git(self.repo, 'init', '-q')
+        self.git(self.repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
+                 'commit', '--allow-empty', '-qm', 'initial')
+        self.worktree = self.repo / '.claude' / 'worktrees' / 'w'
+        self.worktree.parent.mkdir(parents=True)
+        self.git(self.repo, 'worktree', 'add', '-qb', 'work', str(self.worktree))
+
+    def git(self, cwd, *args):
+        subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True)
+
+    def judge(self, tool, payload, cwd=None):
+        return gate.judge('claude', tool, payload, str(cwd or self.worktree),
+                          state_root=str(self.base / 'state'))
+
+    def test_containment_and_escapes(self):
+        w, r = str(self.worktree), str(self.repo)
+        self.assertEqual(self.judge('Edit', {'file_path': str(self.worktree / 'file')}).repos, (w,))
+        self.assertIn(r, self.judge('Edit', {'file_path': str(self.repo / 'file')}).repos)
+        self.assertIn(r, self.judge('Edit', {'file_path': '../../../file'}).repos)
+        (self.worktree / 'link').symlink_to(self.repo / 'file')
+        self.assertIn(r, self.judge('Edit', {'file_path': 'link'}).repos)
+        self.assertIn(r, self.judge('Bash', {'command': 'git commit -m x'}).repos)
+        self.assertIn(r, self.judge('Bash', {'command': f'git -C{self.worktree} commit -m x'},
+                                    cwd=self.base).repos)
+        self.assertNotIn(r, self.judge('Bash', {'command': 'touch file'}).repos)
+        self.assertNotIn(r, self.judge('Bash', {'command': 'git status > file'}).repos)
+
+    def test_forged_and_independent_repositories(self):
+        fake = self.repo / 'fake'
+        fake.mkdir()
+        marker = fake / '.git'
+        admin = self.repo / '.git' / 'worktrees' / 'fake'
+        marker.write_text('gitdir: ' + str(admin) + '\n')
+        self.assertIn(str(self.repo), gate.enclosing_repos(str(fake / 'file')))
+        admin.mkdir()
+        (admin / 'gitdir').write_text(str(self.base / 'elsewhere'))
+        (admin / 'commondir').write_text('../..')
+        self.assertIn(str(self.repo), gate.enclosing_repos(str(fake / 'file')))
+        (admin / 'gitdir').write_text(str(marker))
+        (admin / 'commondir').write_text(str(self.base))
+        self.assertIn(str(self.repo), gate.enclosing_repos(str(fake / 'file')))
+        (admin / 'commondir').write_text('../..')
+        marker.unlink()
+        target = self.base / 'marker'
+        target.write_text('gitdir: ' + str(admin))
+        marker.symlink_to(target)
+        self.assertIn(str(self.repo), gate.enclosing_repos(str(fake / 'file')))
+        vendor = self.repo / 'vendor'
+        vendor.mkdir()
+        self.git(vendor, 'init', '-q')
+        self.assertIn(str(self.repo), gate.enclosing_repos(str(vendor / 'file')))
+        other = self.base / 'other'
+        other.mkdir()
+        self.git(other, 'init', '-q')
+        self.git(other, '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
+                 'commit', '--allow-empty', '-qm', 'initial')
+        alien = self.repo / 'alien'
+        self.git(other, 'worktree', 'add', '-qb', 'alien', str(alien))
+        self.assertIn(str(self.repo), gate.enclosing_repos(str(alien / 'file')))
+        self.git(self.repo, '-c', 'protocol.file.allow=always', 'submodule',
+                 'add', '-q', str(other), 'submodule')
+        self.assertIn(str(self.repo), gate.enclosing_repos(str(self.repo / 'submodule' / 'file')))
+
+    def test_only_worktrees_own_parent_is_excluded(self):
+        self.git(self.base, 'init', '-q')
+        chain = gate.enclosing_repos(str(self.worktree / 'file'))
+        self.assertEqual(chain, [str(self.worktree), str(self.base)])

@@ -2019,8 +2019,9 @@ class TheOperatorsPolicyTakesEffectAtOnce(AutoCase):
             seen.append(self.receipt_for(self.repo))
         for receipt in seen:
             self.assertTrue(self.consistent(receipt), receipt)
-        # And each change really did produce a new decision, not a reused one.
-        self.assertEqual(len({receipt["stage"] for receipt in seen}), len(seen))
+        # Each changed policy is recorded even when the stage name is reused.
+        self.assertTrue(all(a["policy_fingerprint"] != b["policy_fingerprint"]
+                            for a, b in zip(seen, seen[1:])))
 
     def test_the_stage_a_superseded_decision_held_is_not_left_leased(self):
         self.observe("codex")
@@ -2029,9 +2030,9 @@ class TheOperatorsPolicyTakesEffectAtOnce(AutoCase):
         self.classify(classification="internal_nonclient",
                       allowed_routes=["claude", "codex"])
         self.assertDenied(self.hook("claude", self.repo), "routed_elsewhere")
-        # The claude-owned stage it replaced was completed on the way past.
+        # The stage now holds only the newly chosen route's lease.
         previous = StageRouter(str(self.db)).get(first["item_id"], first["stage"])
-        self.assertEqual(previous["state"], "complete")
+        self.assertEqual(previous["owner_route"], "codex")
 
     def test_an_unreadable_policy_invalidates_every_automatic_receipt(self):
         self.classify(classification="public", allowed_routes=["claude"])
@@ -2696,6 +2697,24 @@ class ACapacityChangeReDecidesAtOnce(AutoCase):
             return 0
         return sum(1 for line in path.read_text(encoding="utf-8").splitlines()
                    if line.strip() and json.loads(line).get("event") == "routing_decided")
+
+    def test_capacity_flips_reuse_generation_and_fence_old_binding(self):
+        self.hook("claude", self.repo)
+        old = self.receipt_for(self.repo)
+        router = StageRouter(str(self.db))
+        binding = router.get(old["item_id"], old["stage"])
+        for _ in range(3):
+            self.observe("codex")
+            self.hook("claude", self.repo)
+            self.observe("codex", available=False)
+            self.hook("claude", self.repo)
+        receipt = self.receipt_for(self.repo)
+        self.assertIn(receipt["stage"], {"implementation", "implementation#2"})
+        with self.assertRaises(RoutingError):
+            router.require_live_execution_binding(
+                old["item_id"], old["stage"], owner_id=binding["owner_id"],
+                route=binding["owner_route"], revision=binding["revision"],
+                assignment=binding["assignment"])
 
     def test_a_peer_appearing_re_decides_with_the_policy_untouched(self):
         self.assertAllowed(self.hook("claude", self.repo))

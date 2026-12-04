@@ -56,6 +56,8 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import json
+import sqlite3
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -348,9 +350,33 @@ def scan_generations(router: StageRouter, item_id: str, task_type: str):
         yield candidate, current
 
 
+def _reroute_stage(router: StageRouter, item_id: str, stage: str, *, owner_id: str,
+                   route: str, revision: int, lease_seconds: float) -> None:
+    """Replace a gate assignment and lease under one revision-fenced transaction."""
+    now = float(router.clock())
+    with router._db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = router._row(db, item_id, stage)
+        if (row["revision"] != revision or row["state"] != "owned"
+                or row["owner_id"] != owner_id or row["archived_at"] is not None
+                or row["lease_until"] is None or row["lease_until"] <= now
+                or route not in router._fresh_routes(db, now)
+                or (row["handoff_owner"] == owner_id
+                    and row["handoff_assignment"] == row["assignment"])):
+            raise RoutingError("reroute_conflict")
+        db.execute("""UPDATE stages SET owner_route=?, allowed_routes=?, preferred_routes=?,
+            lease_until=?, revision=revision+1, assignment=assignment+1,
+            handoff_owner=NULL, handoff_assignment=NULL, updated_at=?
+            WHERE item_id=? AND stage=?""",
+                   (route, json.dumps([route]), json.dumps([route]), now + lease_seconds,
+                    now, item_id, stage))
+        router._event(db, item_id, stage, "rerouted", owner_id, {"route": route})
+        db.execute("COMMIT")
+
+
 def stage_name(router: StageRouter, item_id: str, task_type: str, *,
                route: str | None = None, owner_id: str | None = None,
-               generations=None) -> str:
+               generations=None, lease_seconds: float = DEFAULT_LEASE_SECONDS) -> str:
     """The stage this decision should use: the first generation it can own.
 
     A stage is a unit of work, and work completes. Reusing one name per
@@ -369,8 +395,9 @@ def stage_name(router: StageRouter, item_id: str, task_type: str, *,
     gate then allowed the edit. A decision to delegate had silently become a
     decision to retain, which is the one failure this whole mechanism exists
     to prevent. A stage owned on a route this decision did not choose is
-    therefore skipped, and one this decider owns itself is completed on the
-    way past so it does not linger holding a lease.
+    therefore skipped unless this decider owns it and can atomically move
+    the assignment to the chosen route. A failed move closes the old stage
+    when possible and advances to the next generation.
     """
     for candidate, current in (generations if generations is not None else
                                scan_generations(router, item_id, task_type)):
@@ -405,6 +432,13 @@ def stage_name(router: StageRouter, item_id: str, task_type: str, *,
         if (route is not None and current.get("state") == "owned"
                 and current.get("owner_route") != route):
             if owner_id is not None and current.get("owner_id") == owner_id:
+                try:
+                    _reroute_stage(router, item_id, candidate, owner_id=owner_id,
+                                   route=route, revision=current["revision"],
+                                   lease_seconds=lease_seconds)
+                    return candidate
+                except (RoutingError, sqlite3.Error):
+                    pass
                 # Our own earlier decision, superseded. We own it, so we may
                 # close it; leaving it owned would hold a lease for hours
                 # against a route the policy no longer chooses.
@@ -748,7 +782,7 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
         if route not in fresh_routes(router, latest):
             raise refused(route, latest)
         stage = stage_name(router, item_id, task_type, route=route, owner_id=owner,
-                           generations=generations)
+                           generations=generations, lease_seconds=lease_seconds)
 
     record = _own_stage(router, item_id=item_id, stage=stage, route=route,
                         owner_id=owner, lease_seconds=lease_seconds)
