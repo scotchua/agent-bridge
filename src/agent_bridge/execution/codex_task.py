@@ -388,7 +388,7 @@ def _source_integrity_reasons(before,after):
                                   ("content","dirty_content_changed"))
             if before.get(key)!=after.get(key)]
 
-def _require_confinement(classification:str)->hostenv.Confinement:
+def _require_confinement(classification:str,*,client_derived_opt_in:bool=False)->hostenv.Confinement:
     """The verification confinement this host will apply, or a named refusal.
 
     Only verification needs it: generation runs inside Codex's own
@@ -396,7 +396,7 @@ def _require_confinement(classification:str)->hostenv.Confinement:
     Claude lane, Codex verification commands are optional, so a host with no
     backend still refuses here rather than running a job whose verification
     would be silently skipped."""
-    try: return hostenv.confinement(classification)
+    try: return hostenv.confinement(classification,client_derived_opt_in=client_derived_opt_in)
     except hostenv.HostCapabilityError as exc: raise TaskError(str(exc)) from None
 
 def _atomic_json(path:Path,value:dict):
@@ -773,7 +773,10 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
     # reported the host refusal and buried the real mistake, which broke a
     # pre-existing test and would have misdirected anybody reading the
     # receipt. Validate what was asked, then interrogate the machine.
-    backend=_require_confinement(classification)
+    # The opt-in is the same resolved operator setting the admission check
+    # above used; client-derived material gets no backend without it.
+    backend=_require_confinement(classification,client_derived_opt_in=(
+        classification == "client_derived" and "execution" in client_derived_routes))
     base_sha=manifest["commit"] if manifest is not None else _git(repo,"rev-parse","--verify",f"{base}^{{commit}}",env=env)
     version=_run([str(codex_bin),"--version"],cwd=codex_bin.parent,env=env,timeout=30)
     if version.returncode: raise TaskError("could not identify Codex executable")

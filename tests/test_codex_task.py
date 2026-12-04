@@ -253,7 +253,9 @@ class CodexTaskTests(unittest.TestCase):
         self.assertEqual(turn["cli_version"], "codex-cli 0.147.0")
 
     def test_refuses_client_material_before_dispatch(self):
-        with self.assertRaises(TaskError):
+        # Pin the opt-out: the host's own operator settings may enable it.
+        with mock.patch("agent_bridge.operator_settings.client_derived_routes",
+                        return_value=frozenset()), self.assertRaises(TaskError):
             self.run_default(classification="client_derived")
         self.assertFalse((self.root / "tasks").exists())
 

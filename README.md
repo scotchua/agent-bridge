@@ -607,7 +607,11 @@ a newly cleared continuation to recover.
   verification confinement is a selected backend that names what it cannot
   do. macOS `sandbox-exec` remains the **only independently verified**
   backend and the only one that carries `public` or `internal_nonclient`
-  material. The Linux backend denies network access and confines no reads, so
+  material. It also carries `client_derived` material, but only when the
+  operator's execution opt-in for client-derived material is on for that
+  request; without the opt-in it refuses, and no backend that leaves reads,
+  writes or network unconfined, or that is not independently verified,
+  carries it at all. The Linux backend denies network access and confines no reads, so
   it carries **synthetic material only**; on Linux the write boundary is the
   disposable worktree plus the harness's own source-integrity snapshot, not
   the kernel. A host with neither backend refuses by name rather than running
