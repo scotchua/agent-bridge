@@ -40,7 +40,60 @@ class WorktreeContainment(unittest.TestCase):
         self.assertIn(r, self.judge('Bash', {'command': f'git -C{self.worktree} commit -m x'},
                                     cwd=self.base).repos)
         self.assertNotIn(r, self.judge('Bash', {'command': 'touch file'}).repos)
-        self.assertNotIn(r, self.judge('Bash', {'command': 'git status > file'}).repos)
+        self.assertIn(r, self.judge('Bash', {'command': 'git status > file'}).repos)
+
+    def test_shell_writes_charge_shared_owner(self):
+        w, r = str(self.worktree), str(self.repo)
+        cases = [
+            'bash -c "git commit -am x"', "sh -c 'git add f'",
+            "zsh -c 'git push'", "bash -lc 'git commit -am x'",
+            "sh -c 'git -C . reset --hard'", "bash -c 'git stash'",
+            "eval 'git commit -m x'", '(git commit -m x)',
+            'x=$(git commit -m y)', 'npm version patch', 'pre-commit install',
+            "python3 -c \"import os; os.system('git commit -am x')\"",
+            'cd && rm repo/file', 'cd; rm repo/file', '(cd && rm repo/file)',
+            'cd && rm -rf repo/.git/hooks', 'cd - && rm file',
+        ]
+        for command in cases:
+            with self.subTest(command=command):
+                self.assertIn(r, self.judge('Bash', {'command': command}).repos)
+        command = f'bash -c "git -C {w} commit -m x"'
+        self.assertIn(r, self.judge('Bash', {'command': command}, cwd=self.base).repos)
+
+    def test_contained_tools_and_file_utilities(self):
+        w = str(self.worktree)
+        for tool in ('Edit', 'Write', 'NotebookEdit'):
+            payload = {'notebook_path': w + '/file', 'file_path': w + '/file'}
+            with self.subTest(tool=tool):
+                self.assertEqual(self.judge(tool, payload).repos, (w,))
+        for command in ('touch f', 'echo x > f', 'cp a b'):
+            with self.subTest(command=command):
+                self.assertEqual(self.judge('Bash', {'command': command}).repos, (w,))
+
+    def test_outside_worktree_git_writes_charge_shared_owner(self):
+        outside = self.base / 'outside-wt'
+        self.git(self.repo, 'worktree', 'add', '-qb', 'outside', str(outside))
+        for command, cwd in [('git commit -am x', outside),
+                             ('git push origin HEAD', outside),
+                             ('git branch -D work', outside),
+                             (f'git -C {outside} commit -am x', self.base),
+                             (f'git -C{outside} commit -am x', self.base)]:
+            with self.subTest(command=command):
+                self.assertIn(str(self.repo), self.judge('Bash', {'command': command}, cwd=cwd).repos)
+        # Directly exercise attached -C resolution, independently of classify.
+        commands = gate._shell_commands(f'git -C{outside} commit -am x')
+        self.assertEqual(gate._git_working_directories(commands, str(self.base)), [str(outside)])
+
+    def test_forged_admin_outside_worktrees_is_not_exempt(self):
+        fake = self.repo / 'forged'
+        fake.mkdir()
+        admin = self.base / 'outside-admin'
+        admin.mkdir()
+        marker = fake / '.git'
+        marker.write_text('gitdir: ' + str(admin))
+        (admin / 'gitdir').write_text(str(marker))
+        (admin / 'commondir').write_text(str(self.repo / '.git'))
+        self.assertIn(str(self.repo), gate.enclosing_repos(str(fake / 'file')))
 
     def test_forged_and_independent_repositories(self):
         fake = self.repo / 'fake'

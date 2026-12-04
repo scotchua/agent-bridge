@@ -424,6 +424,38 @@ def _linked_worktree_of(worktree: str, repo: str) -> bool:
         return False
 
 
+
+def _worktree_shared_owner(worktree: str) -> str | None:
+    """Find the common repository only after validating both Git links."""
+    try:
+        with open(os.path.join(worktree, ".git"), encoding="utf-8") as f:
+            line = f.read().strip()
+        if not line.startswith("gitdir: ") or "\n" in line:
+            return None
+        admin = os.path.realpath(os.path.join(worktree, line[8:]))
+        common = os.path.dirname(os.path.dirname(admin))
+        if os.path.basename(common) != ".git":
+            return None
+        owner = os.path.dirname(common)
+        return owner if _linked_worktree_of(worktree, owner) else None
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
+def _contained_shell(commands: list | None, targets: list | None,
+                     worktree: str) -> bool:
+    """Grant the exemption only to simple, resolved file operations.
+
+    These programs neither intentionally invoke other programs nor write Git
+    state. Readers are included only to permit ordinary redirected output.
+    Path-qualified executables are opaque and do not earn the exemption.
+    """
+    safe = {"cp", "mv", "rm", "touch", "mkdir", "rmdir", "ln", "tee",
+            "chmod", "truncate", "echo", "printf", "cat", "true"}
+    return (commands is not None and targets is not None and bool(targets)
+            and all(words and words[0] in safe for words, _ in commands)
+            and all(_under(path, worktree) for path, _ in targets))
+
 def _all_enclosing_repos(path: str) -> list[str]:
     found: list[str] = []
     current = os.path.realpath(os.path.abspath(path))
@@ -2813,22 +2845,26 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
     # Every enclosing repository, so a nested .git cannot shadow an outer
     # routed decision. See enclosing_repos for the escape this closes.
     repo_set = {repo for path in paths for repo in enclosing_repos(path)}
-    commands = _shell_commands(command) if kind == "shell" else []
-    git_write = (any(words and _program_name(words[0]).lower() == "git"
-                     and _simple_shell_writes(words) for words, _ in commands)
-                 if commands is not None else False)
-    if kind == "shell" and (git_write or (
-            (commands is None or any(words and _program_name(words[0]).lower() in _SHELLS
-                                     for words, _ in commands))
-            and re.search(r"(?:^|[\s;&|])(?:[^\s;&|]*/)?git(?:\s|$)", command))):
-        # Shell classification has already established a write. Conservatively
-        # include shared admin owners for every possible Git working directory.
+    if kind == "shell":
+        commands = _shell_commands(command)
+        # Include cwd for opaque commands: their effects need not appear in
+        # the classifier's target list. For each nested worktree, drop its
+        # parent only when every write is demonstrably contained there.
         git_paths = _git_working_directories(commands, cwd) if commands is not None else []
-        for path in [*paths, *git_paths]:
+        for path in [cwd, *paths, *git_paths]:
             chain = _all_enclosing_repos(path)
-            repo_set.update(enclosing_repos(path))
-            repo_set.update(repo for i, repo in enumerate(chain)
-                            if any(_linked_worktree_of(inner, repo) for inner in chain[:i]))
+            for i, repo in enumerate(chain):
+                if any(_linked_worktree_of(inner, repo)
+                       and not _contained_shell(commands, targets if resolved_targets else None, inner)
+                       for inner in chain[:i]):
+                    repo_set.add(repo)
+        # A linked worktree can live outside the owning checkout. Only
+        # effective Git working directories acquire this additional owner.
+        for path in git_paths:
+            for worktree in _all_enclosing_repos(path):
+                owner = _worktree_shared_owner(worktree)
+                if owner:
+                    repo_set.add(owner)
     repos = tuple(sorted(repo_set))
     if not repos:
         return Decision("allow", "outside_repository",

@@ -2022,6 +2022,10 @@ class TheOperatorsPolicyTakesEffectAtOnce(AutoCase):
         # Each changed policy is recorded even when the stage name is reused.
         self.assertTrue(all(a["policy_fingerprint"] != b["policy_fingerprint"]
                             for a, b in zip(seen, seen[1:])))
+        reused = [(a, b) for a, b in zip(seen, seen[1:])
+                  if a["stage"] == b["stage"] and a["owner_route"] != b["owner_route"]]
+        self.assertTrue(reused)
+        self.assertTrue(all(b["stage_revision"] > a["stage_revision"] for a, b in reused))
 
     def test_the_stage_a_superseded_decision_held_is_not_left_leased(self):
         self.observe("codex")
@@ -2033,6 +2037,9 @@ class TheOperatorsPolicyTakesEffectAtOnce(AutoCase):
         # The stage now holds only the newly chosen route's lease.
         previous = StageRouter(str(self.db)).get(first["item_id"], first["stage"])
         self.assertEqual(previous["owner_route"], "codex")
+        self.assertEqual(previous["state"], "owned")
+        self.assertEqual(self.receipt_for(self.repo)["stage"], first["stage"])
+        self.assertGreater(previous["revision"], first["stage_revision"])
 
     def test_an_unreadable_policy_invalidates_every_automatic_receipt(self):
         self.classify(classification="public", allowed_routes=["claude"])
@@ -2709,7 +2716,10 @@ class ACapacityChangeReDecidesAtOnce(AutoCase):
             self.observe("codex", available=False)
             self.hook("claude", self.repo)
         receipt = self.receipt_for(self.repo)
-        self.assertIn(receipt["stage"], {"implementation", "implementation#2"})
+        self.assertEqual(receipt["stage"], "implementation")
+        current = router.get(receipt["item_id"], receipt["stage"])
+        self.assertEqual(current["state"], "owned")
+        self.assertGreater(current["revision"], binding["revision"])
         with self.assertRaises(RoutingError):
             router.require_live_execution_binding(
                 old["item_id"], old["stage"], owner_id=binding["owner_id"],
