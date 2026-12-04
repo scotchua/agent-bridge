@@ -277,7 +277,10 @@ class ClassificationTests(GateCase):
         cases = {
             "git -C /scratch push origin main": ["/scratch"],
             "git -C /a -C b commit -m x": ["/a/b"],
-            "git --git-dir=/s/.git --work-tree=/s commit -m x": ["/s/.git", "/s"],
+            # Multi-letter roots: on Windows a one-letter root such as /s/ is
+            # the MSYS spelling of drive S: and is resolved as one.
+            "git --git-dir=/sroot/.git --work-tree=/sroot commit -m x":
+                ["/sroot/.git", "/sroot"],
             "cd /scratch && git push": ["/scratch"],
             "git commit -m x": ["/w"],
             "git push": ["/w"],
@@ -293,13 +296,13 @@ class ClassificationTests(GateCase):
         # The existing write heuristic does not classify these spellings as
         # writes; exercise their resolution without changing classification.
         with mock.patch.object(gate, "_simple_shell_writes", return_value=True):
-            self.assertEqual(gate._shell_write_targets("git --work-tree /s commit", "/w"),
-                             [("/w", False), ("/s", False)])
-            self.assertEqual(gate._shell_write_targets("git --git-dir /s/.git commit", "/w"),
-                             [("/w", False), ("/s/.git", False)])
+            self.assertEqual(gate._shell_write_targets("git --work-tree /sroot commit", "/w"),
+                             [("/w", False), ("/sroot", False)])
+            self.assertEqual(gate._shell_write_targets("git --git-dir /sroot/.git commit", "/w"),
+                             [("/w", False), ("/sroot/.git", False)])
         self.assertEqual(gate.classify("claude", "Bash",
-                                      {"command": "git --work-tree=/s commit"}, "/w"),
-                         ("shell", ["/w", "/s"]))
+                                      {"command": "git --work-tree=/sroot commit"}, "/w"),
+                         ("shell", ["/w", "/sroot"]))
 
 
 class ShellWordTests(unittest.TestCase):
