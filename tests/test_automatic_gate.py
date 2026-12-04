@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -2137,6 +2138,19 @@ class TheRoutingEscapeAnAdversarialReviewFound(AutoCase):
 
 
 class RestartAndReuse(AutoCase):
+    def test_git_in_another_repository_only_decides_for_its_target(self):
+        other = git_repo(self.base / "other")
+        payload = {"tool_name": "Bash",
+                   "tool_input": {"command": f"git -C {shlex.quote(str(other))} push origin main"},
+                   "cwd": str(self.repo)}
+        self.assertAllowed(self.run_hook("claude", payload))
+        self.assertIsNone(self.receipt_for(self.repo))
+        receipt = self.receipt_for(other)
+        self.assertIsNotNone(receipt)
+        with sqlite3.connect(self.db) as db:
+            items = {row[0] for row in db.execute("SELECT item_id FROM stages")}
+        self.assertEqual(items, {receipt["item_id"]})
+
     def test_the_decision_survives_into_the_next_hook_process(self):
         """Each tool call is a new process; the decision must be on disk."""
         self.assertAllowed(self.hook("claude", self.repo))

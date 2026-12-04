@@ -216,10 +216,19 @@ class ClassificationTests(GateCase):
                  "ruff check src", "black --check .", "black --diff src/a.py", "isort --check-only .",
                  "git tag", "git tag --list 'v*'", "git tag -l", "git tag -n3", "git tag --contains abc",
                  "prettier --check ."]
-        for command in writes:
+        expected = [
+            {"/w/out.txt"}, {"/w/b"}, {"/w", "/w/s/a/b/", "/w/f"},
+            {"/w", "/w/build"}, {"/w"}, {"/w"}, {"/w"},
+            {"/w", "/w/python3", "/w/EOF", "/w/print(1)"},
+            {"/w", "/w/install", "/w/left-pad"}, {"/w", "/w/x", "/w/y"},
+            {"/w", "/w/f"}, {"/w", "/w/."}, {"/w", '/w/open("f","w")'},
+            {"/w", "/w/a", "/w/b"}, {"/w", "/w/format", "/w/src"},
+            {"/w", "/w/check", "/w/src"}, {"/w", "/w/."},
+            {"/w"}, {"/w"}, {"/w"}, {"/w", "/w/."},
+        ]
+        for command, targets in zip(writes, expected, strict=True):
             kind, paths = gate.classify("claude", "Bash", {"command": command}, "/w")
-            # The working directory comes first; words that look like paths follow it.
-            self.assertEqual((kind, paths[0]), ("shell", "/w"), command)
+            self.assertEqual((kind, set(paths)), ("shell", targets), command)
         for command in reads:
             self.assertEqual(gate.classify("claude", "Bash", {"command": command}, "/w"),
                              ("shell_read", []), command)
@@ -237,6 +246,60 @@ class ClassificationTests(GateCase):
             self.assertEqual(gate.classify("claude", "Bash", {"command": command}, "/w")[0], "shell", command)
         for command in ("tar -tzf a.tgz", "tar --list -f a.tar", "find . -name '*.py'"):
             self.assertEqual(gate.classify("claude", "Bash", {"command": command}, "/w")[0], "shell_read", command)
+
+    def test_cd_with_shell_separators_keeps_possible_write_targets(self):
+        cases = {
+            "cd /x; rm -rf src": {"/w"},
+            "cd /x || rm -rf src": {"/w", "/w/src"},
+            "cd /x | rm -rf src": {"/w", "/w/src"},
+            "cd /x & rm -rf src": {"/w", "/w/src"},
+            "cd /x; echo y > f": {"/w/f"},
+            "cd /x | echo y > f": {"/w/f"},
+            "cd /x\n echo y > f": {"/w/f"},
+            "cd /x && git push; git commit -m y": {"/w"},
+            "echo y | cd /x && git push": {"/w"},
+        }
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                kind, paths = gate.classify("claude", "Bash", {"command": command}, "/w")
+                self.assertEqual(kind, "shell")
+                self.assertTrue(expected <= set(paths), paths)
+        kind, paths = gate.classify("claude", "Bash",
+                                    {"command": "cd /x && rm -rf src"}, "/w")
+        self.assertEqual(kind, "shell")
+        self.assertTrue({"/x", "/x/src"} <= set(paths))
+        self.assertNotIn("/w", paths)
+        self.assertEqual(gate.classify("claude", "Bash",
+                                      {"command": "cd /x && cd y && git push"}, "/w"),
+                         ("shell", ["/x/y"]))
+
+    def test_shell_write_targets_follow_the_invocation(self):
+        cases = {
+            "git -C /scratch push origin main": ["/scratch"],
+            "git -C /a -C b commit -m x": ["/a/b"],
+            "git --git-dir=/s/.git --work-tree=/s commit -m x": ["/s/.git", "/s"],
+            "cd /scratch && git push": ["/scratch"],
+            "git commit -m x": ["/w"],
+            "git push": ["/w"],
+            "echo x > /other/file": ["/other/file"],
+            "echo x > rel.txt": ["/w/rel.txt"],
+        }
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(gate.classify("claude", "Bash", {"command": command}, "/w"),
+                                 ("shell", expected))
+        self.assertIn("/w", gate.classify("claude", "Bash",
+                                        {"command": "echo x > $TARGET"}, "/w")[1])
+        # The existing write heuristic does not classify these spellings as
+        # writes; exercise their resolution without changing classification.
+        with mock.patch.object(gate, "_simple_shell_writes", return_value=True):
+            self.assertEqual(gate._shell_write_targets("git --work-tree /s commit", "/w"),
+                             [("/w", False), ("/s", False)])
+            self.assertEqual(gate._shell_write_targets("git --git-dir /s/.git commit", "/w"),
+                             [("/w", False), ("/s/.git", False)])
+        self.assertEqual(gate.classify("claude", "Bash",
+                                      {"command": "git --work-tree=/s commit"}, "/w"),
+                         ("shell", ["/w", "/s"]))
 
 
 class ShellWordTests(unittest.TestCase):
@@ -371,10 +434,10 @@ class JudgmentTests(GateCase):
         reading = gate.judge("claude", "Bash", {"command": f"cat {forged}"}, str(self.repo),
                              state_root=str(self.state), clock=self.clock, protected=protected)
         self.assertTrue(reading.allowed)
-        # A write that only names an ancestor without acting on the tree is judged by receipt, not refused.
+        # The git invocation targets the ancestor outside either repository.
         commit = gate.judge("claude", "Bash", {"command": f"git -C {self.base} commit -m x"}, str(self.repo),
                             state_root=str(self.state), clock=self.clock, protected=protected)
-        self.assertEqual(commit.code, "routing_receipt_valid")
+        self.assertEqual(commit.code, "outside_repository")
         normal = gate.judge("claude", "Edit", {"file_path": str(self.repo / "a")}, str(self.repo),
                             state_root=str(self.state), clock=self.clock, protected=protected)
         self.assertEqual(normal.code, "routing_receipt_valid")
