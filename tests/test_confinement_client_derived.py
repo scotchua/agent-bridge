@@ -119,12 +119,16 @@ class LaneWiringTests(unittest.TestCase):
         patch.start(); self.addCleanup(patch.stop)
         self.store = home / ".agent-bridge" / "claude-home"
         self.repo = self.root / "repo"; self.repo.mkdir()
-        for argv in (["git", "init", "-q"], ["git", "config", "user.email", "t@example.invalid"],
-                     ["git", "config", "user.name", "T"]):
+        # The host's resolved git, not a bare "git": on macOS /usr/bin/git is
+        # an xcrun shim that loads from Xcode.app, which a job's verification
+        # sandbox does not let it read (CONF-T4). The lanes use this resolver.
+        git = str(hostenv.resolve_git())
+        for argv in ([git, "init", "-q"], [git, "config", "user.email", "t@example.invalid"],
+                     [git, "config", "user.name", "T"]):
             subprocess.run(argv, cwd=self.repo, check=True)
         (self.repo / "value.txt").write_text("before\n")
-        subprocess.run(["git", "add", "value.txt"], cwd=self.repo, check=True)
-        subprocess.run(["git", "commit", "-qm", "base"], cwd=self.repo, check=True)
+        subprocess.run([git, "add", "value.txt"], cwd=self.repo, check=True)
+        subprocess.run([git, "commit", "-qm", "base"], cwd=self.repo, check=True)
         self.brief = self.root / "brief.md"; self.brief.write_text("Synthetic change.\n")
         self.fake = self.root / "fakebin"
         self.fake.write_text("#!/bin/sh\nexit 0\n")
