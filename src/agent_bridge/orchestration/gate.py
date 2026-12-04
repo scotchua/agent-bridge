@@ -443,18 +443,73 @@ def _worktree_shared_owner(worktree: str) -> str | None:
 
 
 def _contained_shell(commands: list | None, targets: list | None,
-                     worktree: str) -> bool:
+                     worktree: str, cwd: str) -> bool:
     """Grant the exemption only to simple, resolved file operations.
 
     These programs neither intentionally invoke other programs nor write Git
     state. Readers are included only to permit ordinary redirected output.
     Path-qualified executables are opaque and do not earn the exemption.
+    Link creation, recursive or link-preserving copies, and dereferencing
+    options are excluded, as are recursive chmod, symlink components and
+    multiply linked files. A prior copy, move
+    or directory creation in a compound command may change later paths, so
+    such commands are conservatively excluded. Copying into an existing
+    directory is opaque because the actual destination is a child of it.
     """
-    safe = {"cp", "mv", "rm", "touch", "mkdir", "rmdir", "ln", "tee",
+    safe = {"cp", "mv", "rm", "touch", "mkdir", "rmdir", "tee",
             "chmod", "truncate", "echo", "printf", "cat", "true"}
-    return (commands is not None and targets is not None and bool(targets)
+    if not (commands is not None and targets is not None and bool(targets)
             and all(words and words[0] in safe for words, _ in commands)
-            and all(_under(path, worktree) for path, _ in targets))
+            and all(_under(path, worktree) for path, _ in targets)):
+        return False
+    if any(words[0] in {"cp", "mv", "mkdir"} for words, _ in commands[:-1]):
+        return False
+    try:
+        for path, _ in targets:
+            if os.path.isfile(path) and os.stat(path).st_nlink > 1:
+                return False
+    except OSError:
+        return False
+    for words, redirects in commands:
+        name = words[0]
+        options = [word for word in words[1:] if word.startswith("-")]
+        forbidden = {"cp": ("lsLHadrRP", {"--link", "--symbolic-link", "--dereference",
+                                             "--recursive", "--archive", "--no-dereference",
+                                             "--preserve"}),
+                     "chmod": ("RLH", {"--recursive", "--dereference"})}
+        if name in forbidden:
+            short, long = forbidden[name]
+            if any(option.split("=", 1)[0] in long or
+                   (option.startswith("-") and not option.startswith("--")
+                    and any(flag in option[1:] for flag in short))
+                   for option in options):
+                return False
+        if name == "cp" and any(tree and os.path.isdir(path) for path, tree in targets):
+            return False
+        # Check lexical operands as well as resolved targets: realpath alone
+        # erases evidence of a symlink pointing back inside the worktree.
+        for value in [*words[1:], *(value for _, value in redirects)]:
+            if ".." in value.replace("\\", "/").split("/"):
+                return False
+            path = os.path.abspath(os.path.join(cwd, value))
+            if not _under(path, worktree):
+                continue
+            relative = os.path.relpath(path, worktree)
+            component = worktree
+            try:
+                for part in relative.split(os.sep):
+                    component = os.path.join(component, part)
+                    if os.path.islink(component):
+                        return False
+                    try:
+                        info = os.lstat(component)
+                    except FileNotFoundError:
+                        break
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                        return False
+            except OSError:
+                return False
+    return True
 
 def _all_enclosing_repos(path: str) -> list[str]:
     found: list[str] = []
@@ -2851,20 +2906,20 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
         # the classifier's target list. For each nested worktree, drop its
         # parent only when every write is demonstrably contained there.
         git_paths = _git_working_directories(commands, cwd) if commands is not None else []
+        for path in git_paths:
+            repo_set.update(enclosing_repos(path))
         for path in [cwd, *paths, *git_paths]:
             chain = _all_enclosing_repos(path)
+            for worktree in chain:
+                owner = _worktree_shared_owner(worktree)
+                if owner and not _contained_shell(
+                        commands, targets if resolved_targets else None, worktree, cwd):
+                    repo_set.add(owner)
             for i, repo in enumerate(chain):
                 if any(_linked_worktree_of(inner, repo)
-                       and not _contained_shell(commands, targets if resolved_targets else None, inner)
+                       and not _contained_shell(commands, targets if resolved_targets else None, inner, cwd)
                        for inner in chain[:i]):
                     repo_set.add(repo)
-        # A linked worktree can live outside the owning checkout. Only
-        # effective Git working directories acquire this additional owner.
-        for path in git_paths:
-            for worktree in _all_enclosing_repos(path):
-                owner = _worktree_shared_owner(worktree)
-                if owner:
-                    repo_set.add(owner)
     repos = tuple(sorted(repo_set))
     if not repos:
         return Decision("allow", "outside_repository",
