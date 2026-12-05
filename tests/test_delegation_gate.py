@@ -437,10 +437,10 @@ class JudgmentTests(GateCase):
         reading = gate.judge("claude", "Bash", {"command": f"cat {forged}"}, str(self.repo),
                              state_root=str(self.state), clock=self.clock, protected=protected)
         self.assertTrue(reading.allowed)
-        # The git invocation also charges its repository working directory.
+        # The git invocation targets the ancestor outside either repository.
         commit = gate.judge("claude", "Bash", {"command": f"git -C {self.base} commit -m x"}, str(self.repo),
                             state_root=str(self.state), clock=self.clock, protected=protected)
-        self.assertEqual(commit.code, "routing_receipt_valid")
+        self.assertEqual(commit.code, "outside_repository")
         normal = gate.judge("claude", "Edit", {"file_path": str(self.repo / "a")}, str(self.repo),
                             state_root=str(self.state), clock=self.clock, protected=protected)
         self.assertEqual(normal.code, "routing_receipt_valid")

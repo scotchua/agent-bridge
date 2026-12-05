@@ -2146,21 +2146,20 @@ class TheRoutingEscapeAnAdversarialReviewFound(AutoCase):
 
 
 class RestartAndReuse(AutoCase):
-    def test_git_in_another_repository_decides_for_cwd_and_target(self):
+    def test_git_in_another_repository_only_decides_for_its_target(self):
         other = git_repo(self.base / "other")
         payload = {"tool_name": "Bash",
                    "tool_input": {"command": f"git -C {shlex.quote(str(other))} push origin main"},
                    "cwd": str(self.repo)}
         self.assertAllowed(self.run_hook("claude", payload))
-        cwd_receipt = self.receipt_for(self.repo)
-        self.assertIsNotNone(cwd_receipt)
+        self.assertIsNone(self.receipt_for(self.repo))
         receipt = self.receipt_for(other)
         self.assertIsNotNone(receipt)
         import contextlib
         # closing(): on Windows an unclosed connection keeps the temp dir.
         with contextlib.closing(sqlite3.connect(self.db)) as db:
             items = {row[0] for row in db.execute("SELECT item_id FROM stages")}
-        self.assertEqual(items, {cwd_receipt["item_id"], receipt["item_id"]})
+        self.assertEqual(items, {receipt["item_id"]})
 
     def test_the_decision_survives_into_the_next_hook_process(self):
         """Each tool call is a new process; the decision must be on disk."""

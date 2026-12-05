@@ -106,6 +106,37 @@ class WorktreeContainment(unittest.TestCase):
         with mock.patch.object(gate.os, 'lstat', side_effect=failing):
             self.assertIn(str(self.repo), self.judge('Edit', {'file_path': target}).repos)
 
+    def test_shell_cwd_charges_only_linked_worktrees(self):
+        other = self.base / 'other'
+        other.mkdir()
+        self.git(other, 'init', '-q')
+        loose = self.base / 'loose'
+        decision = self.judge('Bash', {'command': f'echo x > {loose}'}, cwd=self.repo)
+        self.assertEqual(decision.code, 'outside_repository')
+        self.assertEqual(self.judge('Bash', {'command': f'git -C {other} push'},
+                                    cwd=self.repo).repos, (str(other),))
+        outside = self.base / 'outside-wt'
+        self.git(self.repo, 'worktree', 'add', '-qb', 'outside', str(outside))
+        for worktree in (self.worktree, outside):
+            with self.subTest(worktree=worktree):
+                repos = self.judge('Bash', {'command': f'echo x > {loose}'}, cwd=worktree).repos
+                self.assertEqual(set(repos), {str(worktree), str(self.repo)})
+
+    def test_case_insensitive_git_components_and_symlinks(self):
+        outside = self.base / 'outside-wt'
+        self.git(self.repo, 'worktree', 'add', '-qb', 'outside', str(outside))
+        for worktree in (self.worktree, outside):
+            (worktree / 'sub').mkdir()
+            (worktree / 'plain').mkdir()
+            (worktree / 'sub' / '.git').symlink_to(worktree / 'plain', target_is_directory=True)
+            (worktree / 'alias').symlink_to(worktree / '.git')
+            for tool in ('Edit', 'Write', 'NotebookEdit'):
+                for target in (worktree / '.GIT', worktree / 'sub' / '.Git' / 'config',
+                               worktree / 'sub' / '.git' / 'f', worktree / 'alias'):
+                    with self.subTest(worktree=worktree, tool=tool, target=target):
+                        payload = {'file_path': str(target), 'notebook_path': str(target)}
+                        self.assertIn(str(self.repo), self.judge(tool, payload, cwd=worktree).repos)
+
     def test_new_shell_escapes_charge_owner(self):
         w, r = self.worktree, self.repo
         outside = self.base / 'outside-wt'
@@ -167,7 +198,7 @@ class WorktreeContainment(unittest.TestCase):
                        'git -C sub commit -m x'):
             with self.subTest(suffix=suffix):
                 self.assertIn(str(other), self.judge('Bash', {'command': f'cd {other}; {suffix}'}, cwd=self.base).repos)
-        for directory, cwd, expected in [(other, self.repo, (self.repo, other)),
+        for directory, cwd, expected in [(other, self.repo, (other,)),
                                           (vendor, self.repo, (self.repo, vendor)),
                                           (self.worktree, self.repo, (self.repo, self.worktree)),
                                           (outside, self.base, (self.repo, outside))]:

@@ -2834,15 +2834,19 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
     if kind == "shell":
         commands = _shell_commands(command)
         git_paths = _git_working_directories(commands, cwd) if commands is not None else []
-        # Shell effects are not confined to the parsed targets. Charge every
-        # enclosing checkout and each verified linked worktree's shared owner.
-        for path in [cwd, *paths, *git_paths]:
+        # Charge target chains and each linked worktree's shared owner.
+        for path in [*paths, *git_paths]:
             chain = _all_enclosing_repos(path)
             repo_set.update(chain)
             for worktree in chain:
                 owner = _worktree_shared_owner(worktree)
                 if owner:
                     repo_set.add(owner)
+        # An opaque shell write from a linked worktree can affect its owner.
+        for worktree in _all_enclosing_repos(cwd):
+            owner = _worktree_shared_owner(worktree)
+            if owner:
+                repo_set.update((worktree, owner))
     else:
         for path in paths:
             lexical = os.path.abspath(path)
@@ -2864,7 +2868,7 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                 def git_component(target: str) -> bool:
                     if not _under(target, worktree):
                         return False
-                    return any(os.path.normcase(part) == os.path.normcase(".git")
+                    return any(part.casefold() == ".git"
                                for part in os.path.relpath(target, worktree).split(os.sep))
 
                 # Check lexical components without resolving symlinks.
@@ -2872,7 +2876,7 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                     relative = os.path.relpath(lexical, worktree)
                     lexical_git = (relative != os.pardir
                                    and not relative.startswith(os.pardir + os.sep)
-                                   and any(os.path.normcase(part) == os.path.normcase(".git")
+                                   and any(part.casefold() == ".git"
                                            for part in relative.split(os.sep)))
                     info = os.lstat(resolved)
                     linked = stat.S_ISREG(info.st_mode) and info.st_nlink > 1
