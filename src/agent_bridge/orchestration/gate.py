@@ -2830,7 +2830,8 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
             return task_decision
     # Every enclosing repository, so a nested .git cannot shadow an outer
     # routed decision. See enclosing_repos for the escape this closes.
-    repo_set = {repo for path in paths for repo in enclosing_repos(path)}
+    repo_set = {repo for path in paths for repo in enclosing_repos(
+        os.path.realpath(os.path.join(cwd, path)) if kind == "edit" else path)}
     if kind == "shell":
         commands = _shell_commands(command)
         git_paths = _git_working_directories(commands, cwd) if commands is not None else []
@@ -2842,15 +2843,25 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                 owner = _worktree_shared_owner(worktree)
                 if owner:
                     repo_set.add(owner)
-        # An opaque shell write from a linked worktree can affect its owner.
-        for worktree in _all_enclosing_repos(cwd):
-            owner = _worktree_shared_owner(worktree)
-            if owner:
-                repo_set.update((worktree, owner))
+        # A shell write from a linked worktree can affect its owner.
+        redirects = [target for _, entries in commands for operator, target in entries
+                     if operator != "<"] if commands is not None else []
+        null_only = (resolved_targets and not git_paths and redirects
+                     and all(_shell_words(target) == [os.devnull] for target in redirects)
+                     and all(path == os.devnull for path in paths)
+                     and all(path == os.devnull for path, _ in targets))
+        if not null_only:
+            for worktree in _all_enclosing_repos(cwd):
+                owner = _worktree_shared_owner(worktree)
+                if owner:
+                    repo_set.update((worktree, owner))
     else:
         for path in paths:
             lexical = os.path.abspath(path)
-            resolved = os.path.realpath(lexical)
+            resolved = os.path.realpath(os.path.join(cwd, path))
+            entry = os.path.join(os.path.realpath(os.path.dirname(os.path.join(cwd, path))),
+                                 os.path.basename(path))
+            repo_set.update(enclosing_repos(os.path.dirname(entry)))
             # Walk lexical ancestors too: resolving the target first can hide
             # the worktree when a link points outside it.
             current = lexical
@@ -2885,7 +2896,9 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                 except (OSError, ValueError):
                     lexical_git = False
                     linked = True
-                if lexical_git or git_component(resolved) or not _under(resolved, worktree) or linked:
+                if (lexical_git or git_component(resolved) or not _under(resolved, worktree)
+                        or not _under(os.path.dirname(entry), worktree)
+                        or os.pardir in path.split(os.sep) or linked):
                     repo_set.add(owner)
     repos = tuple(sorted(repo_set))
     if not repos:

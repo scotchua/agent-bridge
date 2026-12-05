@@ -106,6 +106,74 @@ class WorktreeContainment(unittest.TestCase):
         with mock.patch.object(gate.os, 'lstat', side_effect=failing):
             self.assertIn(str(self.repo), self.judge('Edit', {'file_path': target}).repos)
 
+    def test_edit_symlink_parent_and_dotdot(self):
+        outside = self.base / 'outside-wt'
+        self.git(self.repo, 'worktree', 'add', '-qb', 'outside', str(outside))
+        (self.repo / 'deep' / 'dir').mkdir(parents=True)
+        for worktree in (self.worktree, outside):
+            (worktree / 'link').symlink_to(self.repo / 'deep' / 'dir', target_is_directory=True)
+            (worktree / 'inside').mkdir()
+            for target in (str(worktree / 'link') + '/../x', 'link/../x', 'inside/../x'):
+                for tool in ('Edit', 'Write', 'NotebookEdit'):
+                    with self.subTest(worktree=worktree, target=target, tool=tool):
+                        payload = {'file_path': target, 'notebook_path': target}
+                        self.assertIn(str(self.repo), self.judge(tool, payload, cwd=worktree).repos)
+                patch = f'*** Begin Patch\n*** Update File: {target}\n@@\n-a\n+b\n*** End Patch'
+                decision = gate.judge('codex', 'apply_patch', patch, str(worktree),
+                                      state_root=str(self.base / 'state'))
+                self.assertIn(str(self.repo), decision.repos)
+
+    def test_entry_symlink_into_worktree_charges_lexical_repo(self):
+        target = self.repo / 'sym'
+        target.symlink_to(self.worktree / 'f')
+        for tool in ('Write', 'Edit'):
+            with self.subTest(tool=tool):
+                self.assertEqual(set(self.judge(tool, {'file_path': str(target)}).repos),
+                                 {str(self.repo), str(self.worktree)})
+        for operation in (f'*** Delete File: {target}',
+                          f'*** Update File: {target}\n*** Move to: {self.worktree}/moved'):
+            patch = f'*** Begin Patch\n{operation}\n*** End Patch'
+            decision = gate.judge('codex', 'apply_patch', patch, str(self.worktree),
+                                  state_root=str(self.base / 'state'))
+            self.assertEqual(set(decision.repos), {str(self.repo), str(self.worktree)})
+        external_link = self.base / 'sym'
+        external_link.symlink_to(self.worktree / 'f')
+        self.assertEqual(set(self.judge('Edit', {'file_path': str(external_link)}).repos),
+                         {str(self.repo), str(self.worktree)})
+
+    def test_dotdot_resolves_target_repository_before_routing(self):
+        other = self.base / 'other'
+        (other / 'deep' / 'dir').mkdir(parents=True)
+        self.git(other, 'init', '-q')
+        (self.worktree / 'link').symlink_to(other / 'deep' / 'dir', target_is_directory=True)
+        decision = self.judge('Edit', {'file_path': 'link/../x'})
+        self.assertIn(str(other), decision.repos)
+        self.assertIn(str(self.repo), decision.repos)
+
+    def test_multiedit_and_patch_inside_worktree(self):
+        self.assertEqual(self.judge('MultiEdit', {'file_path': str(self.worktree / 'f')}).repos,
+                         (str(self.worktree),))
+        for operation in ('Add', 'Update'):
+            patch = f'*** Begin Patch\n*** {operation} File: f\n+content\n*** End Patch'
+            decision = gate.judge('codex', 'apply_patch', patch, str(self.worktree),
+                                  state_root=str(self.base / 'state'))
+            self.assertEqual(decision.repos, (str(self.worktree),))
+
+    def test_dev_null_shell_commands_do_not_charge_worktree(self):
+        outside = self.base / 'outside-wt'
+        self.git(self.repo, 'worktree', 'add', '-qb', 'outside', str(outside))
+        for worktree in (self.worktree, outside):
+            for command in ('ls 2>/dev/null', 'git status 2>/dev/null',
+                            'grep -r foo . >/dev/null 2>&1', 'cat f.txt > /dev/null',
+                            'echo x > /dev/null'):
+                with self.subTest(worktree=worktree, command=command):
+                    decision = self.judge('Bash', {'command': command}, cwd=worktree)
+                    self.assertEqual((decision.code, decision.repos), ('outside_repository', ()))
+            for command in ('echo x > f', "bash -c 'git commit -am x'"):
+                with self.subTest(worktree=worktree, command=command):
+                    self.assertEqual(set(self.judge('Bash', {'command': command}, cwd=worktree).repos),
+                                     {str(worktree), str(self.repo)})
+
     def test_shell_cwd_charges_only_linked_worktrees(self):
         other = self.base / 'other'
         other.mkdir()
