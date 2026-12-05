@@ -269,6 +269,241 @@ class CapacityFeedTests(unittest.TestCase):
         self.assertEqual(self.run_feed()["claude"]["action"], "kept_existing_refusal")
         self.assertEqual(self.row("claude")["fresh_until"], NOW + 7200)
 
+    def write_codex_at(self, used, resets_at, *, buckets=None, received_at=None):
+        received_at = self.clock.now - 1 if received_at is None else received_at
+        if buckets is None:
+            buckets = [codex_bucket(used, resets_in=resets_at - NOW,
+                                    freshness_at=self.clock.now - 1)]
+        self.write("codex", snapshot("codex", buckets, received_at=received_at))
+
+    def test_reset_evidence_cannot_cross_another_writers_hold(self):
+        self.router.observe_capacity(CapacityObservation(
+            "codex", NOW, NOW + 3600, False, "quota:exhausted"), trusted=True)
+        self.write_codex_at(95, NOW + 3 * 3600)
+        self.assertEqual(self.run_feed()["codex"]["action"], "refused")
+        self.assertEqual(self.router.refusal_causes("codex")["hold_until"], NOW + 3600)
+        before = self.row("codex").copy()
+        self.clock.now += 600
+        self.write_codex_at(8, NOW + 4 * 3600)
+        result = self.run_feed()["codex"]
+        self.assertEqual((result["action"], result["reason"]),
+                         ("kept_existing_refusal", "covers_earlier_refusal"))
+        self.assertEqual(self.row("codex"), before)
+        self.router.observe_capacity(CapacityObservation(
+            "codex", self.clock.now, self.clock.now + 60, True, PRESENCE_SOURCE), trusted=True)
+        self.assertEqual(self.row("codex")["source"], capacity_feed.FEED_SOURCE)
+        self.clock.now = NOW + 3601
+        self.write_codex_at(8, NOW + 4 * 3600)
+        self.assertEqual(self.run_feed()["codex"]["action"], "ended_own_refusal")
+        self.router.observe_capacity(CapacityObservation(
+            "codex", self.clock.now, self.clock.now + 60, True, PRESENCE_SOURCE), trusted=True)
+        self.assertEqual(self.row("codex")["source"], PRESENCE_SOURCE)
+
+    def test_legacy_feeder_refusal_hold_survives_extension(self):
+        self.router.observe_capacity(CapacityObservation(
+            "codex", NOW, NOW + 3600, False, capacity_feed.FEED_SOURCE), trusted=True)
+        self.write_codex_at(95, NOW + 3 * 3600)
+        self.run_feed()
+        record = self.router.refusal_causes("codex")
+        self.assertEqual(record["hold_until"], NOW + 3600)
+        self.clock.now += 600
+        self.write_codex_at(8, NOW + 4 * 3600)
+        self.assertEqual(self.run_feed()["codex"]["reason"], "covers_earlier_refusal")
+
+    def test_reset_evidence_requires_a_lower_used_percent(self):
+        self.write_codex_at(95, NOW + 3600)
+        self.run_feed(ceiling=90)
+        before = self.row("codex").copy()
+        self.clock.now += 10
+        self.write_codex_at(96, NOW + 4200)
+        result = self.run_feed(ceiling=99)["codex"]
+        self.assertEqual((result["action"], result["reason"]),
+                         ("kept_existing_refusal", "no_reset_evidence"))
+        self.assertEqual(self.row("codex"), before)
+
+    def test_reset_evidence_lifts_with_lower_used_percent(self):
+        self.write_codex_at(95, NOW + 3600)
+        self.run_feed(ceiling=90)
+        self.clock.now += 10
+        self.write_codex_at(50, NOW + 4200)
+        result = self.run_feed(ceiling=99)["codex"]
+        self.assertEqual((result["action"], result["reason"]),
+                         ("ended_own_refusal", "reset_observed"))
+
+    def test_reset_evidence_must_be_newer_than_refusal(self):
+        self.write_codex_at(95, NOW + 3600)
+        self.run_feed()
+        self.clock.now += 10
+        self.write_codex_at(8, NOW + 4200, received_at=NOW)
+        result = self.run_feed()["codex"]
+        self.assertEqual((result["action"], result["reason"]),
+                         ("kept_existing_refusal", "evidence_not_newer"))
+
+    def test_invalid_reset_snapshots_do_not_lift(self):
+        self.write_codex_at(95, NOW + 3600)
+        self.run_feed()
+        before = self.row("codex").copy()
+        self.clock.now += 10
+        cases = {
+            "stale": snapshot("codex", [codex_bucket(8, resets_in=4200)],
+                              received_at=self.clock.now - 71 * 60),
+            "future": snapshot("codex", [codex_bucket(8, resets_in=4200)],
+                               received_at=self.clock.now + capacity_feed.CLOCK_SKEW_SECONDS + 1),
+            "malformed": snapshot("codex", [codex_bucket(8, resets_in=4200, used_percent="8")],
+                                  received_at=self.clock.now - 1),
+        }
+        for name, data in cases.items():
+            with self.subTest(name=name):
+                self.write("codex", data)
+                self.assertEqual(self.run_feed()["codex"]["action"], "none")
+                self.assertEqual(self.row("codex"), before)
+
+    def test_causes_merge_on_kept_refusal_and_extension(self):
+        self.write_codex_at(95, NOW + 7200)
+        self.run_feed()
+        self.clock.now += 10
+        self.write_codex_at(95, NOW + 3600, buckets=[
+            codex_bucket(95, scope="primary", resets_in=7200, freshness_at=self.clock.now - 1),
+            codex_bucket(95, scope="secondary", resets_in=3600, freshness_at=self.clock.now - 1)])
+        self.assertEqual(self.run_feed()["codex"]["action"], "kept_existing_refusal")
+        causes = json.loads(self.router.refusal_causes("codex")["causes"])
+        self.assertEqual({cause["key"] for cause in causes},
+                         {"codex|primary|codex|300", "codex|secondary|codex|300"})
+        self.write_codex_at(8, NOW + 8000, buckets=[codex_bucket(
+            8, scope="primary", resets_in=8000, freshness_at=self.clock.now - 1)])
+        self.assertEqual(self.run_feed()["codex"]["reason"], "no_reset_evidence")
+
+        self.router.retract_capacity("codex", source=capacity_feed.FEED_SOURCE)
+        self.clock.now += 10
+        self.write_codex_at(95, NOW + 3600)
+        self.run_feed()
+        self.clock.now += 10
+        self.write_codex_at(95, NOW + 7200, buckets=[codex_bucket(
+            95, scope="secondary", resets_in=7200, freshness_at=self.clock.now - 1)])
+        self.assertEqual(self.run_feed()["codex"]["action"], "refused")
+        causes = json.loads(self.router.refusal_causes("codex")["causes"])
+        self.assertEqual({cause["key"] for cause in causes},
+                         {"codex|primary|codex|300", "codex|secondary|codex|300"})
+        self.clock.now += 10
+        self.write_codex_at(8, NOW + 8000, buckets=[codex_bucket(
+            8, scope="secondary", resets_in=8000, freshness_at=self.clock.now - 1)])
+        self.assertEqual(self.run_feed()["codex"]["reason"], "no_reset_evidence")
+
+    def test_merged_causes_block_until_every_window_resets(self):
+        first = codex_bucket(95, scope="primary", resets_in=3600)
+        second = codex_bucket(95, scope="secondary", resets_in=7200)
+        self.write("codex", snapshot("codex", [first, second]))
+        self.run_feed()
+        self.clock.now += 10
+        self.write_codex_at(8, NOW + 4200, buckets=[codex_bucket(
+            8, scope="primary", resets_in=4200, freshness_at=self.clock.now - 1)])
+        self.assertEqual(self.run_feed()["codex"]["reason"], "no_reset_evidence")
+        self.clock.now = NOW + 3601
+        self.write_codex_at(8, NOW + 8000, buckets=[
+            codex_bucket(8, scope="primary", resets_in=8000, freshness_at=self.clock.now - 1),
+            codex_bucket(8, scope="secondary", resets_in=8000, freshness_at=self.clock.now - 1)])
+        self.assertEqual(self.run_feed()["codex"]["action"], "ended_own_refusal")
+
+    def test_claude_absent_weekly_cause_blocks_five_hour_reset(self):
+        self.write("claude", snapshot("claude", [
+            claude_bucket(95, window="five_hour", resets_in=3600),
+            claude_bucket(95, window="seven_day", resets_in=7200)]))
+        self.run_feed()
+        self.clock.now += 10
+        self.write("claude", snapshot("claude", [claude_bucket(
+            8, window="five_hour", resets_in=4200, freshness_at=self.clock.now - 1)],
+            received_at=self.clock.now - 1))
+        self.assertEqual(self.run_feed()["claude"]["reason"], "no_reset_evidence")
+        self.clock.now = NOW + 3601
+        self.write("claude", snapshot("claude", [
+            claude_bucket(8, window="five_hour", resets_in=8000, freshness_at=self.clock.now - 1),
+            claude_bucket(8, window="seven_day", resets_in=8000, freshness_at=self.clock.now - 1)],
+            received_at=self.clock.now - 1))
+        self.assertEqual(self.run_feed()["claude"]["action"], "ended_own_refusal")
+
+    def test_reset_evidence_ends_only_its_own_refusal(self):
+        old_reset = NOW + 3600
+        self.write_codex_at(95, old_reset)
+        self.run_feed()
+        self.clock.now += 10
+        self.write_codex_at(8, old_reset + capacity_feed.RESET_ADVANCE_SECONDS)
+        result = self.run_feed()["codex"]
+        row = self.row("codex")
+        self.assertEqual((result["action"], result["reason"]),
+                         ("ended_own_refusal", "reset_observed"))
+        self.assertEqual((row["available"], row["source"]),
+                         (0, capacity_feed.FEED_SOURCE))
+        self.assertLess(row["fresh_until"], self.clock.now)
+        self.assertEqual(self.status("codex"), "stale")
+        policy = types.SimpleNamespace(declared_routes=frozenset({"codex"}))
+        autodecide._observe_declared_routes(self.router, policy, client="claude")
+        self.assertEqual((self.status("codex"), self.row("codex")["source"]),
+                         ("available", DECLARED_SOURCE))
+
+    def test_capped_weekly_refusal_lifts_on_new_weekly_window(self):
+        old_reset = NOW + 7 * 86400
+        self.write_codex_at(95, old_reset)
+        self.run_feed()
+        self.assertEqual(self.row("codex")["fresh_until"], NOW + MAX_FRESHNESS_SECONDS)
+        self.clock.now += 601
+        self.write_codex_at(8, self.clock.now + 7 * 86400)
+        self.assertEqual(self.run_feed()["codex"]["action"], "ended_own_refusal")
+
+    def test_lower_number_without_advanced_reset_does_not_lift(self):
+        old_reset = NOW + 3600
+        self.write_codex_at(95, old_reset)
+        self.run_feed()
+        self.clock.now += 10
+        self.write_codex_at(8, old_reset + capacity_feed.RESET_ADVANCE_SECONDS - 1)
+        result = self.run_feed()["codex"]
+        self.assertEqual((result["action"], result["reason"]),
+                         ("kept_existing_refusal", "no_reset_evidence"))
+
+    def test_never_lifts_another_writer_or_legacy_feeder_row(self):
+        old_reset = NOW + 3600
+        self.router.observe_capacity(CapacityObservation(
+            "codex", NOW, NOW + 600, False, "quota:exhausted"), trusted=True)
+        self.clock.now += 10
+        self.write_codex_at(8, old_reset + 600)
+        self.assertEqual(self.run_feed()["codex"]["action"], "none")
+        self.assertEqual(self.row("codex")["source"], "quota:exhausted")
+        self.router.observe_capacity(CapacityObservation(
+            "codex", self.clock.now, self.clock.now + 600, False,
+            capacity_feed.FEED_SOURCE), trusted=True)
+        self.clock.now += 10
+        self.write_codex_at(8, old_reset + 1200)
+        result = self.run_feed()["codex"]
+        self.assertEqual((result["action"], result["reason"]),
+                         ("kept_existing_refusal", "no_cause_record"))
+
+    def test_absent_or_duplicate_cause_bucket_is_not_reset_evidence(self):
+        old_reset = NOW + 3600
+        self.write_codex_at(95, old_reset)
+        self.run_feed()
+        self.clock.now += 10
+        absent = codex_bucket(0, status="unknown (absent)")
+        self.write_codex_at(0, old_reset + 600, buckets=[absent])
+        self.assertEqual(self.run_feed()["codex"]["action"], "none")
+        self.assertEqual(self.status("codex"), "unavailable")
+        first = codex_bucket(8, resets_in=old_reset + 600 - NOW,
+                             freshness_at=self.clock.now - 1)
+        duplicate = codex_bucket(7, resets_in=old_reset + 600 - NOW,
+                                 freshness_at=self.clock.now - 1)
+        self.write_codex_at(0, old_reset + 600, buckets=[first, duplicate])
+        self.assertEqual(self.run_feed()["codex"]["reason"], "no_reset_evidence")
+
+    def test_reset_lift_dry_run_writes_nothing(self):
+        old_reset = NOW + 3600
+        self.write_codex_at(95, old_reset)
+        self.run_feed()
+        before = self.row("codex").copy()
+        self.clock.now += 10
+        self.write_codex_at(8, old_reset + 600)
+        result = self.run_feed(dry_run=True)["codex"]
+        self.assertEqual((result["action"], result["reason"]),
+                         ("would_end_refusal", "reset_observed"))
+        self.assertEqual(self.row("codex"), before)
+
     def test_ceiling_must_be_set_and_sane(self):
         for value in (0, -1, 101, float("nan"), True, None, "90"):
             with self.subTest(value=value), self.assertRaises(ValueError):
