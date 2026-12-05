@@ -479,9 +479,11 @@ def _git_working_directories(commands: list, cwd: str) -> list[str]:
         name = _program_name(words[0]).lower()
         if name == "cd" and len(words) == 2:
             current = os.path.realpath(os.path.join(current, words[1]))
-        elif name == "git" and _simple_shell_writes(words):
+        elif name == "git":
             target = current
             index = 1
+            git_dir = False
+            work_tree = None
             while index < len(words):
                 word = words[index]
                 if word == "-C" and index + 1 < len(words):
@@ -489,12 +491,25 @@ def _git_working_directories(commands: list, cwd: str) -> list[str]:
                     target = os.path.realpath(os.path.join(target, words[index]))
                 elif word.startswith("-C") and len(word) > 2:
                     target = os.path.realpath(os.path.join(target, word[2:]))
-                elif word in ("-c", "--git-dir", "--work-tree", "--namespace"):
+                elif word in ("--git-dir", "--work-tree") and index + 1 < len(words):
+                    index += 1
+                    if word == "--git-dir":
+                        git_dir = True
+                    else:
+                        work_tree = words[index]
+                elif word.startswith("--git-dir="):
+                    git_dir = True
+                elif word.startswith("--work-tree="):
+                    work_tree = word.split("=", 1)[1]
+                elif word in ("-c", "--namespace"):
                     index += 1
                 elif not word.startswith("-"):
                     break
                 index += 1
-            result.append(target)
+            if _simple_shell_writes(words) or _simple_shell_writes([words[0], *words[index:]]):
+                if git_dir and work_tree is not None:
+                    target = os.path.realpath(os.path.join(target, work_tree))
+                result.append(target)
     return result
 
 
@@ -2846,18 +2861,40 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
         # A shell write from a linked worktree can affect its owner.
         redirects = [target for _, entries in commands for operator, target in entries
                      if operator != "<"] if commands is not None else []
+        def null_sink(path: str) -> bool:
+            normalized = os.path.normpath(path)
+            # POSIX permits two leading slashes; treat the device spelling alike.
+            if normalized.startswith("//"):
+                normalized = normalized[1:]
+            return (normalized == os.devnull
+                    or normalized in {"/dev/stdout", "/dev/stderr", "/dev/tty"}
+                    or re.fullmatch(r"/dev/fd/\d+", normalized) is not None)
+
+        safe_readers = {"echo", "printf", "ls", "cat", "grep", "egrep", "fgrep",
+                        "rg", "head", "tail", "wc", "true", "false"}
         null_only = (resolved_targets and not git_paths and redirects
-                     and all(_shell_words(target) == [os.devnull] for target in redirects)
-                     and all(path == os.devnull for path in paths)
-                     and all(path == os.devnull for path, _ in targets))
+                     and all(words and _program_name(words[0]).lower() in safe_readers
+                             and not _simple_shell_writes(words) for words, _ in commands)
+                     and all(null_sink(target) for target in redirects)
+                     and all(null_sink(path) for path in paths)
+                     and all(null_sink(path) for path, _ in targets))
         if not null_only:
             for worktree in _all_enclosing_repos(cwd):
                 owner = _worktree_shared_owner(worktree)
                 if owner:
                     repo_set.update((worktree, owner))
     else:
-        for path in paths:
-            lexical = os.path.abspath(path)
+        raw_paths = _edit_paths(client, tool_input, "")
+        for path, raw in zip(paths, raw_paths):
+            lexical = os.path.normpath(os.path.join(cwd, path))
+            repo_set.update(enclosing_repos(lexical))
+            if raw != raw.strip() or raw.startswith("~"):
+                expanded = os.path.join(cwd, os.path.expanduser(raw.strip()))
+                repo_set.update(enclosing_repos(expanded))
+                for worktree in _all_enclosing_repos(cwd):
+                    owner = _worktree_shared_owner(worktree)
+                    if owner:
+                        repo_set.add(owner)
             resolved = os.path.realpath(os.path.join(cwd, path))
             entry = os.path.join(os.path.realpath(os.path.dirname(os.path.join(cwd, path))),
                                  os.path.basename(path))
@@ -2877,26 +2914,17 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                 if not owner:
                     continue
                 def git_component(target: str) -> bool:
-                    if not _under(target, worktree):
-                        return False
-                    return any(part.casefold() == ".git"
-                               for part in os.path.relpath(target, worktree).split(os.sep))
+                    return any(part.casefold() == ".git" for part in target.split(os.sep))
 
-                # Check lexical components without resolving symlinks.
                 try:
-                    relative = os.path.relpath(lexical, worktree)
-                    lexical_git = (relative != os.pardir
-                                   and not relative.startswith(os.pardir + os.sep)
-                                   and any(part.casefold() == ".git"
-                                           for part in relative.split(os.sep)))
                     info = os.lstat(resolved)
                     linked = stat.S_ISREG(info.st_mode) and info.st_nlink > 1
                 except FileNotFoundError:
                     linked = False
                 except (OSError, ValueError):
-                    lexical_git = False
                     linked = True
-                if (lexical_git or git_component(resolved) or not _under(resolved, worktree)
+                if (git_component(os.path.join(cwd, path)) or git_component(resolved)
+                        or not _under(resolved, worktree)
                         or not _under(os.path.dirname(entry), worktree)
                         or os.pardir in path.split(os.sep) or linked):
                     repo_set.add(owner)

@@ -163,7 +163,7 @@ class WorktreeContainment(unittest.TestCase):
         outside = self.base / 'outside-wt'
         self.git(self.repo, 'worktree', 'add', '-qb', 'outside', str(outside))
         for worktree in (self.worktree, outside):
-            for command in ('ls 2>/dev/null', 'git status 2>/dev/null',
+            for command in ('ls 2>/dev/null',
                             'grep -r foo . >/dev/null 2>&1', 'cat f.txt > /dev/null',
                             'echo x > /dev/null'):
                 with self.subTest(worktree=worktree, command=command):
@@ -345,6 +345,83 @@ class WorktreeContainment(unittest.TestCase):
         self.git(self.repo, '-c', 'protocol.file.allow=always', 'submodule',
                  'add', '-q', str(other), 'submodule')
         self.assertIn(str(self.repo), gate.enclosing_repos(str(self.repo / 'submodule' / 'file')))
+
+    def test_git_directory_above_worktree_charges_owner(self):
+        for name in ('refs/heads/evil', 'wt4'):
+            worktree = self.repo / '.git' / name
+            self.git(self.repo, 'worktree', 'add', '-qb', 'branch-' + name.replace('/', '-'), str(worktree))
+            target = str(worktree / 'inj')
+            for cwd in (worktree, self.worktree):
+                for tool in ('Edit', 'Write', 'NotebookEdit'):
+                    with self.subTest(name=name, cwd=cwd, tool=tool):
+                        self.assertIn(str(self.repo), self.judge(tool, {'file_path': target, 'notebook_path': target}, cwd).repos)
+                patch = f'*** Begin Patch\n*** Add File: {target}\n+x\n*** End Patch'
+                decision = gate.judge('codex', 'apply_patch', patch, str(cwd), state_root=str(self.base / 'state'))
+                self.assertIn(str(self.repo), decision.repos)
+
+    def test_lexical_and_physical_dotdot_destinations(self):
+        x, y = self.base / 'x', self.base / 'y'
+        x.mkdir()
+        (y / 'sub').mkdir(parents=True)
+        self.git(x, 'init', '-q')
+        self.git(y, 'init', '-q')
+        (x / 'dl').symlink_to(y / 'sub', target_is_directory=True)
+        (self.repo / 'sub').mkdir()
+        (self.worktree / 'dirlink').symlink_to(self.repo / 'sub', target_is_directory=True)
+        for cwd, target, expected in ((x, 'dl/../f.txt', {str(x), str(y)}),
+                                      (self.worktree, 'dirlink/../f.txt', {str(self.worktree), str(self.repo)})):
+            for tool in ('Edit', 'Write', 'NotebookEdit'):
+                with self.subTest(cwd=cwd, tool=tool):
+                    self.assertTrue(expected <= set(self.judge(tool, {'file_path': target, 'notebook_path': target}, cwd).repos))
+            patch = f'*** Begin Patch\n*** Add File: {target}\n+x\n*** End Patch'
+            decision = gate.judge('codex', 'apply_patch', patch, str(cwd), state_root=str(self.base / 'state'))
+            self.assertTrue(expected <= set(decision.repos))
+
+    def test_other_device_sinks_and_opaque_commands(self):
+        for sink in ('/dev/stderr', '/dev/stdout', '/dev/tty', '/dev/fd/2', '//dev/null', '/dev//null'):
+            with self.subTest(sink=sink):
+                self.assertEqual(self.judge('Bash', {'command': f'echo hi > {sink}'}).repos, ())
+        for command in ('git branch newb > /dev/null', 'sh -c "git branch q" > /dev/null',
+                        'bash ./s.sh > /dev/null', 'touch /dev/null'):
+            with self.subTest(command=command):
+                self.assertEqual(set(self.judge('Bash', {'command': command}).repos),
+                                 {str(self.worktree), str(self.repo)})
+
+    def test_explicit_git_dir_and_work_tree(self):
+        x = self.base / 'x'
+        x.mkdir()
+        self.git(x, 'init', '-q')
+        for options in (f'--git-dir={x}/.git --work-tree={x}',
+                        f'--git-dir {x}/.git --work-tree {x}',
+                        f'--git-dir={x}/.git --work-tree {x}'):
+            with self.subTest(options=options):
+                commands = gate._shell_commands(f'git {options} commit -m x')
+                self.assertEqual(gate._git_working_directories(commands, str(self.repo)), [str(x)])
+        self.assertEqual(self.judge('Bash', {'command': f'git --git-dir={x}/.git --work-tree={x} commit -m x'}, self.repo).repos, (str(x),))
+        self.assertEqual(set(self.judge('Bash', {'command': f'git --work-tree={x} commit -m x'}, self.repo).repos),
+                         {str(x), str(self.repo)})
+
+    def test_ambiguous_edit_path_charges_cwd_owner_and_expansion(self):
+        other = self.base / 'other'
+        other.mkdir()
+        self.git(other, 'init', '-q')
+        for raw in (f' {other}/f ', f'~/{other.name}/f'):
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {'HOME': str(self.base)}):
+                repos = self.judge('Edit', {'file_path': raw}).repos
+                self.assertTrue({str(self.repo), str(other)} <= set(repos))
+
+    def test_resolved_entry_and_parent_repositories(self):
+        other, y, x = (self.base / name for name in ('other', 'y', 'x'))
+        (other / 'deep' / 'dir').mkdir(parents=True)
+        y.mkdir()
+        x.mkdir()
+        for repo in (other, y, x):
+            self.git(repo, 'init', '-q')
+        (self.worktree / 'link').symlink_to(other / 'deep' / 'dir', target_is_directory=True)
+        (other / 'deep' / 'flink2').symlink_to(y / 'f')
+        self.assertIn(str(y), self.judge('Edit', {'file_path': 'link/../flink2'}).repos)
+        (x / 'sym').symlink_to(self.worktree / 'f')
+        self.assertIn(str(x), self.judge('Edit', {'file_path': str(x / 'sym')}).repos)
 
     def test_only_worktrees_own_parent_is_excluded(self):
         self.git(self.base, 'init', '-q')
