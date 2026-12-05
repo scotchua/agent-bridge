@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import subprocess
 import sys
 import tempfile
@@ -43,7 +44,7 @@ class WorktreeContainment(unittest.TestCase):
         self.assertIn(r, self.judge('Bash', {'command': 'git commit -m x'}).repos)
         self.assertIn(r, self.judge('Bash', {'command': f'git -C{self.worktree} commit -m x'},
                                     cwd=self.base).repos)
-        self.assertNotIn(r, self.judge('Bash', {'command': 'touch file'}).repos)
+        self.assertIn(r, self.judge('Bash', {'command': 'touch file'}).repos)
         self.assertIn(r, self.judge('Bash', {'command': 'git status > file'}).repos)
 
     def test_shell_writes_charge_shared_owner(self):
@@ -64,15 +65,64 @@ class WorktreeContainment(unittest.TestCase):
         command = f'bash -c "git -C {w} commit -m x"'
         self.assertIn(r, self.judge('Bash', {'command': command}, cwd=self.base).repos)
 
-    def test_contained_tools_and_file_utilities(self):
-        w = str(self.worktree)
-        for tool in ('Edit', 'Write', 'NotebookEdit'):
-            payload = {'notebook_path': w + '/file', 'file_path': w + '/file'}
-            with self.subTest(tool=tool):
-                self.assertEqual(self.judge(tool, payload).repos, (w,))
-        for command in ('touch f', 'echo x > f', 'cp a b', 'mkdir d', 'rm f', 'mv a b'):
+    def test_edit_and_shell_containment(self):
+        outside = self.base / 'outside-wt'
+        self.git(self.repo, 'worktree', 'add', '-qb', 'outside', str(outside))
+        for worktree in (self.worktree, outside):
+            (worktree / 'existing').write_text('plain')
+            for tool in ('Edit', 'Write', 'NotebookEdit'):
+                for name in ('new', 'existing'):
+                    with self.subTest(worktree=worktree, tool=tool, name=name):
+                        payload = {'notebook_path': str(worktree / name), 'file_path': str(worktree / name)}
+                        self.assertEqual(self.judge(tool, payload, cwd=worktree).repos, (str(worktree),))
+            for command in ('touch f', 'echo x > f', 'cp a b', 'mkdir d', 'rm f', 'mv a b', 'printf x >> f'):
+                with self.subTest(worktree=worktree, command=command):
+                    repos = self.judge('Bash', {'command': command}, cwd=worktree).repos
+                    self.assertEqual(set(repos), {str(worktree), str(self.repo)})
+
+    def test_edit_exceptions_charge_owner(self):
+        outside = self.base / 'outside-wt'
+        self.git(self.repo, 'worktree', 'add', '-qb', 'outside', str(outside))
+        for worktree in (self.worktree, outside):
+            os.link(self.repo / '.git' / 'config', worktree / 'hard')
+            (worktree / 'nested' / '.git').mkdir(parents=True)
+            (worktree / 'link').symlink_to(self.repo / 'file')
+            (worktree / 'outside-link').symlink_to(self.base / 'external-file')
+            for tool in ('Edit', 'Write', 'NotebookEdit'):
+                for target in (worktree / 'hard', worktree / '.git',
+                               worktree / 'nested' / '.git' / 'config', worktree / 'link',
+                               worktree / 'outside-link'):
+                    with self.subTest(worktree=worktree, tool=tool, target=target):
+                        payload = {'notebook_path': str(target), 'file_path': str(target)}
+                        self.assertIn(str(self.repo), self.judge(tool, payload, cwd=worktree).repos)
+
+    def test_edit_lstat_error_charges_owner(self):
+        target = str(self.worktree / 'f')
+        original = os.lstat
+        def failing(path, *args, **kwargs):
+            if str(path) == target:
+                raise PermissionError('unreadable')
+            return original(path, *args, **kwargs)
+        with mock.patch.object(gate.os, 'lstat', side_effect=failing):
+            self.assertIn(str(self.repo), self.judge('Edit', {'file_path': target}).repos)
+
+    def test_new_shell_escapes_charge_owner(self):
+        w, r = self.worktree, self.repo
+        outside = self.base / 'outside-wt'
+        self.git(r, 'worktree', 'add', '-qb', 'outside', str(outside))
+        (w / 'dir').mkdir()
+        (w / 'dir' / 'hooks').symlink_to(os.path.relpath(r / '.git' / 'hooks', w / 'dir'))
+        self.git(w, 'add', 'dir/hooks')
+        self.git(w, '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
+                 'commit', '-qm', 'relative symlink')
+        (w / '-l').touch()
+        cases = [(f'cat big > sink && printf x > lk/hooks/post-checkout & mv dir lk', w),
+                 (f'cp * {r}/.git/config c', w),
+                 ('printf x > ~-/.git/hooks/post-merge', w),
+                 (f'printf "gitdir: {r}/.git" > .git', outside)]
+        for command, cwd in cases:
             with self.subTest(command=command):
-                self.assertEqual(self.judge('Bash', {'command': command}).repos, (w,))
+                self.assertIn(str(r), self.judge('Bash', {'command': command}, cwd=cwd).repos)
 
     def test_outside_worktree_git_writes_charge_shared_owner(self):
         outside = self.base / 'outside-wt'
@@ -149,18 +199,6 @@ class WorktreeContainment(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn(str(r), self.judge('Bash', {'command': command}, cwd=nested).repos)
         self.assertIn(str(r), self.judge('Bash', {'command': 'printf x > -hard'}).repos)
-
-    def test_containment_requires_resolved_nonempty_in_tree_targets(self):
-        w, r = str(self.worktree), str(self.repo)
-        commands = [(['touch', 'f'], [])]
-        self.assertFalse(gate._contained_shell(commands, [], w, w))
-        self.assertFalse(gate._contained_shell(commands, [(str(self.base / 'f'), False)], w, w))
-        with mock.patch.object(gate, '_shell_write_targets', return_value=None), \
-             mock.patch.object(gate, '_command_paths', return_value=[str(self.worktree / 'f')]):
-            self.assertIn(r, self.judge('Bash', {'command': 'touch f'}).repos)
-        with mock.patch.object(gate, 'classify', return_value=('shell', [str(self.base / 'f')])), \
-             mock.patch.object(gate, '_shell_write_targets', return_value=None):
-            self.assertIn(r, self.judge('Bash', {'command': 'touch f'}).repos)
 
     def test_forged_admin_outside_worktrees_is_not_exempt(self):
         fake = self.repo / 'forged'
