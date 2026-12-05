@@ -232,7 +232,10 @@ route as unavailable, sourced `quota:over-ceiling`, until the window resets
 available: every snapshot carries an unverified account binding, which
 cannot support routing, but usage inside a window only rises until it
 resets, so an over-ceiling window is good evidence of a refusal. It never
-withdraws a row and never shortens another writer's refusal. A missing,
+withdraws another writer's row. It can expire only its own refusal early when
+a newer valid snapshot shows every causing window reset; a lower number alone
+does not shorten it, and it retains a hold whenever it replaced an earlier
+refusal so it cannot end that refusal early. A missing,
 malformed, stale or future-dated snapshot writes nothing. There is no
 default ceiling; the operator sets it, and the command refuses to run
 without one. A lowered ceiling takes effect on the next run; a raised one

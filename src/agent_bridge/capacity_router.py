@@ -127,6 +127,13 @@ class StageRouter:
                 fresh_until REAL NOT NULL, available INTEGER NOT NULL,
                 source TEXT NOT NULL,
                 trusted INTEGER NOT NULL DEFAULT 0)""")
+            # Causes are deliberately opaque to the router.  The capacity
+            # feeder owns their schema, while this table makes recording a
+            # refusal and its evidence one atomic ledger operation.
+            db.execute("""CREATE TABLE IF NOT EXISTS capacity_refusal_causes (
+                route TEXT PRIMARY KEY, source TEXT NOT NULL,
+                observed_at REAL NOT NULL, causes TEXT NOT NULL,
+                hold_until REAL, ended_at REAL)""")
             # An installed ledger predates the column.  Adding it with a
             # default of 0 is the migration and also the fix: every row an
             # earlier version accepted through the model-facing tool becomes
@@ -190,6 +197,72 @@ class StageRouter:
             db.execute("BEGIN IMMEDIATE")
             upsert_observation(db, observation, trusted=trusted, now=now)
             db.execute("COMMIT")
+
+    def record_refusal(self, observation: CapacityObservation, *, causes: str,
+                       hold_until: float | None = None) -> None:
+        """Atomically record a trusted refusal, its causes, and any lift hold."""
+        if observation.available:
+            raise RoutingError("refusal_must_be_unavailable")
+        now = self.clock()
+        validate_observation(observation, now)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            upsert_observation(db, observation, trusted=True, now=now)
+            db.execute("""INSERT INTO capacity_refusal_causes
+                (route,source,observed_at,causes,hold_until,ended_at)
+                VALUES(?,?,?,?,?,NULL) ON CONFLICT(route) DO UPDATE SET
+                source=excluded.source,observed_at=excluded.observed_at,
+                causes=excluded.causes,hold_until=excluded.hold_until,ended_at=NULL""",
+                       (observation.route, observation.source, observation.observed_at,
+                        causes, hold_until))
+            db.execute("COMMIT")
+
+    def refusal_causes(self, route: str) -> dict | None:
+        """Return the feeder-owned cause record for one valid route, if any."""
+        if route not in ROUTES:
+            raise RoutingError("route_invalid")
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM capacity_refusal_causes WHERE route=?", (route,)).fetchone()
+            db.execute("COMMIT")
+        return dict(row) if row is not None else None
+
+    def update_refusal_causes(self, route: str, *, source: str, observed_at: float,
+                              causes: str) -> bool:
+        """Update causes only for the exact still-current trusted refusal."""
+        if route not in ROUTES:
+            raise RoutingError("route_invalid")
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            cursor = db.execute("""UPDATE capacity_refusal_causes SET causes=?
+                WHERE route=? AND source=? AND observed_at=? AND EXISTS (
+                    SELECT 1 FROM capacity WHERE route=? AND source=? AND observed_at=?
+                    AND trusted=1 AND available=0)""",
+                                (causes, route, source, observed_at,
+                                 route, source, observed_at))
+            db.execute("COMMIT")
+            return cursor.rowcount == 1
+
+    def end_refusal(self, route: str, *, source: str, observed_at: float,
+                    now: float) -> bool:
+        """Expire, but never alter, the exact fresh trusted refusal row."""
+        if route not in ROUTES:
+            raise RoutingError("route_invalid")
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            cursor = db.execute("""UPDATE capacity SET fresh_until=?
+                WHERE route=? AND source=? AND observed_at=? AND trusted=1
+                AND available=0 AND fresh_until>=? AND NOT EXISTS (
+                    SELECT 1 FROM capacity_refusal_causes WHERE route=? AND source=?
+                    AND observed_at=? AND hold_until>=?)""",
+                                (now - 1.0, route, source, observed_at, now,
+                                 route, source, observed_at, now))
+            if cursor.rowcount == 1:
+                db.execute("""UPDATE capacity_refusal_causes SET ended_at=?
+                    WHERE route=? AND source=? AND observed_at=?""",
+                           (now, route, source, observed_at))
+            db.execute("COMMIT")
+            return cursor.rowcount == 1
 
     def register(self, item_id: str, stage: str, *, allowed_routes: Iterable[str],
                  preferred_routes: Iterable[str] | None = None,
