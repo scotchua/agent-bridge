@@ -368,7 +368,10 @@ class WorktreeContainment(unittest.TestCase):
         (x / 'dl').symlink_to(y / 'sub', target_is_directory=True)
         (self.repo / 'sub').mkdir()
         (self.worktree / 'dirlink').symlink_to(self.repo / 'sub', target_is_directory=True)
-        for cwd, target, expected in ((x, 'dl/../f.txt', {str(x), str(y)}),
+        # Windows path APIs remove '..' lexically before the filesystem sees
+        # it, so there the write can only land in x.
+        plain = {str(x)} if os.name == 'nt' else {str(x), str(y)}
+        for cwd, target, expected in ((x, 'dl/../f.txt', plain),
                                       (self.worktree, 'dirlink/../f.txt', {str(self.worktree), str(self.repo)})):
             for tool in ('Edit', 'Write', 'NotebookEdit'):
                 with self.subTest(cwd=cwd, tool=tool):

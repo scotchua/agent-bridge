@@ -431,7 +431,7 @@ def _worktree_shared_owner(worktree: str) -> str | None:
         marker = os.path.join(worktree, ".git")
         if not stat.S_ISREG(os.lstat(marker).st_mode):
             return None
-        fd = os.open(marker, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(marker, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "rb") as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return None
