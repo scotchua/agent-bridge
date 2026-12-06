@@ -12,6 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 from agent_bridge.orchestration import gate
 
+# POSIX resolves '..' after a symlinked directory physically; Windows path
+# APIs remove '..' lexically first, so those layouts cannot escape there.
+POSIX_DOTDOT = unittest.skipIf(os.name == 'nt', "Windows resolves '..' lexically")
+
 
 class WorktreeContainment(unittest.TestCase):
     def setUp(self):
@@ -106,6 +110,7 @@ class WorktreeContainment(unittest.TestCase):
         with mock.patch.object(gate.os, 'lstat', side_effect=failing):
             self.assertIn(str(self.repo), self.judge('Edit', {'file_path': target}).repos)
 
+    @POSIX_DOTDOT
     def test_edit_symlink_parent_and_dotdot(self):
         outside = self.base / 'outside-wt'
         self.git(self.repo, 'worktree', 'add', '-qb', 'outside', str(outside))
@@ -141,6 +146,7 @@ class WorktreeContainment(unittest.TestCase):
         self.assertEqual(set(self.judge('Edit', {'file_path': str(external_link)}).repos),
                          {str(self.repo), str(self.worktree)})
 
+    @POSIX_DOTDOT
     def test_dotdot_resolves_target_repository_before_routing(self):
         other = self.base / 'other'
         (other / 'deep' / 'dir').mkdir(parents=True)
@@ -359,6 +365,7 @@ class WorktreeContainment(unittest.TestCase):
                 decision = gate.judge('codex', 'apply_patch', patch, str(cwd), state_root=str(self.base / 'state'))
                 self.assertIn(str(self.repo), decision.repos)
 
+    @POSIX_DOTDOT
     def test_lexical_and_physical_dotdot_destinations(self):
         x, y = self.base / 'x', self.base / 'y'
         x.mkdir()
@@ -368,10 +375,7 @@ class WorktreeContainment(unittest.TestCase):
         (x / 'dl').symlink_to(y / 'sub', target_is_directory=True)
         (self.repo / 'sub').mkdir()
         (self.worktree / 'dirlink').symlink_to(self.repo / 'sub', target_is_directory=True)
-        # Windows path APIs remove '..' lexically before the filesystem sees
-        # it, so there the write can only land in x.
-        plain = {str(x)} if os.name == 'nt' else {str(x), str(y)}
-        for cwd, target, expected in ((x, 'dl/../f.txt', plain),
+        for cwd, target, expected in ((x, 'dl/../f.txt', {str(x), str(y)}),
                                       (self.worktree, 'dirlink/../f.txt', {str(self.worktree), str(self.repo)})):
             for tool in ('Edit', 'Write', 'NotebookEdit'):
                 with self.subTest(cwd=cwd, tool=tool):
@@ -409,7 +413,7 @@ class WorktreeContainment(unittest.TestCase):
         other.mkdir()
         self.git(other, 'init', '-q')
         for raw in (f' {other}/f ', f'~/{other.name}/f'):
-            with self.subTest(raw=raw), mock.patch.dict(os.environ, {'HOME': str(self.base)}):
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {'HOME': str(self.base), 'USERPROFILE': str(self.base)}):
                 repos = self.judge('Edit', {'file_path': raw}).repos
                 self.assertTrue({str(self.repo), str(other)} <= set(repos))
 
@@ -419,7 +423,7 @@ class WorktreeContainment(unittest.TestCase):
         self.git(other, 'init', '-q')
         (self.worktree / 'hard').hardlink_to(self.repo / '.git' / 'config')
         (self.worktree / 'escape').symlink_to(self.base / 'outside')
-        with mock.patch.dict(os.environ, {'HOME': str(self.base)}):
+        with mock.patch.dict(os.environ, {'HOME': str(self.base), 'USERPROFILE': str(self.base)}):
             for tool in ('Write', 'Edit', 'NotebookEdit'):
                 for space in ('\ufeff', '\u00a0'):
                     raw = space + str(other / 'f') + space
@@ -484,7 +488,8 @@ class WorktreeContainment(unittest.TestCase):
             self.git(repo, 'init', '-q')
         (self.worktree / 'link').symlink_to(other / 'deep' / 'dir', target_is_directory=True)
         (other / 'deep' / 'flink2').symlink_to(y / 'f')
-        self.assertIn(str(y), self.judge('Edit', {'file_path': 'link/../flink2'}).repos)
+        if os.name != 'nt':  # Windows resolves '..' lexically
+            self.assertIn(str(y), self.judge('Edit', {'file_path': 'link/../flink2'}).repos)
         (x / 'sym').symlink_to(self.worktree / 'f')
         self.assertIn(str(x), self.judge('Edit', {'file_path': str(x / 'sym')}).repos)
 

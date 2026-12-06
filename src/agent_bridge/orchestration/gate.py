@@ -53,6 +53,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import sqlite3
@@ -2873,10 +2874,12 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
         redirects = [target for _, entries in commands for operator, target in entries
                      if operator != "<"] if commands is not None else []
         def null_sink(path: str, has_input: bool = False) -> bool:
-            normalized = os.path.normpath(path)
+            # Shell redirect targets are POSIX spellings on every platform
+            # (Git Bash on Windows too), so normalize them as POSIX paths.
+            normalized = posixpath.normpath(path)
             if normalized.startswith("//"):
                 normalized = normalized[1:]
-            return (normalized in {os.devnull, "/dev/tty"}
+            return (normalized in {"/dev/null", os.devnull, "/dev/tty"}
                     or (not has_input and (normalized in {"/dev/stdout", "/dev/stderr"}
                         or re.fullmatch(r"/dev/fd/\d+", normalized) is not None)))
 
