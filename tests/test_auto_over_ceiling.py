@@ -387,7 +387,11 @@ class DurableHandoff(AutoCase):
         self.assertEqual(tools["stage_register"]["handler"](forged)["error"], "unknown_argument")
         self.observe_at("codex", False, source=FEED_SOURCE)
         self.assertEqual(self.judge_at("claude").code, "routing_receipt_valid")
-        self.assertEqual(router.get(receipt["item_id"], receipt["stage"])["state"], "complete")
+        reused = router.get(receipt["item_id"], receipt["stage"])
+        self.assertEqual(reused["owner_route"], "claude")
+        self.assertEqual(reused["state"], "owned")
+        self.assertEqual(self.receipt_for(self.repo)["stage"], receipt["stage"])
+        self.assertGreater(reused["revision"], receipt["stage_revision"])
 
     def test_stale_assignment_marker_does_not_keep_stage(self):
         receipt, router, before = self.start_handoff()
@@ -398,7 +402,11 @@ class DurableHandoff(AutoCase):
         self.write_policy({str(self.repo): {"classification": "internal_nonclient", "allowed_routes": ["claude", "codex"]},
                            str(self.base / "other"): {"classification": "synthetic", "allowed_routes": ["claude"]}}, prefer=["claude"])
         self.assertEqual(self.judge_at("claude").code, "routing_receipt_valid")
-        self.assertEqual(router.get(receipt["item_id"], receipt["stage"])["state"], "complete")
+        reused = router.get(receipt["item_id"], receipt["stage"])
+        self.assertEqual(reused["owner_route"], "claude")
+        self.assertEqual(reused["state"], "owned")
+        self.assertEqual(self.receipt_for(self.repo)["stage"], receipt["stage"])
+        self.assertGreater(reused["revision"], receipt["stage_revision"])
 
     def test_pending_stage_gets_actual_handoff_assignment(self):
         router = StageRouter(str(self.db), clock=self.clock)
@@ -689,4 +697,8 @@ class MechanismTests(AutoCase):
         self.assertEqual(receipt["code"], "routed_peer_implementation")
         self.observe("codex", False)
         self.assertAllowed(self.hook("claude", self.repo))
-        self.assertEqual(StageRouter(str(self.db)).get(receipt["item_id"], receipt["stage"])["state"], "complete")
+        reused = StageRouter(str(self.db)).get(receipt["item_id"], receipt["stage"])
+        self.assertEqual(reused["owner_route"], "claude")
+        self.assertEqual(reused["state"], "owned")
+        self.assertEqual(self.receipt_for(self.repo)["stage"], receipt["stage"])
+        self.assertGreater(reused["revision"], receipt["stage_revision"])
