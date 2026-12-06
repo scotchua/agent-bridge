@@ -410,6 +410,68 @@ class WorktreeContainment(unittest.TestCase):
                 repos = self.judge('Edit', {'file_path': raw}).repos
                 self.assertTrue({str(self.repo), str(other)} <= set(repos))
 
+    def test_ecmascript_trim_and_expanded_owner_rules(self):
+        other = self.base / 'other'
+        other.mkdir()
+        self.git(other, 'init', '-q')
+        (self.worktree / 'hard').hardlink_to(self.repo / '.git' / 'config')
+        (self.worktree / 'escape').symlink_to(self.base / 'outside')
+        with mock.patch.dict(os.environ, {'HOME': str(self.base)}):
+            for tool in ('Write', 'Edit', 'NotebookEdit'):
+                for space in ('\ufeff', '\u00a0'):
+                    raw = space + str(other / 'f') + space
+                    with self.subTest(tool=tool, raw=raw):
+                        payload = {'file_path': raw, 'notebook_path': raw}
+                        self.assertTrue({str(self.repo), str(other)} <= set(self.judge(tool, payload).repos))
+                for name in ('hard', '.git/x', 'escape'):
+                    target = self.worktree / name
+                    for raw in ('~/' + str(target.relative_to(self.base)), ' ' + str(target)):
+                        with self.subTest(tool=tool, raw=raw):
+                            payload = {'file_path': raw, 'notebook_path': raw}
+                            self.assertIn(str(self.repo), self.judge(tool, payload).repos)
+
+    def test_readers_and_untrusted_device_targets(self):
+        readers = ('test -f x', '[ -d y ]', 'pwd', 'type git', 'which git',
+                   'sha256sum f', 'shasum f', 'md5 f', 'md5sum f', 'cksum f',
+                   'stat f', 'file f', 'date', 'basename f', 'dirname f',
+                   'realpath f', 'readlink f', 'cd sub', 'git status', 'git log',
+                   'git show', 'git rev-parse', 'git ls-files', '')
+        for reader in readers:
+            for redirect in (' > /dev/null', ' 2>/dev/null'):
+                with self.subTest(reader=reader, redirect=redirect):
+                    self.assertEqual(self.judge('Bash', {'command': reader + redirect}).repos, ())
+        for command in ('git log --output=f > /dev/null', 'git -C X status > /dev/null',
+                        'sort -o f x > /dev/null', 'echo hi > /dev/disk9',
+                        '> /dev/fd9', 'cat 0<f 1</dev/null > /dev/fd/0',
+                        'cat < f > /dev/stdout', 'cat <> f > /dev/stderr'):
+            with self.subTest(command=command):
+                self.assertEqual(set(self.judge('Bash', {'command': command}).repos),
+                                 {str(self.worktree), str(self.repo)})
+        for sink in ('/dev/null', '/dev/tty'):
+            self.assertEqual(self.judge('Bash', {'command': f'cat < f > {sink}'}).repos, ())
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'requires FIFO support')
+    def test_nonregular_ancestor_git_does_not_hang(self):
+        ancestor = self.worktree / 'ancestor'
+        ancestor.mkdir()
+        marker = ancestor / '.git'
+        script = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                  "from agent_bridge.orchestration import gate; "
+                  "gate.judge('claude', 'Edit', {'file_path': 'f'}, sys.argv[2], "
+                  "state_root=sys.argv[3])")
+        for kind in ('fifo', 'symlink'):
+            with self.subTest(kind=kind):
+                if kind == 'fifo':
+                    os.mkfifo(marker)
+                else:
+                    marker.symlink_to('/dev/zero')
+                try:
+                    subprocess.run([sys.executable, '-c', script, str(ROOT / 'src'),
+                                    str(ancestor), str(self.base / 'state')],
+                                   check=True, capture_output=True, timeout=5)
+                finally:
+                    marker.unlink()
+
     def test_resolved_entry_and_parent_repositories(self):
         other, y, x = (self.base / name for name in ('other', 'y', 'x'))
         (other / 'deep' / 'dir').mkdir(parents=True)

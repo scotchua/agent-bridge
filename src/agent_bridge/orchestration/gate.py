@@ -428,8 +428,14 @@ def _linked_worktree_of(worktree: str, repo: str) -> bool:
 def _worktree_shared_owner(worktree: str) -> str | None:
     """Find the common repository only after validating both Git links."""
     try:
-        with open(os.path.join(worktree, ".git"), encoding="utf-8") as f:
-            line = f.read().strip()
+        marker = os.path.join(worktree, ".git")
+        if not stat.S_ISREG(os.lstat(marker).st_mode):
+            return None
+        fd = os.open(marker, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            line = f.read(4096).decode("utf-8").strip()
         if not line.startswith("gitdir: ") or "\n" in line:
             return None
         admin = os.path.realpath(os.path.join(worktree, line[8:]))
@@ -2849,35 +2855,65 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
         os.path.realpath(os.path.join(cwd, path)) if kind == "edit" else path)}
     if kind == "shell":
         commands = _shell_commands(command)
+        # The shared parser conservatively rejects some literal readers. Parse
+        # those through its existing reader grammar without changing the parser.
+        fallback_reader = False
+        if commands is None:
+            match = re.match(r"^(\s*)(\[|which|stat|file|date|basename|dirname|realpath|readlink)(?=\s|$)", command)
+            if match:
+                rewritten = match.group(1) + "test" + command[match.end():]
+                parsed = _shell_commands(rewritten)
+                parsed_targets = _shell_write_targets(rewritten, cwd)
+                if parsed is not None and parsed_targets is not None:
+                    parsed[0][0][0] = match.group(2)
+                    commands, targets = parsed, parsed_targets
+                    resolved_targets = fallback_reader = True
         git_paths = _git_working_directories(commands, cwd) if commands is not None else []
-        # Charge target chains and each linked worktree's shared owner.
-        for path in [*paths, *git_paths]:
-            chain = _all_enclosing_repos(path)
-            repo_set.update(chain)
-            for worktree in chain:
-                owner = _worktree_shared_owner(worktree)
-                if owner:
-                    repo_set.add(owner)
         # A shell write from a linked worktree can affect its owner.
         redirects = [target for _, entries in commands for operator, target in entries
                      if operator != "<"] if commands is not None else []
-        def null_sink(path: str) -> bool:
+        def null_sink(path: str, has_input: bool = False) -> bool:
             normalized = os.path.normpath(path)
-            # POSIX permits two leading slashes; treat the device spelling alike.
             if normalized.startswith("//"):
                 normalized = normalized[1:]
-            return (normalized == os.devnull
-                    or normalized in {"/dev/stdout", "/dev/stderr", "/dev/tty"}
-                    or re.fullmatch(r"/dev/fd/\d+", normalized) is not None)
+            return (normalized in {os.devnull, "/dev/tty"}
+                    or (not has_input and (normalized in {"/dev/stdout", "/dev/stderr"}
+                        or re.fullmatch(r"/dev/fd/\d+", normalized) is not None)))
 
         safe_readers = {"echo", "printf", "ls", "cat", "grep", "egrep", "fgrep",
-                        "rg", "head", "tail", "wc", "true", "false"}
-        null_only = (resolved_targets and not git_paths and redirects
-                     and all(words and _program_name(words[0]).lower() in safe_readers
-                             and not _simple_shell_writes(words) for words, _ in commands)
-                     and all(null_sink(target) for target in redirects)
-                     and all(null_sink(path) for path in paths)
+                        "rg", "head", "tail", "wc", "true", "false", "test", "[",
+                        "pwd", "type", "which", "sha256sum", "shasum", "md5",
+                        "md5sum", "cksum", "stat", "file", "date", "basename",
+                        "dirname", "realpath", "readlink", "cd"}
+
+        def safe_command(words: list[str]) -> bool:
+            if not words:
+                return True
+            name = _program_name(words[0]).lower()
+            if name == "git":
+                return (len(words) > 1 and words[1] in {
+                    "status", "log", "show", "rev-parse", "ls-files"}
+                    and not any(arg.startswith(("--output", "-o")) for arg in words[2:]))
+            return name in safe_readers and not _simple_shell_writes(words)
+
+        null_only = (resolved_targets and commands is not None and redirects
+                     and all(safe_command(words) for words, _ in commands)
+                     and all(null_sink(target, any(op in {"<", "<>"} for op, _ in entries))
+                             for _, entries in commands for operator, target in entries
+                             if operator != "<")
+                     and (fallback_reader or all(null_sink(path) for path in paths))
                      and all(null_sink(path) for path, _ in targets))
+        if null_only and fallback_reader:
+            repo_set.clear()
+        if not null_only:
+            # Charge target chains and each linked worktree's shared owner.
+            for path in [*paths, *git_paths]:
+                chain = _all_enclosing_repos(path)
+                repo_set.update(chain)
+                for worktree in chain:
+                    owner = _worktree_shared_owner(worktree)
+                    if owner:
+                        repo_set.add(owner)
         if not null_only:
             for worktree in _all_enclosing_repos(cwd):
                 owner = _worktree_shared_owner(worktree)
@@ -2885,16 +2921,23 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                     repo_set.update((worktree, owner))
     else:
         raw_paths = _edit_paths(client, tool_input, "")
-        for path, raw in zip(paths, raw_paths):
-            lexical = os.path.normpath(os.path.join(cwd, path))
-            repo_set.update(enclosing_repos(lexical))
-            if raw != raw.strip() or raw.startswith("~"):
-                expanded = os.path.join(cwd, os.path.expanduser(raw.strip()))
-                repo_set.update(enclosing_repos(expanded))
+        edit_targets = list(paths)
+        ecma_whitespace = ("\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
+                           "\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+                           "\u2007\u2008\u2009\u200a\u2028\u2029\u202f"
+                           "\u205f\u3000\ufeff")
+        for raw in raw_paths:
+            trimmed = raw.strip(ecma_whitespace)
+            if raw != trimmed or trimmed.startswith("~"):
+                edit_targets.append(os.path.join(cwd, os.path.expanduser(trimmed)))
                 for worktree in _all_enclosing_repos(cwd):
                     owner = _worktree_shared_owner(worktree)
                     if owner:
                         repo_set.add(owner)
+        for path in edit_targets:
+            lexical = os.path.normpath(os.path.join(cwd, path))
+            repo_set.update(enclosing_repos(lexical))
+            repo_set.update(enclosing_repos(os.path.realpath(os.path.join(cwd, path))))
             resolved = os.path.realpath(os.path.join(cwd, path))
             entry = os.path.join(os.path.realpath(os.path.dirname(os.path.join(cwd, path))),
                                  os.path.basename(path))
