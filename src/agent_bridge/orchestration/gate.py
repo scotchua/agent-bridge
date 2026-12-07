@@ -476,7 +476,94 @@ def enclosing_repos(path: str) -> list[str]:
             if not any(_linked_worktree_of(inner, repo) for inner in found[:i])]
 
 
-def _git_working_directories(commands: list, cwd: str) -> list[str]:
+# Programs with directly understood operands or read-only behavior. Everything
+# else (including shells, interpreters, wrappers and executable paths) is opaque.
+_TRANSPARENT_SHELL_PROGRAMS = frozenset({
+    "echo", "printf", "ls", "cat", "grep", "egrep", "fgrep", "rg", "head",
+    "tail", "wc", "true", "false", "test", "[", "pwd", "type", "which",
+    "sha256sum", "shasum", "md5", "md5sum", "cksum", "stat", "file", "date",
+    "basename", "dirname", "realpath", "readlink", "cd", "git", "cp", "copy",
+    "xcopy", "robocopy", "rm", "mv", "touch", "mkdir", "rmdir", "tee",
+    "sed", "ln", "install", "chmod", "chown", "truncate", "dd", "tar",
+})
+
+
+def _literal_directory(word: str, current: str | None) -> str | None:
+    if not word or word.startswith("-") or any(c in word for c in "$`*?["):
+        return None
+    if word.startswith("~"):
+        if word != "~" and not word.startswith("~/"):
+            return None
+        word = os.path.expanduser(word)
+    if current is None:
+        return os.path.realpath(word) if os.path.isabs(word) else None
+    return os.path.realpath(os.path.join(current, word))
+
+
+def _effective_directories(commands: list, cwd: str) -> list[str | None]:
+    """Directory before each command; None means a change could not be resolved."""
+    current = os.path.realpath(cwd)
+    stack: list[str | None] = []
+    result: list[str | None] = []
+    for words, _ in commands:
+        result.append(current)
+        if not words:
+            continue
+        name = _program_name(words[0]).lower()
+        if name in {"cd", "pushd"}:
+            args = words[1:]
+            if name == "cd" and len(args) == 2 and args[0] in {"--", "-P", "-L"}:
+                args = args[1:]
+            target = _literal_directory(args[0], current) if len(args) == 1 else None
+            if name == "pushd" and target is not None:
+                stack.append(current)
+            current = target
+        elif name == "popd":
+            current = stack.pop() if current is not None and len(words) == 1 and stack else None
+    return result
+
+
+def _opaque_shell_command(words: list[str]) -> bool:
+    if not words:
+        return False
+    program = words[0]
+    return ("/" in program or "\\" in program
+            or _program_name(program).lower() not in _TRANSPARENT_SHELL_PROGRAMS)
+
+
+def _fallback_directories(command: str, cwd: str) -> set[str]:
+    """Add-only candidates for syntax the shell parser cannot represent."""
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|(){}\n")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words = list(lexer)
+    except Exception:
+        return set()
+    origin = os.path.realpath(cwd)
+    current = origin
+    result: set[str] = set()
+    change = False
+    for word in words:
+        if word in {"cd", "pushd"}:
+            change = True
+            continue
+        if change and word in {"--", "-P", "-L"}:
+            continue
+        if not word or word.startswith("-") or all(c in ";&|(){}\n" for c in word):
+            change = False
+            continue
+        candidates = [_literal_directory(word, origin), _literal_directory(word, current)]
+        for candidate in candidates:
+            if candidate and os.path.isdir(candidate):
+                result.add(candidate)
+        if change and candidates[1] and os.path.isdir(candidates[1]):
+            current = candidates[1]
+        change = False
+    return result
+
+
+def _legacy_git_working_directories(commands: list, cwd: str) -> list[str]:
     """Resolve literal cd and Git -C options, including attached -C paths."""
     current = os.path.realpath(cwd)
     result = []
@@ -518,6 +605,48 @@ def _git_working_directories(commands: list, cwd: str) -> list[str]:
                     target = os.path.realpath(os.path.join(target, work_tree))
                 result.append(target)
     return result
+
+
+
+def _git_working_directories(commands: list, cwd: str) -> list[str]:
+    """Resolve literal cd and Git -C options, including attached -C paths."""
+    result = []
+    for (words, _), current in zip(commands, _effective_directories(commands, cwd)):
+        if not words:
+            continue
+        name = _program_name(words[0]).lower()
+        if name == "git":
+            target = current if current is not None else os.path.realpath(cwd)
+            index = 1
+            git_dir = False
+            work_tree = None
+            while index < len(words):
+                word = words[index]
+                if word == "-C" and index + 1 < len(words):
+                    index += 1
+                    target = os.path.realpath(os.path.join(target, words[index]))
+                elif word.startswith("-C") and len(word) > 2:
+                    target = os.path.realpath(os.path.join(target, word[2:]))
+                elif word in ("--git-dir", "--work-tree") and index + 1 < len(words):
+                    index += 1
+                    if word == "--git-dir":
+                        git_dir = True
+                    else:
+                        work_tree = words[index]
+                elif word.startswith("--git-dir="):
+                    git_dir = True
+                elif word.startswith("--work-tree="):
+                    work_tree = word.split("=", 1)[1]
+                elif word in ("-c", "--namespace"):
+                    index += 1
+                elif not word.startswith("-"):
+                    break
+                index += 1
+            if _simple_shell_writes(words) or _simple_shell_writes([words[0], *words[index:]]):
+                if git_dir and work_tree is not None:
+                    target = os.path.realpath(os.path.join(target, work_tree))
+                result.append(target)
+    return list(dict.fromkeys([*result, *_legacy_git_working_directories(commands, cwd)]))
 
 
 def receipt_name(repo: str, retained_by: str | None = None) -> str:
@@ -2908,6 +3037,27 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                      and all(null_sink(path) for path, _ in targets))
         if null_only and fallback_reader:
             repo_set.clear()
+        if not null_only:
+            extra_dirs = set()
+            if commands is None:
+                extra_dirs.update(_fallback_directories(command, cwd))
+            else:
+                for (words, entries), directory in zip(commands, _effective_directories(commands, cwd)):
+                    if directory is None or directory == os.path.realpath(cwd) or not words:
+                        continue
+                    relative = (any(not os.path.isabs(target) for _, target in entries)
+                                or (_program_name(words[0]).lower() not in {"echo", "printf"}
+                                    and any(not arg.startswith("-") and not os.path.isabs(arg)
+                                            for arg in words[1:])))
+                    if _opaque_shell_command(words) or (not resolved_targets and relative
+                                                        and _program_name(words[0]).lower() not in {"cd", "pushd", "popd"}):
+                        extra_dirs.add(directory)
+            for directory in extra_dirs:
+                repo_set.update(enclosing_repos(directory))
+                for worktree in _all_enclosing_repos(directory):
+                    owner = _worktree_shared_owner(worktree)
+                    if owner:
+                        repo_set.add(owner)
         if not null_only:
             # Charge target chains and each linked worktree's shared owner.
             for path in [*paths, *git_paths]:
