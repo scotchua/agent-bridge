@@ -2876,8 +2876,10 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
         def null_sink(path: str, has_input: bool = False) -> bool:
             # Shell redirect targets are POSIX spellings on every platform
             # (Git Bash on Windows too), so normalize them as POSIX paths.
+            # On Windows a leading '//' (or '\\') is a UNC share, never a
+            # device, so it is left as is and cannot match a sink.
             normalized = posixpath.normpath(path)
-            if normalized.startswith("//"):
+            if normalized.startswith("//") and os.name != "nt":
                 normalized = normalized[1:]
             return (normalized in {"/dev/null", os.devnull, "/dev/tty"}
                     or (not has_input and (normalized in {"/dev/stdout", "/dev/stderr"}

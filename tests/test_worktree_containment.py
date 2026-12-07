@@ -385,9 +385,18 @@ class WorktreeContainment(unittest.TestCase):
             self.assertTrue(expected <= set(decision.repos))
 
     def test_other_device_sinks_and_opaque_commands(self):
-        for sink in ('/dev/stderr', '/dev/stdout', '/dev/tty', '/dev/fd/2', '//dev/null', '/dev//null'):
+        sinks = ['/dev/stderr', '/dev/stdout', '/dev/tty', '/dev/fd/2', '/dev//null']
+        if os.name != 'nt':
+            sinks.append('//dev/null')
+        for sink in sinks:
             with self.subTest(sink=sink):
                 self.assertEqual(self.judge('Bash', {'command': f'echo hi > {sink}'}).repos, ())
+        if os.name == 'nt':
+            # A leading '//' is a UNC share on Windows, a real write target.
+            for unc in ('//dev/null', '//dev/fd/2', '//dev/stderr'):
+                with self.subTest(unc=unc):
+                    self.assertEqual(set(self.judge('Bash', {'command': f'echo hi > {unc}'}).repos),
+                                     {str(self.worktree), str(self.repo)})
         for command in ('git branch newb > /dev/null', 'sh -c "git branch q" > /dev/null',
                         'bash ./s.sh > /dev/null', 'touch /dev/null'):
             with self.subTest(command=command):
