@@ -33,6 +33,11 @@ Covered, with the hook installed and trusted:
   A writing shell command that names a path in another repository
   (`git -C /other commit`, `cd /other && ...`, `cp x /other/y`) needs that
   repository's receipt as well as the working directory's.
+  For opaque commands after a literal directory change, the gate also charges
+  the effective directory’s enclosing repositories and any linked worktree’s
+  shared owner. Unresolved directory changes, including variable expansions,
+  cannot be located; the gate retains its existing working-directory charge.
+  Relative directory changes resolve against the tracked directory and ignore CDPATH.
 * The gate's own state and the hook files. An editing tool, or a shell
   command the heuristic reads as a write, aimed under the state root, at
   the orchestration config, at the stage router's database (and its

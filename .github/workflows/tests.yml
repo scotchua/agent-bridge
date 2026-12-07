@@ -163,6 +163,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -p "test_hostenv.py"
           python3 -m unittest discover -s tests -p "test_worktree_containment.py"
+          python3 -m unittest discover -s tests -p "test_gate_effective_directory.py"
           python3 -m unittest discover -s tests -p "test_automatic_gate.py"
           python3 -m unittest discover -s tests -p "test_delegation_audit.py"
 
