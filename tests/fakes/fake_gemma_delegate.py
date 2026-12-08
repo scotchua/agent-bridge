@@ -39,6 +39,21 @@ def main(argv: list[str] | None = None) -> int:
         time.sleep(float(_read(here, "sleep_seconds.txt", "5")))
     if mode == "unavailable":
         return 3
+    validation_failures = {
+        "summary-budget": ("invalid_result", "delegate: no selected summary sentence fits its summary character budget\n"),
+        "summary-budget-legacy": ("invalid_result", "delegate: no selected summary sentence fits its ten-percent character budget\n"),
+        "summary-budget-wording": ("invalid_result", "delegate: no selected sentence fits the summary character budget\n"),
+        "invalid-result": ("invalid_result", "delegate: summary returned an unknown or duplicate sentence ID\n"),
+        "internal-error": ("internal_error", "delegate: delegation failed (RuntimeError)\n"),
+        "invalid-result-quiet": ("invalid_result", ""),
+        "internal-error-quiet": ("internal_error", ""),
+        "invalid-result-conflict": ("invalid_result", "delegate: config not found: /synthetic/private/config.json\n"),
+        "internal-error-conflict": ("internal_error", "delegate: no selected summary sentence fits its summary character budget\n"),
+        "invalid-result-zero": ("invalid_result", ""),
+    }
+    if mode.startswith("stderr-") and mode[7:] in validation_failures:
+        sys.stderr.write(validation_failures[mode[7:]][1])
+        return 1
     failures = {
         "config-missing": "delegate: config not found: /synthetic/private/config.json\n",
         "config-json": "delegate: config is not valid JSON (/synthetic/config.json): bad data\n",
@@ -118,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
     if sequence.is_file():
         outputs = json.loads(sequence.read_text(encoding="utf-8"))
         output = outputs[min(int(calls.read_text()) - 1, len(outputs) - 1)].encode("utf-8")
+    if mode in validation_failures:
+        output = b""
     sys.stdout.buffer.write(output)
     sys.stdout.buffer.flush()
     if mode == "missing-receipt":
@@ -145,6 +162,8 @@ def main(argv: list[str] | None = None) -> int:
         "output_sha256": hashlib.sha256(output).hexdigest(),
         "output_hash_kind": "stdout",
     }
+    if mode in validation_failures:
+        receipt["result_status"] = validation_failures[mode][0]
     override_path = here / "receipt_override.json"
     if override_path.is_file():
         receipt.update(json.loads(override_path.read_text(encoding="utf-8")))
@@ -155,6 +174,9 @@ def main(argv: list[str] | None = None) -> int:
         text = "{not-json"
     target = receipt_root / f"local-delegate-{args.invocation_id}.json"
     target.write_text(text, encoding="utf-8")
+    if mode in validation_failures:
+        sys.stderr.write(validation_failures[mode][1])
+        return 0 if mode == "invalid-result-zero" else 1
     return 0
 
 

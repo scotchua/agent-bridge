@@ -163,6 +163,30 @@ class WorkSplitTests(unittest.TestCase):
         self.assertNotIn("SECRET", outputs[0])
         self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file() and not p.name.endswith(("-shm", "-wal"))})
 
+    def test_summary_preflight_refusal_is_reported_without_a_failed_job(self):
+        self.queue.backend_id = "gemma_certified"
+        text = "synthetic " * 30
+        checkpoint = self.intake.checkpoint(task_id="preflight", task_type="summarize",
+            classification="synthetic", caller="codex", input_bytes=len(text), nonblank_lines=1)
+        routed = self.intake.route(task_type="summarize", input=text, params={},
+            priority="interactive", classification="synthetic", caller="codex", purpose="work",
+            checkpoint_id=checkpoint["checkpoint_id"])
+        self.assertEqual(routed["reason"], "gemma_summary_input_too_short")
+        expected = [{"caller": "codex", "task_type": "summarize",
+                     "reason": "gemma_summary_input_too_short", "count": 1}]
+        for flags in (["--work-split"], ["--json"], ["--json", "--work-split"]):
+            out = io.StringIO()
+            with mock.patch.object(local_status.time, "time", return_value=self.now), contextlib.redirect_stdout(out):
+                self.assertEqual(local_status.main(["--config", str(self.config), *flags]), 0)
+            if "--json" in flags:
+                report = json.loads(out.getvalue())
+                self.assertEqual(report["intake_refusals"], expected)
+                self.assertEqual(report["failed_jobs"], [])
+                self.assertEqual(report["checkpoint_refusals"], [])
+            else:
+                self.assertIn("codex\tsummarize\tgemma_summary_input_too_short\t1", out.getvalue())
+            self.assertNotIn(text, out.getvalue())
+
     def test_bad_execution_receipt_fails_visibly_without_leaking_content(self):
         self.execution(1, state="SECRET")
         out = io.StringIO()

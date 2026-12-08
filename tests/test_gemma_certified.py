@@ -368,7 +368,8 @@ class ConfigAndSelectionTests(unittest.TestCase):
         service = Service.for_config(cfg, root=str(self.root / "unicode"), sampler=Sampler())
         intake = AutomaticIntake(
             service.queue, policy=IntakePolicy(min_input_chars=1, min_nonblank_lines=1))
-        samples = ("caf\u00e9\r\n", "cafe\u0301\n", "\ufeff\u4e16\u754c\n", "\U0001f680\n")
+        samples = tuple(prefix + "Synthetic note. " * 20 for prefix in
+                        ("caf\u00e9\r\n", "cafe\u0301\n", "\ufeff\u4e16\u754c\n", "\U0001f680\n"))
         for index, text in enumerate(samples):
             with self.subTest(index=index):
                 checkpoint = intake.checkpoint(
@@ -749,6 +750,37 @@ class GemmaInvokeTests(unittest.TestCase):
     def test_delegate_input_invalid(self):
         self.assert_delegate_failure("input-invalid", "gemma_delegate_input_invalid")
 
+    def test_delegate_summary_budget_refused(self):
+        for mode in ("summary-budget", "summary-budget-legacy", "summary-budget-wording",
+                     "stderr-summary-budget", "stderr-summary-budget-legacy", "stderr-summary-budget-wording"):
+            with self.subTest(mode=mode):
+                self.assert_delegate_failure(mode, "gemma_summary_budget_refused")
+
+    def test_delegate_invalid_result(self):
+        for mode in ("invalid-result", "invalid-result-quiet", "stderr-invalid-result",
+                     "invalid-result-zero"):
+            with self.subTest(mode=mode):
+                self.assert_delegate_failure(mode, "gemma_delegate_invalid_result")
+
+    def test_delegate_internal_error(self):
+        for mode in ("internal-error", "internal-error-quiet", "stderr-internal-error"):
+            with self.subTest(mode=mode):
+                self.assert_delegate_failure(mode, "gemma_delegate_internal_error")
+
+    def test_delegate_receipt_failure_status_takes_precedence_over_stderr(self):
+        for mode, code in (("invalid-result-conflict", "gemma_delegate_invalid_result"),
+                           ("internal-error-conflict", "gemma_delegate_internal_error")):
+            with self.subTest(mode=mode):
+                self.assert_delegate_failure(mode, code)
+
+    def test_unbound_failure_receipt_falls_back_to_stderr(self):
+        for field, value in (("invocation_id", "0" * 32), ("task", "extract"),
+                             ("input_sha256", "0" * 64), ("parent_task_id", "0" * 64),
+                             ("contract", "wrong")):
+            with self.subTest(field=field):
+                self.override({field: value})
+                self.assert_delegate_failure("invalid-result-conflict", "gemma_delegate_config_invalid")
+
     def test_delegate_stderr_with_input_returns_only_fixed_code(self):
         source = "[R42] Private invoice /synthetic/private/input.txt café"
         for mode, code in (("failure-unmatched", "gemma_delegate_unavailable"),
@@ -759,6 +791,8 @@ class GemmaInvokeTests(unittest.TestCase):
         for source in ("\nquoted delegate: config not found: /synthetic/private",
                        "\n  delegate: input must be valid UTF-8",
                        "\nquoted ImportError: private input",
+                       "\nquoted delegate: summary character budget refused",
+                       "\n  delegate: ten-percent character budget refused",
                        "\nusage: private input", "\nerror: private input"):
             with self.subTest(source=source):
                 self.assert_delegate_failure("failure-unmatched", "gemma_delegate_unavailable", source)
@@ -1038,6 +1072,10 @@ class QueueIntegrationTests(unittest.TestCase):
                 ("model-mismatch", "gemma_delegate_model_mismatch"),
                 ("endpoint-unreachable", "gemma_delegate_endpoint_unreachable"),
                 ("input-invalid", "gemma_delegate_input_invalid"),
+                ("summary-budget", "gemma_summary_budget_refused"),
+                ("summary-budget-legacy", "gemma_summary_budget_refused"),
+                ("invalid-result", "gemma_delegate_invalid_result"),
+                ("internal-error", "gemma_delegate_internal_error"),
                 ("failure-config-with-input", "gemma_delegate_config_invalid"),
                 ("failure-unmatched", "gemma_delegate_unavailable")):
             with self.subTest(mode=mode):

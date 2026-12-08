@@ -228,7 +228,15 @@ class ClientDataHealthTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM routing_receipts").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM health_refusals").fetchone()[0], 1)
         self.assertEqual(intake.audit()["health_refusals_by_reason"]["client_data_health_unverified"], 1)
-        self.assertEqual(intake.route(**kwargs)["decision"], "local")
+        # The same checkpoint/key is retryable. Once health passes, this
+        # original short input reaches the summary preflight instead.
+        retried = intake.route(**kwargs)
+        self.assertEqual(retried["decision"], "refused")
+        self.assertEqual(retried["reason"], "gemma_summary_input_too_short")
+        self.assertEqual(gate.calls, 2)
+        with intake._db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM routing_receipts").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM health_refusals").fetchone()[0], 1)
 
     # 6. A run-time failure fails just that job and does not block the next.
     def test_06_run_time_check_fails_before_backend_then_next_runs(self):
