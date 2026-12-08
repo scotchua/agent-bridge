@@ -230,9 +230,26 @@ class ExtractClassifyTests(unittest.TestCase):
         for task, params in tasks:
             with self.subTest(admitted_task=task):
                 intake = self.intake(HealthGate())
-                admitted = intake.route(task_type=task, input="x", params=params, priority="interactive",
+                text = "Synthetic client note. " * 20 if task == "summarize" else "x"
+                admitted = intake.route(task_type=task, input=text, params=params, priority="interactive",
                                          classification="client_derived", caller="codex", purpose="test")
                 self.assertEqual(admitted["decision"], "local")
+        intake = self.intake(HealthGate())
+        refused = intake.route(task_type="summarize", input="x", params={}, priority="interactive",
+                               classification="client_derived", caller="codex", purpose="test")
+        self.assertEqual(refused["decision"], "refused")
+        self.assertEqual(refused["reason"], "gemma_summary_input_too_short")
+
+    def test_short_client_summary_with_unverified_health_is_audited_before_preflight(self):
+        intake = self.intake()
+        with self.assertRaisesRegex(AdmissionError, "^client_data_health_unverified$"):
+            intake.route(task_type="summarize", input="x", params={}, priority="interactive",
+                         classification="client_derived", caller="codex", purpose="test")
+        with intake._db() as db:
+            rows = db.execute("SELECT reason FROM health_refusals").fetchall()
+            self.assertEqual([row["reason"] for row in rows], ["client_data_health_unverified"])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM routing_receipts").fetchone()[0], 0)
+        self.assertEqual(intake.queue.state_report()["counts"], {})
 
     def test_summarize_and_classify_retain_the_old_input_cap(self):
         intake = self.intake()

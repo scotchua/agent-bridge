@@ -12,13 +12,127 @@ import operator_isolation  # noqa: E402,F401
 
 from agent_bridge.localq.intake import AutomaticIntake, IntakePolicy
 from agent_bridge.localq.spool import (AdmissionError, FakeBackend, LocalQueue,
-                                       QueueCaps, ResourceSnapshot)
+                                       QueueCaps, ResourceSnapshot, _summary_input_refusal)
 from agent_bridge.localq import mcp
 
 
 class Sampler:
     def sample(self):
         return ResourceSnapshot(1000.0, "normal", "normal", True, 120.0)
+
+
+class SummaryPreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.queue = LocalQueue(self.temp.name, sampler=Sampler(), backend=FakeBackend(),
+                                backend_id="gemma_certified")
+        self.intake = AutomaticIntake(self.queue)
+
+    def route(self, text, **changes):
+        args = dict(task_type="summarize", input=text, params={}, priority="interactive",
+                    classification="synthetic", caller="codex", purpose="test")
+        args.update(changes)
+        return self.intake.route(**args)
+
+    def queued_input(self, job_id):
+        with self.queue._db() as db:
+            blob = db.execute("SELECT input_blob FROM jobs WHERE job_id=?", (job_id,)).fetchone()[0]
+        return self.queue._read_blob(blob)
+
+    def test_300_chars_with_one_290_char_sentence_refuses_and_records_without_enqueue(self):
+        text = "x" * 289 + "." + " " * 10
+        self.assertEqual(len(text), 300)
+        with mock.patch.object(self.queue, "_blob", wraps=self.queue._blob) as blob:
+            refused = self.route(text)
+            repeated = self.route(text)
+        blob.assert_not_called()
+        self.assertEqual(refused["decision"], "refused")
+        self.assertEqual(refused["reason"], "gemma_summary_input_too_short")
+        self.assertEqual(refused["fallback"], "none")
+        self.assertIsNone(refused["job_id"])
+        self.assertEqual(self.intake.receipt(refused["receipt_id"])["reason"], refused["reason"])
+        self.assertEqual(repeated["receipt_id"], refused["receipt_id"])
+        self.assertTrue(repeated["deduplicated"])
+        self.assertEqual(self.queue.state_report()["counts"], {})
+
+    def test_600_chars_with_a_120_char_sentence_is_admitted(self):
+        text = "x" * 119 + ". " + "y" * 479
+        self.assertEqual(len(text), 600)
+        routed = self.route(text)
+        self.assertEqual(routed["decision"], "local")
+        self.assertEqual(self.queued_input(routed["job_id"]), text)
+
+    def test_long_input_uses_ten_percent_budget_and_is_unchanged(self):
+        text = "x" * 699 + ". " + "y" * 7299
+        self.assertEqual(len(text), 8000)
+        routed = self.route(text)
+        self.assertEqual(routed["decision"], "local")
+        self.assertEqual(self.queued_input(routed["job_id"]), text)
+
+    def test_budget_includes_bullet_cost_and_uses_characters(self):
+        self.assertIsNone(_summary_input_refusal("é" * 147 + "\n" + "z" * 152))
+        self.assertEqual(_summary_input_refusal("é" * 148 + "\n" + "z" * 151),
+                         "gemma_summary_input_too_short")
+        # At 600 chars the 200-char floor applies; above it the cost must fail.
+        self.assertIsNone(_summary_input_refusal("x" * 197 + "\n" + "z" * 402))
+        self.assertEqual(_summary_input_refusal("x" * 198 + "\n" + "z" * 401),
+                         "gemma_summary_input_too_short")
+
+    def test_sentence_split_matches_delegate_punctuation_newlines_and_whitespace(self):
+        for separator in (". ", "!\t", "?\r\n", "\n"):
+            with self.subTest(separator=separator):
+                text = "  Synthetic sentence" + separator + "z" * 500
+                self.assertIsNone(_summary_input_refusal(text))
+        for text in ("", " \n\t ", "x" * 300):
+            with self.subTest(text=text[:10]):
+                self.assertEqual(_summary_input_refusal(text), "gemma_summary_input_too_short")
+
+    def test_work_checkpoint_stays_eligible_while_route_records_preflight_refusal(self):
+        text = "x" * 300
+        checkpoint = self.intake.checkpoint(task_id="short-summary", task_type="summarize",
+            classification="synthetic", caller="codex", input_bytes=300, nonblank_lines=1)
+        self.assertEqual(checkpoint["status"], "eligible")
+        routed = self.route(text, purpose="work", checkpoint_id=checkpoint["checkpoint_id"])
+        self.assertEqual(routed["reason"], "gemma_summary_input_too_short")
+        self.assertEqual(routed["checkpoint_id"], checkpoint["checkpoint_id"])
+
+    def test_other_backend_and_task_keep_existing_admission(self):
+        self.assertEqual(self.route("x" * 1000, task_type="classify")["decision"], "local")
+        self.queue.backend_id = "private_worker"
+        self.assertEqual(self.route("x" * 300)["decision"], "local")
+
+    def test_queue_size_and_capacity_checks_precede_summary_preflight(self):
+        for caps, reason in ((QueueCaps(max_input_bytes=100), "input_too_large"),
+                             (QueueCaps(max_jobs=0), "queue_full")):
+            with self.subTest(reason=reason):
+                self.queue.caps = caps
+                with mock.patch("agent_bridge.localq.spool._summary_input_refusal") as preflight:
+                    with self.assertRaisesRegex(AdmissionError, "^" + reason + "$"):
+                        self.route("x" * 300)
+                preflight.assert_not_called()
+                with self.intake._db() as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM routing_receipts").fetchone()[0], 0)
+                self.assertEqual(self.queue.state_report()["counts"], {})
+                self.assertEqual(list(self.queue.blobs.iterdir()), [])
+
+    def test_queue_idempotency_conflict_precedes_summary_preflight(self):
+        self.queue.submit(task_type="summarize", input="existing input", params={},
+                          priority="interactive", classification="synthetic", caller="codex",
+                          purpose="test", idempotency_key="route:conflict")
+        with mock.patch("agent_bridge.localq.spool._summary_input_refusal") as preflight:
+            with self.assertRaisesRegex(AdmissionError, "^idempotency_key_conflict$"):
+                self.route("x" * 300, idempotency_key="conflict")
+        preflight.assert_not_called()
+
+    def test_queue_quality_recheck_precedes_summary_preflight(self):
+        with mock.patch.object(self.queue, "quality_disabled", side_effect=[False, True]):
+            with mock.patch("agent_bridge.localq.spool._summary_input_refusal") as preflight:
+                refused = self.route("x" * 300)
+        preflight.assert_not_called()
+        self.assertEqual(refused["decision"], "refused")
+        self.assertEqual(refused["reason"], "quality_disabled")
+        self.assertEqual(self.queue.state_report()["counts"], {})
 
 
 class AutomaticIntakeTests(unittest.TestCase):
@@ -102,7 +216,7 @@ class AutomaticIntakeTests(unittest.TestCase):
                            client_data_health_gate=PassingGate())
         intake = AutomaticIntake(queue, policy=IntakePolicy(min_input_chars=80, min_nonblank_lines=4),
                                 clock=lambda: 1000.0)
-        routed = intake.route(task_type="summarize", input="client note " * 20, params={},
+        routed = intake.route(task_type="summarize", input="client note. " * 20, params={},
                               priority="interactive", classification="client_derived", caller="codex",
                               purpose="test", risk_flags=[])
         self.assertEqual(routed["decision"], "local")

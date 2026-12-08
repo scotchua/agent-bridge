@@ -44,6 +44,17 @@ ALLOWED_CLASSIFICATIONS = frozenset({"synthetic", "public", "internal_nonclient"
 #: work"; this one is "this backend does not, today". Both refuse before
 #: anything is queued.
 UNSUPPORTED_KIND_REASON = "unsupported_kind"
+SUMMARY_FLOOR_CHARS = 200
+SUMMARY_INPUT_REFUSAL = "gemma_summary_input_too_short"
+
+
+def _summary_input_refusal(text: str) -> str | None:
+    # The delegate is the source of truth for this budget, sentence split,
+    # and rendered bullet cost. Keep these in sync with its summarize contract.
+    source_chars = len(text)
+    budget = max(source_chars // 10, min(SUMMARY_FLOOR_CHARS, source_chars // 2))
+    sentences = [p.strip() for p in re.split(r"(?<=[.!?])\s+|\n", text) if p.strip()]
+    return None if any(len(sentence) + 3 <= budget for sentence in sentences) else SUMMARY_INPUT_REFUSAL
 
 
 class AdmissionError(ValueError):
@@ -147,6 +158,8 @@ _GEMMA_REFUSAL_REASONS = frozenset({
     "gemma_delegate_config_invalid", "gemma_delegate_usage_error",
     "gemma_delegate_import_error", "gemma_delegate_model_mismatch",
     "gemma_delegate_endpoint_unreachable", "gemma_delegate_input_invalid",
+    "gemma_summary_input_too_short", "gemma_summary_budget_refused",
+    "gemma_delegate_invalid_result", "gemma_delegate_internal_error",
     "classify_line_count_mismatch", "log_triage_output_invalid",
     "summary_empty_output",
 })
@@ -551,7 +564,8 @@ class LocalQueue:
 
     def submit(self, *, task_type: str, input: str, params: dict[str, Any] | None,
                priority: str, classification: str, caller: str, purpose: str,
-               idempotency_key: str | None = None) -> dict[str, Any]:
+               idempotency_key: str | None = None,
+               summary_preflight: bool = False) -> dict[str, Any]:
         if task_type not in MECHANICAL_TASKS:
             raise AdmissionError("task_type_refused")
         if task_type not in self.allowed_task_types:
@@ -610,13 +624,20 @@ class LocalQueue:
         now = self.clock()
         expires = now + self.caps.bulk_ttl_seconds if priority == "bulk" else None
         job_id = uuid.uuid4().hex
-        blob = self._blob(input)
         try:
             with self._db() as db:
                 db.execute("BEGIN IMMEDIATE")
                 count = db.execute("SELECT COUNT(*) FROM jobs WHERE status NOT IN ('complete','failed','cancelled','expired','unknown')").fetchone()[0]
                 if count >= self.caps.max_jobs:
                     raise AdmissionError("queue_full")
+                # Intake opts in here so every existing admission check,
+                # including health and capacity, wins over a summary refusal.
+                # Refuse before creating either a queued job or an input blob.
+                if summary_preflight and self.backend_id == "gemma_certified" and task_type == "summarize":
+                    reason = _summary_input_refusal(input)
+                    if reason is not None:
+                        raise AdmissionError(reason)
+                blob = self._blob(input)
                 db.execute("""INSERT INTO jobs(job_id,idem_key,content_key,task_type,priority,classification,caller,purpose,params_json,input_blob,status,submitted_at,updated_at,expires_at,backend_id)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (job_id, idem, content_key, task_type, priority, classification, caller, purpose, self._normalized(params or {}), blob,
