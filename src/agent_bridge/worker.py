@@ -252,7 +252,8 @@ def execute(job_dir: str) -> int:
         peer_info = preflight.check_peer(cfg, peer, deadline=deadline)
         workspace = store.secure_mkdir(cfg.workspace(peer, conversation_id))
         preflight.assert_workspace_clean(
-            workspace, record_to=cfg.state("last-contamination.json"))
+            workspace, record_to=cfg.state("last-contamination.json"), peer=peer,
+            codex_home=cfg.peer("codex").get("codex_home") if peer == "codex" else None)
         schema_file = os.path.join(job_dir, "contract.schema.json")
         store.atomic_write_bytes(
             schema_file, json.dumps(schema, indent=2, sort_keys=True).encode("utf-8")

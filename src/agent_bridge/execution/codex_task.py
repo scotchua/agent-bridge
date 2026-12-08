@@ -694,7 +694,7 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
     result.duration_seconds=time.monotonic()-started
     return result
 
-def _assert_no_ancestor_contamination(job:Path):
+def _assert_no_ancestor_contamination(job:Path,codex_home:Path):
     """Refuse if anything above this disposable job directory is contaminated.
 
     Deliberately does not inspect the worktree itself: that is the caller's
@@ -705,7 +705,9 @@ def _assert_no_ancestor_contamination(job:Path):
     instruction file nobody meant to expose to this job.
     """
     try:
-        preflight.assert_workspace_clean(str(job))
+        preflight.assert_workspace_clean(
+            str(job), peer="codex", codex_home=str(codex_home),
+            record_to=str(job/"last-contamination.json"))
     except BrokerError as exc:
         raise TaskError(f"ancestor instruction-file check failed: {exc.category.value}") from exc
 
@@ -808,7 +810,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
     _atomic_json(job/"receipt.json",receipt)
     pending_exc=None
     try:
-        _assert_no_ancestor_contamination(job)
+        _assert_no_ancestor_contamination(job,codex_home)
         store.secure_mkdir(str(codex_home))
         try:
             preflight.assert_peer_home_has_no_config(str(codex_home))

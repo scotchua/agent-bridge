@@ -11,6 +11,7 @@ import os
 import hashlib
 import shutil
 import subprocess
+import tomllib
 from typing import Any
 
 from . import store
@@ -33,8 +34,47 @@ def _record_contamination(record_to: str | None, detail: dict[str, Any]) -> None
         pass
 
 
-#: Instruction files that would give a peer a project-level directive.
-CONTAMINANTS = ("agents.md", ".rules", "claude.md", ".codexrules")
+#: Always checked, regardless of the peer's optional fallback filenames.
+CONTAMINANTS = ("agents.md", "agents.override.md", ".rules", ".codexrules")
+
+
+def _workspace_contaminants(peer: str, codex_home: str | None,
+                            codex_profile: str | None) -> set[str]:
+    """Use only the job's isolated config, never the operator's ambient home.
+
+    Missing config means Codex's default filenames. Unreadable or invalid
+    config (or an unknown home/peer) conservatively includes CLAUDE.md.
+    Profile fallback lists replace the top-level list, like Codex config.
+    """
+    names = set(CONTAMINANTS)
+    if peer != "codex" or not codex_home:
+        return names | {"claude.md"}
+    path = os.path.join(os.path.expanduser(codex_home), "config.toml")
+    try:
+        try:
+            with open(path, "rb") as handle:
+                config = tomllib.load(handle)
+        except FileNotFoundError:
+            # A dangling config symlink is unreadable, not an absent config.
+            if os.path.lexists(path):
+                return names | {"claude.md"}
+            config = {}
+        fallbacks = config.get("project_doc_fallback_filenames", [])
+        profile = codex_profile if codex_profile is not None else config.get("profile")
+        if profile is not None:
+            if not isinstance(profile, str):
+                raise ValueError("invalid Codex profile")
+            selected = config["profiles"][profile]
+            if not isinstance(selected, dict):
+                raise ValueError("invalid Codex profile table")
+            fallbacks = selected.get("project_doc_fallback_filenames", fallbacks)
+        if not isinstance(fallbacks, list) or any(
+                not isinstance(name, str) or not name for name in fallbacks):
+            raise ValueError("invalid project document fallback filenames")
+        names.update(name.lower() for name in fallbacks)
+    except (OSError, ValueError, TypeError, KeyError):
+        names.add("claude.md")
+    return names
 
 
 def observed_version(
@@ -177,8 +217,10 @@ def assert_state_root_secure(cfg: Config) -> dict[str, Any]:
 
 
 def assert_workspace_clean(workspace: str, stop_at: str | None = None,
-                           record_to: str | None = None) -> None:
-    """Refuse to run if the workspace or ANY ancestor holds instruction files.
+                           record_to: str | None = None, *, peer: str = "codex",
+                           codex_home: str | None = None,
+                           codex_profile: str | None = None) -> None:
+    """Refuse if the workspace or ANY ancestor holds peer instruction files.
 
     Walks all the way to the filesystem root by default.  An earlier version
     stopped at the bridge's own state root, which left a real hole: Codex
@@ -189,7 +231,12 @@ def assert_workspace_clean(workspace: str, stop_at: str | None = None,
 
     stop_at is retained for tests that need a bounded walk. Production passes
     None, meaning walk to the root.
+
+    AGENTS.md, AGENTS.override.md, .rules and .codexrules are always checked.
+    Codex additionally checks its configured project document fallback names;
+    CLAUDE.md is checked for Claude peers and when Codex config is unverifiable.
     """
+    contaminants = _workspace_contaminants(peer, codex_home, codex_profile)
     # realpath, not abspath. The peer's working directory is a physical path,
     # so a symlinked state root would otherwise make this walk inspect lexical
     # ancestors while the peer sees different physical ones.
@@ -213,7 +260,7 @@ def assert_workspace_clean(workspace: str, stop_at: str | None = None,
                 "detected_at": _now(),
             })
             raise BrokerError(ErrorCategory.WORKSPACE_UNVERIFIABLE) from exc
-        offenders = sorted(names & set(CONTAMINANTS))
+        offenders = sorted(names & contaminants)
         if offenders:
             # The caller-visible error stays a closed category with a constant
             # hint. The specifics go to the operator instead: a stray

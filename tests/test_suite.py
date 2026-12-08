@@ -1690,6 +1690,36 @@ def test_codex_review_regressions() -> None:
     finally:
         sb.cleanup()
 
+    # F3b: peer-specific instruction discovery, through admission AND worker.
+    sb = Sandbox()
+    try:
+        with open(os.path.join(sb.root, "CLAUDE.md"), "w", encoding="utf-8") as handle:
+            handle.write("synthetic ancestor instruction\n")
+        _, status, _ = sb.run_to_completion("claude")
+        check("F3b: Codex consultation and worker ignore unconfigured ancestor CLAUDE.md",
+              status["status"] == "complete", json.dumps(status))
+        try:
+            sb.consult("codex")
+            check("F3b: Claude consultation refuses ancestor CLAUDE.md", False, "missed it")
+        except BrokerError as exc:
+            check("F3b: Claude consultation refuses ancestor CLAUDE.md",
+                  exc.category == ErrorCategory.WORKSPACE_CONTAMINATED, exc.category.value)
+        home = sb.cfg.peer("codex")["codex_home"]
+        os.makedirs(home, exist_ok=True)
+        with open(os.path.join(home, "config.toml"), "w", encoding="utf-8") as handle:
+            handle.write('project_doc_fallback_filenames = ["CLAUDE.md"]\n')
+        try:
+            sb.consult("claude")
+            check("F3b: Codex consultation refuses its configured ancestor fallback", False, "missed it")
+        except BrokerError as exc:
+            check("F3b: Codex consultation refuses its configured ancestor fallback",
+                  exc.category == ErrorCategory.WORKSPACE_CONTAMINATED, exc.category.value)
+        record = store.read_json(os.path.join(sb.state, "last-contamination.json"))
+        check("F3b: fallback refusal preserves the contamination record",
+              record["files"] == ["claude.md"] and record["directory"] == os.path.realpath(sb.root))
+    finally:
+        sb.cleanup()
+
     # F5: caps are enforced while reading, so a flood is bounded and killed.
     flood_script = "import sys\nwhile True: sys.stdout.write('FLOODFLOODFLOOD\\n')"
     flood = runner.run([sys.executable, "-c", flood_script], cwd=tempfile.gettempdir(),

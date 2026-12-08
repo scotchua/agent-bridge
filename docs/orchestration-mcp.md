@@ -403,10 +403,17 @@ shell tool inside that boundary. Neither lane claims filesystem-read
 confinement; `-s workspace-write` restricts writes, not reads, exactly like
 the consultation peer's documented limitation. The Codex harness additionally
 walks every ancestor of its own disposable task-root directory (never the
-worktree/repository itself) for `AGENTS.md`/`.rules`/`CLAUDE.md`/`.codexrules`
+worktree/repository itself) for `AGENTS.md`/`AGENTS.override.md`/`.rules`/`.codexrules`
 before every run, because `--ignore-user-config`/`--ignore-rules` do not stop
 Codex from discovering `AGENTS.md` by walking upward from its working
-directory. The isolated `CODEX_HOME` defaults to the same path
+directory. It also checks the `project_doc_fallback_filenames` in the job's
+isolated `CODEX_HOME/config.toml`, using a selected profile's list in place
+of the top-level list. This includes `CLAUDE.md` only when configured as a
+fallback or when the config is unreadable or invalid; missing config uses
+defaults. Consultation uses the same check and always includes `CLAUDE.md`
+for Claude peers. The separate isolated-home config guard still applies.
+The Codex review runner uses the same ancestor check with its own isolated home.
+The isolated `CODEX_HOME` defaults to the same path
 `config/broker.json` documents for consultation
 (`~/.agent-bridge/codex-home`), so one `codex login` covers both lanes; the
 harness never copies credentials into it and never falls back to the shared

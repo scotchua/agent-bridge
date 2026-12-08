@@ -177,8 +177,14 @@ prompt you send:
   by `codex exec` at 0.147.0. Verify this yourself with a bogus key under
   `--strict-config`, with a positive control.
 - Codex discovers `AGENTS.md` by walking **upward** from its working directory.
-  Walk to the filesystem root checking for `AGENTS.md`, `CLAUDE.md`, `.rules`
-  and `.codexrules`, and fail closed on any ancestor you cannot enumerate.
+  Walk to the filesystem root checking for `AGENTS.md`, `AGENTS.override.md`,
+  `.rules` and `.codexrules`, and fail closed on any ancestor you cannot
+  enumerate. For Codex, also check the `project_doc_fallback_filenames` from
+  the job's isolated `CODEX_HOME/config.toml`, with the selected profile's
+  list overriding the top-level list. `CLAUDE.md` is a contaminant for Codex
+  only when configured as a fallback, or when that config cannot be read or
+  parsed (a missing config uses defaults). For Claude peers, always check
+  `CLAUDE.md`. Keep the separate isolated-home config guard in place.
 
 ## The response contract, and the one thing that will waste your money
 
