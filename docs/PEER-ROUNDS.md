@@ -14,8 +14,11 @@ access to other conversation history.
 
 The human selects the question and optional excerpt. The room does not forward
 whole histories by default. Only `public`, `synthetic`, and `internal` labels
-are accepted. A `client-derived` label is refused before storage and dispatch;
-labels are policy metadata, not content scanning, so a label cannot prove that
+are accepted by default. A `client-derived` label is refused before storage and
+dispatch unless the room policy carries the operator's peer opt-in
+(`policy.allow_client`, true when the operator settings list `peer` in
+`client_derived_routes`; it is re-read on every use) and the target's allowed
+classifications include it; labels are policy metadata, not content scanning, so a label cannot prove that
 the text contains no client information or secret.
 
 Each room instance has one local SQLite file with two logical stores.

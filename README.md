@@ -74,7 +74,11 @@ runs on macOS, Linux, and WSL; on native Windows use the clone install. It
 requires Python 3.11 or newer and an installed Codex CLI. Complete any Codex
 browser login yourself. The setup asks before its synthetic live verification,
 which uses your Codex subscription. It never asks for passwords, API keys,
-tokens, or OAuth codes, and it does not install Python or either CLI.
+tokens, or OAuth codes, and it does not install Python or either CLI. On an
+interactive terminal it also asks once (default yes) whether the bridge may
+spend subscription turns to recheck itself after Claude or Codex updates (see
+[When Claude, Codex or Ollama updates](#when-claude-codex-or-ollama-updates)).
+A non-interactive run skips that question.
 
 This first plugin phase does not install Codex to Claude, does not migrate a
 clone installation, and does not create a stable launcher outside the plugin
@@ -273,7 +277,16 @@ updated. Doctor inventories the configured executables,
 Ollama runtime, certified Gemma files, configured absolute paths, gate hooks,
 hook trust, and the Codex default model. Worker loops hold only work that
 depends on a drifted dependency, show `waiting_on_dependency:<name>`, and keep
-unrelated work queued until doctor resolves the issue.
+unrelated work queued until doctor resolves the issue. A consultation held this
+way shows `waiting_on_dependency:<peer>:consultation` and is released in order
+once requalification passes. When the pinned Codex model leaves the CLI's
+catalog, doctor proposes an eligible successor and qualifies it before use, or
+holds work and says why (for example, no eligible replacement or no
+requalification consent). When a provider rejects a model as not found, the
+bridge remembers the rejection for 24 hours and refuses execution and review
+jobs as `model_unavailable`, with a `suggested_model` when an eligible
+successor exists. It never picks a reserved model automatically and has no paid
+fallback.
 
 **Local inference does not make the surrounding conversation private.** Text
 passed by Claude or Codex, and results returned to it, are already visible in
@@ -736,14 +749,17 @@ confirmation.
 | `start_chat.py` / `grok_room.py` | Agent Room launcher; the Grok Bot's queue helper. |
 | `src/agent_bridge/chat/` | Agent Room server, storage, peer rounds and the Hermes and Grok adapters. |
 | `docs/audits/automatic-delegation-2026-09-15.md` | What the automatic component was live-tested against, and what remains unproven. |
-| `setup_bridge.py` | Portable launcher for onboarding and bridge commands. |
+| `docs/AUTHORITY.md` | Standing-authority library and macOS action-only service (staged actions, receipts, grants). Not a production installer; execution refuses until trusted adapters exist. |
+| `src/agent_bridge/authority/` | The standing-authority code described in `docs/AUTHORITY.md`. |
+| `docs/audits/` | Dated audit and investigation records, kept as history (see its README). |
+| `setup_bridge.py` | Portable launcher. Subcommands: `setup` (plugin), `onboard`, `upgrade`, `windows-setup`, `doctor`, `local-status`, `local-quality`, `restart-worker`, `serve-peer`, `serve-local`, `serve-orchestration`. |
 | `examples/onboarding-answers.json` | Example setup-answer schema, not preapproved choices. |
 | `src/agent_bridge/` | Broker, MCP servers, onboarding and local worker. |
 | `src/agent_bridge/orchestration/` | Durable stage routing, automatic route selection, the gate, the audit, and the cross-provider execution queue. |
 | `config/broker.json` | Machine-neutral defaults. |
 | `tests/` | Offline tests, including onboarding and local-worker coverage. |
 | `canaries/run_canaries.py` | Live checks required before activation. |
-| `bin/` | Setup, MCP and administration wrappers. |
+| `bin/` | Setup, MCP and administration wrappers: `agent-bridge-setup`, `-mcp`, `-admin`, `-gate-hook`, `-orchestration`, `-execution-worker`, `-capacity-feed`, `-reliability-report`, `-orchestration-verify`, `-plugin-setup`, `-plugin-mcp` and `-windows-setup` (`.cmd` twins for Windows where supported), plus the sourced `agent-bridge-python` helper. |
 
 Bridge state defaults to `~/.agent-bridge`. Keep setup answers, live results
 and consultation records in private locations outside the checkout.

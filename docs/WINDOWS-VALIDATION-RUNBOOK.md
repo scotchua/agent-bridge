@@ -121,8 +121,9 @@ schtasks /query /tn AgentBridgeSetupResume /v /fo LIST
 **Expected:** `resume_task_registered` is `true`, `resume` carries the stage
 and the attempt count, and `schtasks` shows a task that runs at logon as you,
 with no `Run As User` of `SYSTEM` and no highest-privileges flag. The task's
-action names your Python and this repository's `setup_bridge.py` with
-`windows-setup resume`.
+action names your Python, the owner-only
+`<runtime-root>\bootstrap\agent-bridge-resume.pyz`, `resume` and
+`--runtime-root <runtime-root>`. It does not point at this checkout.
 
 **This is the single most important thing to check before letting the machine
 restart.** A reboot with no way back is how this used to strand a machine
@@ -229,19 +230,35 @@ refuses by design and the reason will be `manifest_untrusted:no_release_anchor`.
 
 ---
 
-## Step 9. The containment canaries, in a real guest
-
-This is the first time any of this runs inside WSL2.
+## Step 9. Validate with the image installed
 
 ```bat
 bin\agent-bridge-windows-setup validate --report validation-after-image.json
 ```
 
-**Expected:** `distro_registered` passes and reports WSL2, then `guest_runner`,
-`canaries` and `egress_policy` pass, then `round_trip` passes with
-`job_completed_and_instance_destroyed`. Verdict `ready`.
+**Expected:** the checks up to `image_pinned` pass. `distro_registered`,
+`guest_runner`, `canaries`, `egress_policy` and `round_trip` are reported
+`blocked` with `check_not_implemented`, because the command's `validate` does
+not supply a guest job or a distribution name (the guest is ephemeral, so no
+distribution stays registered between jobs). The verdict stays `not_ready`.
+The guest-side canaries run in the boundary verification of step 10.
 
 **Evidence to keep:** `validation-after-image.json`.
+
+---
+
+## Step 10. The containment canaries, in a real guest
+
+This is the first time any of this runs inside WSL2. The boundary stage takes
+no consent flag.
+
+```bat
+bin\agent-bridge-windows-setup step
+```
+
+**Expected:** `status` of `ok` for the `boundary_verification` stage, and
+`provision-evidence.json` written in the runtime root. A failure carries a
+`reason`.
 
 **Read the canary failures carefully if there are any.** Each names one
 containment property:
@@ -267,16 +284,24 @@ wsl.exe --list --verbose
 
 ---
 
-## Step 10. The provider lane (spends real allowance)
+## Step 11. The provider lane (spends real allowance)
 
 This is the only step that costs money or subscription allowance. It runs one
-real authenticated model turn, per provider.
+real authenticated model turn, per provider. It comes after step 10, because
+the ladder takes the boundary stage first.
+
+**Prerequisite:** an enrolled provider session (`windows_auth.enrol`). The
+`windows-setup` command has no subcommand for enrolling one. Without one the
+step returns `blocked` with the reason `not_enrolled`.
 
 ```bat
 bin\agent-bridge-windows-setup step --provider-consent
 ```
 
-**Expected:** one of exactly these verdicts per provider, and nothing else:
+**Expected:** `ok` once the probe has been observed and recorded. Otherwise
+`blocked` with a `failures` list. The probe verdicts below are the tokens the
+guest classifies each turn into; they surface only inside that detail, not as
+the step's `status`:
 
 | Verdict | Means |
 |---|---|
@@ -303,14 +328,14 @@ jobs remain refused by name.
 
 ---
 
-## Step 11. Record the verification
+## Step 12. Record the verification
 
 ```bat
 bin\agent-bridge-windows-setup step
 python setup_bridge.py onboard status --answers answers.json
 ```
 
-**Expected:** `provision-evidence.json` exists in the runtime root, carries this
+**Expected:** the `step` reports the `ready` stage. `provision-evidence.json` exists in the runtime root, carries this
 machine's fingerprint and the rootfs and guest-runner hashes, and
 `onboard status --answers answers.json` now reports automatic delegation as available rather than
 refused.
@@ -330,8 +355,8 @@ where it landed.
   `validation-after-image.json`.
 - The `schtasks /query` output from step 5, with the username redacted.
 - The rootfs and manifest hashes from step 6, from both builds.
-- The provider verdicts from step 10, which are single tokens and carry nothing
-  else.
+- The provider step's `status` and any probe verdict tokens from step 11,
+  which carry no provider output.
 - Anything that refused, with its `reason`. A refusal with a name is the most
   useful thing this system produces.
 

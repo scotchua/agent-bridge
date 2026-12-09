@@ -1,7 +1,9 @@
 # Windows host evidence
 
-Three things about the delegation-first gate have never been exercised on a
-real Windows host, and one of them has never been exercised anywhere.
+Four things about the delegation-first gate have not been exercised on a real
+Windows host by anything in this repository, and one of them has never been
+exercised anywhere. (Windows CI runners run the offline suite, and the README notes Windows fixes
+were exercised in an interactive Windows 11 VM account.)
 `tools/windows_host_evidence.py` collects all of it in one run and writes a
 JSON record.
 

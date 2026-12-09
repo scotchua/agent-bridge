@@ -5,10 +5,13 @@ WSL2 guest built from a pinned image, with no host mounts and no interop. This
 document describes the setup path, the containment boundary, and the blockers
 that are open today.
 
-**Nothing in this document has been validated on a live Windows host.** Every
-test in this repository runs on the development machine against injected
-platform seams. Read it as a description of what the code does, not as evidence
-that it works end to end.
+**The setup ladder, the image import, the canaries inside a real guest and the
+provider lane have not been run on a live Windows host.** The portable
+components and the ACL and privacy code run on the Windows CI runners, and
+some ACL behaviour was measured in a Windows VM (the run record is not in this
+repository). Everything else is tested against injected platform seams. Read
+this document as a description of what the code does, not as evidence that the
+lane works end to end.
 
 ## WSL is not something the user installs
 
@@ -30,6 +33,7 @@ The stages, in order (`agent_bridge.orchestration.windows_wsl_provision`):
 | `wsl_update` | installer, elevated | **yes** | no |
 | `guest_image` | installer | no | no |
 | `boundary_verification` | installer | no | no |
+| `provider_enrolment` | installer, with provider consent | no | no |
 | `ready` | delegation may be enabled | | |
 
 `current_stage` returns the first unsatisfied rung, and every field of
@@ -225,8 +229,9 @@ canaries run last, so a cheaper structural proof fails first.
   call with the exact owner-only DACL, and the result is read back through the
   same handle and decoded byte for byte. `NtSetSecurityObject` sets the
   descriptor of that one object and does not propagate to descendants;
-  advapi32's handle-based writer does propagate, which on the ARM64 VM rewrote
-  a child's DACL before the child's own ownership check, so it is not used
+  advapi32's handle-based writer does propagate, which was observed once in a
+  Windows ARM64 VM rewriting a child's DACL before the child's own ownership
+  check (the run record is not in this repository), so it is not used
   anywhere in the module. An object owned by another account is refused
   untouched: an `OWNER RIGHTS` entry grants whoever owns the object, so
   ownership is checked before any entry counts. "The caller" is the token's
@@ -313,7 +318,7 @@ relied on:
 positions, escape attempts, and the direct claim that no bytes from outside the
 repository enter the archive. The simulation boundary is stated in that file: the
 junction cases prove the packer refuses the signal Windows would give, not that
-Windows gives it. That second half needs the VM.
+Windows gives it. That second half needs a real Windows host.
 
 ## Unpacking is bounded before anything is materialized
 
@@ -632,8 +637,8 @@ eventually quote a token.
 
 `windows_provision_driver` walks the whole ladder: observe, consent, enable the
 Windows features, restart and resume, install or update WSL, install the image,
-verify the boundary live, record the evidence, then activate the per-user
-worker. One step per call, because each can require a decision, take minutes,
+verify the boundary live, and record the evidence. Activating the per-user
+worker is a separate call (`activate_worker`) that `step` does not make. One step per call, because each can require a decision, take minutes,
 or end the user's session, and a loop would make the consent boundary depend on
 how fast the previous command finished.
 
@@ -761,9 +766,12 @@ the boundary, unreachability of the network (the egress check samples
 destinations and reads the ruleset back, which is a different claim), and
 anything about the image's contents beyond it being the reviewed one.
 
-The four guest-side checks are four readings of **one** ephemeral job, not four
-jobs. Four instances would be four imports and four teardowns, and their four
-answers could disagree with each other.
+The four guest-side checks are designed as four readings of **one** ephemeral
+job (`GuestRoundTrip`), not four jobs. Four instances would be four imports and
+four teardowns, and their four answers could disagree with each other. The
+`validate` command does not currently supply a guest job or a distribution
+name, so `distro_registered` and these four checks are reported `blocked` with
+`check_not_implemented`.
 
 `validate` writes nothing to the machine. The durable record stays with
 `windows_evidence`, which refuses to be written anywhere but on Windows and
@@ -771,9 +779,10 @@ binds itself to the host and the artefacts. A report is something a person
 reads and attaches; keeping the two apart is what stops a green report from
 enabling delegation on its own.
 
-Nothing in this suite has produced a `ready` verdict anywhere, and it cannot on
-any machine in this project's reach: the `platform` check fails first
-everywhere but Windows, by design.
+Nothing in this suite has produced a `ready` verdict anywhere. Off Windows the
+`platform` check fails first, by design. On Windows the command still cannot
+return `ready` today, because the guest-side checks are `blocked` as described
+above.
 
 ## Evidence, not assumption
 
@@ -824,9 +833,9 @@ all-or-none; `windows_wsl_sidecar_path` is optional on top of them:
 ```json
 {
   "windows_wsl_runtime_root": "C:\\Users\\sam\\AgentBridge\\wsl",
-  "windows_wsl_rootfs_path": "C:\\Users\\sam\\AgentBridge\\agent-bridge-rootfs-amd64.tar",
-  "windows_wsl_manifest_path": "C:\\Users\\sam\\AgentBridge\\agent-bridge-rootfs-amd64.manifest.json",
-  "windows_wsl_sidecar_path": "C:\\Users\\sam\\AgentBridge\\agent-bridge-rootfs-amd64.sidecar.json"
+  "windows_wsl_rootfs_path": "C:\\Users\\sam\\AgentBridge\\agent-bridge-rootfs-arm64.tar",
+  "windows_wsl_manifest_path": "C:\\Users\\sam\\AgentBridge\\agent-bridge-manifest-arm64.json",
+  "windows_wsl_sidecar_path": "C:\\Users\\sam\\AgentBridge\\agent-bridge-rootfs-arm64.tar.sha256"
 }
 ```
 

@@ -1,5 +1,17 @@
 # Audits
 
+Dated point-in-time records, kept as history. Versions, pins and platform
+statements describe the date in each filename, not the current tree.
+
+## connectivity-investigation-2026-09-06.md and connectivity-investigation-2026-09-08.md
+
+Investigations of Claude OAuth and Keychain authentication failures. The 09-08
+record finds that the bridge-pinned Claude 2.1.229 prefers a Keychain object
+with empty tokens over a fallback file with valid ones.
+[`connectivity-validation-2026-09-06.json`](connectivity-validation-2026-09-06.json)
+is the offline-test evidence for the 09-06 record (effective config hash, pass
+counts, `pins_changed: false`).
+
 ## automatic-delegation-2026-09-15.md
 
 The delegation-first gate was real enforcement but not automatic: it refused an

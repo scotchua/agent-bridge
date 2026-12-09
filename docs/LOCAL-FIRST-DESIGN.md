@@ -126,7 +126,7 @@ digest is capped at half the read-gate threshold (section 2.2).
 | --- | --- | --- | --- |
 | 1. Compelled | A file matching the repository's mechanical globs, at or above `read_gate_min_bytes`, in a `mechanical_ok` repository, when the lane is ready | The hook, from the operator's policy | Yes: `PreToolUse` deny until a digest exists |
 | 2. Optional | Inline text at or above the intake floor (800 characters or 12 non-blank lines), small files, text already in context | The assistant, through `work_route_local` | No. Admission is automatic once called; the call is not |
-| 3. Never local | Implementation, review, anything needing judgment, tools or repository-wide context, and all client-derived material | The gate's `infer_task_type`, which stays `implementation` | Existing gate unchanged |
+| 3. Never local | Implementation, review, anything needing judgment, tools or repository-wide context. `client_derived` text reaches the local lane only while the operator's client-data health check passes | The gate's `infer_task_type`, which stays `implementation` | Existing gate unchanged |
 
 Tier 1 task types are the four digest shapes: `log_triage`, `summarize`,
 `extract`, `checklist`. `test_draft` stays a Tier 2 task: drafting tests is
@@ -267,7 +267,9 @@ the only way to satisfy a digest intent, and it is deliberately narrow.
 `extract` | `checklist`), `offset` (integer, optional), `fields` (for
 `extract` only: at most 10 identifiers matching `[A-Za-z_][A-Za-z0-9_.-]*`),
 `priority` (`interactive` default, `bulk` allowed), `idempotency_key`
-(optional). No `instruction`, no `classification`, no `input`.
+(optional). No `instruction`, no `classification`, no `input`. `extract` is
+refused on the `gemma_certified` backend, and any task type outside the
+backend's allowed set is refused (`digest_task_refused:*`).
 
 **What the server does**, in order, refusing by name at each step:
 
@@ -576,9 +578,10 @@ Carried over from the delegation gate, and each one still checked rather
 than assumed:
 
 1. **Privacy before capacity, and nothing later undoes it.** The digest tool
-   takes its classification from the operator's policy; `client_derived` and
-   unclassified repositories never produce a digest and their reads are
-   untouched by this feature.
+   takes its classification from the operator's policy; Unclassified repositories
+   never produce a digest and their reads are untouched by this feature. A
+   `client_derived` repository can, but only through the local lane's
+   client-data health check.
 2. **Unreadable policy, router or state root is a deny.** Gated-shape reads
    included.
 3. **Capacity and readiness have no assistant-facing writer.** Readiness is
@@ -618,7 +621,8 @@ keys still fail closed through `parse_policy` exactly as today.
    "calibration_max_age_days": 30,
    "digest_grace_seconds": 900,
    "executor_liveness_seconds": 60,
-   "default_globs": ["**/*.log", "**/logs/**"]
+   "default_globs": ["**/*.log", "**/logs/**"],
+   "inline_output_router": false
  },
  "repos": {
    "/abs/path/to/repo": {
@@ -641,6 +645,7 @@ Where each default comes from, so none is a number pulled from the air:
 | `digest_grace_seconds` | 900 | `CLIENT_PRESENCE_SECONDS`, this codebase's existing definition of "recent" |
 | `executor_liveness_seconds` | 60 | twelve times the default 5-second service interval |
 | `default_globs` | `**/*.log`, `**/logs/**` | narrow on purpose; source files never match by default |
+| `inline_output_router` | false | explicit operator opt-in for pre-context Bash output routing (see [DELEGATION-GATE.md](DELEGATION-GATE.md#inline-command-output)) |
 
 The window size (24,000 bytes) and the intake floor (800 characters or 12
 non-blank lines) are not knobs here; they are the queue's and the intake's
