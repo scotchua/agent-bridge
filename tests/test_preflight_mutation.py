@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import json
+from pathlib import Path
 import sys
 import tempfile
 import unittest
@@ -126,6 +128,124 @@ class WorkspaceCleanTests(unittest.TestCase):
             with self.assertRaises(BrokerError) as raised:
                 preflight.assert_workspace_clean(workspace, stop_at=root)
         self.assertEqual(raised.exception.category, ErrorCategory.WORKSPACE_CONTAMINATED)
+
+
+class PeerWorkspaceCleanTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.workspace = self.root / "jobs" / "work"
+        self.workspace.mkdir(parents=True)
+        self.home = self.root / "isolated-codex"
+        self.home.mkdir()
+        self.config = self.home / "config.toml"
+        self.record = self.root / "contamination.json"
+        (self.root / "CLAUDE.md").write_text("synthetic instruction\n", encoding="utf-8")
+
+    def check(self, **kwargs) -> None:
+        preflight.assert_workspace_clean(
+            str(self.workspace), stop_at=str(self.root), codex_home=str(self.home),
+            record_to=str(self.record), **kwargs)
+
+    def assert_contaminated(self, filename: str = "claude.md", **kwargs) -> None:
+        with self.assertRaises(BrokerError) as raised:
+            self.check(**kwargs)
+        self.assertEqual(raised.exception.category, ErrorCategory.WORKSPACE_CONTAMINATED)
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        self.assertEqual(record["files"], [filename])
+        self.assertEqual(record["directory"], os.path.realpath(self.root))
+        self.assertEqual(record["workspace"], os.path.realpath(self.workspace))
+
+    def test_codex_ignores_ancestor_claude_without_fallback_config(self) -> None:
+        for content in (None, "", '[projects.example]\ntrust_level = "trusted"\n'):
+            with self.subTest(content=content):
+                if content is not None:
+                    self.config.write_text(content, encoding="utf-8")
+                self.check(peer="codex")
+        self.assertFalse(self.record.exists())
+
+    def test_codex_always_refuses_standard_instruction_names(self) -> None:
+        for filename in ("AGENTS.md", "AGENTS.override.md", ".rules", ".codexrules"):
+            with self.subTest(filename=filename):
+                path = self.root / filename
+                path.write_text("synthetic instruction\n", encoding="utf-8")
+                self.assert_contaminated(filename.lower(), peer="codex")
+                path.unlink()
+
+    def test_codex_refuses_configured_claude_fallback(self) -> None:
+        self.config.write_text('project_doc_fallback_filenames = ["CLAUDE.md"]\n', encoding="utf-8")
+        self.assert_contaminated(peer="codex")
+
+    def test_codex_refuses_other_configured_fallback(self) -> None:
+        self.config.write_text('project_doc_fallback_filenames = ["Team-Instructions.md"]\n', encoding="utf-8")
+        (self.root / "Team-Instructions.md").write_text("synthetic\n", encoding="utf-8")
+        self.assert_contaminated("team-instructions.md", peer="codex")
+
+    def test_config_selected_profile_overrides_top_level_fallbacks(self) -> None:
+        self.config.write_text('profile = "job"\n'
+                               'project_doc_fallback_filenames = ["CLAUDE.md"]\n'
+                               '[profiles.job]\nproject_doc_fallback_filenames = []\n', encoding="utf-8")
+        self.check(peer="codex")
+        self.config.write_text('profile = "job"\n[profiles.job]\n'
+                               'project_doc_fallback_filenames = ["CLAUDE.md"]\n', encoding="utf-8")
+        self.assert_contaminated(peer="codex")
+
+    def test_explicit_profile_uses_fallback_and_inherits_top_level(self) -> None:
+        self.config.write_text('project_doc_fallback_filenames = ["CLAUDE.md"]\n'
+                               '[profiles.job]\nmodel = "synthetic"\n', encoding="utf-8")
+        self.assert_contaminated(peer="codex", codex_profile="job")
+        self.config.write_text('[profiles.job]\nproject_doc_fallback_filenames = ["CLAUDE.md"]\n', encoding="utf-8")
+        self.assert_contaminated(peer="codex", codex_profile="job")
+
+    def test_unselected_profile_does_not_add_fallback(self) -> None:
+        self.config.write_text('[profiles.other]\nproject_doc_fallback_filenames = ["CLAUDE.md"]\n', encoding="utf-8")
+        self.check(peer="codex")
+
+    def test_unreadable_config_fails_closed(self) -> None:
+        real_open = open
+
+        def unreadable(path, *args, **kwargs):
+            if os.fspath(path) == str(self.config):
+                raise PermissionError("synthetic unreadable config")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=unreadable):
+            self.assert_contaminated(peer="codex")
+
+    def test_invalid_config_fails_closed(self) -> None:
+        for content in ('broken = [', 'project_doc_fallback_filenames = "CLAUDE.md"',
+                        'project_doc_fallback_filenames = [7]', 'profile = "missing"',
+                        'profile = 7', 'profile = "job"\nprofiles = 7'):
+            with self.subTest(content=content):
+                self.config.write_text(content, encoding="utf-8")
+                self.assert_contaminated(peer="codex")
+
+    def test_claude_peer_always_refuses_claude_instructions(self) -> None:
+        self.config.write_text('project_doc_fallback_filenames = []\n', encoding="utf-8")
+        self.assert_contaminated(peer="claude")
+
+    def test_ambient_codex_home_is_not_used(self) -> None:
+        ambient = self.root / "ambient"
+        ambient.mkdir()
+        (ambient / "config.toml").write_text('project_doc_fallback_filenames = ["CLAUDE.md"]\n', encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(ambient)}):
+            self.check(peer="codex")
+
+    def test_unreadable_ancestor_still_refuses_and_records(self) -> None:
+        real_listdir = os.listdir
+        blocked = os.path.realpath(self.workspace.parent)
+
+        def unreadable(path):
+            if path == blocked:
+                raise PermissionError("synthetic unreadable ancestor")
+            return real_listdir(path)
+
+        with mock.patch.object(preflight.os, "listdir", side_effect=unreadable):
+            with self.assertRaises(BrokerError) as raised:
+                self.check(peer="codex")
+        self.assertEqual(raised.exception.category, ErrorCategory.WORKSPACE_UNVERIFIABLE)
+        self.assertEqual(json.loads(self.record.read_text(encoding="utf-8"))["directory"], blocked)
 
 
 class WorkspaceEmptyTests(unittest.TestCase):

@@ -251,7 +251,7 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
             admission.check_reported_version(version.stdout.decode("utf-8", "replace"))
             receipt["codex_cli_version"] = version.stdout.decode("utf-8", "replace").strip()
             receipt["cli_admission"] = admission.receipt()
-            codex_task._assert_no_ancestor_contamination(job)
+            codex_task._assert_no_ancestor_contamination(job, codex_home)
             codex_task.store.secure_mkdir(str(codex_home))
             codex_task.preflight.assert_peer_home_has_no_config(str(codex_home))
             receipt["auth"] = codex_task._auth(executable, codex_home, env)

@@ -222,9 +222,23 @@ class SandboxExecConfinedTests(unittest.TestCase):
 class AncestorContaminationTests(unittest.TestCase):
     def test_checks_ancestor_instructions(self):
         job = SYNTHETIC_ROOT / "job"
+        home = SYNTHETIC_ROOT / "isolated-codex"
         with mock.patch.object(task.preflight, "assert_workspace_clean") as check:
-            task._assert_no_ancestor_contamination(job)
-        check.assert_called_once_with(str(job))
+            task._assert_no_ancestor_contamination(job, home)
+        check.assert_called_once_with(str(job), peer="codex", codex_home=str(home),
+                                      record_to=str(job / "last-contamination.json"))
+
+    def test_execution_uses_its_isolated_home_for_claude_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            job = root / "job"; job.mkdir()
+            home = root / "codex-home"; home.mkdir()
+            (root / "CLAUDE.md").write_text("synthetic instruction\n", encoding="utf-8")
+            task._assert_no_ancestor_contamination(job, home)
+            (home / "config.toml").write_text('project_doc_fallback_filenames = ["CLAUDE.md"]\n', encoding="utf-8")
+            with self.assertRaisesRegex(task.TaskError, "workspace_contaminated"):
+                task._assert_no_ancestor_contamination(job, home)
+            self.assertTrue((job / "last-contamination.json").exists())
 
 
 class RunAdmittedTests(unittest.TestCase):
