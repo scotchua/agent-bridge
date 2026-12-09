@@ -316,6 +316,66 @@ class IsolatedDriftTests(unittest.TestCase):
         checks = drift._staging_checks("/ignored", bridge=self.bridge(Path("/ignored")), default_model=None, runner=catalog_only)
         self.assertFalse(checks["ok"]); self.assertFalse(any("DRIFT_DOCTOR_WORD" in str(call) for call in calls))
 
+    def test_pinned_model_check_ignores_cli_default_model(self) -> None:
+        catalog = lambda *a, **k: completed('{"models":[{"slug":"good","supported_reasoning_levels":[{"effort":"low"}]}]}')
+        pinned = drift._model_check("/ignored", configured_model="good", configured_effort="low",
+                                    default_model="newer-only", runner=catalog, ignore_default_when_pinned=True)
+        self.assertEqual(pinned, {"ok": True, "status": "ok"})
+        # Without the opt-in (foreground doctor) the default is still reported.
+        legacy = drift._model_check("/ignored", configured_model="good", configured_effort="low",
+                                    default_model="newer-only", runner=catalog)
+        self.assertFalse(legacy["ok"]); self.assertIn("newer-only", legacy["reason"])
+        # A missing pinned model, or an unsupported effort, is still reported.
+        missing = drift._model_check("/ignored", configured_model="gone", configured_effort="low",
+                                     default_model="good", runner=catalog, ignore_default_when_pinned=True)
+        self.assertEqual(missing["status"], "needs_you"); self.assertIn("gone", missing["reason"])
+        effort = drift._model_check("/ignored", configured_model="good", configured_effort="high",
+                                    default_model="newer-only", runner=catalog, ignore_default_when_pinned=True)
+        self.assertEqual(effort["status"], "needs_you"); self.assertIn("reasoning effort high", effort["reason"])
+        self.assertNotIn("newer-only", effort["reason"])
+        # With no pinned model there is nothing to fall back on, so the default counts.
+        unpinned = drift._model_check("/ignored", configured_model=None, configured_effort=None,
+                                      default_model="newer-only", runner=catalog, ignore_default_when_pinned=True)
+        self.assertFalse(unpinned["ok"]); self.assertIn("newer-only", unpinned["reason"])
+
+    def test_pinned_model_check_keeps_retirement_paths(self) -> None:
+        catalog = lambda *a, **k: completed('{"models":[{"slug":"good","supported_reasoning_levels":[{"effort":"low"}]}]}')
+        bridge = self.bridge(Path("/ignored"))
+        held = {"state": "held", "reason": "consent_missing"}
+        with mock.patch.object(drift, "_record_retirement", return_value=held):
+            report = drift._model_check("/ignored", configured_model="gone", configured_effort="low",
+                                        default_model="newer-only", runner=catalog, bridge=bridge,
+                                        ignore_default_when_pinned=True)
+        self.assertEqual(report["status"], "needs_you")
+        self.assertEqual(report["reason"], drift._RETIREMENT_MESSAGES["consent_missing"])
+        with mock.patch.object(drift, "_record_retirement", return_value={"state": "candidate"}):
+            report = drift._model_check("/ignored", configured_model="gone", configured_effort="low",
+                                        default_model="newer-only", runner=catalog, bridge=bridge,
+                                        ignore_default_when_pinned=True)
+        self.assertEqual(report["status"], "pending")
+        with mock.patch.object(drift, "_record_retirement", return_value={"state": "ok"}):
+            report = drift._model_check("/ignored", configured_model="gone", configured_effort="low",
+                                        default_model="newer-only", runner=catalog, bridge=bridge,
+                                        ignore_default_when_pinned=True)
+        self.assertEqual(report, {"ok": True, "status": "ok"})
+
+    def test_quick_check_does_not_alert_on_cli_default_model_outside_catalog(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current["codex_default_model"] = "newer-only"
+        catalog = lambda *a, **k: completed('{"models":[{"slug":"good","supported_reasoning_levels":[{"effort":"low"}]}]}')
+        bridge = self.bridge(self.home / "codex"); bridge.state_root = str(self.home / "state")
+        from agent_bridge import model_retirement
+        with mock.patch.object(drift, "_bridge", return_value=bridge), \
+             mock.patch.object(drift, "_quick_run", side_effect=catalog), \
+             mock.patch.object(drift, "_record_retirement", return_value=None), \
+             mock.patch.object(model_retirement, "upgrade_candidate", return_value=None):
+            report = self.quick_with_baseline(current, baseline, config=str(self.config))
+            self.assertEqual(report["attention"], [])
+            bridge.peer.return_value = {"executable": str(self.home / "codex"), "model": "gone"}
+            report = self.quick_with_baseline(current, baseline, config=str(self.config))
+        self.assertEqual(report["attention"], ["Codex model gone is not available in this CLI's model catalog."])
+
     def test_doctor_skips_both_codex_paid_checks_when_model_check_fails(self) -> None:
         current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
         def free_failure(argv, **kwargs):

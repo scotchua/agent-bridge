@@ -975,9 +975,15 @@ def _record_retirement(cfg: Any, catalog: dict[str, Any] | None, home: str | Non
 def _model_check(path: str | None, *, configured_model: str | None,
                  configured_effort: str | None, default_model: str | None,
                  runner: Any = _run, bridge: Any | None = None, home: str | None = None,
-                 config_path: str | None = None) -> dict[str, Any]:
+                 config_path: str | None = None,
+                 ignore_default_when_pinned: bool = False) -> dict[str, Any]:
     catalog = _model_catalog(path, runner)
     retirement = _record_retirement(bridge, catalog, home, config_path) if bridge else None
+    if ignore_default_when_pinned and configured_model:
+        # Bridge turns always pass --model, so the CLI's own default (which a
+        # newer Codex install may have written to the shared config) never
+        # reaches them.  Only the pinned model and its effort can break a job.
+        default_model = None
     if catalog is None:
         return {"ok": None, "status": "unknown", "reason": "model catalog unreadable"}
     models = {item.get("slug"): item for item in catalog["models"] if isinstance(item, dict) and isinstance(item.get("slug"), str)}
@@ -1354,7 +1360,8 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
                                    configured_model=spec.get("model"),
                                    configured_effort=bridge.peer_reasoning_effort("codex"),
                                    default_model=current.get("codex_default_model"), runner=_quick_run,
-                                   bridge=bridge, home=home, config_path=resolved)
+                                   bridge=bridge, home=home, config_path=resolved,
+                                   ignore_default_when_pinned=True)
         from . import model_retirement
         if model_retirement.upgrade_candidate(bridge.state_root, configured_model=spec.get("model"),
                                               effort=bridge.peer_reasoning_effort("codex")):
