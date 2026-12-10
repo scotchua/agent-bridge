@@ -975,14 +975,16 @@ def _record_retirement(cfg: Any, catalog: dict[str, Any] | None, home: str | Non
 def _model_check(path: str | None, *, configured_model: str | None,
                  configured_effort: str | None, default_model: str | None,
                  runner: Any = _run, bridge: Any | None = None, home: str | None = None,
-                 config_path: str | None = None,
-                 ignore_default_when_pinned: bool = False) -> dict[str, Any]:
+                 config_path: str | None = None) -> dict[str, Any]:
     catalog = _model_catalog(path, runner)
     retirement = _record_retirement(bridge, catalog, home, config_path) if bridge else None
-    if ignore_default_when_pinned and configured_model:
-        # Bridge turns always pass --model, so the CLI's own default (which a
-        # newer Codex install may have written to the shared config) never
-        # reaches them.  Only the pinned model and its effort can break a job.
+    if configured_model and configured_model != "default":
+        # ``default_model`` is read from the user's Codex config.toml, but
+        # every bridge Codex call runs with --ignore-user-config and, when a
+        # model is pinned, passes --model.  A model a newer Codex install wrote
+        # to that shared file therefore never reaches a bridge turn, including
+        # doctor's own default probe.  Only the pinned model and its effort
+        # can break a job.  ("default" is codex_task's spelling of "no -m".)
         default_model = None
     if catalog is None:
         return {"ok": None, "status": "unknown", "reason": "model catalog unreadable"}
@@ -1360,8 +1362,7 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
                                    configured_model=spec.get("model"),
                                    configured_effort=bridge.peer_reasoning_effort("codex"),
                                    default_model=current.get("codex_default_model"), runner=_quick_run,
-                                   bridge=bridge, home=home, config_path=resolved,
-                                   ignore_default_when_pinned=True)
+                                   bridge=bridge, home=home, config_path=resolved)
         from . import model_retirement
         if model_retirement.upgrade_candidate(bridge.state_root, configured_model=spec.get("model"),
                                               effort=bridge.peer_reasoning_effort("codex")):
