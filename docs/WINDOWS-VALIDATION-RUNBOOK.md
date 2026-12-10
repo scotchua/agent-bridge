@@ -291,9 +291,9 @@ wsl.exe --list --verbose
 ## Step 11. The provider lane (spends real allowance)
 
 This is the only step that costs money or subscription allowance. For a
-provider it runs two probes: one real authenticated model turn with the
-enrolled session, and one with a deliberately worthless session that must be
-refused. It stops at the first provider whose lane is observed. It comes after
+provider it runs up to two probes: one real authenticated model turn with the
+enrolled session and, only if that passes, one with a deliberately worthless
+session that must be refused. It stops at the first provider whose lane is observed. It comes after
 step 10, because the ladder takes the boundary stage first.
 
 **Prerequisite:** an enrolled provider session (`windows_auth.enrol`). The
