@@ -247,9 +247,12 @@ Then, when both are signed in, stage a complete effective configuration:
 
 This does not change the active `config/local.json`. The candidate is one
 complete, validated effective config: committed defaults plus the current local
-overlay and the proposed executable/version pins. Re-run this after either CLI
-updates, because the active pin will refuse the new version until its candidate
-has passed verification.
+overlay and the proposed executable/version pins. After either CLI updates, the
+active pin refuses the new version until it is requalified. Run
+`python3 setup_bridge.py doctor` (see "When Claude, Codex or Ollama updates" in
+the README), or re-run this to stage and verify a new candidate by hand. For an
+installation from an earlier version, `python3 setup_bridge.py upgrade` is the
+guided path.
 
 ## 3. Check it works without spending anything
 
@@ -334,6 +337,8 @@ applies to Claude and Codex:
 - **Answers file.** The answer is stored under `client_derived_routes`, a list
   drawn from `"peer"` (consultations) and `"execution"` (implementation jobs).
   `[]`, or leaving the key out, keeps both off. Any other value is refused.
+  `"execution"` carries client-derived material only on macOS under the
+  verified sandbox backend; other platforms and backends still refuse it.
   Example: `"client_derived_routes": ["peer"]`.
 - **Operator settings file.** `onboard apply` writes the result to
   `operator-settings.json` in the operator state home. That is the one file
@@ -404,7 +409,10 @@ The plugin sets up Claude to consult Codex. It runs on macOS, Linux, and WSL;
 on native Windows use the clone install below. It requires Python 3.11+ and an
 already installed Codex CLI. A Codex browser login may be needed. The setup
 does not use API keys and never installs Python or a CLI. It runs a synthetic
-live verification after you confirm it may use your Codex subscription.
+live verification after you confirm it may use your Codex subscription. In an
+interactive terminal it also asks once, default yes, whether the bridge may
+spend subscription turns to recheck itself after updates; it skips that
+question when there is no terminal.
 
 This is Claude to Codex only. It does not register the reverse Codex to Claude
 connection, migrate an existing clone install, or create a stable launcher.
@@ -585,9 +593,12 @@ python3 setup_bridge.py onboard deactivate-launch-agent --apply
 
 Uninstall removes only the orchestration MCP registrations and LaunchAgent
 file it can still identify as its own, leaving the ordinary consultation
-bridge installed and untouched. The private orchestration configuration and
-its receipt are retained for inspection, matching how consultation's shared
-instructions and `config/local.json` are retained.
+bridge installed and untouched. It does not remove the delegation-first gate
+hook; remove that separately with
+`./bin/agent-bridge-gate-hook install --root . --config <orchestration.json> --remove --apply`.
+The private orchestration configuration and its receipt are retained for
+inspection, matching how consultation's shared instructions, `config/local.json`,
+`operator-settings.json` and the answers file are retained.
 
 **Windows and Linux** do not get automatic delegation at all. The persistent
 execution worker has only been independently verified on macOS, so
@@ -697,6 +708,12 @@ Run these as `./bin/agent-bridge-admin <command>`. On Windows use
   archives finished stage history. A dry run until you add `--apply`. It reads
   the orchestration config, so it applies only where automatic delegation is
   set up.
+- `claude-token`: shows or maintains the non-secret Claude token date record
+  (`status`, `mark-set`, `clear-date`). See
+  [docs/bridge-health.md](docs/bridge-health.md).
+- `stage-reconcile`: lists expired stage owners or plans one release. A dry run
+  until you add `--apply`. See
+  [Orchestration and local-worker MCP](docs/orchestration-mcp.md#operator-stage-reconciliation).
 - `operator-settings migrate [--dry-run | --write]`: folds older
   `client_derived_routes` keys into the operator settings file. A dry run
   unless you pass `--write`. See

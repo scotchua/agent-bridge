@@ -81,6 +81,11 @@ Not covered, stated plainly:
 * A Codex hook that has not been trusted once in Codex's `/hooks` view
   shows "New hook - review required" and does not run. The `report`
   subcommand says whether trust has been recorded.
+* A single literal `git merge --ff-only <remote>/<branch>`, `git pull
+  --ff-only` (optionally `-q`/`--quiet`) or `git fetch` with a fixed safe flag
+  set is not classified as a write. A destination or `+` refspec, `-c`/`--exec`
+  or shell syntax keeps the write classification, and protected-path checks
+  still apply.
 * Shell commands that write in a way the text heuristic does not recognise.
   The heuristic (redirection, `tee`, `sed -i`, `rm`/`mv`/`cp`/`touch`/...,
   writing `git` subcommands including `init`, `clone`, `submodule` and a
@@ -112,7 +117,7 @@ Every decision on a gated call is logged to
 `<state_root>/routing/gate-events.jsonl`: each deny, each allow by receipt,
 each allow outside a repository, and an internal failure once the state root
 is known. Calls the gate classifies as reads or as non-editing tools are not
-logged, so a shell write the heuristic misses leaves no trace here; the log
+logged (except a read that survives the read gate's fast path, see Read gate), so a shell write the heuristic misses leaves no trace here; the log
 shows what the gate judged, not what it did not see.
 
 `git worktree list` (including its flags) and `git worktree prune -n` or
@@ -139,7 +144,9 @@ and the order is the point:
 
 1. **Privacy and eligibility.** A repository the operator has not classified
    is retained, always. `client_derived` work is retained unless the operator
-   opted in: either `execution` is listed in `client_derived_routes`, or the
+   opted in: either `execution` is listed in `client_derived_routes` (from
+   `operator-settings.json`; legacy copies in the routing policy apply only by
+   intersection), or the
    repository allows the `local` route, is marked `mechanical_ok`, and the
    policy's local classifications include `client_derived`. Capacity is
    checked last precisely so it can never override this.
@@ -688,8 +695,9 @@ record). `--json` for the full record. It reports:
    reassigning the stage does. Edits from the other route are denied
    (`routed_elsewhere`) with the instruction to use `execution_dispatch`.
    An expired receipt denies (`routing_receipt_expired`) and says to
-   `stage_renew` then `routing_decide` again. No receipt denies
-   (`no_routing_receipt`) and names the three calls to make.
+   `stage_renew` then `routing_decide` again. `no_routing_receipt` appears
+   when no automatic decision produced a receipt (for example with automatic
+   routing off) and names the three calls to make.
 
 Targets outside any git repository are not gated (`outside_repository`). A
 tool call touching files in two repositories needs a receipt for each. If
@@ -718,7 +726,9 @@ That prints the plan. Add `--apply` to write it. The installer:
 
 Then, once, start Codex and accept the new hook in `/hooks`. Until then
 Codex shows "New hook - review required" and the gate does not run there.
-`--clients claude` or `--clients codex` installs one side only. `--remove`
+`--clients claude` or `--clients codex` installs one side only.
+`--include-post` also installs the Claude-only `PostToolUse` (`Bash`) entry
+used for inline-output measurement. `--remove`
 with `--apply` takes out only our entries and the managed block.
 
 ## Report

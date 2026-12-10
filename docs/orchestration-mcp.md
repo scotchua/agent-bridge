@@ -116,7 +116,9 @@ it is queued, or fails an already queued job, with a fixed reason:
 
 This is separate from the `client_derived_routes` setting. That setting
 controls the cloud `peer` and `execution` routes. It does not open or close the
-local lane. Everything is off by default.
+local lane. It lives in `<state home>/operator-settings.json`
+(`agent-bridge-admin operator-settings migrate` folds in the legacy keys).
+Everything is off by default.
 
 The check is configured by four keys in the orchestration config. They are
 protected operator configuration, never request input, and they are all or
@@ -207,7 +209,8 @@ The default remains `private_worker` for compatibility. An operator may select
 selection currently refuses because verified nested process-tree termination
 is not yet available for this adapter. This route is intentionally narrow:
 
-- only `summarize` is admitted;
+- `summarize` is admitted by default, and `extract`, `classify` and
+  `log_triage` only through `gemma_pilot_tasks` (see the pilot section below);
 - the model digest, delegate source and receipt-validator source are pinned;
 - the installed delegate's `local-delegate/v2` receipt is validated against
   the exact invocation, input, output, options and parent queue job;
