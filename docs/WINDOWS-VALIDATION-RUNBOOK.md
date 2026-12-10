@@ -241,7 +241,10 @@ bin\agent-bridge-windows-setup validate --report validation-after-image.json
 `blocked` with `check_not_implemented`, because the command's `validate` does
 not supply a guest job or a distribution name (the guest is ephemeral, so no
 distribution stays registered between jobs). The verdict stays `not_ready`.
-The guest-side canaries run in the boundary verification of step 10.
+When a guest job is supplied (the library's `GuestRoundTrip`), `round_trip`
+passes with `job_completed_and_instance_destroyed`; the command does not
+supply one yet. The guest-side canaries run in the boundary verification of
+step 10.
 
 **Evidence to keep:** `validation-after-image.json`.
 
