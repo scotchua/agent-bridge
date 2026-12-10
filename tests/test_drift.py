@@ -330,7 +330,7 @@ class IsolatedDriftTests(unittest.TestCase):
         self.assertEqual(effort["status"], "needs_you"); self.assertIn("reasoning effort high", effort["reason"])
         self.assertNotIn("newer-only", effort["reason"])
         # With no pinned model (or codex_task's "default", which passes no -m)
-        # the CLI default is what runs, so it still counts.
+        # the config default is still checked, as a conservative check.
         unpinned = drift._model_check("/ignored", configured_model=None, configured_effort=None,
                                       default_model="newer-only", runner=catalog)
         self.assertFalse(unpinned["ok"]); self.assertIn("newer-only", unpinned["reason"])

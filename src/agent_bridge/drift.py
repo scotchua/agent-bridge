@@ -985,6 +985,8 @@ def _model_check(path: str | None, *, configured_model: str | None,
         # to that shared file therefore never reaches a bridge turn, including
         # doctor's own default probe.  Only the pinned model and its effort
         # can break a job.  ("default" is codex_task's spelling of "no -m".)
+        # With no pin the check is kept as a conservative one: an unpinned
+        # turn runs the CLI's built-in default, which this file does not name.
         default_model = None
     if catalog is None:
         return {"ok": None, "status": "unknown", "reason": "model catalog unreadable"}
