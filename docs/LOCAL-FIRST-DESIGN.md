@@ -578,10 +578,10 @@ Carried over from the delegation gate, and each one still checked rather
 than assumed:
 
 1. **Privacy before capacity, and nothing later undoes it.** The digest tool
-   takes its classification from the operator's policy; Unclassified repositories
+   takes its classification from the operator's policy; unclassified repositories
    never produce a digest and their reads are untouched by this feature. A
-   `client_derived` repository can, but only through the local lane's
-   client-data health check.
+   `client_derived` repository can, but only on the `gemma_certified` backend
+   and through the local lane's client-data health check.
 2. **Unreadable policy, router or state root is a deny.** Gated-shape reads
    included.
 3. **Capacity and readiness have no assistant-facing writer.** Readiness is

@@ -214,8 +214,9 @@ they are not automatically promoted.
 
 Then, as the ordinary account, cache the reviewed payload. Use the same
 interpreter the gate hook runs, the one `bin/agent-bridge-python` resolves
-(`AGENT_BRIDGE_PYTHON`, then `~/.agent-bridge/launcher-python`, then the first
-Python 3.11 or newer on `PATH`); the gate pins it by exact path. Literal hooked `accept` commands are denied as a routing aid;
+(`AGENT_BRIDGE_PYTHON`, then `~/.agent-bridge/launcher-python`, then the newest
+versioned `python3.14` to `python3.11` on `PATH`, then `python3` if it is 3.11
+or newer); the gate pins it by exact path. Literal hooked `accept` commands are denied as a routing aid;
 the independent evidence check protects all spellings.
 
 Accept a reviewed payload (folder laid out as the manifest's `path`s):

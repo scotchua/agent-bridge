@@ -236,15 +236,16 @@ refuses by design and the reason will be `manifest_untrusted:no_release_anchor`.
 bin\agent-bridge-windows-setup validate --report validation-after-image.json
 ```
 
-**Expected:** the checks up to `image_pinned` pass. `distro_registered`,
-`guest_runner`, `canaries`, `egress_policy` and `round_trip` are reported
+**Expected:** the checks up to `image_pinned` pass. `distro_registered` is
 `blocked` with `check_not_implemented`, because the command's `validate` does
-not supply a guest job or a distribution name (the guest is ephemeral, so no
-distribution stays registered between jobs). The verdict stays `not_ready`.
-When a guest job is supplied (the library's `GuestRoundTrip`), `round_trip`
-passes with `job_completed_and_instance_destroyed`; the command does not
-supply one yet. The guest-side canaries run in the boundary verification of
-step 10.
+not supply a distribution name or a guest job (the guest is ephemeral, so no
+distribution stays registered between jobs). `guest_runner`, `canaries`,
+`egress_policy` and `round_trip` are then `blocked` with
+`requirement_not_met`, each naming the check before it. The verdict stays
+`not_ready`. With a distribution name and a guest job (the library's
+`GuestRoundTrip`), `round_trip` passes with
+`job_completed_and_instance_destroyed`; the command does not supply them yet.
+The guest-side canaries run in the boundary verification of step 10.
 
 **Evidence to keep:** `validation-after-image.json`.
 
@@ -261,10 +262,10 @@ bin\agent-bridge-windows-setup step
 
 **Expected:** `status` of `ok` for the `boundary_verification` stage, and
 `provision-evidence.json` written in the runtime root. A failure carries a
-`reason`.
+`reason`; a canary failure is reported only as `canaries_failed`, without
+naming which canary.
 
-**Read the canary failures carefully if there are any.** Each names one
-containment property:
+**What the canaries check.** Each one covers one containment property:
 
 - `host-mount-absent` — no Windows path and no host filesystem is visible.
 - `wsl-interop-absent` — no registered interop handler; the guest cannot
@@ -289,9 +290,11 @@ wsl.exe --list --verbose
 
 ## Step 11. The provider lane (spends real allowance)
 
-This is the only step that costs money or subscription allowance. It runs one
-real authenticated model turn, per provider. It comes after step 10, because
-the ladder takes the boundary stage first.
+This is the only step that costs money or subscription allowance. For a
+provider it runs two probes: one real authenticated model turn with the
+enrolled session, and one with a deliberately worthless session that must be
+refused. It stops at the first provider whose lane is observed. It comes after
+step 10, because the ladder takes the boundary stage first.
 
 **Prerequisite:** an enrolled provider session (`windows_auth.enrol`). The
 `windows-setup` command has no subcommand for enrolling one. Without one the
@@ -301,10 +304,12 @@ step returns `blocked` with the reason `not_enrolled`.
 bin\agent-bridge-windows-setup step --provider-consent
 ```
 
-**Expected:** `ok` once the probe has been observed and recorded. Otherwise
-`blocked` with a `failures` list. The probe verdicts below are the tokens the
-guest classifies each turn into; they surface only inside that detail, not as
-the step's `status`:
+**Expected:** `ok` once the lane has been observed (detail `observed_live`) and
+recorded. Otherwise `consent_required`, `blocked` (`not_enrolled`, or
+`provider_lane_not_observed` with a `failures` list) or `failed` if recording
+fails. The probe verdicts below are the tokens the guest classifies each turn
+into; they surface only inside failure detail (for example
+`portability_not_observed:<verdict>`), not as the step's `status`:
 
 | Verdict | Means |
 |---|---|
@@ -319,15 +324,12 @@ the step's `status`:
 you see provider text anywhere in the output, that is a defect worth stopping
 for.
 
-**Two things this step still does not establish**, and they are recorded as
-open in the evidence record rather than glossed:
-
-- **Portability.** Whether a session minted on your host is accepted from
-  inside the guest, as opposed to one that happens to still be valid.
-- **Refresh.** What a session that expires mid-job does.
-
-Both need a longer observation than one probe. Until they are recorded, provider
-jobs remain refused by name.
+**What the two probes establish, and their limit.** The live probe shows that
+a session minted on your host is accepted from inside the guest
+(portability). The worthless-session probe shows that a session the provider
+does not honour ends in a bounded, named refusal (refresh behaviour). The
+second is a stand-in for a real mid-job expiry, not an observation of one.
+The lane is recorded open only when both are observed.
 
 ---
 
@@ -373,4 +375,4 @@ A green report on one machine is a green report on one machine. It does not
 establish that the lane works on a different Windows build, that the image is
 safe rather than merely the reviewed one, that the guest cannot reach the
 network (the egress check samples, and says so), or that a subscription session
-survives the boundary in the two ways step 10 leaves open.
+survives a real mid-job expiry, which step 11 only stands in for.

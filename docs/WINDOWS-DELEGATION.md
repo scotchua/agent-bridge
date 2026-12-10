@@ -770,8 +770,9 @@ The four guest-side checks are designed as four readings of **one** ephemeral
 job (`GuestRoundTrip`), not four jobs. Four instances would be four imports and
 four teardowns, and their four answers could disagree with each other. The
 `validate` command does not currently supply a guest job or a distribution
-name, so `distro_registered` and these four checks are reported `blocked` with
-`check_not_implemented`.
+name, so `distro_registered` is reported `blocked` with
+`check_not_implemented`, and these four checks are `blocked` with
+`requirement_not_met`, each naming the check before it.
 
 `validate` writes nothing to the machine. The durable record stays with
 `windows_evidence`, which refuses to be written anywhere but on Windows and

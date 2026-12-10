@@ -37,9 +37,9 @@ whichever install is first on `$PATH` cannot silently become the peer.
 
 The drift doctor requires every flag in `CODEX_FLAGS` and `CLAUDE_FLAGS`
 (`src/agent_bridge/drift.py`) to appear in the CLI's `--help`. Only some of
-those flags have behavioural measurements below. `--ignore-rules`, `--effort`,
-`--permission-mode` and `--no-session-persistence` are checked for presence
-only.
+those flags have behavioural measurements below. The rest are checked for
+presence only, including `--ignore-rules`, `--effort`, `--permission-mode` and
+`--no-session-persistence`.
 
 ## Re-verifying a new peer version
 
