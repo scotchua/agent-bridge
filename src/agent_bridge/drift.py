@@ -978,6 +978,16 @@ def _model_check(path: str | None, *, configured_model: str | None,
                  config_path: str | None = None) -> dict[str, Any]:
     catalog = _model_catalog(path, runner)
     retirement = _record_retirement(bridge, catalog, home, config_path) if bridge else None
+    if configured_model and configured_model != "default":
+        # ``default_model`` is read from the user's Codex config.toml, but
+        # every bridge Codex call runs with --ignore-user-config and, when a
+        # model is pinned, passes --model.  A model a newer Codex install wrote
+        # to that shared file therefore never reaches a bridge turn, including
+        # doctor's own default probe.  Only the pinned model and its effort
+        # can break a job.  ("default" is codex_task's spelling of "no -m".)
+        # With no pin the check is kept as a conservative one: an unpinned
+        # turn runs the CLI's built-in default, which this file does not name.
+        default_model = None
     if catalog is None:
         return {"ok": None, "status": "unknown", "reason": "model catalog unreadable"}
     models = {item.get("slug"): item for item in catalog["models"] if isinstance(item, dict) and isinstance(item.get("slug"), str)}
