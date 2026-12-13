@@ -36,6 +36,17 @@ class CheckVerifyArgvBoundaryTests(unittest.TestCase):
 
 
 class VerifyPolicyTests(unittest.TestCase):
+    def test_claude_is_limited_to_plugin_test(self):
+        command = ["claude", "plugin", "test", "x"]
+        self.assertEqual(check_verify_argv([command]), [command])
+        for rejected in (["claude"], ["claude", "-p"],
+                         ["claude", "plugin", "install"],
+                         ["claude", "--flag", "plugin", "test", "x"],
+                         ["claude", "--x", "plugin", "test"]):
+            with self.subTest(command=rejected), self.assertRaises(VerifyPolicyError) as caught:
+                check_verify_argv([rejected])
+            self.assertEqual(str(caught.exception), verify_policy.MESSAGE_PROGRAM)
+
     def test_the_repository_s_own_test_runner_is_permitted(self):
         # Job d8e5763d in the live queue asked for exactly this and failed as
         # a bare TaskError: the harness allowed only pytest.
