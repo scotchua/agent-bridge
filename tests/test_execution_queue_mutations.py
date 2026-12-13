@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
@@ -183,6 +185,29 @@ class QueueMutationTests(unittest.TestCase):
         self.assertEqual(status["state"], "queued")
         self.assertNotIn("drift_hold_reason", status)
         self.assertNotIn("waiting_on_dependency", status)
+
+    def test_worker_dispatches_advisory_bump_and_holds_missing_flags(self):
+        from agent_bridge import drift
+        from agent_bridge.orchestration import execution_worker as worker
+        job = self.submit()
+        cfg = SimpleNamespace(execution_queue_root=self.queue.root)
+        status = {"changed": ["codex"], "blocking_changed": ["codex"],
+                  "checked_at": 100.0, "cache_age_seconds": 0.0}
+        with (mock.patch.object(worker, "load", return_value=cfg),
+              mock.patch.object(worker, "WorkerLock", return_value=contextlib.nullcontext()),
+              mock.patch.object(worker, "_configured_queue", return_value=self.queue),
+              mock.patch.object(worker, "readiness_holds", return_value={}),
+              mock.patch.object(worker.signal, "signal"),
+              mock.patch.object(drift, "quick_check", side_effect=lambda *a, **kw: dict(status)),
+              mock.patch.object(drift, "report_attention"),
+              mock.patch.object(drift, "requalify_on_detect") as requalify):
+            self.assertEqual(worker.run("config", once=True, interval=1), 0)
+            self.assertEqual(self.queue.status(job["job_id"])["state"], "queued")
+            self.assertEqual(self.queue.status(job["job_id"])["drift_hold_reason"], "provider_changed:codex")
+            status["blocking_changed"] = []
+            self.assertEqual(worker.run("config", once=True, interval=1), 0)
+            self.assertEqual(self.queue.result(job["job_id"])["state"], "complete")
+            self.assertEqual(requalify.call_count, 2)
 
     def test_result_refuses_queued_job_by_name(self):
         job = self.submit()

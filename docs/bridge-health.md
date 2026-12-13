@@ -2,8 +2,11 @@
 
 ## Dependency updates and automatic requalification
 
-When the bridge sees a changed Claude, Codex, Ollama, or certified Gemma
-dependency, it continues to hold only work that needs that dependency. If you
+A compatible Claude or Codex update is reported as drift but does not hold
+queued work. The worker holds that provider if its executable is missing, its
+version check fails, or its required isolation flags cannot be verified. Other
+readiness and admission checks still apply. A stale configured executable path
+is checked against PATH without changing the configuration. If you
 accepted automatic requalification in the upgrade guide, or installed the
 nightly doctor schedule, it starts one detached requalification using the
 normal doctor checks. `auto_requalify: false` overrides an installed schedule;

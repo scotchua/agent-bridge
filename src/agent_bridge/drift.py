@@ -138,7 +138,10 @@ def _codex_node(path: str | None) -> tuple[bool, str | None]:
     if not re.match(r"^#!\s*(?:\S*/)?env\s+node(?:\s|$)", first):
         return False, None
     return True, (shutil.which("node", path=str(Path(path).absolute().parent))
-                  or shutil.which("node", path=os.environ.get("PATH", "")))
+                  or shutil.which("node", path=str(Path(os.path.realpath(path)).parent))
+                  or (shutil.which("node", path=os.environ["PATH"]) if os.environ.get("PATH") else None)
+                  or shutil.which("node", path="/opt/homebrew/bin")
+                  or shutil.which("node", path="/usr/local/bin"))
 
 
 def _probe_env(path: str, env: dict[str, str] | None = None) -> dict[str, str] | None:
@@ -410,13 +413,8 @@ def runtime_revision_status(config_path: str | None = None, *, home: str | None 
 
 
 def _executable(name: str, bridge: Any | None) -> str | None:
-    configured = None
-    if bridge is not None:
-        try:
-            configured = bridge.peer(name).get("executable")
-        except (AttributeError, ValueError):
-            configured = None
-    value = os.path.expanduser(configured) if isinstance(configured, str) and configured else shutil.which(name)
+    from . import preflight
+    value = preflight.resolve_executable(bridge, name)
     return (os.path.join(os.path.realpath(os.path.dirname(value)), os.path.basename(value))
             if name == "codex" and os.path.islink(value) else os.path.realpath(value)) if value and os.path.isfile(value) else None
 
@@ -1375,7 +1373,17 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
                 pass
         if model_check.get("status") == "needs_you":
             attention.append(model_check["reason"])
-    result = {"ok": not names, "changed": sorted(set(names)), "moved": _moved(current, baseline), "inventory": current,
+    blocking = []
+    for name in ("claude", "codex"):
+        entry = current["executables"][name]
+        path = entry.get("path")
+        if not path or not entry.get("version"):
+            blocking.append(name)
+            continue
+        flags = (_claude_help_has_flags if name == "claude" else _help_has_flags)(path, _quick_run)
+        if not flags.get("ok"):
+            blocking.append(name)
+    result = {"ok": not names, "changed": sorted(set(names)), "moved": _moved(current, baseline), "blocking_changed": blocking, "inventory": current,
               "baseline": "missing" if baseline is None else "recorded",
               "attention": attention, "checked_at": time.time()}
     # A bounded Node probe can fail transiently. Keep the hold for this check,

@@ -255,8 +255,13 @@ a foreground check and a background worker from running together. On restart,
 any job whose provider send may have started is marked `blocked` for manual
 reconciliation and is never automatically sent again.
 
+A compatible CLI update is advisory and queued jobs can continue. A missing
+executable, failed version check, or missing or unverifiable isolation flags
+holds jobs for that provider. Login readiness and admission checks still apply.
+The worker also schedules requalification when enabled.
+
 To refresh a drift hold after repairing a dependency, run the worker with
-`--refresh`. It repeats the metadata-only strict check and updates holds, but
+`--refresh`. It repeats the free version and help checks and updates holds, but
 does not record a baseline or dispatch a queued job. A held job's
 `execution_status` reports the fixed hold reason, check time and cache age.
 

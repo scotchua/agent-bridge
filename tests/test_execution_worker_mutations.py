@@ -155,7 +155,7 @@ class RunMutationTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(worker, "_configured_queue", return_value=queue))
         quick = stack.enter_context(mock.patch.object(
             drift, "quick_check", return_value=status or {
-                "changed": list(changed), "checked_at": 100.0,
+                "changed": list(changed), "blocking_changed": list(changed), "checked_at": 100.0,
                 "cache_age_seconds": 0.0}))
         attention = stack.enter_context(mock.patch.object(drift, "report_attention"))
         signals = stack.enter_context(mock.patch.object(worker.signal, "signal",
@@ -185,11 +185,37 @@ class RunMutationTests(unittest.TestCase):
         requalify.assert_called_once()
         queue.hold_dependencies.assert_called_once_with(
             {"codex": "codex", "claude": "claude"}, drift_status={
-                "changed": ["codex", "claude"], "checked_at": 100.0,
+                "changed": ["codex", "claude"], "blocking_changed": ["codex", "claude"], "checked_at": 100.0,
                 "cache_age_seconds": 0.0})
         queue.run_once.assert_called_once_with("worker-invented",
                                                allowed_providers=set())
         self.assertEqual(signals.call_count, 4)
+
+    def test_compatible_bump_dispatches_and_requalifies(self):
+        queue = mock.Mock()
+        queue.queued_providers.return_value = {"codex"}
+        queue.run_once.return_value = {"job_id": "job-invented", "state": "done"}
+        status = {"changed": ["codex"], "blocking_changed": [], "attention": []}
+        self._context(queue, status=status)
+        queue.queued_providers.return_value = {"codex"}
+        with mock.patch.object(worker, "readiness_holds", return_value={}), \
+             mock.patch.object(drift, "requalify_on_detect") as requalify, \
+             contextlib.redirect_stdout(io.StringIO()):
+            worker.run("invented-config.json", once=True, interval=1, worker_id="worker-invented")
+        queue.hold_dependencies.assert_called_once_with({}, drift_status=status)
+        queue.run_once.assert_called_once_with("worker-invented", allowed_providers={"codex"})
+        requalify.assert_called_once_with("invented-config.json", status)
+
+    def test_missing_isolation_flag_holds_queued_provider(self):
+        queue = mock.Mock()
+        status = {"changed": ["codex"], "blocking_changed": ["codex"], "attention": []}
+        self._context(queue, status=status)
+        queue.queued_providers.return_value = {"codex"}
+        with mock.patch.object(worker, "readiness_holds", return_value={}), \
+             mock.patch.object(drift, "requalify_on_detect"), contextlib.redirect_stdout(io.StringIO()):
+            worker.run("invented-config.json", once=True, interval=1)
+        queue.hold_dependencies.assert_called_once_with({"codex": "codex"}, drift_status=status)
+        queue.run_once.assert_not_called()
 
     def test_moved_only_status_does_not_hold_or_block_dispatch(self):
         queue = mock.Mock()

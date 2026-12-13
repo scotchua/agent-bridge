@@ -36,11 +36,15 @@ class CodexBackendMutationTests(unittest.TestCase):
             return outcome, call
 
     def test_executable_uses_pin_then_discovery_then_name(self):
-        self.sb.cfg.raw['peers']['codex']['executable'] = '/synthetic/codex'
+        pinned = os.path.join(self.sb.root, 'pinned-codex')
+        with open(pinned, 'w') as handle:
+            handle.write('#!/bin/sh\n')
+        os.chmod(pinned, 0o755)
+        self.sb.cfg.raw['peers']['codex']['executable'] = pinned
         with patch.object(codex_backend.preflight, 'discover_executable', return_value='/discovered/codex') as discover:
-            self.assertEqual(codex_backend._executable(self.sb.cfg), '/synthetic/codex')
+            self.assertEqual(codex_backend._executable(self.sb.cfg), pinned)
             discover.assert_not_called()
-            self.sb.cfg.raw['peers']['codex']['executable'] = ''
+            self.sb.cfg.raw['peers']['codex']['executable'] = '/missing/codex'
             self.assertEqual(codex_backend._executable(self.sb.cfg), '/discovered/codex')
         with patch.object(codex_backend.preflight, 'discover_executable', return_value=None):
             self.assertEqual(codex_backend._executable(self.sb.cfg), 'codex')
@@ -51,8 +55,9 @@ class CodexBackendMutationTests(unittest.TestCase):
             'sandbox_mode': 'read-only', 'reasoning_effort': 'high'})
         kwargs = dict(schema_file='/synthetic/schema', last_message_file='/synthetic/message',
                       workspace='/synthetic/workspace')
-        start = codex_backend.build_argv(self.sb.cfg, thread_id=None, **kwargs)
-        resume = codex_backend.build_argv(self.sb.cfg, thread_id='thread-aster', **kwargs)
+        with patch.object(codex_backend, '_executable', return_value='/synthetic/codex'):
+            start = codex_backend.build_argv(self.sb.cfg, thread_id=None, **kwargs)
+            resume = codex_backend.build_argv(self.sb.cfg, thread_id='thread-aster', **kwargs)
         self.assertEqual(start[:2], ['/synthetic/codex', 'exec'])
         self.assertEqual(resume[:5], ['/synthetic/codex', 'exec', 'resume', 'thread-aster', '-'])
         for argv in (start, resume):

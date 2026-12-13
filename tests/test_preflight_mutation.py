@@ -35,7 +35,7 @@ class ClockAndContaminationTests(unittest.TestCase):
 class ObservedVersionTests(unittest.TestCase):
     def test_deadline_uses_bounded_runner_and_first_output_line(self) -> None:
         proc = SimpleNamespace(timed_out=False, spawn_failed=False, cap_exceeded=False,
-                               descendant_held_pipes=False, stdout=b"peer 3.2\nextra\n", stderr=b"")
+                               descendant_held_pipes=False, returncode=0, stdout=b"peer 3.2\nextra\n", stderr=b"")
         with (mock.patch("agent_bridge.runner.run", return_value=proc) as run,
               mock.patch.object(preflight.subprocess, "run", side_effect=AssertionError("wrong lane"))):
             self.assertEqual(preflight.observed_version("/invented/peer", ["--version"],
@@ -50,7 +50,7 @@ class ObservedVersionTests(unittest.TestCase):
                                ("descendant_held_pipes", ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING)):
             with self.subTest(flag=flag):
                 proc = SimpleNamespace(timed_out=False, spawn_failed=False, cap_exceeded=False,
-                                       descendant_held_pipes=False, stdout=b"peer 3.2", stderr=b"")
+                                       descendant_held_pipes=False, returncode=0, stdout=b"peer 3.2", stderr=b"")
                 setattr(proc, flag, True)
                 with mock.patch("agent_bridge.runner.run", return_value=proc):
                     with self.assertRaises(BrokerError) as raised:
