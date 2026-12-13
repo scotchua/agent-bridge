@@ -249,8 +249,10 @@ baseline but never installs a Codex update.
 During the upgrade guide you can opt in to automatic requalification. Once
 enabled, the worker that notices a changed Claude, Codex, Ollama, or certified
 Gemma dependency starts one detached `doctor --requalify-only` run right away.
-The affected provider stays held until the same existing doctor checks pass;
-other providers keep running. It never installs or updates a provider, and it
+Execution jobs continue after compatible CLI updates. They are held if the
+executable, version probe, or required isolation flags fail. Consultation
+admission can hold a changed peer until it is qualified; other providers keep
+running. Automatic requalification never installs or updates a provider, and it
 does not enable an API-key or paid fallback. Each identity gets two attempts,
 with a 15 minute backoff, and each provider has three automatic runs per local
 day by default. `~/.agent-bridge/drift/settings.json` can set
@@ -275,9 +277,11 @@ updated. If an installed job-runner plugin pins the Codex version, doctor
 reports the pin and the nightly run leaves Codex in place until that pin is
 updated. Doctor inventories the configured executables,
 Ollama runtime, certified Gemma files, configured absolute paths, gate hooks,
-hook trust, and the Codex default model. Worker loops hold only work that
-depends on a drifted dependency, show `waiting_on_dependency:<name>`, and keep
-unrelated work queued until doctor resolves the issue. A consultation held this
+hook trust, and the Codex default model. When a Codex model is pinned, its
+model check ignores the config-file default; without a pin, it checks that
+default conservatively. Worker loops hold affected work when a dependency
+fails its applicable checks, show `waiting_on_dependency:<name>`, and allow
+unrelated work to proceed. A consultation held this
 way shows `waiting_on_dependency:<peer>:consultation` and is released in order
 once requalification passes. When the pinned Codex model leaves the CLI's
 catalog, doctor proposes an eligible successor and qualifies it before use, or
