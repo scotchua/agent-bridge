@@ -37,7 +37,7 @@ PEER = "claude"
 def _executable(cfg: Config) -> str:
     """The peer binary: the pinned path if configured, otherwise discovered."""
     from .. import preflight
-    return cfg.peer(PEER).get("executable") or preflight.discover_executable(PEER) or PEER
+    return preflight.resolve_executable(cfg, PEER) or PEER
 
 
 def new_session_id() -> str:
@@ -118,6 +118,7 @@ def run_consultation(
     argv = build_argv(cfg, schema, session_id, resume, research=research)
     env = runner.scrubbed_env(cfg.peer_extra_env(PEER))
     env.update(claude_token.child_auth_env())
+    env = runner.env_with_script_runtime(argv[0], env)
     result = runner.run(
         argv,
         cwd=workspace,

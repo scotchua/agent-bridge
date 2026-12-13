@@ -89,24 +89,26 @@ def observed_version(
         if deadline is not None:
             proc = runner.run(
                 [executable, *version_argv], cwd=os.path.dirname(executable),
-                env=runner.scrubbed_env(extra_env), stdin_data="",
+                env=runner.env_with_script_runtime(executable, runner.scrubbed_env(extra_env)), stdin_data="",
                 timeout=timeout, deadline=deadline, grace=0.1,
                 stdout_cap=10000, stderr_cap=10000)
             if proc.timed_out:
                 raise BrokerError(ErrorCategory.PEER_TIMEOUT)
-            if proc.spawn_failed or proc.cap_exceeded or proc.descendant_held_pipes:
+            if proc.spawn_failed or proc.cap_exceeded or proc.descendant_held_pipes or proc.returncode != 0:
                 raise BrokerError(ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING)
             text = (proc.stdout or proc.stderr).decode("utf-8", "replace").strip()
             return text.splitlines()[0].strip() if text else ""
         proc = subprocess.run(
             [executable, *version_argv],
             capture_output=True, timeout=timeout, check=False, shell=False,
-            env=runner.scrubbed_env(extra_env),
+            env=runner.env_with_script_runtime(executable, runner.scrubbed_env(extra_env)),
         )
     except FileNotFoundError as exc:
         raise BrokerError(ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING) from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise BrokerError(ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING) from exc
+    if proc.returncode != 0:
+        raise BrokerError(ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING)
     text = (proc.stdout or b"").decode("utf-8", "replace").strip()
     if not text:
         text = (proc.stderr or b"").decode("utf-8", "replace").strip()
@@ -128,10 +130,20 @@ def discover_executable(peer: str) -> str | None:
     return shutil.which(name) if name else None
 
 
+def resolve_executable(cfg: Config | None, peer: str) -> str | None:
+    """Prefer a usable configured executable, otherwise discover it on PATH."""
+    pinned = cfg.peer(peer).get("executable") if cfg is not None else None
+    if isinstance(pinned, str) and pinned:
+        pinned = os.path.expanduser(pinned)
+        if os.path.isfile(pinned) and os.access(pinned, os.X_OK):
+            return pinned
+    return discover_executable(peer)
+
+
 def check_peer(cfg: Config, peer: str, *, deadline: float | None = None) -> dict[str, Any]:
     """Verify the peer executable exists and its version is in the allow-list."""
     spec = cfg.peer(peer)
-    executable = spec.get("executable") or discover_executable(peer) or ""
+    executable = resolve_executable(cfg, peer) or ""
     if not executable or not os.path.isfile(executable) or not os.access(executable, os.X_OK):
         raise BrokerError(ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING)
     version = observed_version(

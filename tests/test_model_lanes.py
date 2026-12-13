@@ -95,6 +95,7 @@ class ProductionCatalogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             executable = Path(directory) / "configured-codex"
             executable.touch()
+            executable.chmod(0o755)
             bridge = unittest.mock.Mock()
             bridge.peer.return_value = {"executable": str(executable)}
             now = [0.0]

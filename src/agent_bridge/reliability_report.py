@@ -64,7 +64,7 @@ _SAFE_EXECUTION_CODES = frozenset({
     "execution_worker_platform_unsupported", "idempotency_conflict",
     "interval_invalid", "job_id_invalid", "job_kind_invalid", "model_invalid",
     "model_reserved_to_operator", "model_unavailable", "paid_fallback_forbidden",
-    "provider_not_eligible_for_caller", "python_harness_not_executable",
+    "provider_not_eligible_for_caller", "provider_executable_unavailable", "python_harness_not_executable",
     "repo_and_brief_must_be_absolute", "repo_invalid",
     "reservation_policy_check_failed", "review_direction_invalid",
     "review_harness_unavailable", "review_provider_unsupported",

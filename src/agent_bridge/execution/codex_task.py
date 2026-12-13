@@ -720,11 +720,12 @@ def run_task(*,codex_bin:Path,promotion_dir:Path|None=None,job_source:Path|None=
     codex_promotion.py. The task then executes the path admission verified,
     never the launcher name.
     """
-    node_bin=shutil.which("node",path=_env()["PATH"])
+    runtime_env=runner.env_with_script_runtime(str(codex_bin),_env())
+    node_bin=shutil.which("node",path=runtime_env["PATH"])
     try:
         with codex_promotion.admit(codex_bin,promotion_dir=promotion_dir,node_bin=node_bin) as admission:
             return _run_admitted(codex_bin=admission.exec_path,admission=admission,
-                                 job_source=job_source,**kwargs)
+                                 job_source=job_source,runtime_env=runtime_env,**kwargs)
     except codex_promotion.AdmissionRefused as exc:
         raise TaskError(f"Codex CLI admission refused: {exc}") from exc
 
@@ -734,7 +735,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
                   client_derived_routes: tuple[str, ...] = (),exception_id:str|None=None,
                   verify_argv:list[list[str]]|None=None,base:str="HEAD",timeout:int=900,
                   verify_timeout:int|None=None,cleanup_timeout:int=60,job_source:Path|None=None,
-                  verification_default:str|None=None):
+                  verification_default:str|None=None,runtime_env:dict[str,str]|None=None):
     # The operator settings file decides; the argument is the legacy fallback.
     client_derived_routes=operator_settings.client_derived_routes(legacy=[client_derived_routes])
     if classification not in ALLOWED_CLASSIFICATIONS and not (
@@ -766,6 +767,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
     except verify_policy.VerifyPolicyError as exc:
         raise TaskError(str(exc)) from None
     env=_env()
+    codex_runtime_env=runtime_env or runner.env_with_script_runtime(str(codex_bin),env)
     manifest,manifest_sha256,pinned_git_dir=_pinned_source(job_source,base)
     source_before=None if manifest is not None else _source_state(repo,env)
     source_checks=[]
@@ -780,7 +782,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
     backend=_require_confinement(classification,client_derived_opt_in=(
         classification == "client_derived" and "execution" in client_derived_routes))
     base_sha=manifest["commit"] if manifest is not None else _git(repo,"rev-parse","--verify",f"{base}^{{commit}}",env=env)
-    version=_run([str(codex_bin),"--version"],cwd=codex_bin.parent,env=env,timeout=30)
+    version=_run([str(codex_bin),"--version"],cwd=codex_bin.parent,env=codex_runtime_env,timeout=30)
     if version.returncode: raise TaskError("could not identify Codex executable")
     admission.check_reported_version(version.stdout.decode("utf-8","replace"))
     task_root.mkdir(mode=0o700,parents=True,exist_ok=True); os.chmod(task_root,0o700)
@@ -816,7 +818,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
             preflight.assert_peer_home_has_no_config(str(codex_home))
         except BrokerError as exc:
             raise TaskError(f"isolated CODEX_HOME carries unexpected config: {exc.category.value}") from exc
-        receipt["auth"]=_auth(codex_bin,codex_home,env)
+        receipt["auth"]=_auth(codex_bin,codex_home,codex_runtime_env)
         receipt["codex_home_inventory"]=preflight.peer_home_inventory(str(codex_home))
         if manifest is not None:
             _source_checkpoint(job_source,manifest,"before_generation_worktree",source_checks)
@@ -826,7 +828,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
         marker=(gen/".git").read_bytes()
         last_message_file=job/"codex-last-message.txt"
         argv=_command(codex_bin,model,reasoning_effort,gen,last_message_file)
-        codex_env={**env,"CODEX_HOME":str(codex_home)}
+        codex_env={**codex_runtime_env,"CODEX_HOME":str(codex_home)}
         outbound=("TASK BRIEF\n\n"+brief_text).encode()
         _release_send(outbound,"codex",classification,job,client_derived_routes,exception_id)
         r=_run(argv,cwd=gen,env=codex_env,timeout=timeout,input_bytes=outbound)

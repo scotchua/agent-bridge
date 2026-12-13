@@ -83,6 +83,7 @@ class Harnesses:
     # preserves existing configuration objects and makes an absent review
     # installation a named refusal rather than an implementation fallback.
     codex_review: Path | None = None
+    provider_executable: Callable[[str], str | None] | None = None
 
 
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
@@ -286,6 +287,12 @@ class SubprocessHarnessExecutor:
                    "--timeout", str(generation_timeout),
                    "--verify-timeout", str(verify_timeout),
                    "--cleanup-timeout", str(cleanup_timeout)]
+        executable = (self.harnesses.provider_executable(provider)
+                      if self.harnesses.provider_executable else None)
+        if self.harnesses.provider_executable and not executable:
+            raise ExecutionAdmissionError("provider_executable_unavailable")
+        if executable:
+            argv += [f"--{provider}-bin", executable]
         if provider == "codex":
             if not is_review:
                 argv += ["--classification", request["classification"],

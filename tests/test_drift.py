@@ -608,6 +608,25 @@ class IsolatedDriftTests(unittest.TestCase):
         self.assertEqual(report["changed"], ["codex"])
         self.assertEqual(report["attention"], [])
 
+    def test_compatible_bump_and_missing_flags_control_blocking(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current = json.loads(json.dumps(baseline))
+        current["executables"]["codex"]["version"] = "2"
+        with mock.patch.object(drift, "_claude_help_has_flags", return_value={"ok": True}), \
+             mock.patch.object(drift, "_help_has_flags", return_value={"ok": True}) as flags:
+            report = self.quick_with_baseline(current, baseline, config=str(self.config))
+            self.assertEqual(report["changed"], ["codex"])
+            self.assertEqual(report["blocking_changed"], [])
+            flags.return_value = {"ok": False, "missing": ["--ignore-rules"]}
+            report = self.quick_with_baseline(current, baseline, config=str(self.config))
+            self.assertEqual(report["blocking_changed"], ["codex"])
+            unchanged = self.quick_with_baseline(baseline, baseline, config=str(self.config))
+            self.assertEqual(unchanged["changed"], [])
+            self.assertEqual(unchanged["blocking_changed"], ["codex"])
+            current["executables"]["codex"]["version"] = None
+            report = self.quick_with_baseline(current, baseline, config=str(self.config))
+            self.assertIn("codex", report["blocking_changed"])
+
     def test_failed_and_successful_version_probes_do_not_flap_or_write_baseline(self) -> None:
         from agent_bridge import qualification, store
         baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
@@ -813,6 +832,7 @@ class IsolatedDriftTests(unittest.TestCase):
         (root / "package.json").write_text('{"name":"@openai/codex"}')
         launcher = root / "bin" / "codex.js"
         launcher.write_text((ROOT / "tests/fixtures/codex_npm_launcher.js").read_text())
+        launcher.chmod(0o755)
         return launcher
 
     def test_native_fingerprint_follows_optional_package_and_vendor_fallback(self) -> None:

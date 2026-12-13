@@ -389,9 +389,13 @@ class ClaudeExecutableMutationTests(unittest.TestCase):
             return self.cap
 
     def test_executable_uses_pin_then_discovery_then_name(self):
-        with patch('agent_bridge.preflight.discover_executable', return_value='/synthetic/discovered'):
-            self.assertEqual(claude_backend._executable(self.Config({'executable': '/synthetic/pinned'})),
-                             '/synthetic/pinned')
+        with tempfile.TemporaryDirectory() as directory, patch('agent_bridge.preflight.discover_executable', return_value='/synthetic/discovered'):
+            pinned = os.path.join(directory, 'claude')
+            with open(pinned, 'w') as handle:
+                handle.write('#!/bin/sh\n')
+            os.chmod(pinned, 0o755)
+            self.assertEqual(claude_backend._executable(self.Config({'executable': pinned})), pinned)
+            self.assertEqual(claude_backend._executable(self.Config({'executable': '/missing/claude'})), '/synthetic/discovered')
             self.assertEqual(claude_backend._executable(self.Config()), '/synthetic/discovered')
         with patch('agent_bridge.preflight.discover_executable', return_value=None):
             self.assertEqual(claude_backend._executable(self.Config()), 'claude')
