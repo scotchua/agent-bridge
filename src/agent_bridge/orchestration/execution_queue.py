@@ -9,6 +9,7 @@ merges, or injects work into a desktop conversation.
 from __future__ import annotations
 
 import hashlib
+import functools
 import json
 import os
 import re
@@ -671,6 +672,23 @@ def reserve_nothing(model: str) -> str | None:
     return None
 
 
+def _serialize_idempotent_submit(method):
+    """Serialize keyed admissions across instances and processes, including preparation."""
+    @functools.wraps(method)
+    def wrapped(self, **kwargs):
+        if not kwargs.get("idempotency_key"):
+            return method(self, **kwargs)
+        lock_path = self._idempotency_index_path.with_suffix(".lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            host_platform.enforce_owner_only_file(fd)
+            with host_platform.lock_exclusive(fd, str(lock_path), 120.0):
+                return method(self, **kwargs)
+        finally:
+            os.close(fd)
+    return wrapped
+
+
 class ExecutionQueue:
     """Filesystem queue whose request and terminal receipts survive restarts."""
 
@@ -722,6 +740,13 @@ class ExecutionQueue:
         # first caller prepares outside the queue lock.
         self._admission_condition = threading.Condition(self._lock)
         self._admitting: dict[tuple[str, str], dict[str, Any]] = {}
+        resolved_root = self.root.resolve()
+        self._idempotency_index_path = (
+            resolved_root.parent / f".{resolved_root.name}.idempotency-index.json"
+        )
+        self._idempotency_index_stamp: tuple[int, int, int] | None = None
+        self._idempotency_entries: dict[str, str] = {}
+        self._idempotency_seen_jobs: set[str] = set()
         if recover_interrupted:
             self._recover_interrupted()
 
@@ -844,6 +869,94 @@ class ExecutionQueue:
         if reserved is not None:
             raise ExecutionAdmissionError(f"model_reserved_to_operator:{reserved}")
 
+    @staticmethod
+    def _idempotency_index_key(caller: str, key: str) -> str:
+        return json.dumps([caller, key], separators=(",", ":"))
+
+    def _save_idempotency_index(self) -> None:
+        doc = {
+            "schema": 1,
+            "entries": dict(self._idempotency_entries),
+            "seen_jobs": sorted(self._idempotency_seen_jobs),
+        }
+        _atomic_json(self._idempotency_index_path, doc)
+        try:
+            st = os.stat(self._idempotency_index_path)
+            self._idempotency_index_stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._idempotency_index_stamp = None
+
+    def _load_idempotency_index(self, *, skip_job_id: str | None = None) -> None:
+        """Load or rebuild the durable idempotency index under ``_lock``.
+
+        Unseen requests are indexed after interruption. A request without a
+        receipt fails closed for operator reconciliation; it is never re-admitted.
+        Keyed submit holds the inter-process admission lock throughout this call.
+        """
+        loaded = False
+        try:
+            st = os.stat(self._idempotency_index_path)
+            stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        if stamp is not None and stamp == self._idempotency_index_stamp:
+            loaded = True
+        elif stamp is not None:
+            try:
+                raw = json.loads(self._idempotency_index_path.read_text(encoding="utf-8"))
+                entries = raw.get("entries") if isinstance(raw, dict) else None
+                seen = raw.get("seen_jobs") if isinstance(raw, dict) else None
+                if (isinstance(raw, dict) and raw.get("schema") == 1
+                        and isinstance(entries, dict) and isinstance(seen, list)
+                        and all(isinstance(k, str) and isinstance(v, str) for k, v in entries.items())
+                        and all(isinstance(item, str) for item in seen)):
+                    self._idempotency_entries = dict(entries)
+                    self._idempotency_seen_jobs = set(seen)
+                    self._idempotency_index_stamp = stamp
+                    loaded = True
+            except (OSError, ValueError, TypeError):
+                loaded = False
+
+        dirty = False
+        if not loaded:
+            self._idempotency_entries = {}
+            self._idempotency_seen_jobs = set()
+            self._idempotency_index_stamp = None
+            dirty = True
+
+        # Incremental catch-up: inspect only job directories not yet recorded
+        # in seen_jobs (0 request.json opens in steady state).
+        for entry in os.scandir(self.root):
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if entry.name == skip_job_id or entry.name in self._idempotency_seen_jobs:
+                continue
+            request_path = Path(entry.path) / "request.json"
+            if not request_path.is_file():
+                continue
+            previous = _read_json(request_path)
+            self._idempotency_seen_jobs.add(entry.name)
+            prev_caller = previous.get("caller")
+            prev_key = previous.get("idempotency_key")
+            if isinstance(prev_caller, str) and isinstance(prev_key, str) and prev_key:
+                self._idempotency_entries.setdefault(
+                    self._idempotency_index_key(prev_caller, prev_key),
+                    entry.name,
+                )
+            dirty = True
+
+        if dirty and skip_job_id is None:
+            self._save_idempotency_index()
+
+    def _record_idempotency_entry(self, caller: str, key: str | None, job_id: str) -> None:
+        """Record a newly admitted job in the durable idempotency index under ``_lock``."""
+        if not key:
+            return
+        self._load_idempotency_index(skip_job_id=job_id)
+        self._idempotency_seen_jobs.add(job_id)
+        self._idempotency_entries[self._idempotency_index_key(caller, key)] = job_id
+        self._save_idempotency_index()
+
     def _idempotent_job(self, caller: str, key: str,
                          identity: Mapping[str, Any]) -> str | None:
         """Return the admitted matching job, or refuse a conflicting key.
@@ -852,21 +965,33 @@ class ExecutionQueue:
         separately by ``submit`` because they intentionally do not have a
         request file yet.
         """
-        for directory in self.root.iterdir():
-            request_path = directory / "request.json"
-            if request_path.is_file():
-                previous = _read_json(request_path)
-                if previous.get("caller") == caller and previous.get("idempotency_key") == key:
-                    # Legacy requests have no provenance field. Preserve
-                    # idempotent retries when their selected checks match.
-                    comparison = dict(previous)
-                    comparison.setdefault("model_requested", previous.get("model"))
-                    comparison.setdefault("model_resolved", previous.get("model"))
-                    comparison.setdefault("verification_default", "explicit" if previous.get("verify_argv") else "none")
-                    if any(comparison.get(name) != value for name, value in identity.items()):
-                        raise ExecutionAdmissionError("idempotency_conflict")
-                    return directory.name
-        return None
+        self._load_idempotency_index()
+        index_key = self._idempotency_index_key(caller, key)
+        job_id = self._idempotency_entries.get(index_key)
+        if job_id is None:
+            return None
+        request_path = self.root / job_id / "request.json"
+        if not request_path.is_file():
+            self._idempotency_entries.pop(index_key, None)
+            self._idempotency_seen_jobs.discard(job_id)
+            self._save_idempotency_index()
+            return None
+        previous = _read_json(request_path)
+        if previous.get("caller") != caller or previous.get("idempotency_key") != key:
+            self._idempotency_entries.pop(index_key, None)
+            self._save_idempotency_index()
+            return None
+        if not (self.root / job_id / "receipt.json").is_file():
+            raise ExecutionAdmissionError("idempotency_incomplete_requires_reconciliation")
+        # Legacy requests have no provenance field. Preserve
+        # idempotent retries when their selected checks match.
+        comparison = dict(previous)
+        comparison.setdefault("model_requested", previous.get("model"))
+        comparison.setdefault("model_resolved", previous.get("model"))
+        comparison.setdefault("verification_default", "explicit" if previous.get("verify_argv") else "none")
+        if any(comparison.get(name) != value for name, value in identity.items()):
+            raise ExecutionAdmissionError("idempotency_conflict")
+        return job_id
 
     @staticmethod
     def _discard_unadmitted_source(directory: Path) -> None:
@@ -902,6 +1027,7 @@ class ExecutionQueue:
         except Exception as exc:  # noqa: BLE001  an unreadable ledger denies
             raise ExecutionAdmissionError("execution_stage_ledger_unavailable") from exc
 
+    @_serialize_idempotent_submit
     def submit(self, *, caller: str, provider: str, repo: str, brief: str,
                base: str, classification: str, model: str, effort: str,
                item_id: str, stage: str, owner_id: str, stage_revision: int,
@@ -1123,6 +1249,7 @@ class ExecutionQueue:
                         "permission_to_apply": False, "permission_to_commit": False,
                         "permission_to_push": False, "permission_to_merge": False,
                         "submitted_at": request["submitted_at"]})
+                    self._record_idempotency_entry(caller, key, job_id)
                     if reservation is not None:
                         self._admitting.pop(reservation, None)
                         self._admission_condition.notify_all()
@@ -1166,6 +1293,7 @@ class ExecutionQueue:
                 "permission_to_apply": False, "permission_to_commit": False,
                 "permission_to_push": False, "permission_to_merge": False,
                 "submitted_at": request["submitted_at"]})
+            self._record_idempotency_entry(caller, key, job_id)
         return self.status(job_id)
 
     def _directory(self, job_id: str) -> Path:
@@ -1244,6 +1372,18 @@ class ExecutionQueue:
         This is deliberately an in-place receipt annotation, not an admission
         error: a provider unrelated to the drift must continue to run.
         """
+        checked_at: int | float | None = None
+        cache_age: int | float | None = None
+        has_drift_timing = False
+        if drift_status is not None:
+            raw_checked = drift_status.get("checked_at")
+            raw_age = drift_status.get("cache_age_seconds")
+            if (isinstance(raw_checked, (int, float)) and not isinstance(raw_checked, bool)
+                    and isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool)
+                    and raw_checked >= 0 and raw_age >= 0):
+                checked_at = raw_checked
+                cache_age = raw_age
+                has_drift_timing = True
         with self._lock:
             for directory in self.root.iterdir():
                 path = directory / "receipt.json"
@@ -1255,21 +1395,24 @@ class ExecutionQueue:
                 if receipt.get("state") != "queued":
                     continue
                 dependency = dependencies.get(receipt.get("provider"))
+                changed = False
                 if dependency:
-                    receipt["waiting_on_dependency"] = dependency
-                    if drift_status is not None:
-                        checked_at = drift_status.get("checked_at")
-                        cache_age = drift_status.get("cache_age_seconds")
-                        if (isinstance(checked_at, (int, float)) and not isinstance(checked_at, bool)
-                                and isinstance(cache_age, (int, float)) and not isinstance(cache_age, bool)
-                                and checked_at >= 0 and cache_age >= 0):
+                    if receipt.get("waiting_on_dependency") != dependency:
+                        receipt["waiting_on_dependency"] = dependency
+                        changed = True
+                    if has_drift_timing:
+                        if (receipt.get("drift_checked_at") != checked_at
+                                or "drift_cache_age_seconds" not in receipt):
                             receipt["drift_checked_at"] = checked_at
                             receipt["drift_cache_age_seconds"] = cache_age
+                            changed = True
                 else:
-                    receipt.pop("waiting_on_dependency", None)
-                    receipt.pop("drift_checked_at", None)
-                    receipt.pop("drift_cache_age_seconds", None)
-                _atomic_json(path, receipt)
+                    for field in ("waiting_on_dependency", "drift_checked_at", "drift_cache_age_seconds"):
+                        if field in receipt:
+                            receipt.pop(field, None)
+                            changed = True
+                if changed:
+                    _atomic_json(path, receipt)
 
     def queued_providers(self) -> set[str]:
         """Providers named by queued work, including work currently held.

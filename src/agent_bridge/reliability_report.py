@@ -61,7 +61,7 @@ _SAFE_EXECUTION_CODES = frozenset({
     "execution_outcome_inconsistent", "execution_outcome_not_a_mapping",
     "execution_outcome_returncode_invalid", "execution_receipt_invalid",
     "execution_receipt_unreadable", "execution_worker_not_configured",
-    "execution_worker_platform_unsupported", "idempotency_conflict",
+    "execution_worker_platform_unsupported", "idempotency_conflict", "idempotency_incomplete_requires_reconciliation",
     "interval_invalid", "job_id_invalid", "job_kind_invalid", "model_invalid",
     "model_reserved_to_operator", "model_unavailable", "paid_fallback_forbidden",
     "provider_not_eligible_for_caller", "provider_executable_unavailable", "python_harness_not_executable",

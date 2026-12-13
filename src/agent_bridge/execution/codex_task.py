@@ -263,9 +263,7 @@ MAX_SNAPSHOT_BYTES=256*1024*1024
 MAX_SNAPSHOT_FILE_BYTES=64*1024*1024
 SNAPSHOT_CHUNK_BYTES=1024*1024
 
-def _relevant_paths(repo:Path,env)->list[str]:
-    """Every path git considers not-clean, from a single NUL-delimited status."""
-    raw=_git(repo,"status","--porcelain=v2","--untracked-files=all","-z",env=env)
+def _parse_porcelain_v2_z(raw:str)->list[str]:
     paths=[];fields=raw.split("\x00");i=0
     while i<len(fields):
         entry=fields[i];i+=1
@@ -282,7 +280,12 @@ def _relevant_paths(repo:Path,env)->list[str]:
             paths.append(entry.split(" ",10)[-1] if kind=="u" else entry[2:])
     return sorted(set(p for p in paths if p))
 
-def _content_snapshot(repo:Path,env)->dict:
+def _relevant_paths(repo:Path,env)->list[str]:
+    """Every path git considers not-clean, from a single NUL-delimited status."""
+    raw=_git(repo,"status","--porcelain=v2","--untracked-files=all","-z",env=env)
+    return _parse_porcelain_v2_z(raw)
+
+def _content_snapshot(repo:Path,env,*,raw_status:str|None=None)->dict:
     """Bounded hash of the content of every not-clean file.
 
     Bounded, and a breach of the bound is a refusal rather than a smaller
@@ -290,7 +293,7 @@ def _content_snapshot(repo:Path,env)->dict:
     never checked. The bound is deliberately far above any repository this
     lane is meant to run in.
     """
-    paths=_relevant_paths(repo,env)
+    paths=_relevant_paths(repo,env) if raw_status is None else _parse_porcelain_v2_z(raw_status)
     if len(paths)>MAX_SNAPSHOT_FILES:
         raise TaskError("source snapshot exceeds the file bound; refusing to run without integrity coverage")
     digest=hashlib.sha256();total=0
@@ -375,10 +378,11 @@ def _hash_regular_file(target:Path,digest,budget:int)->int:
         os.close(descriptor)
 
 def _source_state(repo:Path,env):
+    raw_status=_git(repo,"status","--porcelain=v2","--untracked-files=all","-z",env=env)
     return {"head":_git(repo,"rev-parse","HEAD",env=env),
-            "status":_git(repo,"status","--porcelain=v2","--untracked-files=all",env=env),
+            "status":raw_status,
             "config_sha256":_sha(repo/".git"/"config"),
-            "content":_content_snapshot(repo,env)}
+            "content":_content_snapshot(repo,env,raw_status=raw_status)}
 
 def _source_integrity_reasons(before,after):
     """Return the closed, operator-safe names of changed source components."""
