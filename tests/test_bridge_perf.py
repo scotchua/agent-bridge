@@ -1,13 +1,11 @@
 """Proving tests for Bridge speed fixes (P-01, P-03, P-05, P-06, P-02 queue half).
 
-Every performance test here is designed to FAIL on unmodified base commit
-5f60de7f4aeba08a82a8c5d6a0e2bef65f07e2e9 and PASS after its corresponding fix,
-while also asserting that security, isolation, and tamper-detection controls
-remain intact.
+Tests cover retained speed improvements and correctness of safety-sensitive paths.
 """
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import subprocess
@@ -79,48 +77,29 @@ class TestSendBindingPerf(unittest.TestCase):
             log_path=self.log,
         )
 
-    def test_routine_appends_do_not_reread_entire_log(self):
-        # Seed a non-trivial log (20 records = ~10 KiB).
-        for _ in range(10):
+
+    def test_middle_corruption_then_growth_refuses(self):
+        for _ in range(8):
             self._bind_and_release()
-        log_size = os.path.getsize(self.log)
-        self.assertGreater(log_size, 3000)
-
-        real_intact = sb._log_intact
-        real_read = os.read
-        bytes_read = 0
-
-        def counting_read(fd, n):
-            nonlocal bytes_read
-            chunk = real_read(fd, n)
-            bytes_read += len(chunk)
-            return chunk
-
-        with mock.patch.object(sb, "_log_intact", wraps=real_intact) as full_check, \
-                mock.patch.object(sb.os, "read", side_effect=counting_read):
-            for _ in range(10):
-                self._bind_and_release()
-
-        # Routine same-process appends must not invoke full-file _log_intact.
-        self.assertEqual(full_check.call_count, 0)
-        # Total bytes read across 20 appends must stay small (O(1) anchor checks,
-        # far less than 20 * log_size).
-        self.assertLess(bytes_read, log_size * 2)
-        with open(self.log, encoding="utf-8") as handle:
-            rows = [json.loads(line) for line in handle]
-        self.assertEqual(len(rows), 40)
+        with open(self.log, "r+b") as handle:
+            handle.seek(os.path.getsize(self.log) // 2)
+            handle.write(b"!")
+            handle.seek(0, os.SEEK_END)
+            handle.write(b"{}\n")
+        with self.assertRaises(sb.SendRefused):
+            self._bind_and_release()
 
     def test_tamper_detection_still_refuses_truncated_rewritten_and_corrupt_logs(self):
         for _ in range(3):
             self._bind_and_release()
 
-        # 1. Cross-process valid append is verified incrementally without full rescan.
+        # 1. A valid external append is fully verified.
         extra = json.dumps({"event": "bound", "logged_at": time.time(), "body_sha256": "0" * 64}) + "\n"
         with open(self.log, "ab") as handle:
             handle.write(extra.encode("utf-8"))
         with mock.patch.object(sb, "_log_intact", wraps=sb._log_intact) as full_check:
             self._bind_and_release()
-        self.assertEqual(full_check.call_count, 0)
+        self.assertGreater(full_check.call_count, 0)
 
         # 2. Cross-process corrupt append must be refused.
         with open(self.log, "ab") as handle:
@@ -182,54 +161,31 @@ class TestConsultationHoldPollPerf(unittest.TestCase):
         drift._quick_cache.clear()
         self.addCleanup(drift._quick_cache.clear)
 
-    def test_held_poll_uses_ttl_cache_and_skips_ollama_probes(self):
-        with mock.patch.object(qualification, "enabled", return_value=True), \
-                mock.patch.object(packaged, "enabled", return_value=False), \
-                mock.patch.object(consultation_hold, "schedule", return_value={"started": True}), \
-                mock.patch.object(preflight, "check_peer", side_effect=BrokerError(ErrorCategory.PREFLIGHT_VERSION_MISMATCH)):
-            job = self.sb.consult("claude")
-            self.assertTrue(job["status"].startswith("waiting_on_dependency:"))
 
-            with mock.patch.object(drift, "inventory", wraps=drift.inventory) as full_inv, \
-                    mock.patch.object(drift, "_ollama", side_effect=AssertionError("ollama probe must be skipped for peer-only holds")) as ollama_probe, \
-                    mock.patch.object(drift, "_version", return_value="codex-cli 0.147.0") as ver_probe, \
-                    mock.patch.object(drift, "_sha256", wraps=drift._sha256) as sha_probe, \
-                    mock.patch.object(drift, "_codex_native_identity", return_value=("file_v1", "a" * 64)):
-                for _ in range(5):
-                    polled = broker.poll(self.sb.cfg, "claude", {"job_id": job["job_id"]})
-                    self.assertTrue(polled["status"].startswith("waiting_on_dependency:"))
 
-        self.assertEqual(full_inv.call_count, 0)
-        self.assertEqual(ollama_probe.call_count, 0)
-        # Only one initial probe across all 5 polls (at most 2 peers probed once).
-        self.assertLessEqual(ver_probe.call_count, 2)
-        self.assertLessEqual(sha_probe.call_count, 2)
 
-    def test_held_poll_reuses_warm_quick_check_cache(self):
-        home = drift._home()
-        resolved = drift.discover_config(None, home=home)
-        codex_path = drift._executable("codex", self.sb.cfg)
-        claude_path = drift._executable("claude", self.sb.cfg)
-        warm_inv = {
-            "version": 1,
-            "at": time.time(),
-            "config_path": resolved,
-            "executables": {
-                "codex": {"path": codex_path, "version": "codex-cli 0.147.0", "sha256": "c" * 64,
-                          "native_kind": "file_v1", "native_sha256": "c" * 64},
-                "claude": {"path": claude_path, "version": "2.1.0", "sha256": "d" * 64,
-                           "native_kind": "file_v1", "native_sha256": "d" * 64},
-            },
-        }
-        drift._quick_cache[(resolved, home)] = (
-            time.monotonic(),
-            None,
-            {"ok": True, "changed": [], "moved": [], "inventory": warm_inv, "checked_at": time.time()},
-        )
-        with mock.patch.object(drift, "_version", side_effect=AssertionError("should reuse warm quick_check cache")), \
-                mock.patch.object(drift, "_ollama", side_effect=AssertionError("should skip ollama")):
-            got = consultation_hold._inventory(self.sb.cfg)
-        self.assertEqual(got["executables"]["codex"]["sha256"], "c" * 64)
+    def test_inventory_reprobes_launcher_and_native_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            launcher = Path(tmp) / "codex"
+            launcher.write_text("first")
+            native = Path(tmp) / "native"
+            native.write_text("one")
+            def executable(name, cfg):
+                return str(launcher) if name == "codex" else None
+            def native_identity(path, run):
+                return "file_v1", drift._sha256(str(native))
+            with mock.patch.object(drift, "_executable", side_effect=executable), \
+                    mock.patch.object(drift, "_version", return_value="v1"), \
+                    mock.patch.object(drift, "_codex_native_identity", side_effect=native_identity), \
+                    mock.patch.object(drift, "_codex_node", return_value=(False, None)):
+                first = consultation_hold._inventory(self.sb.cfg)["executables"]["codex"]
+                old = launcher.stat()
+                launcher.write_text("other")
+                os.utime(launcher, ns=(old.st_atime_ns, old.st_mtime_ns))
+                native.write_text("two")
+                second = consultation_hold._inventory(self.sb.cfg)["executables"]["codex"]
+            self.assertNotEqual(first["sha256"], second["sha256"])
+            self.assertNotEqual(first["native_sha256"], second["native_sha256"])
 
 
 class TestProvenanceCollectPerf(unittest.TestCase):
@@ -244,68 +200,33 @@ class TestProvenanceCollectPerf(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True, env=git_env(), capture_output=True)
         subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "seed"], check=True, env=git_env(), capture_output=True)
 
-    def test_collect_caches_clean_and_invalidates_on_dirty_same_size_edits_and_commit(self):
-        with mock.patch.object(provenance, "source_hash", wraps=provenance.source_hash) as spy:
-            first = provenance.collect(str(self.repo))
-            for _ in range(4):
-                self.assertEqual(provenance.collect(str(self.repo)), first)
-            # Clean repo repeated calls must hash the tree only once.
-            self.assertEqual(spy.call_count, 1)
-            self.assertFalse(first["dirty_tree"])
 
-            # Mutate a tracked file -> dirty transition must invalidate cache.
-            (self.repo / "alpha.py").write_text("x = 2\n", encoding="utf-8")
-            dirty1 = provenance.collect(str(self.repo))
-            self.assertTrue(dirty1["dirty_tree"])
-            self.assertNotEqual(dirty1["source_hash_sha256"], first["source_hash_sha256"])
-            self.assertEqual(spy.call_count, 2)
 
-            # Unchanged dirty tree hits cache.
-            self.assertEqual(provenance.collect(str(self.repo)), dirty1)
-            self.assertEqual(spy.call_count, 2)
-
-            # Same-length immediate rewrite while still dirty MUST NOT return stale hash.
-            (self.repo / "alpha.py").write_text("x = 3\n", encoding="utf-8")
-            dirty2 = provenance.collect(str(self.repo))
-            self.assertTrue(dirty2["dirty_tree"])
-            self.assertNotEqual(dirty2["source_hash_sha256"], dirty1["source_hash_sha256"])
-            self.assertEqual(spy.call_count, 3)
-
-            # Commit -> new HEAD and clean tree -> re-hashes once then caches.
-            subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True, env=git_env(), capture_output=True)
-            subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "update"], check=True, env=git_env(), capture_output=True)
-            clean2 = provenance.collect(str(self.repo))
-            self.assertFalse(clean2["dirty_tree"])
-            self.assertNotEqual(clean2["git_commit"], first["git_commit"])
-            self.assertEqual(clean2["source_hash_sha256"], dirty2["source_hash_sha256"])
-            self.assertEqual(spy.call_count, 4)
-            self.assertEqual(provenance.collect(str(self.repo)), clean2)
-            self.assertEqual(spy.call_count, 4)
+    def test_ignored_file_changes_hash(self):
+        (self.repo / ".gitignore").write_text("ignored.py\n")
+        ignored = self.repo / "ignored.py"
+        ignored.write_text("one")
+        first = provenance.collect(str(self.repo))
+        ignored.write_text("two")
+        second = provenance.collect(str(self.repo))
+        self.assertNotEqual(first["source_hash_sha256"], second["source_hash_sha256"])
 
 
 class TestHostenvAndSourceStatePerf(unittest.TestCase):
     """P-06: hostenv.confinement() memoization and single git status in _source_state()."""
 
-    def test_confinement_memoizes_backend_probe_and_preserves_refusals(self):
-        with mock.patch.object(hostenv, "_userns_usable", return_value=True) as probe:
-            for _ in range(4):
-                self.assertEqual(
-                    hostenv.confinement("synthetic", system="Linux"),
-                    hostenv.LINUX_CONFINEMENT,
-                )
-            for _ in range(2):
-                with self.assertRaises(hostenv.HostCapabilityError) as caught:
-                    hostenv.confinement("internal_nonclient", system="Linux")
-                self.assertEqual(caught.exception.code, "verification_confinement_insufficient")
-            self.assertEqual(probe.call_count, 1)
 
-        # A distinct mock/environment must not get a stale cached result.
-        with mock.patch.object(hostenv, "_userns_usable", return_value=False) as probe2:
-            for _ in range(2):
-                with self.assertRaises(hostenv.HostCapabilityError) as caught:
-                    hostenv.confinement("synthetic", system="Linux")
-                self.assertEqual(caught.exception.code, "verification_confinement_unavailable")
-            self.assertEqual(probe2.call_count, 1)
+    def test_confinement_reprobes_and_classifies_every_call(self):
+        with mock.patch.object(hostenv.os.path, "isfile", side_effect=[True, False]):
+            hostenv.confinement("internal_nonclient", system="Darwin")
+            with self.assertRaises(hostenv.HostCapabilityError):
+                hostenv.confinement("internal_nonclient", system="Darwin")
+        with mock.patch.object(hostenv, "_userns_usable", side_effect=[True, True, False]):
+            hostenv.confinement("synthetic", system="Linux")
+            with self.assertRaises(hostenv.HostCapabilityError):
+                hostenv.confinement("internal_nonclient", system="Linux")
+            with self.assertRaises(hostenv.HostCapabilityError):
+                hostenv.confinement("synthetic", system="Linux")
 
     def test_source_state_runs_git_status_once_per_snapshot_in_both_lanes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -370,6 +291,55 @@ class TestExecutionQueuePerf(unittest.TestCase):
         }
         params.update(overrides)
         return self.queue.submit(**params)
+
+    @unittest.skipUnless(os.name == "posix", "fork-based competing admissions")
+    def test_simultaneous_processes_share_idempotency_lock(self):
+        ctx = multiprocessing.get_context("fork")
+        ready = ctx.Queue()
+        start = ctx.Event()
+        results = ctx.Queue()
+        def submit_in_process():
+            queue = eq.ExecutionQueue(self.queue.root, self.queue.executor,
+                                      model_reserved=eq.reserve_nothing)
+            ready.put(True)
+            start.wait(10)
+            try:
+                self.queue = queue
+                results.put(("ok", self._submit(idempotency_key="shared")["job_id"]))
+            except Exception as exc:
+                results.put(("error", repr(exc)))
+        workers = [ctx.Process(target=submit_in_process) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for _ in workers:
+            ready.get(timeout=10)
+        start.set()
+        answers = [results.get(timeout=30) for _ in workers]
+        for worker in workers:
+            worker.join(30)
+            self.assertEqual(worker.exitcode, 0)
+        self.assertEqual(answers[0][0], "ok", answers)
+        self.assertEqual(answers[0], answers[1])
+        self.assertEqual(len(list(self.queue.root.iterdir())), 1)
+
+    def test_missing_receipt_refuses_retry_after_restart(self):
+        atomic = eq._atomic_json
+        def crash_before_receipt(path, value):
+            if path.name == "receipt.json":
+                raise SystemExit("simulated process death")
+            return atomic(path, value)
+        with mock.patch.object(eq, "_atomic_json", side_effect=crash_before_receipt):
+            with self.assertRaises(SystemExit):
+                self._submit(idempotency_key="crash")
+        directories = list(self.queue.root.iterdir())
+        self.assertEqual(len(directories), 1)
+        self.assertTrue((directories[0] / "request.json").is_file())
+        self.assertFalse((directories[0] / "receipt.json").exists())
+        self.queue = eq.ExecutionQueue(self.queue.root, self.queue.executor,
+                                       model_reserved=eq.reserve_nothing)
+        with self.assertRaisesRegex(eq.ExecutionAdmissionError, "idempotency_incomplete_requires_reconciliation"):
+            self._submit(idempotency_key="crash")
+        self.assertEqual(len(list(self.queue.root.iterdir())), 1)
 
     def test_hold_dependencies_skips_receipt_rewrite_when_hold_unchanged(self):
         job = self._submit()

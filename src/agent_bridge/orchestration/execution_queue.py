@@ -9,6 +9,7 @@ merges, or injects work into a desktop conversation.
 from __future__ import annotations
 
 import hashlib
+import functools
 import json
 import os
 import re
@@ -664,6 +665,23 @@ def reserve_nothing(model: str) -> str | None:
     return None
 
 
+def _serialize_idempotent_submit(method):
+    """Serialize keyed admissions across instances and processes, including preparation."""
+    @functools.wraps(method)
+    def wrapped(self, **kwargs):
+        if not kwargs.get("idempotency_key"):
+            return method(self, **kwargs)
+        lock_path = self._idempotency_index_path.with_suffix(".lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            host_platform.enforce_owner_only_file(fd)
+            with host_platform.lock_exclusive(fd, str(lock_path), 120.0):
+                return method(self, **kwargs)
+        finally:
+            os.close(fd)
+    return wrapped
+
+
 class ExecutionQueue:
     """Filesystem queue whose request and terminal receipts survive restarts."""
 
@@ -864,10 +882,9 @@ class ExecutionQueue:
     def _load_idempotency_index(self, *, skip_job_id: str | None = None) -> None:
         """Load or rebuild the durable idempotency index under ``_lock``.
 
-        Backward compatible with queues predating ``idempotency-index.json``
-        and crash-safe if a process died after writing ``request.json`` but
-        before updating the index: any job directory absent from ``seen_jobs``
-        is scanned incrementally once and persisted atomically.
+        Unseen requests are indexed after interruption. A request without a
+        receipt fails closed for operator reconciliation; it is never re-admitted.
+        Keyed submit holds the inter-process admission lock throughout this call.
         """
         loaded = False
         try:
@@ -957,6 +974,8 @@ class ExecutionQueue:
             self._idempotency_entries.pop(index_key, None)
             self._save_idempotency_index()
             return None
+        if not (self.root / job_id / "receipt.json").is_file():
+            raise ExecutionAdmissionError("idempotency_incomplete_requires_reconciliation")
         # Legacy requests have no provenance field. Preserve
         # idempotent retries when their selected checks match.
         comparison = dict(previous)
@@ -1001,6 +1020,7 @@ class ExecutionQueue:
         except Exception as exc:  # noqa: BLE001  an unreadable ledger denies
             raise ExecutionAdmissionError("execution_stage_ledger_unavailable") from exc
 
+    @_serialize_idempotent_submit
     def submit(self, *, caller: str, provider: str, repo: str, brief: str,
                base: str, classification: str, model: str, effort: str,
                item_id: str, stage: str, owner_id: str, stage_revision: int,
