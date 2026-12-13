@@ -272,14 +272,17 @@ as a per-user LaunchAgent. The template stores no credentials. Provider sign-in
 continues to use the CLIs' existing Keychain-backed subscription sessions.
 Set the template's Python path, account short name, Claude and Codex binary
 directories (the same directory twice if both CLIs live together), private
-configuration path and private log paths for the target Mac. A CLI's
-directory missing from `PATH` here means that provider's harness cannot
-discover its executable at run time (`codex_task.py` and `claude_task.py`
-both fall back to a bare `shutil.which()` lookup when no pinned executable
-is passed), and the job fails closed with `Codex executable unavailable` or
-`Claude executable unavailable` rather than silently searching elsewhere.
+configuration path and private log paths for the target Mac. The worker uses a
+usable configured executable first, then searches its `PATH` if that path is
+missing or unusable. It passes the resolved path to the harness. If neither
+works, dispatch fails with `provider_executable_unavailable`.
 Keep the filled-in plist out of the repository. Load it in the logged-in
 user's GUI launchd domain, not as root or a system daemon.
+
+Keyed execution submissions are serialized across processes. If an earlier
+submission wrote its request but not its receipt, a retry returns
+`idempotency_incomplete_requires_reconciliation`. Preserve the request for
+operator reconciliation instead of submitting another job under a new key.
 
 ## After updating the checkout
 

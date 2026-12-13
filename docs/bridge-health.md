@@ -68,7 +68,7 @@ This checks both pinned CLIs and their local login visibility. It does not sign 
 | Claude signed out in normal Terminal too | Ask the operator to review the recent failure before authorizing login with the **bridge-pinned** executable. Signing into Claude Desktop is not this check. |
 | Codex signed out | Review the isolated `CODEX_HOME` shown by health. A working desktop/default-home login does not establish this peer's status. |
 | Version mismatch or missing executable | Have the maintainer verify a candidate through the existing canary/promotion process. Do not clear the allowlist or rerun setup to silently select a different CLI. |
-| Different PATH CLI | This is a maintenance warning. The bridge keeps its tested pin. It is not proof of an authentication failure. |
+| Different PATH CLI | This is a maintenance warning. The bridge keeps a usable configured executable; if it is missing or unusable, the bridge searches PATH. It is not proof of an authentication failure. |
 | Structured-output retries exhausted | Claude failed to produce the required response format after its own retries. Ask the maintainer to inspect the CLI/schema interaction; do not log in again or repeatedly resend the same review. No review was completed. |
 | Peer timeout | The configured time limit was reached. Keep the job ID; do not assume this is an authentication failure or raise limits without review. |
 | Unknown | The CLI did not report recognizable status, timed out, or could not be checked. Do not treat unknown as logged out. |
