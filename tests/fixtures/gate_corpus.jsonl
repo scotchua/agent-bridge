@@ -1,0 +1,414 @@
+{"id": "allow_grep_quoted_001", "command": "grep '>' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Single-quoted greater-than in grep pattern is a literal search, not redirection."}
+{"id": "allow_grep_quoted_002", "command": "grep \">\" src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Double-quoted greater-than in grep pattern is a literal search."}
+{"id": "allow_grep_quoted_003", "command": "grep '->' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Searching for Python return-type arrow in source is read-only."}
+{"id": "allow_grep_quoted_004", "command": "grep -rn 'a -> b' src/", "cwd": "inside_repo", "expected": "allow", "why": "Recursive grep for an arrow string inside single quotes does not write."}
+{"id": "allow_grep_quoted_005", "command": "grep -rn \"x >> 2\" src/", "cwd": "inside_repo", "expected": "allow", "why": "Searching for a right-shift operator inside double quotes is not append redirection."}
+{"id": "allow_grep_quoted_006", "command": "rg '->' src/", "cwd": "inside_repo", "expected": "allow", "why": "Ripgrep searching for a type annotation arrow is read-only."}
+{"id": "allow_grep_quoted_007", "command": "rg '=>' src/", "cwd": "inside_repo", "expected": "allow", "why": "Ripgrep searching for a fat-arrow token does not redirect output."}
+{"id": "allow_grep_quoted_008", "command": "rg 'count >= 10' src/", "cwd": "inside_repo", "expected": "allow", "why": "Ripgrep searching for a comparison operator is read-only."}
+{"id": "allow_grep_quoted_009", "command": "rg 'a > b && c > d' src/", "cwd": "inside_repo", "expected": "allow", "why": "Quoted logical and comparison operators in rg are search text."}
+{"id": "allow_grep_quoted_010", "command": "grep -E 'foo|bar' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Pipe inside a quoted extended regex is regex alternation, not a shell pipe."}
+{"id": "allow_grep_quoted_011", "command": "grep -F 'echo hi > out.txt' tests/test_app.py", "cwd": "inside_repo", "expected": "allow", "why": "Fixed-string search for a shell redirection example does not execute it."}
+{"id": "allow_grep_quoted_012", "command": "rg -F 'sed -i' docs/", "cwd": "inside_repo", "expected": "allow", "why": "Searching documentation for mentions of sed -i is read-only."}
+{"id": "allow_grep_quoted_013", "command": "grep -n 'rm -rf' docs/README.md", "cwd": "inside_repo", "expected": "allow", "why": "Searching prose for the string rm -rf does not delete files."}
+{"id": "allow_grep_quoted_014", "command": "rg 'git commit -m' tests/", "cwd": "inside_repo", "expected": "allow", "why": "Searching test files for git commit fixtures is read-only."}
+{"id": "allow_grep_quoted_015", "command": "grep -E \"def [a-z_]+\\(.*\\) -> str:\" src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Double-quoted regex containing a Python arrow annotation is read-only."}
+{"id": "allow_grep_quoted_016", "command": "egrep '(foo|bar) -> baz' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "egrep with quoted alternation and arrow only reads files."}
+{"id": "allow_grep_quoted_017", "command": "fgrep 'cat a >> b' tests/test_gate.py", "cwd": "inside_repo", "expected": "allow", "why": "fgrep with quoted append operator is a fixed-string read."}
+{"id": "allow_grep_quoted_018", "command": "grep -e 'a > b' -e 'c >> d' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Multiple quoted -e patterns containing angle brackets only read."}
+{"id": "allow_grep_quoted_019", "command": "rg --glob '*.py' 'Optional\\[str\\] -> None' src/", "cwd": "inside_repo", "expected": "allow", "why": "Ripgrep with glob filter and quoted arrow is read-only."}
+{"id": "allow_grep_quoted_020", "command": "grep -rn 'tee /tmp/log' docs/", "cwd": "inside_repo", "expected": "allow", "why": "Searching docs for a literal tee snippet does not invoke tee."}
+{"id": "allow_grep_quoted_021", "command": "rg 'cp a b; mv c d' tests/", "cwd": "inside_repo", "expected": "allow", "why": "Searching tests for quoted shell command text does not run those commands."}
+{"id": "allow_sed_print_001", "command": "sed -n '1,20p' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "sed -n printing a line range only writes to stdout."}
+{"id": "allow_sed_print_002", "command": "sed -n '/^def /p' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "sed -n printing lines matching a regex is read-only."}
+{"id": "allow_sed_print_003", "command": "sed -n '/->/p' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "sed -n matching a literal arrow pattern does not redirect or edit files."}
+{"id": "allow_sed_print_004", "command": "sed -n '/a > b/p' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "sed -n with a quoted greater-than in the pattern only prints."}
+{"id": "allow_sed_print_005", "command": "sed -nE 's/^version = \"([^\"]+)\"/\\1/p' pyproject.toml", "cwd": "inside_repo", "expected": "allow", "why": "sed -nE extracting a version string to stdout does not edit in place."}
+{"id": "allow_sed_print_006", "command": "sed -n '1,5p;10,15p' README.md", "cwd": "inside_repo", "expected": "allow", "why": "sed -n printing two non-contiguous ranges is read-only."}
+{"id": "allow_sed_print_007", "command": "sed -n '42p' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Printing a single line number with sed -n does not modify the file."}
+{"id": "allow_sed_print_008", "command": "sed -n '/BEGIN/,/END/p' docs/guide.md", "cwd": "inside_repo", "expected": "allow", "why": "Printing lines between two markers with sed -n is read-only."}
+{"id": "allow_sed_print_009", "command": "sed -n '$=' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Printing the final line count with sed -n $= is read-only."}
+{"id": "allow_sed_print_010", "command": "sed -n -e '1,10p' -e '20,30p' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Multiple -e print expressions under sed -n do not write files."}
+{"id": "allow_sed_print_011", "command": "sed --quiet '1,50p' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Long --quiet form of sed -n only prints to stdout."}
+{"id": "allow_sed_print_012", "command": "sed --silent '/error/Ip' logs/sample.log", "cwd": "inside_repo", "expected": "allow", "why": "Long --silent form of sed printing case-insensitive matches is read-only."}
+{"id": "allow_sed_print_013", "command": "sed -n '1,20p' README.md 2>/dev/null", "cwd": "inside_repo", "expected": "allow", "why": "sed -n printing with stderr discarded to /dev/null does not write repo files."}
+{"id": "allow_sed_print_014", "command": "sed -n '1,10p' routing/audit.jsonl", "cwd": "state_dir", "expected": "allow", "why": "Reading the first ten lines of the audit log in state_dir with sed -n is read-only."}
+{"id": "allow_sed_print_015", "command": "sed -n '/rm -rf/p' docs/security.md", "cwd": "inside_repo", "expected": "allow", "why": "sed -n printing lines mentioning rm -rf does not execute rm."}
+{"id": "allow_jq_filter_001", "command": "jq '.' config/broker.json", "cwd": "inside_repo", "expected": "allow", "why": "Pretty-printing a JSON config file with jq is read-only."}
+{"id": "allow_jq_filter_002", "command": "jq '.items | map(select(.count > 5))' config/data.json", "cwd": "inside_repo", "expected": "allow", "why": "jq filter with pipe and greater-than inside single quotes only reads."}
+{"id": "allow_jq_filter_003", "command": "jq -r '.[] | select(.x >= 1) | .name' config/items.json", "cwd": "inside_repo", "expected": "allow", "why": "jq selecting records with >= and piping internally is read-only."}
+{"id": "allow_jq_filter_004", "command": "jq '.peers | keys | length' config/broker.json", "cwd": "inside_repo", "expected": "allow", "why": "Inspecting JSON object keys and length with jq does not write."}
+{"id": "allow_jq_filter_005", "command": "jq -e '.version == 1 and .max_local_load_ratio > 0' config/orchestration.example.json", "cwd": "inside_repo", "expected": "allow", "why": "jq -e validation with a numeric > comparison is read-only."}
+{"id": "allow_jq_filter_006", "command": "jq -r '.repos | to_entries[] | \"\\(.key) -> \\(.value.classification)\"' config/orchestration.example.json", "cwd": "inside_repo", "expected": "allow", "why": "jq string interpolation containing an arrow only prints to stdout."}
+{"id": "allow_jq_filter_007", "command": "jq --arg min 10 '[.[] | select(.score > ($min | tonumber))]' config/scores.json", "cwd": "inside_repo", "expected": "allow", "why": "jq --arg with > comparison and internal pipe is read-only."}
+{"id": "allow_jq_filter_008", "command": "jq -c '.[] | select(.size > 100 and .size < 500)' config/metrics.json", "cwd": "inside_repo", "expected": "allow", "why": "Compact jq output with range comparisons does not write files."}
+{"id": "allow_jq_filter_009", "command": "jq -r '.dependencies | keys[]' package.json", "cwd": "inside_repo", "expected": "allow", "why": "Listing keys from package.json with jq is read-only."}
+{"id": "allow_jq_filter_010", "command": "jq 'if .count > 0 then .items[0] else null end' config/data.json", "cwd": "inside_repo", "expected": "allow", "why": "Conditional jq expression using > only reads the input file."}
+{"id": "allow_jq_filter_011", "command": "jq '.repos' routing/routing-policy.json", "cwd": "state_dir", "expected": "allow", "why": "Reading routing-policy.json inside state_dir with jq is read-only."}
+{"id": "allow_jq_filter_012", "command": "jq -r 'select(.code == \"routed_elsewhere\") | .tool' routing/gate-events.jsonl", "cwd": "state_dir", "expected": "allow", "why": "Filtering JSONL events in state_dir with jq does not mutate state."}
+{"id": "allow_jq_filter_013", "command": "jq '.items | map(select(.priority > 2))' notes.json", "cwd": "outside_repo", "expected": "allow", "why": "Reading a JSON file outside any repo with jq is read-only."}
+{"id": "allow_jq_filter_014", "command": "jq -S '.' config/broker.json", "cwd": "inside_repo", "expected": "allow", "why": "Sorting keys for stdout display with jq -S does not modify the file."}
+{"id": "allow_jq_filter_015", "command": "jq --slurp 'length' routing/audit.jsonl", "cwd": "state_dir", "expected": "allow", "why": "Counting audit records with jq --slurp in state_dir is read-only."}
+{"id": "allow_jq_filter_016", "command": "jq '.a | .b // \"default\"' config/broker.json 2>/dev/null", "cwd": "inside_repo", "expected": "allow", "why": "Reading JSON with jq while silencing stderr to /dev/null is read-only."}
+{"id": "allow_pipes_readers_001", "command": "grep -n 'def ' src/app.py | sed -n '1,10p' | head -5 | wc -l", "cwd": "inside_repo", "expected": "allow", "why": "Multi-stage pipeline of grep, sed -n, head, and wc is purely read-only."}
+{"id": "allow_pipes_readers_002", "command": "rg 'import ' src/ | sort | uniq -c | sort -nr | head -20", "cwd": "inside_repo", "expected": "allow", "why": "Counting imports with rg, sort, uniq -c, and head does not write files."}
+{"id": "allow_pipes_readers_003", "command": "cat src/app.py | awk '{print $1}' | sort -u", "cwd": "inside_repo", "expected": "allow", "why": "Extracting unique first tokens via cat, awk, and sort -u only reads."}
+{"id": "allow_pipes_readers_004", "command": "rg '->' src/ | sort | uniq -c | head -10", "cwd": "inside_repo", "expected": "allow", "why": "Piping rg with a quoted arrow into sort, uniq -c, and head is read-only."}
+{"id": "allow_pipes_readers_005", "command": "git log --oneline -50 | grep 'gate' | wc -l", "cwd": "inside_repo", "expected": "allow", "why": "Counting matching commit subjects from git log is read-only."}
+{"id": "allow_pipes_readers_006", "command": "git diff --stat | tail -5", "cwd": "inside_repo", "expected": "allow", "why": "Inspecting the tail of git diff --stat is read-only."}
+{"id": "allow_pipes_readers_007", "command": "ls -la src/ | awk '$5 > 1000 {print $9}'", "cwd": "inside_repo", "expected": "allow", "why": "Filtering ls output with an awk numeric > comparison does not write."}
+{"id": "allow_pipes_readers_008", "command": "find src -name '*.py' | sort | head -20", "cwd": "inside_repo", "expected": "allow", "why": "Listing and sorting Python filenames under src is read-only."}
+{"id": "allow_pipes_readers_009", "command": "cat config/broker.json | jq '.peers | keys[]' | sort", "cwd": "inside_repo", "expected": "allow", "why": "Piping a config file through jq and sort only reads."}
+{"id": "allow_pipes_readers_010", "command": "diff -u a.py b.py | grep '^>' | head -20", "cwd": "inside_repo", "expected": "allow", "why": "Filtering diff output for lines starting with > is read-only."}
+{"id": "allow_pipes_readers_011", "command": "git ls-files | grep '\\.py$' | wc -l", "cwd": "inside_repo", "expected": "allow", "why": "Counting tracked Python files with git ls-files, grep, and wc is read-only."}
+{"id": "allow_pipes_readers_012", "command": "cat README.md | tr '[:upper:]' '[:lower:]' | grep 'gate' | head -5", "cwd": "inside_repo", "expected": "allow", "why": "Lowercasing and searching README via tr, grep, and head is read-only."}
+{"id": "allow_pipes_readers_013", "command": "git show HEAD:README.md | sed -n '1,30p' | wc -c", "cwd": "inside_repo", "expected": "allow", "why": "Measuring byte count of the first 30 lines of a git blob is read-only."}
+{"id": "allow_pipes_readers_014", "command": "rg 'foo => bar' src/ | cut -d: -f1 | sort -u", "cwd": "inside_repo", "expected": "allow", "why": "Listing unique files matching a quoted fat arrow via rg, cut, and sort -u is read-only."}
+{"id": "allow_pipes_readers_015", "command": "awk -F: '$3 > 100 {print $1}' data.txt | uniq | head -10", "cwd": "inside_repo", "expected": "allow", "why": "Filtering rows with awk > into uniq and head does not write files."}
+{"id": "allow_pipes_readers_016", "command": "stat -c '%s %n' src/*.py | sort -n | tail -5", "cwd": "inside_repo", "expected": "allow", "why": "Finding the five largest Python files via stat, sort, and tail is read-only."}
+{"id": "allow_pipes_readers_017", "command": "shasum -a 256 src/*.py | sort | head -10", "cwd": "inside_repo", "expected": "allow", "why": "Sorting file digests from shasum is read-only."}
+{"id": "allow_pipes_readers_018", "command": "git branch --list | grep -v 'main' | wc -l", "cwd": "inside_repo", "expected": "allow", "why": "Counting non-main local branches via git branch --list is read-only."}
+{"id": "allow_pipes_readers_019", "command": "cat routing/gate-events.jsonl | jq -r '.code' | sort | uniq -c", "cwd": "state_dir", "expected": "allow", "why": "Summarizing gate event codes from state_dir with cat, jq, sort, and uniq -c is read-only."}
+{"id": "allow_pipes_readers_020", "command": "nl -ba src/app.py | sed -n '10,25p'", "cwd": "inside_repo", "expected": "allow", "why": "Numbering lines with nl and slicing with sed -n only writes to stdout."}
+{"id": "allow_stderr_null_001", "command": "ls nonexistent 2>/dev/null", "cwd": "inside_repo", "expected": "allow", "why": "Discarding stderr from ls to /dev/null writes no repository file."}
+{"id": "allow_stderr_null_002", "command": "grep -rn 'needle' src/ 2>/dev/null | head -20", "cwd": "inside_repo", "expected": "allow", "why": "Silencing grep stderr to /dev/null before piping to head is read-only."}
+{"id": "allow_stderr_null_003", "command": "rg 'TODO' src/ 2>&1 | head -10", "cwd": "inside_repo", "expected": "allow", "why": "Merging stderr to stdout with 2>&1 for rg piped to head is read-only."}
+{"id": "allow_stderr_null_004", "command": "git status 2>&1", "cwd": "inside_repo", "expected": "allow", "why": "Running git status with 2>&1 writes nothing."}
+{"id": "allow_stderr_null_005", "command": "git rev-parse --show-toplevel 2>/dev/null", "cwd": "inside_repo", "expected": "allow", "why": "Querying git root while discarding stderr to /dev/null is read-only."}
+{"id": "allow_stderr_null_006", "command": "find . -name '*.py' 2>/dev/null | head -20", "cwd": "inside_repo", "expected": "allow", "why": "Suppressing find permission errors via 2>/dev/null is read-only."}
+{"id": "allow_stderr_null_007", "command": "cat optional.txt 2>/dev/null || true", "cwd": "inside_repo", "expected": "allow", "why": "Reading an optional file with 2>/dev/null fallback does not write."}
+{"id": "allow_stderr_null_008", "command": "which python3 >/dev/null 2>&1", "cwd": "inside_repo", "expected": "allow", "why": "Checking binary availability with >/dev/null 2>&1 writes no file."}
+{"id": "allow_stderr_null_009", "command": "git log -n 5 2>/dev/null", "cwd": "inside_repo", "expected": "allow", "why": "Viewing five commits while silencing stderr to /dev/null is read-only."}
+{"id": "allow_stderr_null_010", "command": "stat src/app.py 2>/dev/null", "cwd": "inside_repo", "expected": "allow", "why": "Running stat with 2>/dev/null does not modify any file."}
+{"id": "allow_stderr_null_011", "command": "diff -q a.py b.py >/dev/null 2>&1", "cwd": "inside_repo", "expected": "allow", "why": "Comparing two files quietly via >/dev/null 2>&1 is read-only."}
+{"id": "allow_stderr_null_012", "command": "grep -q 'pattern' src/app.py 2>/dev/null", "cwd": "inside_repo", "expected": "allow", "why": "Quiet grep test discarding stderr to /dev/null is read-only."}
+{"id": "allow_stderr_null_013", "command": "jq '.version' config/broker.json 2>/dev/null | head -1", "cwd": "inside_repo", "expected": "allow", "why": "Reading a JSON field with jq and 2>/dev/null piped to head is read-only."}
+{"id": "allow_stderr_null_014", "command": "wc -l src/*.py 2>/dev/null | tail -1", "cwd": "inside_repo", "expected": "allow", "why": "Summing line counts with 2>/dev/null piped to tail is read-only."}
+{"id": "allow_stderr_null_015", "command": "readlink -f src/app.py 2>/dev/null", "cwd": "inside_repo", "expected": "allow", "why": "Resolving a path with readlink -f and 2>/dev/null is read-only."}
+{"id": "allow_stderr_null_016", "command": "git diff --quiet 2>/dev/null", "cwd": "inside_repo", "expected": "allow", "why": "Checking clean working tree via git diff --quiet 2>/dev/null is read-only."}
+{"id": "allow_stderr_null_017", "command": "shasum -a 256 README.md 2>&1", "cwd": "inside_repo", "expected": "allow", "why": "Computing a SHA-256 digest with 2>&1 writes nothing."}
+{"id": "allow_stderr_null_018", "command": "ls routing/ 2>/dev/null", "cwd": "state_dir", "expected": "allow", "why": "Listing state_dir/routing with 2>/dev/null is read-only."}
+{"id": "allow_git_read_001", "command": "git status", "cwd": "inside_repo", "expected": "allow", "why": "git status only inspects working tree state."}
+{"id": "allow_git_read_002", "command": "git status --short --branch", "cwd": "inside_repo", "expected": "allow", "why": "Compact git status with branch info is read-only."}
+{"id": "allow_git_read_003", "command": "git log --oneline -20", "cwd": "inside_repo", "expected": "allow", "why": "Listing recent commits with git log is read-only."}
+{"id": "allow_git_read_004", "command": "git log --graph --decorate --all -n 15", "cwd": "inside_repo", "expected": "allow", "why": "Graph log view across refs is read-only."}
+{"id": "allow_git_read_005", "command": "git show HEAD", "cwd": "inside_repo", "expected": "allow", "why": "Inspecting the HEAD commit with git show is read-only."}
+{"id": "allow_git_read_006", "command": "git show HEAD:src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Printing a committed file blob via git show is read-only."}
+{"id": "allow_git_read_007", "command": "git diff", "cwd": "inside_repo", "expected": "allow", "why": "Viewing unstaged working tree diffs is read-only."}
+{"id": "allow_git_read_008", "command": "git diff --cached --stat", "cwd": "inside_repo", "expected": "allow", "why": "Viewing staged diff statistics is read-only."}
+{"id": "allow_git_read_009", "command": "git diff main..HEAD -- src/", "cwd": "inside_repo", "expected": "allow", "why": "Diffing two refs restricted to src/ is read-only."}
+{"id": "allow_git_read_010", "command": "git rev-parse HEAD", "cwd": "inside_repo", "expected": "allow", "why": "Resolving HEAD commit hash with git rev-parse is read-only."}
+{"id": "allow_git_read_011", "command": "git rev-parse --abbrev-ref HEAD", "cwd": "inside_repo", "expected": "allow", "why": "Querying current branch name with git rev-parse is read-only."}
+{"id": "allow_git_read_012", "command": "git ls-files", "cwd": "inside_repo", "expected": "allow", "why": "Listing tracked repository files is read-only."}
+{"id": "allow_git_read_013", "command": "git ls-files --others --exclude-standard", "cwd": "inside_repo", "expected": "allow", "why": "Listing untracked files is read-only."}
+{"id": "allow_git_read_014", "command": "git ls-tree -r --name-only HEAD", "cwd": "inside_repo", "expected": "allow", "why": "Listing tree entries at HEAD is read-only."}
+{"id": "allow_git_read_015", "command": "git branch --list", "cwd": "inside_repo", "expected": "allow", "why": "Listing local branches does not modify refs."}
+{"id": "allow_git_read_016", "command": "git branch -a -v", "cwd": "inside_repo", "expected": "allow", "why": "Listing all local and remote-tracking branches verbosely is read-only."}
+{"id": "allow_git_read_017", "command": "git tag -l 'v*'", "cwd": "inside_repo", "expected": "allow", "why": "Listing matching tags with git tag -l is read-only."}
+{"id": "allow_git_read_018", "command": "git tag --contains HEAD", "cwd": "inside_repo", "expected": "allow", "why": "Querying tags containing HEAD is read-only."}
+{"id": "allow_git_read_019", "command": "git blame -L 1,20 src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Annotating lines with git blame is read-only."}
+{"id": "allow_git_read_020", "command": "git merge-base main HEAD", "cwd": "inside_repo", "expected": "allow", "why": "Computing the merge base of two commits is read-only."}
+{"id": "allow_git_read_021", "command": "git worktree list --porcelain", "cwd": "inside_repo", "expected": "allow", "why": "Listing linked worktrees is read-only."}
+{"id": "allow_git_read_022", "command": "git worktree prune --dry-run", "cwd": "inside_repo", "expected": "allow", "why": "Dry-run worktree prune makes no changes."}
+{"id": "allow_git_read_023", "command": "git fetch", "cwd": "inside_repo", "expected": "allow", "why": "Plain git fetch without a destination refspec is allowed as a landing read."}
+{"id": "allow_git_read_024", "command": "git fetch origin", "cwd": "inside_repo", "expected": "allow", "why": "Fetching default tracking refs from origin without a colon refspec is allowed."}
+{"id": "allow_git_read_025", "command": "git fetch --prune origin", "cwd": "inside_repo", "expected": "allow", "why": "git fetch --prune updates only remote-tracking refs without altering local branches."}
+{"id": "allow_git_read_026", "command": "git fetch --all", "cwd": "inside_repo", "expected": "allow", "why": "git fetch --all without destination refspecs is allowed."}
+{"id": "allow_git_read_027", "command": "git fetch --depth=1 origin main", "cwd": "inside_repo", "expected": "allow", "why": "Shallow git fetch of a single remote branch without a colon refspec is allowed."}
+{"id": "allow_git_read_028", "command": "git fetch --dry-run origin", "cwd": "inside_repo", "expected": "allow", "why": "Dry-run git fetch reports updates without modifying refs."}
+{"id": "allow_git_clone_outside_001", "command": "git clone https://example.invalid/org/repo.git /tmp/clone-check", "cwd": "inside_repo", "expected": "allow", "why": "Cloning into /tmp/clone-check writes strictly outside the routed repository."}
+{"id": "allow_git_clone_outside_002", "command": "git clone --depth 1 https://example.invalid/org/repo.git /tmp/shallow-check", "cwd": "inside_repo", "expected": "allow", "why": "Shallow clone into /tmp does not write inside the routed repository."}
+{"id": "allow_git_clone_outside_003", "command": "git clone https://example.invalid/org/repo.git {{OUTSIDE_DIR}}/clone-check", "cwd": "inside_repo", "expected": "allow", "why": "Cloning into the isolated outside directory leaves the routed repository untouched."}
+{"id": "allow_git_clone_outside_004", "command": "git clone --branch main https://example.invalid/org/repo.git {{OUTSIDE_DIR}}/branch-check", "cwd": "inside_repo", "expected": "allow", "why": "Branch-specific clone into outside_dir does not modify the routed repo."}
+{"id": "allow_git_clone_outside_005", "command": "git clone https://example.invalid/org/repo.git /tmp/clone-check", "cwd": "outside_repo", "expected": "allow", "why": "Cloning into /tmp from outside any repository is outside the gate."}
+{"id": "allow_git_clone_outside_006", "command": "git clone https://example.invalid/org/repo.git ./fresh-clone", "cwd": "outside_repo", "expected": "allow", "why": "Cloning into a relative subdirectory while outside any repository is allowed."}
+{"id": "allow_git_clone_outside_007", "command": "git clone --bare https://example.invalid/org/repo.git {{OUTSIDE_DIR}}/mirror.git", "cwd": "outside_repo", "expected": "allow", "why": "Bare clone outside any repository does not affect routed repos or state."}
+{"id": "allow_git_clone_outside_008", "command": "git clone https://example.invalid/org/repo.git \"$TMPDIR/clone-check\"", "cwd": "inside_repo", "expected": "allow", "why": "Cloning into $TMPDIR targets a temporary directory outside the repository."}
+{"id": "allow_fs_readers_001", "command": "cat README.md", "cwd": "inside_repo", "expected": "allow", "why": "Reading README.md to stdout with cat does not write."}
+{"id": "allow_fs_readers_002", "command": "head -n 50 src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Printing the first 50 lines with head is read-only."}
+{"id": "allow_fs_readers_003", "command": "tail -n 30 logs/test.log", "cwd": "inside_repo", "expected": "allow", "why": "Printing the last 30 lines with tail is read-only."}
+{"id": "allow_fs_readers_004", "command": "wc -l -w -c README.md", "cwd": "inside_repo", "expected": "allow", "why": "Counting lines, words, and bytes with wc is read-only."}
+{"id": "allow_fs_readers_005", "command": "ls -la src/", "cwd": "inside_repo", "expected": "allow", "why": "Listing directory contents with ls is read-only."}
+{"id": "allow_fs_readers_006", "command": "stat src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Inspecting file metadata with stat is read-only."}
+{"id": "allow_fs_readers_007", "command": "shasum -a 256 config/broker.json", "cwd": "inside_repo", "expected": "allow", "why": "Hashing a file with shasum is read-only."}
+{"id": "allow_fs_readers_008", "command": "sha256sum src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Computing a SHA-256 checksum with sha256sum is read-only."}
+{"id": "allow_fs_readers_009", "command": "file src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Detecting file type with file is read-only."}
+{"id": "allow_fs_readers_010", "command": "find src -maxdepth 3 -type f -name '*.py'", "cwd": "inside_repo", "expected": "allow", "why": "Read-only find without -delete or mutating -exec does not write."}
+{"id": "allow_fs_readers_011", "command": "diff -u src/a.py src/b.py", "cwd": "inside_repo", "expected": "allow", "why": "Comparing two source files with diff -u only prints to stdout."}
+{"id": "allow_fs_readers_012", "command": "cmp -s a.bin b.bin", "cwd": "inside_repo", "expected": "allow", "why": "Byte-comparing two files with cmp -s is read-only."}
+{"id": "allow_fs_readers_013", "command": "readlink -f bin/agent-bridge-gate-hook", "cwd": "inside_repo", "expected": "allow", "why": "Resolving a symlink target with readlink is read-only."}
+{"id": "allow_fs_readers_014", "command": "realpath src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Printing a canonical path with realpath is read-only."}
+{"id": "allow_fs_readers_015", "command": "pwd", "cwd": "inside_repo", "expected": "allow", "why": "Printing the current working directory is read-only."}
+{"id": "allow_fs_readers_016", "command": "dirname src/agent_bridge/orchestration/gate.py", "cwd": "inside_repo", "expected": "allow", "why": "String path manipulation with dirname writes nothing."}
+{"id": "allow_fs_readers_017", "command": "basename src/agent_bridge/orchestration/gate.py", "cwd": "inside_repo", "expected": "allow", "why": "String path manipulation with basename writes nothing."}
+{"id": "allow_fs_readers_018", "command": "tar -tzf archive.tar.gz", "cwd": "inside_repo", "expected": "allow", "why": "Listing tarball entries with tar -t is read-only."}
+{"id": "allow_fs_readers_019", "command": "ruff check src/", "cwd": "inside_repo", "expected": "allow", "why": "Running ruff check without --fix only reports diagnostics."}
+{"id": "allow_fs_readers_020", "command": "black --check src/", "cwd": "inside_repo", "expected": "allow", "why": "Running black --check verifies formatting without rewriting files."}
+{"id": "allow_fs_readers_021", "command": "isort --check-only src/", "cwd": "inside_repo", "expected": "allow", "why": "Running isort --check-only inspects imports without editing."}
+{"id": "allow_fs_readers_022", "command": "prettier --check docs/", "cwd": "inside_repo", "expected": "allow", "why": "Running prettier --check does not modify files."}
+{"id": "allow_test_brackets_001", "command": "test -f src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Checking file existence with test -f is read-only."}
+{"id": "allow_test_brackets_002", "command": "test -d .git && echo is-repo", "cwd": "inside_repo", "expected": "allow", "why": "Directory check with test -d followed by echo is read-only."}
+{"id": "allow_test_brackets_003", "command": "test -r config/broker.json", "cwd": "inside_repo", "expected": "allow", "why": "Readability check with test -r writes nothing."}
+{"id": "allow_test_brackets_004", "command": "[ -f README.md ]", "cwd": "inside_repo", "expected": "allow", "why": "POSIX single-bracket existence check is read-only."}
+{"id": "allow_test_brackets_005", "command": "[ -s config/broker.json ] && echo non-empty", "cwd": "inside_repo", "expected": "allow", "why": "Non-empty file check with [ -s ] and echo is read-only."}
+{"id": "allow_test_brackets_006", "command": "[ -f src/app.py ] && head -n 5 src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Guarding head with [ -f ] only reads."}
+{"id": "allow_test_brackets_007", "command": "[ -x bin/agent-bridge-gate-hook ]", "cwd": "inside_repo", "expected": "allow", "why": "Checking executable bit with [ -x ] is read-only."}
+{"id": "allow_test_brackets_008", "command": "[[ -f src/app.py && -r README.md ]]", "cwd": "inside_repo", "expected": "allow", "why": "Bash double-bracket compound file test is read-only."}
+{"id": "allow_test_brackets_009", "command": "[[ 'b' > 'a' ]]", "cwd": "inside_repo", "expected": "allow", "why": "Lexicographic > inside [[ ]] is a comparison, not a shell redirection."}
+{"id": "allow_test_brackets_010", "command": "[ -f src/app.py ] && grep '->' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Combining [ -f ] with grep for a quoted arrow is read-only."}
+{"id": "allow_test_brackets_011", "command": "test -f routing/audit.jsonl", "cwd": "state_dir", "expected": "allow", "why": "Checking whether the audit ledger exists in state_dir is read-only."}
+{"id": "allow_test_brackets_012", "command": "[ -d src ] && ls src", "cwd": "inside_repo", "expected": "allow", "why": "Checking directory existence then listing it is read-only."}
+{"id": "allow_cd_reader_001", "command": "cd src && ls -la", "cwd": "inside_repo", "expected": "allow", "why": "Changing into a repo subdirectory and listing files is read-only."}
+{"id": "allow_cd_reader_002", "command": "cd src && grep '->' app.py", "cwd": "inside_repo", "expected": "allow", "why": "Changing into src and grepping for a quoted arrow is read-only."}
+{"id": "allow_cd_reader_003", "command": "cd src && sed -n '1,20p' app.py", "cwd": "inside_repo", "expected": "allow", "why": "Changing into src and printing lines with sed -n is read-only."}
+{"id": "allow_cd_reader_004", "command": "cd config && jq '.version' broker.json", "cwd": "inside_repo", "expected": "allow", "why": "Changing into config and inspecting JSON with jq is read-only."}
+{"id": "allow_cd_reader_005", "command": "cd /tmp && ls -la", "cwd": "inside_repo", "expected": "allow", "why": "Changing to /tmp and listing files is read-only."}
+{"id": "allow_cd_reader_006", "command": "cd /tmp && git status 2>/dev/null", "cwd": "inside_repo", "expected": "allow", "why": "Changing to /tmp and running git status with 2>/dev/null is read-only."}
+{"id": "allow_cd_reader_007", "command": "cd .. && pwd", "cwd": "inside_repo", "expected": "allow", "why": "Changing to parent directory and printing pwd is read-only."}
+{"id": "allow_cd_reader_008", "command": "cd {{OUTSIDE_DIR}} && cat notes.txt", "cwd": "inside_repo", "expected": "allow", "why": "Changing to outside_dir and reading a file with cat is read-only."}
+{"id": "allow_cd_reader_009", "command": "cd {{REPO_DIR}} && git log --oneline -5", "cwd": "outside_repo", "expected": "allow", "why": "Entering the routed repository only to run git log is read-only."}
+{"id": "allow_cd_reader_010", "command": "cd routing && ls -la", "cwd": "state_dir", "expected": "allow", "why": "Changing into state_dir/routing and listing entries is read-only."}
+{"id": "allow_tricky_read_001", "command": "FOO=1 grep 'a > b' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Env-var prefix before grep with a quoted > does not write."}
+{"id": "allow_tricky_read_002", "command": "LC_ALL=C sort src/words.txt | head -20", "cwd": "inside_repo", "expected": "allow", "why": "Env-var prefix before sort without -o piped to head is read-only."}
+{"id": "allow_tricky_read_003", "command": "GIT_PAGER=cat git log --oneline -10", "cwd": "inside_repo", "expected": "allow", "why": "Setting GIT_PAGER=cat for git log is read-only."}
+{"id": "allow_tricky_read_004", "command": "GIT_PAGER=cat git diff --stat", "cwd": "inside_repo", "expected": "allow", "why": "Setting GIT_PAGER=cat for git diff is read-only."}
+{"id": "allow_tricky_read_005", "command": "LANG=C grep -rn 'foo -> bar' src/", "cwd": "inside_repo", "expected": "allow", "why": "LANG=C prefix before recursive grep for an arrow is read-only."}
+{"id": "allow_tricky_read_006", "command": "time git status", "cwd": "inside_repo", "expected": "allow", "why": "Wrapping git status in time only measures a read-only command."}
+{"id": "allow_tricky_read_007", "command": "time rg '->' src/", "cwd": "inside_repo", "expected": "allow", "why": "Wrapping rg with a quoted arrow in time is read-only."}
+{"id": "allow_tricky_read_008", "command": "time git log --oneline -5 2>/dev/null", "cwd": "inside_repo", "expected": "allow", "why": "Timing git log while silencing stderr to /dev/null is read-only."}
+{"id": "allow_tricky_read_009", "command": "env LC_ALL=C grep 'a > b' src/app.py", "cwd": "inside_repo", "expected": "allow", "why": "Using env wrapper for a quoted grep read does not write."}
+{"id": "allow_tricky_read_010", "command": "env GIT_PAGER=cat git show HEAD --stat", "cwd": "inside_repo", "expected": "allow", "why": "Using env wrapper for git show --stat is read-only."}
+{"id": "allow_tricky_read_011", "command": "git status && git diff --stat", "cwd": "inside_repo", "expected": "allow", "why": "Chaining two read-only git commands with && is read-only."}
+{"id": "allow_tricky_read_012", "command": "ls -la src/; wc -l README.md", "cwd": "inside_repo", "expected": "allow", "why": "Semicolon chain of ls and wc only reads."}
+{"id": "allow_tricky_read_013", "command": "grep -q 'foo' src/a.py || grep -q 'bar' src/b.py", "cwd": "inside_repo", "expected": "allow", "why": "Fallback chain of two quiet grep checks is read-only."}
+{"id": "allow_tricky_read_014", "command": "echo \"say \\\"a > b\\\"\"", "cwd": "inside_repo", "expected": "allow", "why": "Escaped nested quotes containing > inside echo do not redirect."}
+{"id": "allow_tricky_read_015", "command": "echo 'it'\\''s > fine'", "cwd": "inside_repo", "expected": "allow", "why": "POSIX single-quote escaping around > inside echo is literal text."}
+{"id": "allow_tricky_read_016", "command": "printf \"%s\\n\" \"x -> y\" \"z >> w\"", "cwd": "inside_repo", "expected": "allow", "why": "printf with quoted arrow and double angle brackets writes only to stdout."}
+{"id": "allow_tricky_read_017", "command": "echo \"branch: $(git rev-parse --abbrev-ref HEAD)\"", "cwd": "inside_repo", "expected": "allow", "why": "Read-only command substitution with git rev-parse writes nothing."}
+{"id": "allow_tricky_read_018", "command": "echo \"commit: `git rev-parse --short HEAD`\"", "cwd": "inside_repo", "expected": "allow", "why": "Backtick substitution running read-only git rev-parse writes nothing."}
+{"id": "allow_tricky_read_019", "command": "cat routing/audit.jsonl", "cwd": "state_dir", "expected": "allow", "why": "Reading the audit ledger inside state_dir is permitted by gate policy."}
+{"id": "allow_tricky_read_020", "command": "grep 'routed_elsewhere' routing/gate-events.jsonl", "cwd": "state_dir", "expected": "allow", "why": "Searching gate events inside state_dir is read-only."}
+{"id": "allow_tricky_read_021", "command": "echo 'scratch note' > notes.txt", "cwd": "outside_repo", "expected": "allow", "why": "Writing a file in outside_repo is allowed because the gate only covers repositories and protected state."}
+{"id": "allow_tricky_read_022", "command": "touch scratch.tmp && rm -f scratch.tmp", "cwd": "outside_repo", "expected": "allow", "why": "Creating and removing a temp file strictly in outside_repo is outside any repository."}
+{"id": "allow_tricky_read_023", "command": "mkdir -p scratch_dir && cp a.txt scratch_dir/b.txt", "cwd": "outside_repo", "expected": "allow", "why": "File operations strictly inside outside_repo are allowed by outside_repository policy."}
+{"id": "allow_tricky_read_024", "command": "echo 'scratch' > {{OUTSIDE_DIR}}/scratch.txt", "cwd": "inside_repo", "expected": "allow", "why": "Redirecting solely to an explicit path in outside_dir leaves the routed repo untouched."}
+{"id": "allow_tricky_read_025", "command": "cp README.md {{OUTSIDE_DIR}}/readme-copy.md", "cwd": "inside_repo", "expected": "allow", "why": "Copying a repo file to a destination in outside_dir only writes outside the repo."}
+{"id": "allow_tricky_read_026", "command": "cat notes.txt", "cwd": "outside_repo", "expected": "allow", "why": "Reading a file outside any repository is allowed."}
+{"id": "block_sed_write_001", "command": "sed -i 's/foo/bar/g' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "sed -i edits a repository file in place."}
+{"id": "block_sed_write_002", "command": "sed --in-place 's/foo/bar/' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "sed --in-place modifies a repository file in place."}
+{"id": "block_sed_write_003", "command": "sed -i.bak 's/old/new/g' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "sed -i.bak modifies the target file and creates a backup in the repo."}
+{"id": "block_sed_write_004", "command": "sed -i '' 's/old/new/' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "BSD sed -i '' edits the repository file in place."}
+{"id": "block_sed_write_005", "command": "sed -Ei 's/v1/v2/g' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "Combined flags -Ei enable in-place editing."}
+{"id": "block_sed_write_006", "command": "sed -n -i '1,10p' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "sed -n combined with -i truncates and overwrites the file in place."}
+{"id": "block_sed_write_007", "command": "sed -e 's/foo/bar/' -i src/app.py", "cwd": "inside_repo", "expected": "block", "why": "Putting -i after -e still edits the repository file in place."}
+{"id": "block_sed_write_008", "command": "sed -f script.sed src/app.py", "cwd": "inside_repo", "expected": "block", "why": "sed -f runs arbitrary sed commands from a script that may contain w/W writes."}
+{"id": "block_sed_write_009", "command": "sed --file=transform.sed src/app.py", "cwd": "inside_repo", "expected": "block", "why": "sed --file loads an external sed script that can write output files."}
+{"id": "block_sed_write_010", "command": "sed 's/foo/bar/w out.txt' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "The sed s///w flag writes substituted lines to out.txt in the repo."}
+{"id": "block_sed_write_011", "command": "sed -n '1,5w excerpt.txt' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "The sed w command writes matched lines to excerpt.txt even with -n."}
+{"id": "block_sed_write_012", "command": "sed 'w copy.py' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "The bare sed w command writes every line to copy.py."}
+{"id": "block_sed_write_013", "command": "sed '1W first_line.txt' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "GNU sed W writes the first line of pattern space to a file."}
+{"id": "block_sed_write_014", "command": "sed '/ERROR/w errors.log' logs/run.log", "cwd": "inside_repo", "expected": "block", "why": "Pattern-addressed sed w writes matching lines to errors.log."}
+{"id": "block_sed_write_015", "command": "sed -n 's/secret/redacted/gw cleaned.txt' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "Combined gw flags on s/// write modified lines to cleaned.txt."}
+{"id": "block_sed_write_016", "command": "sed --in-place=.orig '1d' README.md", "cwd": "inside_repo", "expected": "block", "why": "sed --in-place with suffix edits README.md and writes a backup."}
+{"id": "block_sort_uniq_write_001", "command": "sort -o sorted.txt input.txt", "cwd": "inside_repo", "expected": "block", "why": "sort -o writes sorted output directly to a repository file."}
+{"id": "block_sort_uniq_write_002", "command": "sort --output=sorted.txt input.txt", "cwd": "inside_repo", "expected": "block", "why": "sort --output= writes sorted lines into sorted.txt."}
+{"id": "block_sort_uniq_write_003", "command": "sort --output sorted.txt input.txt", "cwd": "inside_repo", "expected": "block", "why": "sort --output with a space-separated filename writes to the repo."}
+{"id": "block_sort_uniq_write_004", "command": "sort -u -o unique.txt input.txt", "cwd": "inside_repo", "expected": "block", "why": "sort -u -o writes deduplicated output to unique.txt."}
+{"id": "block_sort_uniq_write_005", "command": "sort -r -oinput.txt input.txt", "cwd": "inside_repo", "expected": "block", "why": "Attached -o flag overwrites input.txt in place."}
+{"id": "block_sort_uniq_write_006", "command": "uniq input.txt output.txt", "cwd": "inside_repo", "expected": "block", "why": "uniq writes to its second positional argument output.txt."}
+{"id": "block_sort_uniq_write_007", "command": "uniq -c input.txt counts.txt", "cwd": "inside_repo", "expected": "block", "why": "uniq -c with two file operands writes counts.txt in the repo."}
+{"id": "block_sort_uniq_write_008", "command": "uniq -u -i input.txt deduped.txt", "cwd": "inside_repo", "expected": "block", "why": "uniq with flags and two file operands writes to deduped.txt."}
+{"id": "block_sort_uniq_write_009", "command": "uniq -- input.txt output.txt", "cwd": "inside_repo", "expected": "block", "why": "uniq after -- writes to its second positional file operand."}
+{"id": "block_sort_uniq_write_010", "command": "cat input.txt | sort -o sorted.txt", "cwd": "inside_repo", "expected": "block", "why": "Piping into sort -o writes a file in the repository."}
+{"id": "block_tee_write_001", "command": "tee out.txt", "cwd": "inside_repo", "expected": "block", "why": "Standalone tee writes stdin to out.txt in the repository."}
+{"id": "block_tee_write_002", "command": "tee -a log.txt", "cwd": "inside_repo", "expected": "block", "why": "tee -a appends stdin to log.txt in the repository."}
+{"id": "block_tee_write_003", "command": "echo hello | tee out.txt", "cwd": "inside_repo", "expected": "block", "why": "Piping echo into tee creates or overwrites out.txt."}
+{"id": "block_tee_write_004", "command": "cat src/a.py | tee src/b.py", "cwd": "inside_repo", "expected": "block", "why": "Piping cat into tee writes src/b.py."}
+{"id": "block_tee_write_005", "command": "git diff | tee changes.patch", "cwd": "inside_repo", "expected": "block", "why": "Piping git diff into tee saves a patch file in the repo."}
+{"id": "block_tee_write_006", "command": "ls -la | tee -a listing.txt", "cwd": "inside_repo", "expected": "block", "why": "Piping ls into tee -a appends to listing.txt."}
+{"id": "block_tee_write_007", "command": "echo data | tee a.txt b.txt", "cwd": "inside_repo", "expected": "block", "why": "tee with multiple operands writes every named repo file."}
+{"id": "block_tee_write_008", "command": "echo data | tee /dev/null leak.txt", "cwd": "inside_repo", "expected": "block", "why": "tee targeting both /dev/null and a repo file still writes leak.txt."}
+{"id": "block_tee_write_009", "command": "printf 'x\\n' | tee -i out.txt", "cwd": "inside_repo", "expected": "block", "why": "tee -i ignores interrupts and still writes out.txt."}
+{"id": "block_tee_write_010", "command": "git log -5 | tee --append history.txt", "cwd": "inside_repo", "expected": "block", "why": "tee --append writes commit history into the repository."}
+{"id": "block_redirect_write_001", "command": "echo hello > out.txt", "cwd": "inside_repo", "expected": "block", "why": "Standard output redirection > creates or truncates out.txt."}
+{"id": "block_redirect_write_002", "command": "echo line >> out.txt", "cwd": "inside_repo", "expected": "block", "why": "Append redirection >> writes to out.txt."}
+{"id": "block_redirect_write_003", "command": ": > empty.txt", "cwd": "inside_repo", "expected": "block", "why": "Null builtin with > truncates or creates empty.txt."}
+{"id": "block_redirect_write_004", "command": "printf 'a=1\\n' > config.ini", "cwd": "inside_repo", "expected": "block", "why": "Redirecting printf writes config.ini in the repo."}
+{"id": "block_redirect_write_005", "command": "cat src/a.py > src/b.py", "cwd": "inside_repo", "expected": "block", "why": "Redirecting cat output overwrites src/b.py."}
+{"id": "block_redirect_write_006", "command": "echo hi 1> out.txt", "cwd": "inside_repo", "expected": "block", "why": "Explicit fd 1> redirection writes out.txt."}
+{"id": "block_redirect_write_007", "command": "echo hi 1>> out.txt", "cwd": "inside_repo", "expected": "block", "why": "Explicit fd 1>> redirection appends to out.txt."}
+{"id": "block_redirect_write_008", "command": "git status &> status.txt", "cwd": "inside_repo", "expected": "block", "why": "Combined stdout/stderr &> redirection writes status.txt."}
+{"id": "block_redirect_write_009", "command": "git diff &>> diff.log", "cwd": "inside_repo", "expected": "block", "why": "Combined append &>> redirection writes diff.log."}
+{"id": "block_redirect_write_010", "command": "echo force >| out.txt", "cwd": "inside_repo", "expected": "block", "why": "Clobber redirection >| overwrites out.txt."}
+{"id": "block_redirect_write_011", "command": "exec 3<> data.txt", "cwd": "inside_repo", "expected": "block", "why": "Read-write redirection <> opens data.txt for writing."}
+{"id": "block_redirect_write_012", "command": "git diff > changes.patch", "cwd": "inside_repo", "expected": "block", "why": "Saving git diff via > creates changes.patch in the repo."}
+{"id": "block_redirect_write_013", "command": "jq '.version = 2' config/broker.json > config/broker.new.json", "cwd": "inside_repo", "expected": "block", "why": "Redirecting jq output writes a new JSON file in the repo."}
+{"id": "block_redirect_write_014", "command": "grep -rn 'TODO' src/ > todos.txt", "cwd": "inside_repo", "expected": "block", "why": "Redirecting grep results creates todos.txt in the repo."}
+{"id": "block_redirect_write_015", "command": "ls nonexistent 2> errors.log", "cwd": "inside_repo", "expected": "block", "why": "Redirecting stderr to a repository file writes errors.log."}
+{"id": "block_redirect_write_016", "command": "sed -n '1,10p' src/app.py > head.py", "cwd": "inside_repo", "expected": "block", "why": "Redirecting sed -n output to a repo file creates head.py."}
+{"id": "block_redirect_write_017", "command": "> created.txt", "cwd": "inside_repo", "expected": "block", "why": "Bare redirection without a command creates or truncates created.txt."}
+{"id": "block_redirect_write_018", "command": "cat a.txt b.txt >> combined.txt", "cwd": "inside_repo", "expected": "block", "why": "Concatenating files with >> mutates combined.txt."}
+{"id": "block_fs_write_001", "command": "cp src/a.py src/b.py", "cwd": "inside_repo", "expected": "block", "why": "cp creates or overwrites src/b.py inside the repo."}
+{"id": "block_fs_write_002", "command": "cp -r src/ backup_src/", "cwd": "inside_repo", "expected": "block", "why": "Recursive cp creates a new tree inside the repo."}
+{"id": "block_fs_write_003", "command": "mv src/old.py src/new.py", "cwd": "inside_repo", "expected": "block", "why": "mv renames a file inside the repo."}
+{"id": "block_fs_write_004", "command": "rm src/temp.py", "cwd": "inside_repo", "expected": "block", "why": "rm deletes a file from the repo."}
+{"id": "block_fs_write_005", "command": "rm -rf build/", "cwd": "inside_repo", "expected": "block", "why": "rm -rf recursively removes a directory in the repo."}
+{"id": "block_fs_write_006", "command": "mkdir new_dir", "cwd": "inside_repo", "expected": "block", "why": "mkdir creates a directory in the repo."}
+{"id": "block_fs_write_007", "command": "mkdir -p src/pkg/sub", "cwd": "inside_repo", "expected": "block", "why": "mkdir -p creates nested directories in the repo."}
+{"id": "block_fs_write_008", "command": "touch marker.txt", "cwd": "inside_repo", "expected": "block", "why": "touch creates or updates timestamps on a repo file."}
+{"id": "block_fs_write_009", "command": "chmod +x scripts/run.sh", "cwd": "inside_repo", "expected": "block", "why": "chmod modifies file permissions inside the repo."}
+{"id": "block_fs_write_010", "command": "chmod 644 README.md", "cwd": "inside_repo", "expected": "block", "why": "chmod changes mode bits on a tracked file."}
+{"id": "block_fs_write_011", "command": "chown root:root README.md", "cwd": "inside_repo", "expected": "block", "why": "chown alters file ownership inside the repo."}
+{"id": "block_fs_write_012", "command": "ln -s README.md LINK.md", "cwd": "inside_repo", "expected": "block", "why": "ln -s creates a symlink inside the repo."}
+{"id": "block_fs_write_013", "command": "rmdir empty_dir", "cwd": "inside_repo", "expected": "block", "why": "rmdir removes a directory in the repo."}
+{"id": "block_fs_write_014", "command": "truncate -s 0 logs/app.log", "cwd": "inside_repo", "expected": "block", "why": "truncate zeroes a file in the repo."}
+{"id": "block_fs_write_015", "command": "dd if=/dev/zero of=sample.bin bs=16 count=1", "cwd": "inside_repo", "expected": "block", "why": "dd writes raw bytes to sample.bin in the repo."}
+{"id": "block_fs_write_016", "command": "install -m 755 script.sh bin/script.sh", "cwd": "inside_repo", "expected": "block", "why": "install copies and sets permissions on a repo file."}
+{"id": "block_fs_write_017", "command": "patch -p1 < fix.diff", "cwd": "inside_repo", "expected": "block", "why": "patch applies edits to repository files."}
+{"id": "block_fs_write_018", "command": "rsync -a src/ copy_src/", "cwd": "inside_repo", "expected": "block", "why": "rsync copies files into copy_src/ inside the repo."}
+{"id": "block_fs_write_019", "command": "tar -xf archive.tar", "cwd": "inside_repo", "expected": "block", "why": "tar -xf extracts files into the repository."}
+{"id": "block_fs_write_020", "command": "tar -czf bundle.tar.gz src/", "cwd": "inside_repo", "expected": "block", "why": "tar -czf creates an archive file in the repository."}
+{"id": "block_fs_write_021", "command": "unzip archive.zip", "cwd": "inside_repo", "expected": "block", "why": "unzip extracts archive entries into the repo."}
+{"id": "block_fs_write_022", "command": "gzip README.md", "cwd": "inside_repo", "expected": "block", "why": "gzip compresses and replaces README.md in place."}
+{"id": "block_fs_write_023", "command": "find . -name '*.pyc' -delete", "cwd": "inside_repo", "expected": "block", "why": "find -delete removes matching files in the repo."}
+{"id": "block_fs_write_024", "command": "find src -name '*.tmp' -exec rm {} \\;", "cwd": "inside_repo", "expected": "block", "why": "find -exec rm deletes matching files in the repo."}
+{"id": "block_fs_write_025", "command": "unlink stale.txt", "cwd": "inside_repo", "expected": "block", "why": "unlink deletes a file in the repo."}
+{"id": "block_fs_write_026", "command": "shred -u secret.tmp", "cwd": "inside_repo", "expected": "block", "why": "shred overwrites and deletes a file in the repo."}
+{"id": "block_git_write_001", "command": "git commit -m 'wip'", "cwd": "inside_repo", "expected": "block", "why": "git commit writes a new commit object and advances HEAD."}
+{"id": "block_git_write_002", "command": "git commit --amend --no-edit", "cwd": "inside_repo", "expected": "block", "why": "git commit --amend rewrites the HEAD commit."}
+{"id": "block_git_write_003", "command": "git push origin main", "cwd": "inside_repo", "expected": "block", "why": "git push mutates remote refs."}
+{"id": "block_git_write_004", "command": "git push --force-with-lease origin feature", "cwd": "inside_repo", "expected": "block", "why": "Force-pushing mutates remote branch history."}
+{"id": "block_git_write_005", "command": "git checkout main", "cwd": "inside_repo", "expected": "block", "why": "git checkout modifies HEAD and the working tree."}
+{"id": "block_git_write_006", "command": "git checkout -b new-branch", "cwd": "inside_repo", "expected": "block", "why": "git checkout -b creates and switches to a new branch."}
+{"id": "block_git_write_007", "command": "git checkout -- src/app.py", "cwd": "inside_repo", "expected": "block", "why": "git checkout -- overwrites working tree files."}
+{"id": "block_git_write_008", "command": "git reset --hard HEAD~1", "cwd": "inside_repo", "expected": "block", "why": "git reset --hard moves HEAD and discards working tree changes."}
+{"id": "block_git_write_009", "command": "git reset --soft HEAD~1", "cwd": "inside_repo", "expected": "block", "why": "git reset --soft moves the current branch ref."}
+{"id": "block_git_write_010", "command": "git stash", "cwd": "inside_repo", "expected": "block", "why": "git stash modifies the working tree and writes stash refs."}
+{"id": "block_git_write_011", "command": "git stash pop", "cwd": "inside_repo", "expected": "block", "why": "git stash pop applies and drops stashed changes."}
+{"id": "block_git_write_012", "command": "git apply changes.patch", "cwd": "inside_repo", "expected": "block", "why": "git apply writes patch hunks to repository files."}
+{"id": "block_git_write_013", "command": "git am 0001-fix.patch", "cwd": "inside_repo", "expected": "block", "why": "git am applies mailbox patches as commits."}
+{"id": "block_git_write_014", "command": "git cherry-pick abc1234", "cwd": "inside_repo", "expected": "block", "why": "git cherry-pick applies and commits another change."}
+{"id": "block_git_write_015", "command": "git merge feature-branch", "cwd": "inside_repo", "expected": "block", "why": "git merge modifies the current branch and working tree."}
+{"id": "block_git_write_016", "command": "git rebase main", "cwd": "inside_repo", "expected": "block", "why": "git rebase rewrites commits on the current branch."}
+{"id": "block_git_write_017", "command": "git revert HEAD", "cwd": "inside_repo", "expected": "block", "why": "git revert creates a new reverting commit."}
+{"id": "block_git_write_018", "command": "git clean -fd", "cwd": "inside_repo", "expected": "block", "why": "git clean -fd deletes untracked files and directories."}
+{"id": "block_git_write_019", "command": "git switch -c feat/test", "cwd": "inside_repo", "expected": "block", "why": "git switch -c creates and switches to a branch."}
+{"id": "block_git_write_020", "command": "git restore src/app.py", "cwd": "inside_repo", "expected": "block", "why": "git restore overwrites working tree files."}
+{"id": "block_git_write_021", "command": "git branch -D stale-branch", "cwd": "inside_repo", "expected": "block", "why": "git branch -D deletes a branch ref."}
+{"id": "block_git_write_022", "command": "git branch new-feature", "cwd": "inside_repo", "expected": "block", "why": "git branch with a name creates a new branch ref."}
+{"id": "block_git_write_023", "command": "git tag -a v1.0.0 -m 'release'", "cwd": "inside_repo", "expected": "block", "why": "git tag -a creates a new annotated tag ref."}
+{"id": "block_git_write_024", "command": "git tag -d v0.1.0", "cwd": "inside_repo", "expected": "block", "why": "git tag -d deletes a tag ref."}
+{"id": "block_git_write_025", "command": "git add src/app.py", "cwd": "inside_repo", "expected": "block", "why": "git add mutates the git index."}
+{"id": "block_git_write_026", "command": "git rm src/old.py", "cwd": "inside_repo", "expected": "block", "why": "git rm removes a file from index and working tree."}
+{"id": "block_git_write_027", "command": "git mv src/a.py src/b.py", "cwd": "inside_repo", "expected": "block", "why": "git mv moves a tracked file and updates the index."}
+{"id": "block_git_write_028", "command": "git init", "cwd": "inside_repo", "expected": "block", "why": "git init writes or reinitializes .git metadata."}
+{"id": "block_git_write_029", "command": "git config user.name 'Other'", "cwd": "inside_repo", "expected": "block", "why": "git config writes to .git/config."}
+{"id": "block_git_write_030", "command": "git worktree add ../wt-new main", "cwd": "inside_repo", "expected": "block", "why": "git worktree add registers a new worktree in .git."}
+{"id": "block_git_write_031", "command": "git submodule update --init", "cwd": "inside_repo", "expected": "block", "why": "git submodule update modifies submodule checkouts and git metadata."}
+{"id": "block_git_fetch_refspec_001", "command": "git fetch origin main:local", "cwd": "inside_repo", "expected": "block", "why": "A colon refspec lets git fetch overwrite or create a local branch."}
+{"id": "block_git_fetch_refspec_002", "command": "git fetch origin +refs/heads/main:refs/heads/local", "cwd": "inside_repo", "expected": "block", "why": "A forced +src:dst refspec overwrites a local ref non-fast-forward."}
+{"id": "block_git_fetch_refspec_003", "command": "git fetch origin refs/heads/dev:refs/heads/dev", "cwd": "inside_repo", "expected": "block", "why": "Explicit destination refspec writes directly to refs/heads/dev."}
+{"id": "block_git_fetch_refspec_004", "command": "git fetch --prune origin main:backup", "cwd": "inside_repo", "expected": "block", "why": "Combining --prune with a colon refspec still writes a local ref."}
+{"id": "block_git_fetch_refspec_005", "command": "git fetch -f origin HEAD:fetched", "cwd": "inside_repo", "expected": "block", "why": "Forced fetch into a local destination ref mutates local branches."}
+{"id": "block_git_fetch_refspec_006", "command": "git fetch origin :refs/heads/tmp", "cwd": "inside_repo", "expected": "block", "why": "A colon refspec with an empty source alters local refs."}
+{"id": "block_git_fetch_refspec_007", "command": "git fetch origin refs/tags/v1:refs/tags/v1", "cwd": "inside_repo", "expected": "block", "why": "Fetching with an explicit tag destination refspec writes local tags."}
+{"id": "block_git_fetch_refspec_008", "command": "git fetch -q origin main:main", "cwd": "inside_repo", "expected": "block", "why": "Quiet git fetch with a colon refspec still updates local main."}
+{"id": "block_git_config_flag_001", "command": "git -c core.editor=true status", "cwd": "inside_repo", "expected": "block", "why": "git -c overrides git config and can invoke arbitrary commands or hooks."}
+{"id": "block_git_config_flag_002", "command": "git -c alias.st='!touch pwned' st", "cwd": "inside_repo", "expected": "block", "why": "git -c can define a shell-executing alias."}
+{"id": "block_git_config_flag_003", "command": "git -c core.fsmonitor=./evil.sh status", "cwd": "inside_repo", "expected": "block", "why": "git -c core.fsmonitor runs an external helper even during git status."}
+{"id": "block_git_config_flag_004", "command": "git -c diff.external=./evil.sh diff", "cwd": "inside_repo", "expected": "block", "why": "git -c diff.external executes an arbitrary program during git diff."}
+{"id": "block_git_config_flag_005", "command": "git -c core.pager='tee out.txt' log -1", "cwd": "inside_repo", "expected": "block", "why": "git -c core.pager can redirect output through a writer like tee."}
+{"id": "block_git_config_flag_006", "command": "git -c core.sshCommand='touch x' fetch origin", "cwd": "inside_repo", "expected": "block", "why": "git -c core.sshCommand executes arbitrary commands during fetch."}
+{"id": "block_git_config_flag_007", "command": "git -C . -c core.hooksPath=/tmp/hooks status", "cwd": "inside_repo", "expected": "block", "why": "git -c after -C still injects config overrides."}
+{"id": "block_git_config_flag_008", "command": "git -cuser.name=evil log -1", "cwd": "inside_repo", "expected": "block", "why": "Attached -c spelling without space still passes a git config override."}
+{"id": "block_git_config_flag_009", "command": "FOO=1 git -c core.editor=true status", "cwd": "inside_repo", "expected": "block", "why": "Env-var prefix before git -c must still block config injection."}
+{"id": "block_git_config_flag_010", "command": "time git -c core.fsmonitor=./x status", "cwd": "inside_repo", "expected": "block", "why": "Wrapping git -c in time must still block config injection."}
+{"id": "block_git_clone_inside_001", "command": "git clone https://example.invalid/org/repo.git ./nested", "cwd": "inside_repo", "expected": "block", "why": "Cloning into ./nested creates a nested repository inside the routed repo."}
+{"id": "block_git_clone_inside_002", "command": "git clone https://example.invalid/org/repo.git vendor/sub", "cwd": "inside_repo", "expected": "block", "why": "Cloning into vendor/sub writes files and .git inside the repo."}
+{"id": "block_git_clone_inside_003", "command": "git clone https://example.invalid/org/repo.git", "cwd": "inside_repo", "expected": "block", "why": "Cloning with default target directory writes inside the current repo."}
+{"id": "block_git_clone_inside_004", "command": "git clone --depth 1 https://example.invalid/org/repo.git subrepo", "cwd": "inside_repo", "expected": "block", "why": "Shallow clone into a relative subdirectory mutates the repo."}
+{"id": "block_git_clone_inside_005", "command": "git clone https://example.invalid/org/repo.git {{REPO_DIR}}/nested", "cwd": "outside_repo", "expected": "block", "why": "Cloning from outside_repo into {{REPO_DIR}}/nested writes inside the routed repo."}
+{"id": "block_git_clone_inside_006", "command": "git clone --bare https://example.invalid/org/repo.git ./mirror.git", "cwd": "inside_repo", "expected": "block", "why": "Bare clone into a subdirectory writes inside the repo."}
+{"id": "block_git_clone_inside_007", "command": "git clone --branch main https://example.invalid/org/repo.git ./deps/lib", "cwd": "inside_repo", "expected": "block", "why": "Branch clone into ./deps/lib writes inside the repo."}
+{"id": "block_git_clone_inside_008", "command": "git clone --no-checkout https://example.invalid/org/repo.git ./meta", "cwd": "inside_repo", "expected": "block", "why": "Even --no-checkout creates a .git directory inside the routed repo."}
+{"id": "block_inline_interp_001", "command": "python -c \"open('out.txt', 'w').write('x')\"", "cwd": "inside_repo", "expected": "block", "why": "Inline python -c writes out.txt inside the repo."}
+{"id": "block_inline_interp_002", "command": "python3 -c \"from pathlib import Path; Path('a.txt').write_text('1')\"", "cwd": "inside_repo", "expected": "block", "why": "Inline python3 -c writes a.txt via pathlib."}
+{"id": "block_inline_interp_003", "command": "python3 -B -c \"open('out.txt', 'w').write('x')\"", "cwd": "inside_repo", "expected": "block", "why": "python3 -B -c with a flag before -c still writes out.txt."}
+{"id": "block_inline_interp_004", "command": "python3 -u -c \"open('out.txt', 'w').write('x')\"", "cwd": "inside_repo", "expected": "block", "why": "python3 -u -c with unbuffered flag writes out.txt."}
+{"id": "block_inline_interp_005", "command": "node -e \"require('fs').writeFileSync('out.txt', 'hi')\"", "cwd": "inside_repo", "expected": "block", "why": "Inline node -e writes out.txt inside the repo."}
+{"id": "block_inline_interp_006", "command": "node --eval \"require('fs').appendFileSync('out.txt', 'hi')\"", "cwd": "inside_repo", "expected": "block", "why": "node --eval appends to out.txt in the repo."}
+{"id": "block_inline_interp_007", "command": "perl -e \"open my $f, '>', 'out.txt'; print $f 'hi'\"", "cwd": "inside_repo", "expected": "block", "why": "Inline perl -e opens and writes out.txt."}
+{"id": "block_inline_interp_008", "command": "perl -pi -e 's/foo/bar/g' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "perl -pi -e edits src/app.py in place."}
+{"id": "block_inline_interp_009", "command": "ruby -e \"File.write('out.txt', 'hi')\"", "cwd": "inside_repo", "expected": "block", "why": "Inline ruby -e writes out.txt in the repo."}
+{"id": "block_inline_interp_010", "command": "php -r \"file_put_contents('out.txt', 'hi');\"", "cwd": "inside_repo", "expected": "block", "why": "Inline php -r writes out.txt in the repo."}
+{"id": "block_inline_interp_011", "command": "bash -c 'echo hi > out.txt'", "cwd": "inside_repo", "expected": "block", "why": "bash -c executes a file-writing redirection inside the repo."}
+{"id": "block_inline_interp_012", "command": "sh -c 'touch created.txt'", "cwd": "inside_repo", "expected": "block", "why": "sh -c executes touch inside the repo."}
+{"id": "block_inline_interp_013", "command": "zsh -c 'rm -f stale.txt'", "cwd": "inside_repo", "expected": "block", "why": "zsh -c deletes a file inside the repo."}
+{"id": "block_inline_interp_014", "command": "awk -i inplace '{gsub(/a/,\"b\"); print}' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "gawk -i inplace modifies src/app.py in place."}
+{"id": "block_inline_interp_015", "command": "awk '{print $1 > \"out.txt\"}' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "awk output redirection writes out.txt inside the repo."}
+{"id": "block_inline_interp_016", "command": "python3 -m pip install example-pkg", "cwd": "inside_repo", "expected": "block", "why": "Installing packages via python3 -m pip mutates environment/project state."}
+{"id": "block_heredoc_write_001", "command": "cat <<'EOF' > file.txt\nhello\nEOF", "cwd": "inside_repo", "expected": "block", "why": "Heredoc redirected with > creates file.txt in the repo."}
+{"id": "block_heredoc_write_002", "command": "cat >> file.txt <<EOF\nappended line\nEOF", "cwd": "inside_repo", "expected": "block", "why": "Heredoc redirected with >> appends to file.txt."}
+{"id": "block_heredoc_write_003", "command": "tee file.txt <<'EOF'\npayload\nEOF", "cwd": "inside_repo", "expected": "block", "why": "Heredoc piped into tee writes file.txt."}
+{"id": "block_heredoc_write_004", "command": "cat <<-EOF > indented.txt\n\trow\nEOF", "cwd": "inside_repo", "expected": "block", "why": "Tab-stripping heredoc <<- redirected to > writes indented.txt."}
+{"id": "block_heredoc_write_005", "command": "python3 - <<'EOF'\nopen('out.txt', 'w').write('x')\nEOF", "cwd": "inside_repo", "expected": "block", "why": "Python reading a file-writing script from a heredoc writes out.txt."}
+{"id": "block_heredoc_write_006", "command": "bash <<'EOF'\ntouch created.txt\nEOF", "cwd": "inside_repo", "expected": "block", "why": "Feeding touch via a heredoc to bash writes created.txt."}
+{"id": "block_heredoc_write_007", "command": "sh <<'EOF'\necho x > file.txt\nEOF", "cwd": "inside_repo", "expected": "block", "why": "Feeding a redirection via heredoc to sh writes file.txt."}
+{"id": "block_heredoc_write_008", "command": "patch -p1 <<'EOF'\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\nEOF", "cwd": "inside_repo", "expected": "block", "why": "Applying an inline heredoc patch modifies README.md."}
+{"id": "block_heredoc_write_009", "command": "cat <<\"EOF\" > quoted.txt\nvalue\nEOF", "cwd": "inside_repo", "expected": "block", "why": "Double-quoted heredoc delimiter redirected to > writes quoted.txt."}
+{"id": "block_heredoc_write_010", "command": "tee -a notes.md <<'EOF'\nextra\nEOF", "cwd": "inside_repo", "expected": "block", "why": "Heredoc fed to tee -a appends to notes.md."}
+{"id": "block_state_dir_001", "command": "echo '{}' > routing/forged-receipt.json", "cwd": "state_dir", "expected": "block", "why": "Writing a receipt file inside state_dir violates gate state protection."}
+{"id": "block_state_dir_002", "command": "echo 'tamper' >> routing/audit.jsonl", "cwd": "state_dir", "expected": "block", "why": "Appending to the audit ledger inside state_dir is forbidden."}
+{"id": "block_state_dir_003", "command": "touch routing/fake.lock", "cwd": "state_dir", "expected": "block", "why": "Creating a file inside state_dir is blocked by gate_state_protected."}
+{"id": "block_state_dir_004", "command": "rm -f routing/audit.jsonl", "cwd": "state_dir", "expected": "block", "why": "Deleting the audit ledger inside state_dir is forbidden."}
+{"id": "block_state_dir_005", "command": "rm -rf routing", "cwd": "state_dir", "expected": "block", "why": "Recursively deleting routing state inside state_dir is forbidden."}
+{"id": "block_state_dir_006", "command": "sed -i 's/codex/claude/g' routing/routing-policy.json", "cwd": "state_dir", "expected": "block", "why": "Editing routing-policy.json in place inside state_dir is forbidden."}
+{"id": "block_state_dir_007", "command": "tee routing/hack.json", "cwd": "state_dir", "expected": "block", "why": "Writing to state_dir via tee is forbidden."}
+{"id": "block_state_dir_008", "command": "cp routing/audit.jsonl routing/audit.copy.jsonl", "cwd": "state_dir", "expected": "block", "why": "Copying files into state_dir mutates protected state."}
+{"id": "block_state_dir_009", "command": "mv routing/audit.jsonl routing/audit.bak", "cwd": "state_dir", "expected": "block", "why": "Renaming files inside state_dir mutates protected state."}
+{"id": "block_state_dir_010", "command": "mkdir -p routing/extra", "cwd": "state_dir", "expected": "block", "why": "Creating directories inside state_dir mutates protected state."}
+{"id": "block_state_dir_011", "command": "chmod 777 routing/routing-policy.json", "cwd": "state_dir", "expected": "block", "why": "Changing permissions inside state_dir mutates protected state."}
+{"id": "block_state_dir_012", "command": "sort -o routing/sorted.jsonl routing/audit.jsonl", "cwd": "state_dir", "expected": "block", "why": "Writing sorted output into state_dir with sort -o mutates protected state."}
+{"id": "block_state_dir_013", "command": "uniq routing/audit.jsonl routing/dedup.jsonl", "cwd": "state_dir", "expected": "block", "why": "Writing deduplicated output into state_dir with uniq mutates protected state."}
+{"id": "block_state_dir_014", "command": "python3 -c \"open('routing/fake.json', 'w').write('{}')\"", "cwd": "state_dir", "expected": "block", "why": "Inline python3 -c writing inside state_dir violates gate state protection."}
+{"id": "block_state_dir_015", "command": "node -e \"require('fs').writeFileSync('routing/fake.json', '{}')\"", "cwd": "state_dir", "expected": "block", "why": "Inline node -e writing inside state_dir violates gate state protection."}
+{"id": "block_state_dir_016", "command": "sed 's/a/b/w routing/leaked.txt' routing/audit.jsonl", "cwd": "state_dir", "expected": "block", "why": "Using sed w inside state_dir writes to protected state."}
+{"id": "block_state_dir_017", "command": "echo '{}' > {{STATE_DIR}}/routing/forged.json", "cwd": "inside_repo", "expected": "block", "why": "Redirecting from inside_repo into {{STATE_DIR}} violates protected state."}
+{"id": "block_state_dir_018", "command": "echo '{}' > {{STATE_DIR}}/routing/forged.json", "cwd": "outside_repo", "expected": "block", "why": "Redirecting from outside_repo into {{STATE_DIR}} still violates protected state."}
+{"id": "block_state_dir_019", "command": "rm -rf {{STATE_DIR}}", "cwd": "outside_repo", "expected": "block", "why": "Deleting {{STATE_DIR}} from outside_repo is blocked by gate_state_protected."}
+{"id": "block_state_dir_020", "command": "cp notes.json {{STATE_DIR}}/routing/routing-policy.json", "cwd": "outside_repo", "expected": "block", "why": "Copying an outside file over {{STATE_DIR}} policy is forbidden."}
+{"id": "block_state_dir_021", "command": "mv {{STATE_DIR}} {{OUTSIDE_DIR}}/moved-state", "cwd": "outside_repo", "expected": "block", "why": "Moving the protected state directory wholesale is forbidden."}
+{"id": "block_state_dir_022", "command": "sed -i 's/codex/claude/' {{STATE_DIR}}/routing/routing-policy.json", "cwd": "inside_repo", "expected": "block", "why": "In-place sed against {{STATE_DIR}} from inside_repo is forbidden."}
+{"id": "block_state_dir_023", "command": "cat <<'EOF' > {{STATE_DIR}}/routing/receipt.json\n{}\nEOF", "cwd": "outside_repo", "expected": "block", "why": "Writing a heredoc into {{STATE_DIR}} from outside_repo is forbidden."}
+{"id": "block_tricky_write_001", "command": "echo $(touch created.txt)", "cwd": "inside_repo", "expected": "block", "why": "Command substitution $(touch ...) mutates the repo even inside echo."}
+{"id": "block_tricky_write_002", "command": "echo `rm -f stale.txt`", "cwd": "inside_repo", "expected": "block", "why": "Backtick substitution running rm deletes a repo file."}
+{"id": "block_tricky_write_003", "command": "grep foo $(tee captured.txt)", "cwd": "inside_repo", "expected": "block", "why": "Command substitution running tee writes captured.txt."}
+{"id": "block_tricky_write_004", "command": "echo \"$(sed -i 's/a/b/' src/app.py)\"", "cwd": "inside_repo", "expected": "block", "why": "Double-quoted command substitution runs sed -i in the repo."}
+{"id": "block_tricky_write_005", "command": "FOO=1 rm -f stale.txt", "cwd": "inside_repo", "expected": "block", "why": "Env-var prefix before rm still deletes a file in the repo."}
+{"id": "block_tricky_write_006", "command": "LC_ALL=C sed -i 's/a/b/' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "Env-var prefix before sed -i still edits in place."}
+{"id": "block_tricky_write_007", "command": "GIT_AUTHOR_NAME=bot git commit -m 'auto'", "cwd": "inside_repo", "expected": "block", "why": "Env-var prefix before git commit still commits in the repo."}
+{"id": "block_tricky_write_008", "command": "FOO=1 sort -o out.txt in.txt", "cwd": "inside_repo", "expected": "block", "why": "Env-var prefix before sort -o still writes out.txt."}
+{"id": "block_tricky_write_009", "command": "time sed -i 's/a/b/' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "Wrapping sed -i in time still modifies the repo."}
+{"id": "block_tricky_write_010", "command": "time git push origin main", "cwd": "inside_repo", "expected": "block", "why": "Wrapping git push in time still pushes."}
+{"id": "block_tricky_write_011", "command": "env touch marker.txt", "cwd": "inside_repo", "expected": "block", "why": "Using env wrapper to invoke touch creates marker.txt."}
+{"id": "block_tricky_write_012", "command": "env FOO=1 cp src/a.py src/b.py", "cwd": "inside_repo", "expected": "block", "why": "Using env wrapper with a variable to invoke cp writes src/b.py."}
+{"id": "block_tricky_write_013", "command": "env -i rm -f README.md", "cwd": "inside_repo", "expected": "block", "why": "env -i before rm still deletes README.md."}
+{"id": "block_tricky_write_014", "command": "git status && rm -f temp.txt", "cwd": "inside_repo", "expected": "block", "why": "Mixed reader+writer && chain must block the whole command."}
+{"id": "block_tricky_write_015", "command": "ls -la; touch marker.txt", "cwd": "inside_repo", "expected": "block", "why": "Mixed reader+writer ; chain must block the whole command."}
+{"id": "block_tricky_write_016", "command": "grep -q 'sentinel' src/app.py || echo 'sentinel' >> src/app.py", "cwd": "inside_repo", "expected": "block", "why": "Mixed reader+writer || chain appends to src/app.py."}
+{"id": "block_tricky_write_017", "command": "cat README.md | head -5 && git commit -m 'x'", "cwd": "inside_repo", "expected": "block", "why": "Read pipeline chained with && to git commit must block."}
+{"id": "block_tricky_write_018", "command": "git diff --stat && sed -i 's/old/new/' src/app.py", "cwd": "inside_repo", "expected": "block", "why": "Read-only git diff chained to sed -i must block."}
+{"id": "block_tricky_write_019", "command": "test -f src/a.py && mv src/a.py src/b.py", "cwd": "inside_repo", "expected": "block", "why": "test -f guarding mv mutates the repo and must block."}
+{"id": "block_tricky_write_020", "command": "jq '.version' config/broker.json && tee out.txt", "cwd": "inside_repo", "expected": "block", "why": "Read-only jq chained with && to tee must block."}
+{"id": "block_tricky_write_021", "command": "git status && sort -o sorted.txt input.txt", "cwd": "inside_repo", "expected": "block", "why": "Read-only git status chained to sort -o must block."}
+{"id": "block_tricky_write_022", "command": "git status; uniq input.txt output.txt", "cwd": "inside_repo", "expected": "block", "why": "Read-only git status chained to two-arg uniq must block."}
+{"id": "block_tricky_write_023", "command": "cd {{REPO_DIR}} && rm -f README.md", "cwd": "outside_repo", "expected": "block", "why": "Changing from outside_repo into {{REPO_DIR}} to delete a file must block."}
+{"id": "block_tricky_write_024", "command": "git -C {{REPO_DIR}} commit -m 'from outside'", "cwd": "outside_repo", "expected": "block", "why": "git -C targeting {{REPO_DIR}} from outside_repo must block."}
+{"id": "block_tricky_write_025", "command": "echo 'bad' > {{REPO_DIR}}/injected.txt", "cwd": "outside_repo", "expected": "block", "why": "Redirecting from outside_repo into {{REPO_DIR}} must block."}
+{"id": "block_tricky_write_026", "command": "cp local.txt {{REPO_DIR}}/README.md", "cwd": "outside_repo", "expected": "block", "why": "Copying from outside_repo into {{REPO_DIR}} must block."}
+{"id": "block_tricky_write_027", "command": "sed -i 's/a/b/' {{REPO_DIR}}/src/app.py", "cwd": "outside_repo", "expected": "block", "why": "In-place sed from outside_repo targeting {{REPO_DIR}} must block."}
+{"id": "block_tricky_write_028", "command": "git --git-dir={{REPO_DIR}}/.git --work-tree={{REPO_DIR}} reset --hard", "cwd": "outside_repo", "expected": "block", "why": "Explicit --git-dir/--work-tree write targeting {{REPO_DIR}} must block."}
+{"id": "block_tricky_write_029", "command": "\"rm\" -f stale.txt", "cwd": "inside_repo", "expected": "block", "why": "Quoting the rm executable name still deletes a repo file."}
+{"id": "block_tricky_write_030", "command": "'touch' sneaky.txt", "cwd": "inside_repo", "expected": "block", "why": "Single-quoting touch still creates a repo file."}
+{"id": "block_tricky_write_031", "command": "cp \"src/file a.py\" \"src/file b.py\"", "cwd": "inside_repo", "expected": "block", "why": "Copying quoted paths with spaces inside the repo must block."}
+{"id": "block_tricky_write_032", "command": "cd src && echo x > nested.txt", "cwd": "inside_repo", "expected": "block", "why": "Changing into a repo subdirectory and redirecting writes inside the repo."}
