@@ -313,8 +313,9 @@ pass, since that needs this machine's own signed-in CLIs.
 Verification commands are checked once, at admission, against the policy
 both harnesses enforce (`src/agent_bridge/execution/verify_policy.py`): a
 fixed set of programs named without a path (`git`, `pytest`, `python`,
-`python3`, `npm`, `pnpm`, `yarn`, `cargo`, `go`), Python limited to
-`-m pytest` or `-m unittest`, git limited to `diff` and `status`, and no
+`python3`, `npm`, `pnpm`, `yarn`, `cargo`, `go`, `claude`), Python limited to
+`-m pytest` or `-m unittest`, git limited to `diff` and `status`, Claude
+limited to `plugin test`, and no
 NUL, carriage return or line feed in any argument (other characters are
 passed through as the harness receives them). A command outside that policy is refused by
 `execution_dispatch` as `verify_argv_rejected: <reason>` before a job exists;

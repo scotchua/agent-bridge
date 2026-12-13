@@ -251,6 +251,12 @@ class ExecutionDispatcherTests(unittest.TestCase):
         request = json.loads((self.root / "queue" / job["job_id"] / "request.json").read_text())
         self.assertEqual(request["verify_argv"], unittest_run)
 
+    def test_claude_plugin_test_is_admitted(self):
+        checks = [["claude", "plugin", "test", "x"]]
+        job = self.submit(verify_argv=checks)
+        request = json.loads((self.root / "queue" / job["job_id"] / "request.json").read_text())
+        self.assertEqual(request["verify_argv"], checks)
+
     def test_a_failed_run_records_the_reason_not_only_the_class(self):
         job = self.submit()
         self.brief.write_text("changed", encoding="utf-8")
