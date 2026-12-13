@@ -45,8 +45,99 @@ def mark(cfg: Any, job_id: str, peer: str, *, model: bool = False) -> None:
                           worker_pid=None, attempts=attempts, hold_order=request.get("submission_order", 0), hold_remaining=remaining, **scope)
 
 
+def _baseline_stamp(home: str) -> tuple[int, int] | None:
+    try:
+        st = os.stat(drift.paths(home)["baseline"])
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _executable_stamp(path: str | None) -> tuple[str | None, int | None, int | None]:
+    if not path:
+        return (None, None, None)
+    try:
+        st = os.stat(path)
+        return (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (path, None, None)
+
+
+def _peer_only_inventory(cfg: Any, resolved: str | None,
+                         peer_paths: dict[str, str | None]) -> dict[str, Any]:
+    """Probe only consultation peer executables, skipping Ollama and local-model checks."""
+    executables = {name: {"path": peer_paths[name]} for name in ("claude", "codex")}
+    for name, item in executables.items():
+        item.update(
+            version=drift._version(item["path"], drift._quick_run),
+            sha256=drift._sha256(item["path"]),
+        )
+        if name == "codex":
+            item["native_kind"], item["native_sha256"] = drift._codex_native_identity(
+                item["path"], drift._quick_run,
+            )
+            uses_node, node = drift._codex_node(item["path"])
+            if uses_node and not node:
+                item["runtime_missing"] = "node"
+        else:
+            item["native_kind"] = "file_v1"
+            item["native_sha256"] = (
+                item["sha256"] if drift._is_native_executable(item["path"]) else None
+            )
+    return {
+        "version": 1,
+        "at": time.time(),
+        "config_path": resolved,
+        "executables": executables,
+    }
+
+
 def _inventory(cfg: Any) -> dict[str, Any]:
-    return drift.inventory(home=drift._home(), bridge=cfg)
+    home = drift._home()
+    resolved = drift.discover_config(None, home=home)
+    baseline_stamp = _baseline_stamp(home)
+    peer_paths = {name: drift._executable(name, cfg) for name in ("claude", "codex")}
+    now_mono = time.monotonic()
+
+    # 1. Reuse a warm drift.quick_check() cache entry when its baseline and
+    #    resolved peer paths match this bridge configuration.
+    quick_cached = drift._quick_cache.get((resolved, home))
+    if (quick_cached and len(quick_cached) == 3
+            and quick_cached[1] == baseline_stamp
+            and now_mono - quick_cached[0] < drift.CACHE_SECONDS):
+        payload = quick_cached[2]
+        inv = payload.get("inventory") if isinstance(payload, dict) else None
+        exes = inv.get("executables") if isinstance(inv, dict) else None
+        if (isinstance(exes, dict)
+                and all(isinstance(exes.get(name), dict)
+                        and exes[name].get("path") == peer_paths[name]
+                        for name in ("claude", "codex"))):
+            return inv
+
+    # 2. Reuse a peer-only entry stored in drift._quick_cache (cleared
+    #    automatically whenever drift.doctor() / tests clear _quick_cache, and
+    #    keyed by each peer binary's (path, mtime_ns, size) so binary upgrades
+    #    or supersessions invalidate immediately).
+    peer_stamp = tuple((name, *_executable_stamp(peer_paths[name])) for name in ("claude", "codex"))
+    peer_key = ("consultation_peers", home, peer_stamp)
+    cached = drift._quick_cache.get(peer_key)
+    if (cached and len(cached) == 3
+            and cached[1] == baseline_stamp
+            and now_mono - cached[0] < drift.CACHE_SECONDS):
+        return cached[2]
+
+    # 3. Cold miss: probe only the consultation peers (no Ollama/Gemma/hook
+    #    probes) with drift's bounded _quick_run timeout.
+    inv = _peer_only_inventory(cfg, resolved, peer_paths)
+    codex = inv["executables"]["codex"]
+    transient = (
+        any(item.get("path") and item.get("version") is None for item in inv["executables"].values())
+        or bool(codex.get("path") and codex.get("native_sha256") is None
+                and not codex.get("runtime_missing"))
+    )
+    if not transient:
+        drift._quick_cache[peer_key] = (time.monotonic(), baseline_stamp, inv)
+    return inv
 
 
 def schedule(cfg: Any, peer: str, candidate: dict[str, Any] | None = None, *, model: bool = False) -> dict[str, Any]:

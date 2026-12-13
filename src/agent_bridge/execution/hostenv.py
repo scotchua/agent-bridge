@@ -47,6 +47,7 @@ import shutil
 import sys
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -408,6 +409,48 @@ LINUX_CONFINEMENT = Confinement(
     classifications=frozenset({"synthetic"}))
 
 
+_CONFINEMENT_LOCK = threading.Lock()
+_BACKEND_CACHE: dict[tuple[object, ...], Confinement | None] = {}
+_BACKEND_CACHE_MAX = 32
+
+
+def clear_confinement_cache() -> None:
+    """Drop cached per-process confinement probe results."""
+    with _CONFINEMENT_LOCK:
+        _BACKEND_CACHE.clear()
+
+
+def _resolve_backend(name: str) -> Confinement | None:
+    """Probe the host confinement backend once per process/environment tuple."""
+    key: tuple[object, ...] = (
+        name,
+        SANDBOX_EXEC,
+        UNSHARE,
+        sys.executable,
+        os.environ.get("HOME"),
+        tempfile.gettempdir(),
+        _userns_usable,
+        _selftest_argv,
+        os.path.isfile,
+        os.access,
+        subprocess.run,
+    )
+    with _CONFINEMENT_LOCK:
+        if key in _BACKEND_CACHE:
+            return _BACKEND_CACHE[key]
+    if name == "Darwin" and os.path.isfile(SANDBOX_EXEC):
+        backend: Confinement | None = MACOS_CONFINEMENT
+    elif name == "Linux" and _userns_usable():
+        backend = LINUX_CONFINEMENT
+    else:
+        backend = None
+    with _CONFINEMENT_LOCK:
+        if len(_BACKEND_CACHE) >= _BACKEND_CACHE_MAX and key not in _BACKEND_CACHE:
+            _BACKEND_CACHE.pop(next(iter(_BACKEND_CACHE)))
+        _BACKEND_CACHE[key] = backend
+    return backend
+
+
 def confinement(classification: str, *, system: str | None = None,
                 client_derived_opt_in: bool = False) -> Confinement:
     """The backend for ``classification`` on this host, or a named refusal.
@@ -431,11 +474,8 @@ def confinement(classification: str, *, system: str | None = None,
     independently verified. Today that is macOS ``sandbox-exec`` only.
     """
     name = system or platform.system()
-    if name == "Darwin" and os.path.isfile(SANDBOX_EXEC):
-        backend = MACOS_CONFINEMENT
-    elif name == "Linux" and _userns_usable():
-        backend = LINUX_CONFINEMENT
-    else:
+    backend = _resolve_backend(name)
+    if backend is None:
         missing = {
             "Darwin": f"{SANDBOX_EXEC} is absent",
             "Linux": (f"{UNSHARE} cannot establish a write-confined mount and "

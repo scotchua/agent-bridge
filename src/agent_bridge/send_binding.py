@@ -221,23 +221,91 @@ def _owned(st: os.stat_result, mask: int) -> bool:
     return (getuid is None or st.st_uid == getuid()) and not st.st_mode & mask
 
 
-def _log_intact(fd: int, size: int) -> bool:
-    """True when every line of the log is one complete JSON object."""
-    os.lseek(fd, 0, os.SEEK_SET)
-    chunks, remaining = [], size
+_LOG_HEAD_BYTES = 64
+_LOG_TAIL_BYTES = 256
+_VERIFIED_LOGS_MAX = 64
+
+
+@dataclass(frozen=True)
+class _VerifiedLog:
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    head: bytes
+    tail: bytes
+
+
+_VERIFIED_LOGS: dict[tuple[int, int], _VerifiedLog] = {}
+
+
+def _read_exact(fd: int, offset: int, length: int) -> bytes | None:
+    if length == 0:
+        return b""
+    os.lseek(fd, offset, os.SEEK_SET)
+    chunks, remaining = [], length
     while remaining:
         chunk = os.read(fd, min(remaining, 1 << 16))
         if not chunk:
-            return False
+            return None
         chunks.append(chunk)
         remaining -= len(chunk)
-    raw = b"".join(chunks)
+    return b"".join(chunks)
+
+
+def _bytes_intact(raw: bytes) -> bool:
     if not raw.endswith(b"\n"):
         return False
     try:
         return all(isinstance(json.loads(line), dict) for line in raw[:-1].split(b"\n"))
     except ValueError:
         return False
+
+
+def _log_intact(fd: int, size: int) -> bool:
+    """True when every line of the log is one complete JSON object."""
+    raw = _read_exact(fd, 0, size)
+    if raw is None:
+        return False
+    return _bytes_intact(raw)
+
+
+def _verify_cached_log(fd: int, cur: os.stat_result,
+                       cached: _VerifiedLog) -> tuple[bool, bool, bytes | None]:
+    """Verify a previously checked log without re-reading it whole.
+
+    Returns ``(handled, intact, tail_after)``.  When ``handled`` is False, the
+    caller must fall back to a full ``_log_intact`` check (e.g. size shrank,
+    in-place rewrite detected via mtime/ctime or head/tail anchor mismatch).
+    """
+    if cur.st_size < cached.size:
+        return False, False, None
+    if cur.st_size == cached.size:
+        if cur.st_mtime_ns != cached.mtime_ns or cur.st_ctime_ns != cached.ctime_ns:
+            return False, False, None
+        head = _read_exact(fd, 0, len(cached.head))
+        if head != cached.head:
+            return False, False, None
+        if cur.st_size <= len(cached.head):
+            if cached.tail != head[-len(cached.tail):]:
+                return False, False, None
+        else:
+            tail = _read_exact(fd, cur.st_size - len(cached.tail), len(cached.tail))
+            if tail != cached.tail:
+                return False, False, None
+        return True, True, cached.tail
+    # File grew (e.g. another process appended): verify head and previous tail
+    # anchors remain intact, then validate only the newly appended bytes.
+    head = _read_exact(fd, 0, len(cached.head))
+    if head != cached.head:
+        return False, False, None
+    tail_len = len(cached.tail)
+    span = _read_exact(fd, cached.size - tail_len, tail_len + (cur.st_size - cached.size))
+    if span is None or span[:tail_len] != cached.tail:
+        return False, False, None
+    delta = span[tail_len:]
+    if not _bytes_intact(delta):
+        return True, False, None
+    return True, True, span[-_LOG_TAIL_BYTES:]
 
 
 def _log(log_path: str | None, event: str, entry: Mapping) -> None:
@@ -261,10 +329,33 @@ def _log(log_path: str | None, event: str, entry: Mapping) -> None:
         # left by a failed append is cut back, and a log holding any damaged
         # record refuses every later send until it is repaired.
         with platform.lock_exclusive(fd, log_path, 10.0):
-            start = os.fstat(fd).st_size
-            if start and not _log_intact(fd, start):
-                raise SendRefused(REFUSED_LOG)
-            data = memoryview(line.encode("utf-8"))
+            cur = os.fstat(fd)
+            start = cur.st_size
+            cache_key = (cur.st_dev, cur.st_ino)
+            with _LOCK:
+                cached = _VERIFIED_LOGS.get(cache_key)
+            known_head: bytes | None = None
+            known_tail: bytes | None = None
+            if start:
+                handled = False
+                if cached is not None:
+                    handled, intact, known_tail = _verify_cached_log(fd, cur, cached)
+                    if handled:
+                        if not intact:
+                            with _LOCK:
+                                _VERIFIED_LOGS.pop(cache_key, None)
+                            raise SendRefused(REFUSED_LOG)
+                        known_head = cached.head
+                if not handled:
+                    if not _log_intact(fd, start):
+                        with _LOCK:
+                            _VERIFIED_LOGS.pop(cache_key, None)
+                        raise SendRefused(REFUSED_LOG)
+            else:
+                known_head = b""
+                known_tail = b""
+            encoded = line.encode("utf-8")
+            data = memoryview(encoded)
             try:
                 while data:
                     written = os.write(fd, data)
@@ -272,9 +363,38 @@ def _log(log_path: str | None, event: str, entry: Mapping) -> None:
                         raise SendRefused(REFUSED_LOG)
                     data = data[written:]
             except BaseException:
+                with _LOCK:
+                    _VERIFIED_LOGS.pop(cache_key, None)
                 with contextlib.suppress(OSError):
                     os.ftruncate(fd, start)
                 raise
+            after = os.fstat(fd)
+            if after.st_size == start + len(encoded):
+                if known_head is not None and len(known_head) == _LOG_HEAD_BYTES:
+                    new_head = known_head
+                elif start == 0:
+                    new_head = encoded[:_LOG_HEAD_BYTES]
+                else:
+                    new_head = _read_exact(fd, 0, min(after.st_size, _LOG_HEAD_BYTES))
+                if len(encoded) >= _LOG_TAIL_BYTES:
+                    new_tail = encoded[-_LOG_TAIL_BYTES:]
+                elif known_tail is not None:
+                    new_tail = (known_tail + encoded)[-_LOG_TAIL_BYTES:]
+                else:
+                    tail_len = min(after.st_size, _LOG_TAIL_BYTES)
+                    new_tail = _read_exact(fd, after.st_size - tail_len, tail_len)
+                if new_head is not None and new_tail is not None:
+                    record = _VerifiedLog(
+                        size=after.st_size,
+                        mtime_ns=after.st_mtime_ns,
+                        ctime_ns=after.st_ctime_ns,
+                        head=new_head,
+                        tail=new_tail,
+                    )
+                    with _LOCK:
+                        if len(_VERIFIED_LOGS) >= _VERIFIED_LOGS_MAX and cache_key not in _VERIFIED_LOGS:
+                            _VERIFIED_LOGS.clear()
+                        _VERIFIED_LOGS[cache_key] = record
     except OSError:
         raise SendRefused(REFUSED_LOG) from None
     finally:
