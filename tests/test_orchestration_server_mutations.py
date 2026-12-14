@@ -66,6 +66,25 @@ class WorkerMutationTests(unittest.TestCase):
         server.service.once.assert_not_called()
         server._stop.wait.assert_called_once_with(server.interval)
 
+    def test_worker_loop_releases_persisted_ollama_hold_and_runs_job(self):
+        from agent_bridge.localq.spool import FakeBackend, LocalQueue, ResourceSnapshot
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as root:
+            sampler = mock.Mock()
+            sampler.sample.return_value = ResourceSnapshot(observed_at=1000.0, memory_pressure="normal", thermal_state="normal", ac_power=True, idle_seconds=120.0)
+            queue = LocalQueue(root, sampler=sampler, backend=FakeBackend(lambda payload: {"draft": payload["input"]}), clock=lambda: 1000.0)
+            job = queue.submit(task_type="summarize", input="fixture", params={}, priority="interactive", classification="synthetic", caller="codex", purpose="test")
+            queue.hold_dependency("ollama")
+            self.assertIn("waiting_on_dependency", str(queue.status(job["job_id"])))
+            server = make_server(dependency_check=lambda: None)
+            server.service = SimpleNamespace(queue=queue, once=queue.run_once)
+            server._stop = mock.Mock()
+            server._stop.is_set.side_effect = [False, True]
+            server._executor()
+            status = queue.status(job["job_id"])
+            self.assertNotIn("waiting_on_dependency", str(status))
+            self.assertEqual(status["status"], "complete")
+
     def test_executor_records_fixed_runtime_state_error_when_work_fails(self):
         server = make_server()
         server.service.once.side_effect = RuntimeError("INVENTED_PRIVATE_LOOP_DETAIL")
@@ -186,7 +205,7 @@ class MainMutationTests(unittest.TestCase):
         fake_server = mock.Mock()
         fake_server.serve.return_value = 13
         with mock.patch.object(module, "load", return_value=self.cfg), \
-                mock.patch.object(module.Service, "for_config", return_value=object()), \
+                mock.patch.object(module.Service, "for_config", return_value=mock.Mock()), \
                 mock.patch.object(module.HarnessReadinessProbe, "for_config", return_value=mock.Mock()), \
                 mock.patch.object(module, "StageRouter", return_value=object()), \
                 mock.patch.object(module, "ExecutionQueue", return_value=object()) as execution, \
@@ -216,6 +235,22 @@ class MainMutationTests(unittest.TestCase):
                 mock.patch.object(drift, "requalify_on_detect") as requalify:
             self.assertEqual(check(), "gemma_validator")
         requalify.assert_called_once()
+
+    def test_ollama_runtime_update_does_not_hold_local_jobs(self):
+        _, _, constructor, _ = self.run_main()
+        check = constructor.call_args.kwargs["dependency_check"]
+        from agent_bridge import drift
+        with mock.patch.object(drift, "quick_check", return_value={"changed": ["ollama"], "local_blocking_changed": []}), \
+                mock.patch.object(drift, "report_attention"), mock.patch.object(drift, "requalify_on_detect"):
+            self.assertIsNone(check())
+
+    def test_ollama_unavailable_holds_local_jobs(self):
+        _, _, constructor, _ = self.run_main()
+        check = constructor.call_args.kwargs["dependency_check"]
+        from agent_bridge import drift
+        with mock.patch.object(drift, "quick_check", return_value={"changed": [], "local_blocking_changed": ["ollama"]}), \
+                mock.patch.object(drift, "report_attention"), mock.patch.object(drift, "requalify_on_detect"):
+            self.assertEqual(check(), "ollama")
 
     def test_foreign_config_cannot_start_requalification_from_dependency_check(self):
         home = Path(self.temp.name) / "home"; home.mkdir()

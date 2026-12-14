@@ -234,7 +234,7 @@ MCP over stdio, so a terminal run is for checking that it starts.
 
 ## When Claude, Codex or Ollama updates
 
-Run `python3 setup_bridge.py doctor` after an update. It is for a machine that
+Run `python3 setup_bridge.py doctor` when you need to inspect an update. It is for a machine that
 already has the bridge installed with automatic delegation. On a machine with
 no install it reports a missing orchestration config and missing gate hooks,
 which look like breakage but only mean nothing is installed yet. It also writes
@@ -247,12 +247,16 @@ the command line but currently changes nothing. `--requalify-only` (with
 baseline but never installs a Codex update.
 
 During the upgrade guide you can opt in to automatic requalification. Once
-enabled, the worker that notices a changed Claude, Codex, Ollama, or certified
-Gemma dependency starts one detached `doctor --requalify-only` run right away.
+enabled, the worker that notices a changed Claude, Codex, or certified Gemma
+identity starts one detached `doctor --requalify-only` run right away.
 Execution jobs continue after compatible CLI updates. They are held if the
 executable, version probe, or required isolation flags fail. Consultation
-admission can hold a changed peer until it is qualified; other providers keep
-running. Automatic requalification never installs or updates a provider, and it
+admission can hold a changed peer until it is qualified. A changed certified
+Gemma model or file holds local work until the existing Gemma check passes. An
+Ollama runtime version or binary update is recorded and reported without a
+Gemma check or requalification. Ollama being missing or down does not hold
+local work either: a local job sent then fails with an error the caller can
+see, instead of waiting. Other providers keep running. Automatic requalification never installs or updates a provider, and it
 does not enable an API-key or paid fallback. Each identity gets two attempts,
 with a 15 minute backoff, and each provider has three automatic runs per local
 day by default. `~/.agent-bridge/drift/settings.json` can set
@@ -279,9 +283,10 @@ updated. Doctor inventories the configured executables,
 Ollama runtime, certified Gemma files, configured absolute paths, gate hooks,
 hook trust, and the Codex default model. When a Codex model is pinned, its
 model check ignores the config-file default; without a pin, it checks that
-default conservatively. Worker loops hold affected work when a dependency
-fails its applicable checks, show `waiting_on_dependency:<name>`, and allow
-unrelated work to proceed. A consultation held this
+default conservatively. Worker loops hold affected work when a dependency is
+unavailable, fails its applicable checks, or a certified Gemma identity
+changes, show `waiting_on_dependency:<name>`, and allow unrelated work to
+proceed. A consultation held this
 way shows `waiting_on_dependency:<peer>:consultation` and is released in order
 once requalification passes. When the pinned Codex model leaves the CLI's
 catalog, doctor proposes an eligible successor and qualifies it before use, or
