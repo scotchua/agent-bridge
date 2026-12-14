@@ -255,9 +255,8 @@ admission can hold a changed peer until it is qualified. A changed certified
 Gemma model or file holds local work until the existing Gemma check passes. An
 Ollama runtime version or binary update is recorded and reported without a
 Gemma check or requalification. Ollama being missing or down does not hold
-local work either: a local job sent then fails with the worker's own error
-instead of waiting. Other providers keep running. Automatic
-requalification never installs or updates a provider, and it
+local work either: a local job sent then fails with an error the caller can
+see, instead of waiting. Other providers keep running. Automatic requalification never installs or updates a provider, and it
 does not enable an API-key or paid fallback. Each identity gets two attempts,
 with a 15 minute backoff, and each provider has three automatic runs per local
 day by default. `~/.agent-bridge/drift/settings.json` can set
