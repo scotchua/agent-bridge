@@ -254,8 +254,9 @@ executable, version probe, or required isolation flags fail. Consultation
 admission can hold a changed peer until it is qualified. A changed certified
 Gemma model or file holds local work until the existing Gemma check passes. An
 Ollama runtime version or binary update is recorded and reported without a
-Gemma check or requalification. Local work is held if Ollama is missing, cannot
-run, or its endpoint does not answer. Other providers keep running. Automatic
+Gemma check or requalification. Ollama being missing or down does not hold
+local work either: a local job sent then fails with the worker's own error
+instead of waiting. Other providers keep running. Automatic
 requalification never installs or updates a provider, and it
 does not enable an API-key or paid fallback. Each identity gets two attempts,
 with a 15 minute backoff, and each provider has three automatic runs per local

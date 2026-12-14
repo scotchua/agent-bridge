@@ -657,7 +657,7 @@ class IsolatedDriftTests(unittest.TestCase):
                 broken["ollama"][field] = value
                 with mock.patch.object(drift, "inventory", return_value=broken):
                     report = drift.quick_check(str(self.config), home=str(self.home), force_refresh=True)
-                    self.assertIn("ollama", report["local_blocking_changed"])
+                    self.assertNotIn("ollama", report["local_blocking_changed"])
 
     def test_machine_without_ollama_is_not_held(self) -> None:
         baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")

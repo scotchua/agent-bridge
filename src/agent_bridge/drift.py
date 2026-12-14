@@ -1388,15 +1388,10 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
         if model_check.get("status") == "needs_you":
             attention.append(model_check["reason"])
     local_blocking = [name for name in ("gemma_model", "gemma_delegate", "gemma_validator") if name in names]
+    # Ollama itself never holds local work: neither a runtime update nor the
+    # runtime being down (Scott, 2026-12-13). A job sent while Ollama is down
+    # fails at the worker with its own error instead of waiting here.
     ollama = current.get("ollama", {})
-    # Hold only when a runtime the baseline recorded as working has gone away.
-    # A machine that never had Ollama (or a non-Ollama local backend) is not
-    # held, matching the behaviour before runtime updates became non-blocking.
-    prior_ollama = (baseline or {}).get("ollama") or {}
-    was_available = bool(prior_ollama.get("running") or prior_ollama.get("version"))
-    if was_available and (not ollama.get("path") or not ollama.get("client_version")
-                          or not ollama.get("running")):
-        local_blocking.insert(0, "ollama")
     if baseline is not None and "ollama" in names:
         attention.append("Ollama runtime identity changed; local work can continue if the runtime is available.")
         # Preserve the certified model identity until its own check passes.
