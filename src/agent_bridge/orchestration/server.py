@@ -254,8 +254,8 @@ def main(argv: list[str] | None = None) -> int:
             drift.requalify_on_detect(args.config, status)
         except Exception:
             pass
-        changed = set(status["changed"])
-        for name in ("ollama", "gemma_delegate", "gemma_validator"):
+        changed = set(status.get("local_blocking_changed", status["changed"]))
+        for name in ("ollama", "gemma_model", "gemma_delegate", "gemma_validator"):
             if name in changed:
                 return name
         return None

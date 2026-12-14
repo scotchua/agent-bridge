@@ -516,6 +516,31 @@ class IsolatedDriftTests(unittest.TestCase):
                          runner=runner, live_components={"claude"})
         gemma.assert_not_called()
 
+    def test_runtime_update_is_recorded_without_gemma_qualification(self) -> None:
+        old, current = self.inventory(), self.inventory()
+        old["ollama"] = {"version": "1", "model_present": True, "configured_digest": "abc"}
+        current["ollama"] = {**old["ollama"], "version": "2"}
+        drift._write_baseline(str(self.home), old)
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "run_gemma_check") as gemma:
+            report = drift.doctor(str(self.config), home=str(self.home), bridge=self.bridge(self.home / "codex"))
+        gemma.assert_not_called()
+        self.assertNotIn("gemma", report["requalified"])
+        self.assertEqual(drift._read_baseline(str(self.home))["ollama"]["version"], "2")
+        self.assertNotIn("ollama", drift._qualification_components({"changed": ["ollama"]}))
+
+    def test_model_digest_change_requires_gemma_check(self) -> None:
+        old, current = self.inventory(), self.inventory()
+        old["ollama"] = {"version": "1", "configured_digest": "old", "model_present": True}
+        current["ollama"] = {"version": "1", "configured_digest": "new", "model_present": True}
+        drift._write_baseline(str(self.home), old)
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "run_gemma_check", return_value={"ok": False}) as gemma:
+            report = drift.doctor(str(self.config), home=str(self.home), bridge=self.bridge(self.home / "codex"))
+        gemma.assert_called_once()
+        self.assertNotIn("gemma", report["requalified"])
+        self.assertEqual(drift._read_baseline(str(self.home))["ollama"]["configured_digest"], "old")
+
     def test_passing_gemma_check_records_ollama_inventory(self) -> None:
         old, current = self.inventory(), self.inventory()
         current["ollama"] = {"version": "1", "model_present": True}
@@ -530,7 +555,7 @@ class IsolatedDriftTests(unittest.TestCase):
         self.assertEqual(baseline["ollama"], current["ollama"])
         self.assertNotIn("ollama", drift.changes(current, baseline))
 
-    def test_failed_gemma_check_preserves_ollama_baseline(self) -> None:
+    def test_failed_gemma_check_preserves_model_baseline(self) -> None:
         old, current = self.inventory(), self.inventory()
         current["ollama"] = {"version": "1", "model_present": True}
         # A passing CLI check forces a baseline merge despite Gemma's failure.
@@ -545,8 +570,8 @@ class IsolatedDriftTests(unittest.TestCase):
         self.assertNotIn("gemma", report["requalified"])
         baseline = drift._read_baseline(str(self.home))
         self.assertEqual(baseline["executables"]["claude"], current["executables"]["claude"])
-        self.assertEqual(baseline["ollama"], old["ollama"])
-        self.assertIn("ollama", drift.changes(current, baseline))
+        self.assertEqual(baseline["ollama"], {"version": "1"})
+        self.assertIn("gemma_model", drift.changes(current, baseline))
 
     def test_schedule_is_nightly_and_uses_launchctl_wrapper(self) -> None:
         with mock.patch.object(drift, "_schedule_launchctl") as launcher, mock.patch.object(drift, "discover_config", return_value=str(self.config)):
@@ -607,6 +632,32 @@ class IsolatedDriftTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["changed"], ["codex"])
         self.assertEqual(report["attention"], [])
+
+    def test_ollama_availability_and_runtime_update_in_quick_check(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        baseline["ollama"] = {"path": "/ollama", "client_version": "1", "version": "1", "sha256": "a", "running": True, "configured_digest": "abc", "model_present": True}
+        current = json.loads(json.dumps(baseline))
+        current["ollama"].update(version="2", client_version="2", sha256="b")
+        drift._write_baseline(str(self.home), baseline)
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)):
+            drift._quick_cache.clear()
+            report = drift.quick_check(str(self.config), home=str(self.home))
+            self.assertEqual(report["local_blocking_changed"], [])
+            self.assertIn("ollama", report["changed"])
+            self.assertTrue(report["attention"])
+            self.assertEqual(drift._read_baseline(str(self.home))["ollama"]["version"], "2")
+            model_changed = json.loads(json.dumps(current))
+            model_changed["ollama"]["configured_digest"] = "different"
+            with mock.patch.object(drift, "inventory", return_value=model_changed):
+                report = drift.quick_check(str(self.config), home=str(self.home), force_refresh=True)
+                self.assertIn("gemma_model", report["local_blocking_changed"])
+            for field, value in (("path", None), ("client_version", None), ("running", False)):
+                broken = json.loads(json.dumps(current))
+                broken["ollama"][field] = value
+                with mock.patch.object(drift, "inventory", return_value=broken):
+                    report = drift.quick_check(str(self.config), home=str(self.home), force_refresh=True)
+                    self.assertIn("ollama", report["local_blocking_changed"])
 
     def test_compatible_bump_and_missing_flags_control_blocking(self) -> None:
         baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
