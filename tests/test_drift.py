@@ -659,6 +659,17 @@ class IsolatedDriftTests(unittest.TestCase):
                     report = drift.quick_check(str(self.config), home=str(self.home), force_refresh=True)
                     self.assertIn("ollama", report["local_blocking_changed"])
 
+    def test_machine_without_ollama_is_not_held(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        baseline["ollama"] = {"path": None, "client_version": None, "version": None, "running": False,
+                              "configured_digest": None, "model_present": "unknown"}
+        drift._write_baseline(str(self.home), baseline)
+        with mock.patch.object(drift, "inventory", return_value=json.loads(json.dumps(baseline))), \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)):
+            drift._quick_cache.clear()
+            report = drift.quick_check(str(self.config), home=str(self.home))
+        self.assertEqual(report["local_blocking_changed"], [])
+
     def test_compatible_bump_and_missing_flags_control_blocking(self) -> None:
         baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
         current = json.loads(json.dumps(baseline))
