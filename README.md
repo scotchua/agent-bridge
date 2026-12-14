@@ -248,12 +248,15 @@ baseline but never installs a Codex update.
 
 During the upgrade guide you can opt in to automatic requalification. Once
 enabled, the worker that notices a changed Claude, Codex, or certified Gemma
-identity starts one detached `doctor --requalify-only` run. Compatible CLI
-updates do not hold work. A changed certified Gemma model or file holds local
-work until the existing Gemma check passes. An Ollama runtime version or binary
-update is recorded and reported without a Gemma check or requalification.
-Local work is held if Ollama is missing, cannot run, or its endpoint does not
-answer. Other providers keep running. It never installs or updates a provider, and it
+identity starts one detached `doctor --requalify-only` run right away.
+Execution jobs continue after compatible CLI updates. They are held if the
+executable, version probe, or required isolation flags fail. Consultation
+admission can hold a changed peer until it is qualified. A changed certified
+Gemma model or file holds local work until the existing Gemma check passes. An
+Ollama runtime version or binary update is recorded and reported without a
+Gemma check or requalification. Local work is held if Ollama is missing, cannot
+run, or its endpoint does not answer. Other providers keep running. Automatic
+requalification never installs or updates a provider, and it
 does not enable an API-key or paid fallback. Each identity gets two attempts,
 with a 15 minute backoff, and each provider has three automatic runs per local
 day by default. `~/.agent-bridge/drift/settings.json` can set
@@ -278,9 +281,12 @@ updated. If an installed job-runner plugin pins the Codex version, doctor
 reports the pin and the nightly run leaves Codex in place until that pin is
 updated. Doctor inventories the configured executables,
 Ollama runtime, certified Gemma files, configured absolute paths, gate hooks,
-hook trust, and the Codex default model. Worker loops hold affected work when a dependency is unavailable or a certified
-Gemma identity changes, and show `waiting_on_dependency:<name>`. Unrelated
-work continues. A consultation held this
+hook trust, and the Codex default model. When a Codex model is pinned, its
+model check ignores the config-file default; without a pin, it checks that
+default conservatively. Worker loops hold affected work when a dependency is
+unavailable, fails its applicable checks, or a certified Gemma identity
+changes, show `waiting_on_dependency:<name>`, and allow unrelated work to
+proceed. A consultation held this
 way shows `waiting_on_dependency:<peer>:consultation` and is released in order
 once requalification passes. When the pinned Codex model leaves the CLI's
 catalog, doctor proposes an eligible successor and qualifies it before use, or
