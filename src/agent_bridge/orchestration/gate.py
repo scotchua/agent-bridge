@@ -1582,7 +1582,7 @@ def _shell_write_targets(command: str, cwd: str) -> list[tuple[str, bool]] | Non
     for command_index, (raw_words, redirects) in enumerate(commands):
         words = [_shell_words(raw)[0] for raw in raw_words]
         for operator, target in redirects:
-            if operator != "<":
+            if operator != "<" and _shell_words(target)[0] != "/dev/null":
                 add(_shell_words(target)[0], target)
         if not words:
             continue
@@ -1715,10 +1715,32 @@ def _shell_write_targets(command: str, cwd: str) -> list[tuple[str, bool]] | Non
             if index >= len(args):
                 return None
             subcommand = args[index]
-            if subcommand == "checkout":
-                # Checkout operands can be branches or paths, and checkout
-                # can write the latter. Keep the conservative operand scan.
-                return None
+            if subcommand in {"checkout", "switch"}:
+                # Branch names/revisions are not file destinations. Explicit
+                # path operands (and ambiguous checkout operands) still are.
+                operands = args[index + 1:]
+                raw_operands = raw_args[index + 1:]
+                position = 0
+                branch = False
+                while position < len(operands):
+                    operand = operands[position]
+                    if operand in {"-b", "-B", "-c", "-C", "--create", "--force-create"}:
+                        position += 2
+                        branch = True
+                        continue
+                    if operand == "--":
+                        for value, raw in zip(operands[position + 1:], raw_operands[position + 1:]):
+                            resolved = _command_paths(shlex.quote(value), base)
+                            if _shell_target_expands(raw):
+                                return None
+                            targets.extend((path, False) for path in resolved)
+                        break
+                    if not operand.startswith("-") and subcommand == "checkout" and not branch:
+                        if _shell_target_expands(raw_operands[position]):
+                            return None
+                        targets.extend((path, False) for path in
+                                       _command_paths(shlex.quote(operand), base))
+                    position += 1
             if any(_shell_target_expands(raw) for raw in raw_args[index + 1:]):
                 return None
             # Unless both locations are explicit, git may discover its
@@ -1808,6 +1830,9 @@ def shell_writes(command: str) -> bool:
         return False
     commands = _shell_commands(command)
     if commands is not None:
+        # Keep redirect envelopes for the reader/device check in _judge_write:
+        # a null sink does not make an otherwise opaque command read-only.
+        # _shell_write_targets omits the null sink itself as a mutation target.
         return any(any(operator != "<" for operator, _ in redirects)
                    or _simple_shell_writes(words) for words, redirects in commands)
     return (any(pattern.search(command) for pattern in _WRITE_PATTERNS)
@@ -3265,6 +3290,7 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
     def judge_held() -> Decision:
         governing: dict[str, dict[str, Any]] = {}
         overrides: list[Decision] = []
+        landing_jobs: dict[str, list[str]] = {}
         for repo in repos:
             if monotonic() >= budget_ends:
                 return out_of_time()
@@ -3322,6 +3348,27 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                     f"{_receipt_repair_advice(receipt, decide is not None)}.", repos, receipt)
             if receipt["owner_route"] != client:
                 route = receipt["owner_route"]
+                from . import landing
+                completed = landing.completed_jobs(state_root, repo, receipt, client)
+                if completed and kind == "shell" and landing.permits(command, cwd, repo, completed):
+                    if capacity_db is not None:
+                        stale = stage_binding(capacity_db, receipt, now)
+                        if stale is not None:
+                            return Decision("deny", stale, "landing stage ownership is no longer live", repos, receipt)
+                    governing[repo] = receipt
+                    landing_jobs[repo] = [job for job, _ in completed]
+                    continue
+                if not completed:
+                    completed = landing.completed_jobs(state_root, repo, receipt, client, verify_patch=False)
+                if completed:
+                    job, patch = completed[0]
+                    return Decision(
+                        "deny", "routed_elsewhere",
+                        f"delegation-first gate: stage {receipt.get('item_id')}/{receipt.get('stage')} "
+                        f"in {repo} is routed to {route}. Completed job {job} is ready to land: "
+                        f"create a branch, git apply {shlex.quote(patch)}, then add/commit/push in that repository "
+                        "after the patch hash validates. "
+                        "Other implementation writes remain routed to the assigned provider.", repos, receipt)
                 call = "work_route_local" if route == "local" else "execution_dispatch"
                 automatic = ((" The routing decision was made automatically: "
                               + str(receipt.get("code", "")) + ".")
@@ -3351,6 +3398,10 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
             return Decision(first.permission, first.code, first.reason, first.repos, first.receipt,
                             extra=first.extra, also_log=tuple(rest))
         receipt = governing[repos[0]]
+        if landing_jobs:
+            return Decision("allow", "execution_job_landing",
+                            "landing a verified completed execution job; implementation ownership is unchanged",
+                            repos, receipt, extra={"landing_jobs": landing_jobs})
         return Decision("allow", "routing_receipt_valid",
                         f"stage {receipt.get('item_id')}/{receipt.get('stage')} is owned by this route",
                         repos, receipt)

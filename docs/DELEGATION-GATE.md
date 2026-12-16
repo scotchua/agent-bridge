@@ -2,7 +2,7 @@
 
 The gate makes the routing decision come first. Neither Claude Code nor the
 Codex CLI can edit a repository through its editing tools until a durable
-routing receipt names the route that owns the work, except for the attended quota override described below. A client whose route
+routing receipt names the route that owns the work, except for the attended quota override and completed-job landing exemption described below. A client whose route
 does not own it is told to dispatch instead of editing. This is enforced by
 the host's own hook mechanism: the tool call is refused by Claude Code or
 Codex when the hook says deny, not by a sentence in an instruction file.
@@ -133,6 +133,45 @@ repository working tree. Invalid or unreadable configuration never grants
 the exemption. These allows are logged with `worktree_prune_root`, distinct
 from reads and from receipt-backed writes. Git itself refuses to remove a
 checkout with modified or untracked files without `--force`.
+
+## Landing a completed execution job
+
+Patch operands of `git apply` and `git am`, including `--check`, are reads.
+`checkout` and `switch` operands are parsed separately: branch creation does
+not turn a later patch source into a mutation target. Explicit checkout paths
+still undergo protected-path checks. Output redirects to `/dev/null`, including
+`2>/dev/null`, do not count as writes. Real writes into runtime state, routing
+records, or hook files remain denied as `gate_state_protected`.
+
+Claude can land a Codex execution result in the routed stage's repository.
+The gate reads the private execution queue's durable request, completion
+receipt, and captured harness output. The item, stage and repository must
+match the routing receipt; earlier job owners and revisions qualify too.
+The request must name Claude as caller and Codex as provider. The job must
+be complete with `harness_ok: true`,
+a zero process return code and all recorded verification return codes zero.
+The capture must match its recorded stdout hash, and its `patch_sha256` must
+match the current bytes of that job's own `harness/.../changes.patch` under
+the runtime execution queue. Missing, unreadable or mismatched evidence grants
+no landing permission. Existing receipt expiry and live stage ownership
+checks still apply.
+
+This permits literal `git apply [--check] <that-patch>`, branch creation with
+`checkout -b` or `switch -c`/`--create`, `add`, `commit -m`/`--message`, and
+`push [-u|--set-upstream] REMOTE BRANCH` with one explicit remote name and
+one plain branch name. Bare pushes, refspecs containing a colon, leading
+`+`, names starting with `refs`, the symbolic `HEAD`, and pushes to `main`,
+`master` or the remote's default branch (when its local
+`refs/remotes/REMOTE/HEAD` is readable)
+do not qualify. Merging remains with Scott. Commands may use `git -C` and `&&`
+sequencing with literal `cd`. Config overrides, wrappers, redirects and other
+Git operations do not qualify. This is a command-limited landing exemption;
+other implementation writes still receive `routed_elsewhere`. Landing allows
+are logged as `execution_job_landing`, with the matching job IDs; the routing
+receipt continues to name Codex as implementation owner. A refusal for a
+stage with a completed job names that job and its patch landing path instead
+of asking to dispatch the stage again. A changed patch still requires its
+original verified bytes before it can be applied.
 
 ## Automatic routing
 
