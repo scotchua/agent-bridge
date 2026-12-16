@@ -34,6 +34,9 @@ def build_tools(queue: LocalQueue) -> dict[str, dict[str, Any]]:
         except (AdmissionError, JobNotFound, TypeError) as exc:
             return {"ok": False, "error": str(exc) or type(exc).__name__}
 
+    def local_feedback(job_id: str, outcome: str) -> dict[str, Any]:
+        return queue.feedback(job_id, outcome)
+
     return {
         "local_submit": {"description": "Submit admitted mechanical work to the local durable queue. No alternate route is used.", "inputSchema": submit,
                          "handler": lambda args: call(queue.submit, args)},
@@ -44,7 +47,7 @@ def build_tools(queue: LocalQueue) -> dict[str, dict[str, Any]]:
         "local_cancel": {"description": "Cancel queued local work or request cancellation of running local work.", "inputSchema": job,
                          "handler": lambda args: call(queue.cancel, args)},
         "local_feedback": {"description": "Record one immutable usefulness outcome for completed work. Test jobs are not eligible.", "inputSchema": feedback,
-                           "handler": lambda args: call(queue.feedback, args)},
+                           "handler": lambda args: call(local_feedback, args)},
     }
 
 

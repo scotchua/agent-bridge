@@ -30,6 +30,7 @@ from . import quality
 
 
 TERMINAL = frozenset({"complete", "failed", "cancelled", "expired", "unknown"})
+FEEDBACK_REASONS = frozenset({"missed_key_point", "wrong_fact", "too_long", "too_short", "wrong_format", "other"})
 MECHANICAL_TASKS = frozenset({"summarize", "extract", "classify", "checklist", "log_triage", "test_draft"})
 # Summarize also covers short PR/commit/checkpoint drafts from supplied facts.
 # Reusing the certified summary contract avoids inventing a new backend kind.
@@ -752,10 +753,13 @@ class LocalQueue:
                 cancel(job_id)
         return public
 
-    def feedback(self, job_id: str, outcome: str) -> dict[str, Any]:
+    def feedback(self, job_id: str, outcome: str, reason: str | None = None) -> dict[str, Any]:
         """Record one immutable usefulness observation for completed work only."""
         if outcome not in {"used", "reworked", "discarded"}:
             raise AdmissionError("feedback_invalid")
+        if reason is not None and (outcome == "used" or not isinstance(reason, str)
+                                   or reason not in FEEDBACK_REASONS):
+            raise AdmissionError("feedback_reason_invalid")
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = self._get(db, job_id)
@@ -763,7 +767,9 @@ class LocalQueue:
                 raise AdmissionError("feedback_not_eligible")
             if row["feedback_json"] is not None:
                 raise AdmissionError("feedback_immutable")
-            value = {"outcome": outcome, "recorded_at": self.clock()}
+            value: dict[str, Any] = {"outcome": outcome, "recorded_at": self.clock()}
+            if reason is not None:
+                value["reason"] = reason
             db.execute("UPDATE jobs SET feedback_json=? WHERE job_id=?", (self._normalized(value), job_id))
             db.execute("COMMIT")
             return {"job_id": job_id, "feedback": value}

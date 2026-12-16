@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from agent_bridge.capacity_router import CapacityObservation, StageRouter
 from agent_bridge.localq.spool import FakeBackend, LocalQueue, ResourceSnapshot
 from agent_bridge.mcp_server import build_tools as build_consultation_tools
-from agent_bridge import revision
+from agent_bridge import revision, schema_validate
 from agent_bridge.orchestration.config import OrchestrationConfigError, load
 from agent_bridge.orchestration.server import Server
 from sqlite_teardown import cleanup_temporary_directory
@@ -149,6 +149,27 @@ class OrchestrationServerTests(unittest.TestCase):
         self.assertEqual(routed["fallback"], "none")
         listed = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
         self.assertIn("work_feedback", {tool["name"] for tool in listed})
+
+    def test_work_feedback_reason_schema_and_handler(self):
+        server = Server("claude", self.service, self.router, interval=0.01)
+        tools = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+        schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "work_feedback")
+        job_id = self.service.queue.submit(
+            task_type="summarize", input="synthetic input", params={}, priority="interactive",
+            classification="synthetic", caller="claude", purpose="work",
+        )["job_id"]
+        self.service.once()
+        args = {"job_id": job_id, "outcome": "discarded"}
+        self.assertEqual(schema_validate.validate(args, schema), [])
+        self.assertEqual(schema_validate.validate({**args, "reason": "wrong_fact"}, schema), [])
+        for invalid in ({**args, "reason": "unknown"}, {**args, "extra": True}):
+            with self.subTest(invalid=invalid):
+                self.assertTrue(schema_validate.validate(invalid, schema))
+                self.assertFalse(self.request(server, "work_feedback", invalid)["ok"])
+                self.assertIsNone(self.service.queue.result(job_id)["feedback"])
+        result = self.request(server, "work_feedback", {**args, "reason": "wrong_fact"})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["feedback"]["reason"], "wrong_fact")
 
     def test_transport_starts_worker_and_stops_cleanly(self):
         server = Server("codex", self.service, self.router, interval=0.01)

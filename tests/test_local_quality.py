@@ -94,6 +94,17 @@ class QualityTests(unittest.TestCase):
         self.assertLess(row["lower_bound"], .5)
         self.assertIsNone(row["disabled_at"])
 
+    def test_feedback_reasons_do_not_change_quality_evaluation(self):
+        rows = self.rows()
+        with_reasons = []
+        for row in rows:
+            feedback = json.loads(row["feedback_json"])
+            if feedback["outcome"] in {"reworked", "discarded"}:
+                feedback["reason"] = "missed_key_point"
+            with_reasons.append({**row, "feedback_json": json.dumps(feedback)})
+        options = {"backend_id": "private_worker", "now": self.now}
+        self.assertEqual(quality.evaluate(rows, **options), quality.evaluate(with_reasons, **options))
+
     def test_all_used_reviews_write_valid_state_without_disabling(self):
         # Include 21 and 37, where floating-point cancellation made the
         # exact zero bound negative and invalidated the persisted state.
