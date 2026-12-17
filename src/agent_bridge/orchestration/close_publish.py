@@ -124,6 +124,17 @@ def _canon_eq(a, b) -> bool:
     return ri._canon(a) == ri._canon(b)
 
 
+def _same_shift(a, b) -> bool:
+    """The stored shift and close report can encode the same cutoff as 123.0 or 123."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    a_end, b_end = a.get("wall_end"), b.get("wall_end")
+    if not (ri._finite(a_end) and ri._finite(b_end) and a_end == b_end):
+        return False
+    return _canon_eq({key: value for key, value in a.items() if key != "wall_end"},
+                     {key: value for key, value in b.items() if key != "wall_end"})
+
+
 def _count(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -515,18 +526,18 @@ def derive(item_fd: int, base: str, record: dict, date: str) -> dict:
     reservation_ref = outcome["reservation"]
 
     native = _native(item_fd, base, sid, date)
-    if not _canon_eq(native["shift"], shift):
+    if not _same_shift(native["shift"], shift):
         _fail("shift_mismatch")
     if native["open"]:
         _fail("open_attempt", ",".join(map(str, native["open"]))[:200])
 
     reservation = r.json(reservation_ref, "reservation")
-    if reservation.get("id") != sid or not _canon_eq(reservation.get("original_shift"), shift):
+    if reservation.get("id") != sid or not _same_shift(reservation.get("original_shift"), shift):
         _fail("reservation_mismatch")
 
     # Night-final proof.
     proof = r.json(outcome["global_proof"], "global_proof")
-    if proof.get("shift") != sid or not _canon_eq(proof.get("original_shift"), shift) \
+    if proof.get("shift") != sid or not _same_shift(proof.get("original_shift"), shift) \
             or not r.same(proof.get("reservation"), reservation_ref, "proof.reservation") \
             or not ri._finite(proof.get("checked_wall")) \
             or not float(proof["checked_wall"]) > float(shift["wall_end"]) \
@@ -538,7 +549,7 @@ def derive(item_fd: int, base: str, record: dict, date: str) -> dict:
     plan_ref = assignment["current_plan"]
     r.raw(plan_ref, "current_plan")
     activation = r.json(proof.get("activation"), "activation")
-    if not _canon_eq(activation.get("shift"), shift) \
+    if not _same_shift(activation.get("shift"), shift) \
             or not r.same(activation.get("reservation"), reservation_ref, "activation") \
             or not r.same(activation.get("plan"), plan_ref, "activation.plan"):
         _fail("activation_mismatch")
@@ -611,7 +622,7 @@ def derive(item_fd: int, base: str, record: dict, date: str) -> dict:
     cleanup_ref = outcome["final_frozen_tail"]
     cleanup = r.json(cleanup_ref, "final_frozen_tail")
     batch = cleanup.get("batch")
-    if (cleanup.get("shift") != sid and not _canon_eq(cleanup.get("shift"), shift)) \
+    if (cleanup.get("shift") != sid and not _same_shift(cleanup.get("shift"), shift)) \
             or cleanup.get("stop_present") is not False \
             or not r.same(cleanup.get("reservation"), reservation_ref, "cleanup.reservation") \
             or not r.same(cleanup.get("backup_resume"), last["resume"], "cleanup.backup_resume") \
