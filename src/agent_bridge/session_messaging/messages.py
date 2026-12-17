@@ -1,5 +1,6 @@
 """Screened internal message storage; no transport or wake implementation."""
 import json
+import re
 import secrets
 from pathlib import Path
 import sqlite3
@@ -19,22 +20,56 @@ class MessageStore:
         with sqlite3.connect(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, sender TEXT, target TEXT, body TEXT, classification TEXT, metadata TEXT, digest TEXT, reason TEXT, created REAL, delivered REAL, automatic INTEGER)')
 
+            columns = {row[1] for row in db.execute('PRAGMA table_info(messages)')}
+            for name, definition in (('thread', 'TEXT'), ('kind', 'TEXT'), ('in_reply_to', 'INTEGER')):
+                if name not in columns:
+                    db.execute(f'ALTER TABLE messages ADD COLUMN {name} {definition}')
+
+    def _caller(self, record):
+        if not self.registry._caller(record):
+            raise ValueError('Unregistered caller')
+
+    def inbox(self, caller_record):
+        self._caller(caller_record)
+        self.expire()
+        with sqlite3.connect(self.path) as db:
+            rows = db.execute('SELECT id,thread,kind,sender,created FROM messages WHERE target=? AND delivered IS NULL AND body IS NOT NULL ORDER BY id', (caller_record.session_id,)).fetchall()
+        return [dict(zip(('id', 'thread', 'kind', 'sender', 'created'), row)) for row in rows]
+
+    def thread(self, caller_record, thread):
+        self._caller(caller_record)
+        with sqlite3.connect(self.path) as db:
+            rows = db.execute('SELECT id,thread,kind,sender,target,created,in_reply_to FROM messages WHERE thread=? AND (sender=? OR target=?) ORDER BY id', (thread, caller_record.session_id, caller_record.session_id)).fetchall()
+        return [dict(zip(('id', 'thread', 'kind', 'sender', 'target', 'created', 'in_reply_to'), row)) for row in rows]
+
     def _screen(self, body, classification, metadata):
         try:
             return screen.screen(body, classification, metadata, local_first_min_bytes=self.local_first_min_bytes)
         except Exception:
             return screen.ScreenResult(False, '', reason='screen error')
 
-    def submit(self, sender_record, target_session, body, classification, metadata, *, automatic=False):
+    def submit(self, sender_record, target_session, body, classification, metadata, *, thread, kind, in_reply_to=None, automatic=False):
         if sender_record is None or self.registry.lookup_caller(sender_record.provider_pid) != sender_record:
             raise ValueError('Unregistered sender')
+        if not self.registry.is_opted_in(sender_record.session_id) or not self.registry.is_opted_in(target_session):
+            raise ValueError('Session not opted in')
+        if not isinstance(thread, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', thread) or kind not in ('question', 'request', 'reply', 'notice'):
+            raise ValueError('Invalid thread or kind')
+        if not self._screen('', 'internal', {'thread': thread}).accepted:
+            raise ValueError('Invalid thread')
+        with sqlite3.connect(self.path) as db:
+            if kind == 'reply':
+                if type(in_reply_to) is not int or not db.execute('SELECT 1 FROM messages WHERE id=? AND thread=? AND target=? AND sender=?', (in_reply_to, thread, sender_record.session_id, target_session)).fetchone():
+                    raise ValueError('Invalid reply')
+            elif in_reply_to is not None:
+                raise ValueError('Unexpected reply reference')
         result = self._screen(body, classification, metadata)
         if isinstance(body, str) and MARKER_PREFIX in body:
             result = screen.ScreenResult(False, result.digest, reason="marker")
         now = self.clock()
         with sqlite3.connect(self.path) as db:
             if result.accepted:
-                cur = db.execute('INSERT INTO messages(sender,target,body,classification,metadata,digest,reason,created,automatic) VALUES(?,?,?,?,?,?,?,?,?)', (sender_record.session_id, target_session, body, classification, json.dumps(metadata), result.digest, '', now, int(automatic)))
+                cur = db.execute('INSERT INTO messages(sender,target,body,classification,metadata,digest,reason,created,automatic,thread,kind,in_reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', (sender_record.session_id, target_session, body, classification, json.dumps(metadata), result.digest, '', now, int(automatic), thread, kind, in_reply_to))
             else:
                 cur = db.execute('INSERT INTO messages(digest,reason,created,automatic) VALUES(?,?,?,?)', (result.digest, result.reason, now, int(automatic)))
             msg_id = cur.lastrowid
@@ -66,5 +101,5 @@ class MessageStore:
     def routing(self, message_id, target_session):
         """Return routing metadata for a message addressed to the target."""
         with sqlite3.connect(self.path) as db:
-            row = db.execute('SELECT sender, classification, metadata FROM messages WHERE id=? AND target=? AND body IS NOT NULL', (message_id, target_session)).fetchone()
-        return (row[0], row[1], json.loads(row[2])) if row else None
+            row = db.execute('SELECT sender, classification, metadata, thread FROM messages WHERE id=? AND target=? AND body IS NOT NULL', (message_id, target_session)).fetchone()
+        return (row[0], row[1], json.loads(row[2]), row[3]) if row else None

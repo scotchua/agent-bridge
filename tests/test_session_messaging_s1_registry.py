@@ -6,6 +6,16 @@ from agent_bridge.session_messaging.registry import Registry, SessionRecord
 
 
 class RegistryTests(unittest.TestCase):
+    def test_session_id_safe_pattern(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = Registry(Path(d)/'db', Audit(Path(d)/'audit'), ['/verified'])
+            for session_id in ('', '../escape', 'a/b', 'hello world', 'é', 'a\n', 'x' * 129):
+                with self.subTest(session_id=session_id):
+                    self.assertFalse(r.register(SessionRecord('codex', session_id, 10, 11, '/verified', '/work', 'start')))
+            for pid, session_id in enumerate(('a', 'AZaz09_-', 'x' * 128), 20):
+                with self.subTest(session_id=session_id):
+                    self.assertTrue(r.register(SessionRecord('codex', session_id, pid, 11, '/verified', '/work', 'start')))
+
     def test_registration_and_settings(self):
         with tempfile.TemporaryDirectory() as d:
             a = Audit(Path(d)/'audit')

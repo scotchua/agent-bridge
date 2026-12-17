@@ -63,6 +63,14 @@ class Lifecycle:
             return False
         return True
 
+    def active_wakes(self, session=None):
+        with sqlite3.connect(self.path) as db:
+            if session is None:
+                rows = db.execute("SELECT wake FROM wakes WHERE state != 'released'").fetchall()
+            else:
+                rows = db.execute("SELECT wake FROM wakes WHERE session=? AND state != 'released'", (session,)).fetchall()
+        return [row[0] for row in rows]
+
     def running(self, wake):
         if self._lock.closed:
             raise RuntimeError('Lifecycle is closed')

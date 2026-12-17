@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import re
 from pathlib import Path
 import sqlite3
 
@@ -26,9 +27,39 @@ class Registry:
         with sqlite3.connect(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS sessions (provider TEXT, session_id TEXT UNIQUE, provider_pid INTEGER UNIQUE, hook_pid INTEGER, launch_path TEXT, cwd TEXT, provider_start TEXT, ceiling TEXT, act INTEGER, wake_tools TEXT)')
 
+            columns = {row[1] for row in db.execute('PRAGMA table_info(sessions)')}
+            for name, definition in (('opted_in', 'INTEGER NOT NULL DEFAULT 0'), ('label', 'TEXT'), ('task_record', 'TEXT')):
+                if name not in columns:
+                    db.execute(f'ALTER TABLE sessions ADD COLUMN {name} {definition}')
+
+    def _caller(self, record):
+        return isinstance(record, SessionRecord) and self.lookup_caller(record.provider_pid) == record
+
+    def opt_in(self, caller_record, label=None, task_record=None):
+        from . import screen
+        if not self._caller(caller_record):
+            raise ValueError('Unregistered caller')
+        if label is not None and (not isinstance(label, str) or not screen.screen('', 'internal', {'label': label}).accepted):
+            raise ValueError('Invalid label')
+        if task_record is not None and (not isinstance(task_record, str) or not task_record or len(task_record) > 4096 or any(ord(c) < 32 for c in task_record)):
+            raise ValueError('Invalid task record')
+        with sqlite3.connect(self.path) as db:
+            db.execute('UPDATE sessions SET opted_in=1, label=?, task_record=? WHERE provider=? AND session_id=? AND provider_pid=? AND hook_pid=? AND launch_path=? AND cwd=? AND provider_start=?', (label, task_record, *caller_record.__dict__.values()))
+
+    def opt_out(self, caller_record):
+        if not self._caller(caller_record):
+            raise ValueError('Unregistered caller')
+        with sqlite3.connect(self.path) as db:
+            db.execute('UPDATE sessions SET opted_in=0 WHERE provider=? AND session_id=? AND provider_pid=? AND hook_pid=? AND launch_path=? AND cwd=? AND provider_start=?', tuple(caller_record.__dict__.values()))
+
+    def is_opted_in(self, session_id):
+        with sqlite3.connect(self.path) as db:
+            row = db.execute('SELECT opted_in FROM sessions WHERE session_id=?', (session_id,)).fetchone()
+        return bool(row and row[0])
+
     def register(self, record):
         digest = hashlib.sha256(str(getattr(record, 'session_id', '')).encode()).hexdigest()
-        if not isinstance(record, SessionRecord) or record.provider not in ('claude', 'codex') or not isinstance(record.session_id, str) or not record.session_id or type(record.provider_pid) is not int or record.provider_pid <= 0 or type(record.hook_pid) is not int or record.hook_pid <= 0 or not isinstance(record.launch_path, str) or not isinstance(record.cwd, str) or not record.cwd or not isinstance(record.provider_start, str) or not record.provider_start:
+        if not isinstance(record, SessionRecord) or record.provider not in ('claude', 'codex') or not isinstance(record.session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', record.session_id) or type(record.provider_pid) is not int or record.provider_pid <= 0 or type(record.hook_pid) is not int or record.hook_pid <= 0 or not isinstance(record.launch_path, str) or not isinstance(record.cwd, str) or not record.cwd or not isinstance(record.provider_start, str) or not record.provider_start:
             self.audit.append('registration_refuse', digest, 'invalid')
             return False
         if record.launch_path not in self.verified_paths:
@@ -36,7 +67,7 @@ class Registry:
             return False
         try:
             with sqlite3.connect(self.path) as db:
-                db.execute('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)', (record.provider, record.session_id, record.provider_pid, record.hook_pid, record.launch_path, record.cwd, record.provider_start, 'read' if record.provider == 'claude' else 'read-only', '[]'))
+                db.execute('INSERT INTO sessions(provider,session_id,provider_pid,hook_pid,launch_path,cwd,provider_start,ceiling,act,wake_tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)', (record.provider, record.session_id, record.provider_pid, record.hook_pid, record.launch_path, record.cwd, record.provider_start, 'read' if record.provider == 'claude' else 'read-only', '[]'))
         except sqlite3.IntegrityError:
             self.audit.append('registration_refuse', digest, 'duplicate')
             return False
