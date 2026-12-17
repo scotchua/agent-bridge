@@ -569,6 +569,33 @@ class ItemDMatrixAndHardeningTests(unittest.TestCase):
         responses = [json.loads(line) for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
         self.assertEqual(len(responses[1]["result"]["tools"]), 12)
 
+    def test_canary_runner_selects_each_gemini_direction(self) -> None:
+        # Review CX1: the runner's entry point must reach both Gemini
+        # directions, passing the chosen peer to every helper.
+        sys.path.insert(0, os.path.join(REPO, "canaries"))
+        import run_canaries
+        for direction, peer in (("gemini-to-claude", "claude"), ("gemini-to-codex", "codex")):
+            seen: list[tuple[str, str, str]] = []
+
+            def probe(cfg, caller, timeout, *, peer=None, _seen=seen):
+                _seen.append(("probe", caller, peer))
+                return "environment_unavailable"
+
+            def timeout_canary(cfg, caller, *, peer=None, _seen=seen):
+                _seen.append(("timeout", caller, peer))
+                return {}
+
+            with tempfile.TemporaryDirectory() as out_dir, \
+                    mock.patch.object(sys, "argv", ["run_canaries.py", "--direction", direction,
+                                                    "--config", self.sb.config_path,
+                                                    "--out", os.path.join(out_dir, "r.json")]), \
+                    mock.patch.object(run_canaries.setup_cmd, "is_durable", return_value=True), \
+                    mock.patch.object(run_canaries, "reachability_probe", side_effect=probe), \
+                    mock.patch.object(run_canaries, "timeout_canary", side_effect=timeout_canary), \
+                    mock.patch.object(run_canaries, "report", return_value=1):
+                run_canaries.main()
+            self.assertEqual(seen, [("probe", "gemini", peer), ("timeout", "gemini", peer)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -511,7 +511,8 @@ def result_record(cfg: config.Config, args: argparse.Namespace,
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--direction", default="both",
-                        choices=["both", "codex-to-claude", "claude-to-codex"])
+                        choices=["both", "codex-to-claude", "claude-to-codex",
+                                 "gemini-to-claude", "gemini-to-codex"])
     parser.add_argument(
         "--config", default=None,
         help="Complete effective config or local overlay to merge with defaults.")
@@ -534,8 +535,14 @@ def main() -> int:
         parser.error("--out must not overwrite a config input or active config")
     cfg = config.load(args.config)
 
-    callers = {"both": ["codex", "claude"], "codex-to-claude": ["codex"],
-               "claude-to-codex": ["claude"]}[args.direction]
+    directions = {
+        "both": [("codex", "claude"), ("claude", "codex")],
+        "codex-to-claude": [("codex", "claude")],
+        "claude-to-codex": [("claude", "codex")],
+        "gemini-to-claude": [("gemini", "claude")],
+        "gemini-to-codex": [("gemini", "codex")],
+    }[args.direction]
+    callers = [caller for caller, _ in directions]
     rows: list[dict[str, Any]] = []
     blocked: dict[str, str] = {}
     probes_executed = 0
@@ -546,17 +553,17 @@ def main() -> int:
         cfg, args, callers, rows, [], blocked, probes_executed, 0)
     initial["verdict"] = "INCOMPLETE"
     store.atomic_write_json(args.out, initial)
-    for caller in callers:
-        peer = broker.resolve_peer(caller)
+    for caller, wanted in directions:
+        peer = broker.resolve_peer(caller, wanted)
         print(f"\n### {caller} -> {peer}")
         probes_executed += 1
-        problem = reachability_probe(cfg, caller, args.job_timeout)
+        problem = reachability_probe(cfg, caller, args.job_timeout, peer=peer)
         if problem:
             blocked[f"{caller}->{peer}"] = problem
             print(f"  SKIPPING the {caller}->{peer} matrix: {peer} is not usable "
                   f"({problem}). Authenticate it, then re-run.")
             continue
-        canary = Canary(cfg, caller, args.job_timeout)
+        canary = Canary(cfg, caller, args.job_timeout, peer=peer)
         for index in range(args.one_turn):
             canary.one_turn(ONE_TURN_PROMPTS[index % len(ONE_TURN_PROMPTS)], index + 1)
         for index in range(args.three_turn):
@@ -567,8 +574,8 @@ def main() -> int:
     timeouts: list[dict[str, Any]] = []
     if not args.skip_timeout_canary:
         print("\n### timeout canaries (controlled stub)")
-        for caller in callers:
-            timeouts.append(timeout_canary(cfg, caller))
+        for caller, wanted in directions:
+            timeouts.append(timeout_canary(cfg, caller, peer=wanted))
             print(f"  {timeouts[-1]}")
 
     exit_code = report(rows, timeouts, blocked,
