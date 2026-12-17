@@ -76,6 +76,10 @@ def build_argv(
         "--output-schema", schema_file,
         "--output-last-message", last_message_file,
         "-c", f'sandbox_mode="{sandbox}"',
+        # A consultation is unattended: no approvals are possible, so Codex
+        # is told so instead of having requests rejected mid-turn.  Accepted
+        # by both `exec` and `exec resume`; the sandbox is unchanged.
+        "-c", 'approval_policy="never"',
     ]
     effort = cfg.peer_reasoning_effort(PEER)
     if effort:

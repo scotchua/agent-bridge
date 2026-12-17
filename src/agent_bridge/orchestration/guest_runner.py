@@ -1901,6 +1901,7 @@ def provider_argv(provider: str, executable: str, *, model: str, effort: str,
             "--output-last-message", last_message_path,
             "-c", 'sandbox_mode="workspace-write"',
             "-c", 'sandbox_workspace_write.network_access=false',
+            "-c", 'approval_policy="never"',
             "-c", f'model_reasoning_effort="{effort}"',
             "-s", "workspace-write", "-C", workdir]
     if model != "default":
@@ -2034,6 +2035,7 @@ def auth_probe_argv(provider: str, executable: str, *, workdir: str,
             "--ignore-rules", "--strict-config", "--skip-git-repo-check",
             "--output-last-message", last_message_path,
             "-c", 'sandbox_mode="read-only"',
+            "-c", 'approval_policy="never"',
             "-s", "read-only", "-C", workdir]
 
 
