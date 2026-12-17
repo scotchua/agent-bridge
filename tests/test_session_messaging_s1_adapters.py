@@ -16,9 +16,22 @@ class AdaptersTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             adapter.run('id', self.record('codex'), 'hello', 'read-only')
 
-    def test_claude_requires_login_copy(self):
-        with self.assertRaisesRegex(RuntimeError, 'Claude wakes unavailable'):
-            ClaudeAdapter('/tmp/branch').build(self.record('claude'), 'x', 'read')
-        launch = ClaudeAdapter('/tmp/branch', login_copy_verified=True).build(self.record('claude'), 'x', 'read')
+    def test_claude_requires_real_config_verified(self):
+        with self.assertRaisesRegex(RuntimeError, 'real config unverified'):
+            ClaudeAdapter('/tmp/wake').build(self.record('claude'), 'x', 'read')
+        adapter = ClaudeAdapter('/tmp/wake', real_config_verified=True)
+        launch = adapter.build(self.record('claude'), 'x', 'read')
         self.assertIn('--fork-session', launch.argv)
         self.assertEqual(launch.argv[-2:], ('--', 'x'))
+        # Real config: no config-dir override, no copied login.
+        self.assertNotIn('CLAUDE_CONFIG_DIR', launch.env)
+        # Runs from the wake-owned dir; original tree only via --add-dir.
+        self.assertEqual(launch.cwd, '/tmp/wake')
+        i = launch.argv.index('--add-dir')
+        self.assertEqual(launch.argv[i + 1], '/tmp/session')
+        with self.assertRaisesRegex(RuntimeError, 'launch not verified'):
+            adapter.run('id', self.record('claude'), 'x', 'read')
+
+    def test_claude_credential_read_deny_list(self):
+        from agent_bridge.session_messaging.adapters import CLAUDE_CREDENTIAL_READ_DENY
+        self.assertIn('~/.claude/.credentials.json', CLAUDE_CREDENTIAL_READ_DENY)
