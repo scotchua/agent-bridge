@@ -256,10 +256,26 @@ _CERTIFICATION_REFUSAL = re.compile(
 
 
 DELEGATE_STDERR_TAIL_BYTES = 4096
+_SUMMARY_BUDGET_REFUSAL = re.compile(
+    rb"^delegate: [^\r\n]*(?:summary character budget|ten-percent character budget)", re.MULTILINE)
 
 # Literal prefixes from the installed delegate's die() messages. Keep this
 # vocabulary closed: suffixes can contain paths, identifiers or source text.
 _DELEGATE_FAILURE_PREFIXES = (
+    ("gemma_delegate_invalid_result", (
+        b"delegate: invalid task result; diagnostics -> ",
+        b"delegate: summary requires sentence IDs, one per line, and cannot be empty",
+        b"delegate: summary returned an unknown or duplicate sentence ID",
+        b"delegate: classify returned an invalid positional id",
+        b"delegate: classify returned an invalid label or extra text",
+        b"delegate: extract returned a value absent from the input",
+        b"delegate: model returned an empty task result",
+        b"delegate: invalid_result",
+    )),
+    ("gemma_delegate_internal_error", (
+        b"delegate: delegation failed (",
+        b"delegate: internal_error",
+    )),
     ("gemma_delegate_config_invalid", (
         b"delegate: config not found:",
         b"delegate: config is not valid JSON (",
@@ -301,6 +317,8 @@ def _delegate_refusal(tail: bytes) -> str | None:
     matches = _CERTIFICATION_REFUSAL.findall(tail)
     if matches:
         return "gemma_certification_refused_" + matches[-1].decode("ascii")
+    if _SUMMARY_BUDGET_REFUSAL.search(tail):
+        return "gemma_summary_budget_refused"
     lines = tail.splitlines()
     for line in reversed(lines):
         for code, prefixes in _DELEGATE_FAILURE_PREFIXES:
@@ -316,6 +334,42 @@ def _delegate_refusal(tail: bytes) -> str | None:
                             b"ModuleNotFoundError:", b"ImportError:"))
            for line in lines):
         return "gemma_delegate_import_error"
+    return None
+
+
+def _delegate_receipt_refusal(raw: bytes, *, invocation_id: str, task: str,
+                              input_sha256: str, parent_task_id: str,
+                              stderr_tail: bytes) -> str | None:
+    """Read failure metadata only; success still requires read_success below.
+
+    The delegate writes result_status to its receipt, and the validation
+    message only to stderr. A budget message specializes invalid_result;
+    other stderr diagnostics cannot override a bound failure status.
+    """
+    def unique(pairs):
+        record = {}
+        for key, value in pairs:
+            if key in record:
+                raise ValueError("duplicate receipt key")
+            record[key] = value
+        return record
+
+    try:
+        record = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, UnicodeError):
+        return None
+    expected = {"contract": RECEIPT_CONTRACT, "invocation_id": invocation_id,
+                "task": task, "input_sha256": input_sha256,
+                "parent_task_id": parent_task_id}
+    if not isinstance(record, dict) or any(record.get(k) != v for k, v in expected.items()):
+        return None
+    status = record.get("result_status")
+    if status == "internal_error":
+        return "gemma_delegate_internal_error"
+    if status == "invalid_result":
+        if _SUMMARY_BUDGET_REFUSAL.search(stderr_tail):
+            return "gemma_summary_budget_refused"
+        return "gemma_delegate_invalid_result"
     return None
 
 
@@ -374,17 +428,28 @@ def _invoke_validated(text: str, job_id: str, delegate_path: Path,
             output = output_file.read()
         except OSError as exc:
             raise GemmaRefusal("gemma_delegate_unavailable") from exc
+    receipt_path = receipt_root_path / f"local-delegate-{invocation_id}.json"
+    receipt_bytes = None
+    if receipt_path.is_symlink() or not receipt_path.is_file():
+        if capture.returncode == 0:
+            raise GemmaReceiptError("receipt_missing")
+    else:
+        try:
+            receipt_bytes = receipt_path.read_bytes()
+        except OSError as exc:
+            if capture.returncode == 0:
+                raise GemmaReceiptError("receipt_unreadable") from exc
+
+    if receipt_bytes is not None:
+        refusal = _delegate_receipt_refusal(
+            receipt_bytes, invocation_id=invocation_id, task=task,
+            input_sha256=input_sha256, parent_task_id=parent_task_id,
+            stderr_tail=capture.stderr_tail)
+        if refusal is not None:
+            raise GemmaRefusal(refusal)
     if capture.returncode != 0:
         raise GemmaRefusal(_delegate_refusal(capture.stderr_tail)
                            or "gemma_delegate_unavailable")
-
-    receipt_path = receipt_root_path / f"local-delegate-{invocation_id}.json"
-    if receipt_path.is_symlink() or not receipt_path.is_file():
-        raise GemmaReceiptError("receipt_missing")
-    try:
-        receipt_bytes = receipt_path.read_bytes()
-    except OSError as exc:
-        raise GemmaReceiptError("receipt_unreadable") from exc
 
     try:
         record = validator.read_success(

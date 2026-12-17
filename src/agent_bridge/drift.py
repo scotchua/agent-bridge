@@ -138,7 +138,10 @@ def _codex_node(path: str | None) -> tuple[bool, str | None]:
     if not re.match(r"^#!\s*(?:\S*/)?env\s+node(?:\s|$)", first):
         return False, None
     return True, (shutil.which("node", path=str(Path(path).absolute().parent))
-                  or shutil.which("node", path=os.environ.get("PATH", "")))
+                  or shutil.which("node", path=str(Path(os.path.realpath(path)).parent))
+                  or (shutil.which("node", path=os.environ["PATH"]) if os.environ.get("PATH") else None)
+                  or shutil.which("node", path="/opt/homebrew/bin")
+                  or shutil.which("node", path="/usr/local/bin"))
 
 
 def _probe_env(path: str, env: dict[str, str] | None = None) -> dict[str, str] | None:
@@ -410,13 +413,8 @@ def runtime_revision_status(config_path: str | None = None, *, home: str | None 
 
 
 def _executable(name: str, bridge: Any | None) -> str | None:
-    configured = None
-    if bridge is not None:
-        try:
-            configured = bridge.peer(name).get("executable")
-        except (AttributeError, ValueError):
-            configured = None
-    value = os.path.expanduser(configured) if isinstance(configured, str) and configured else shutil.which(name)
+    from . import preflight
+    value = preflight.resolve_executable(bridge, name)
     return (os.path.join(os.path.realpath(os.path.dirname(value)), os.path.basename(value))
             if name == "codex" and os.path.islink(value) else os.path.realpath(value)) if value and os.path.isfile(value) else None
 
@@ -432,7 +430,9 @@ def _ollama(raw: dict[str, Any], runner: Any | None = None) -> dict[str, Any]:
     executable = shutil.which("ollama")
     endpoint = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
     endpoint = (endpoint if "://" in endpoint else "http://" + endpoint).rstrip("/")
-    answer: dict[str, Any] = {"endpoint": endpoint, "version": _version(executable, runner),
+    client_version = _version(executable, runner)
+    answer: dict[str, Any] = {"endpoint": endpoint, "path": executable, "sha256": _sha256(executable),
+                              "running": False, "client_version": client_version, "version": client_version,
                               "configured_digest": raw.get("gemma_model_digest"),
                               "model_present": "unknown"}
     try:
@@ -440,6 +440,7 @@ def _ollama(raw: dict[str, Any], runner: Any | None = None) -> dict[str, Any]:
             version = json.loads(reply.read().decode("utf-8")).get("version")
         if isinstance(version, str):
             answer["version"] = version
+            answer["running"] = True
     except Exception:
         pass
     configured = _normal_digest(raw.get("gemma_model_digest"))
@@ -588,7 +589,14 @@ def changes(current: dict[str, Any], baseline: dict[str, Any] | None) -> list[st
         if name == "codex" and current["executables"].get(name, {}).get("runtime_missing"):
             continue
         if not _same_executable(current["executables"].get(name), baseline.get("executables", {}).get(name)): answer.append(name)
-    if current.get("ollama") != baseline.get("ollama"): answer.append("ollama")
+    old_ollama, new_ollama = baseline.get("ollama") or {}, current.get("ollama") or {}
+    model_fields = ("configured_digest", "model_present")
+    if (new_ollama.get("configured_digest") != old_ollama.get("configured_digest") or
+            (new_ollama.get("model_present") != "unknown" and
+             new_ollama.get("model_present") != old_ollama.get("model_present"))):
+        answer.append("gemma_model")
+    if any(new_ollama.get(k) != old_ollama.get(k) for k in set(new_ollama) | set(old_ollama) if k not in model_fields):
+        answer.append("ollama")
     for name in ("delegate", "validator"):
         if current["gemma"].get(name) != baseline.get("gemma", {}).get(name): answer.append("gemma_" + name)
     if current.get("paths") != baseline.get("paths"): answer.append("configured_path")
@@ -657,10 +665,10 @@ def _qualified_passes_still_live(current: dict[str, Any], passed: set[str], *,
         return passed - watched, watched
     invalid: set[str] = set()
     for name in watched:
-        components = (({"ollama", "gemma_delegate", "gemma_validator"}
+        components = (({"gemma_model", "gemma_delegate", "gemma_validator"}
                        if live_components is None else
                        {component for component in live_components
-                        if component in {"ollama", "gemma_delegate", "gemma_validator"}})
+                        if component in {"gemma_model", "gemma_delegate", "gemma_validator"}})
                       if name == "gemma" else {name})
         if not all(_same_qualification_identity(component, current, live) for component in components):
             invalid.add(name)
@@ -694,8 +702,13 @@ def _merge_good_baseline(old: dict[str, Any] | None, current: dict[str, Any], pa
         if name in passed or _same_executable(current["executables"][name], old.get("executables", {}).get(name)):
             merged.setdefault("executables", {})[name] = current["executables"][name]
     allowed = live_components
-    if ("gemma" in passed and (allowed is None or "ollama" in allowed)) or current["ollama"] == old.get("ollama"):
-        merged["ollama"] = current["ollama"]
+    merged["ollama"] = dict(current["ollama"])
+    if "gemma" not in passed or (allowed is not None and "gemma_model" not in allowed):
+        for field in ("configured_digest", "model_present"):
+            if field in old.get("ollama", {}):
+                merged["ollama"][field] = old["ollama"][field]
+            else:
+                merged["ollama"].pop(field, None)
     for name in ("delegate", "validator"):
         component = "gemma_" + name
         if (("gemma" in passed and (allowed is None or component in allowed))
@@ -978,6 +991,16 @@ def _model_check(path: str | None, *, configured_model: str | None,
                  config_path: str | None = None) -> dict[str, Any]:
     catalog = _model_catalog(path, runner)
     retirement = _record_retirement(bridge, catalog, home, config_path) if bridge else None
+    if configured_model and configured_model != "default":
+        # ``default_model`` is read from the user's Codex config.toml, but
+        # every bridge Codex call runs with --ignore-user-config and, when a
+        # model is pinned, passes --model.  A model a newer Codex install wrote
+        # to that shared file therefore never reaches a bridge turn, including
+        # doctor's own default probe.  Only the pinned model and its effort
+        # can break a job.  ("default" is codex_task's spelling of "no -m".)
+        # With no pin the check is kept as a conservative one: an unpinned
+        # turn runs the CLI's built-in default, which this file does not name.
+        default_model = None
     if catalog is None:
         return {"ok": None, "status": "unknown", "reason": "model catalog unreadable"}
     models = {item.get("slug"): item for item in catalog["models"] if isinstance(item, dict) and isinstance(item.get("slug"), str)}
@@ -1248,9 +1271,9 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
         # checks in private staging.  Its live post-switch check is purposely
         # free, so no job spends quota on an unchecked release.
         passed.add("codex")
-    gemma_changed = (bool({"ollama", "gemma_delegate", "gemma_validator"} & selected_live)
+    gemma_changed = (bool({"gemma_model", "gemma_delegate", "gemma_validator"} & selected_live)
                      if selected_live is not None else
-                     baseline is None or bool({"ollama", "gemma_delegate", "gemma_validator"} & set(changed)))
+                     baseline is None or bool({"gemma_model", "gemma_delegate", "gemma_validator"} & set(changed)))
     if gemma_changed and current["config_path"]:
         checked["gemma"] = run_gemma_check(current["config_path"], home=home)
         if checked["gemma"].get("ok"): passed.add("gemma")
@@ -1268,7 +1291,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     metadata_refreshed = baseline is not None and any(
         name not in changed and current["executables"].get(name) != baseline.get("executables", {}).get(name)
         for name in ("claude", "codex"))
-    if (baseline is None or passed or metadata_refreshed) and not _unavailable_versions(current):
+    if (baseline is None or passed or metadata_refreshed or "ollama" in changed) and not _unavailable_versions(current):
         _write_baseline(home, _merge_good_baseline(baseline, current, passed,
                                                     live_components=selected_live))
     # A foreground doctor is the explicit resolution action.  Do not leave a
@@ -1297,10 +1320,9 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
                 force_refresh: bool = False) -> dict[str, Any]:
     """Return the bounded drift check, optionally bypassing its cache.
 
-    A refresh deliberately only repeats the quick comparison.  In particular,
-    it does not call ``doctor`` or write a baseline, so a repaired dependency
-    cannot become trusted merely because an operator asked the worker to look
-    again.
+    A refresh repeats the quick comparison without calling ``doctor``. Runtime
+    identity updates are recorded independently; certified model and CLI
+    identities still require their usual checks.
     """
     home = _home(home); resolved = discover_config(config_path, home=home); key = (resolved, home)
     baseline_path = paths(home)["baseline"]
@@ -1365,7 +1387,34 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
                 pass
         if model_check.get("status") == "needs_you":
             attention.append(model_check["reason"])
-    result = {"ok": not names, "changed": sorted(set(names)), "moved": _moved(current, baseline), "inventory": current,
+    local_blocking = [name for name in ("gemma_model", "gemma_delegate", "gemma_validator") if name in names]
+    # Ollama itself never holds local work: neither a runtime update nor the
+    # runtime being down (Scott, 2026-12-13). A job sent while Ollama is down
+    # fails at the worker with its own error instead of waiting here.
+    ollama = current.get("ollama", {})
+    if baseline is not None and "ollama" in names:
+        attention.append("Ollama runtime identity changed; local work can continue if the runtime is available.")
+        # Preserve the certified model identity until its own check passes.
+        if ollama.get("path") and ollama.get("client_version") and ollama.get("running"):
+            updated = json.loads(json.dumps(baseline))
+            previous = updated.get("ollama") or {}
+            updated["ollama"] = {**previous, **{k: v for k, v in ollama.items()
+                                               if k not in ("configured_digest", "model_present")}}
+            try:
+                _write_baseline(home, updated)
+            except OSError:
+                attention.append("Could not record the Ollama runtime identity in the drift baseline.")
+    blocking = []
+    for name in ("claude", "codex"):
+        entry = current["executables"][name]
+        path = entry.get("path")
+        if not path or not entry.get("version"):
+            blocking.append(name)
+            continue
+        flags = (_claude_help_has_flags if name == "claude" else _help_has_flags)(path, _quick_run)
+        if not flags.get("ok"):
+            blocking.append(name)
+    result = {"ok": not names, "changed": sorted(set(names)), "moved": _moved(current, baseline), "blocking_changed": blocking, "local_blocking_changed": local_blocking, "inventory": current,
               "baseline": "missing" if baseline is None else "recorded",
               "attention": attention, "checked_at": time.time()}
     # A bounded Node probe can fail transiently. Keep the hold for this check,
@@ -1392,7 +1441,7 @@ NO_AUTO_REQUALIFY_ENV = "AGENT_BRIDGE_NO_AUTO_REQUALIFY"
 
 
 def _qualification_components(status: dict[str, Any]) -> list[str]:
-    return [name for name in ("claude", "codex", "codex_model", "ollama", "gemma_delegate", "gemma_validator")
+    return [name for name in ("claude", "codex", "codex_model", "gemma_model", "gemma_delegate", "gemma_validator")
             if name in set(status.get("changed", []))]
 
 
@@ -1406,9 +1455,9 @@ def _qualification_attention_line(item: dict[str, Any], baseline: dict[str, Any]
     if component in {"claude", "codex"}:
         new = str(value.get("version") or "unknown version")
         old = str((baseline or {}).get("executables", {}).get(component, {}).get("version") or old)
-    elif component == "ollama":
-        new = str(value.get("version") or "unknown version")
-        old = str((baseline or {}).get("ollama", {}).get("version") or old)
+    elif component == "gemma_model":
+        new = str(value.get("configured_digest") or "unknown digest")[:16]
+        old = str((baseline or {}).get("ollama", {}).get("configured_digest") or old)[:16]
     else:
         new = str(value.get("sha256") or "unknown checksum")[:16]
         name = component.removeprefix("gemma_")
@@ -1605,7 +1654,7 @@ def automatic_requalify_child(config_path: str | None = None, *, home: str | Non
     report = doctor(config_path, home=actual_home, live_components=selected - {"codex_model"})
     requalified = set(report.get("requalified", []))
     passed = {name for name in selected - {"codex_model"} if name in requalified or
-              (name in {"ollama", "gemma_delegate", "gemma_validator"} and "gemma" in requalified)}
+              (name in {"gemma_model", "gemma_delegate", "gemma_validator"} and "gemma" in requalified)}
     candidate = report.get("inventory", {})
     matrices: dict[str, dict[str, Any]] = {}
     bridge = _bridge()
@@ -1756,7 +1805,7 @@ def install_schedule(config_path: str | None = None, *, home: str | None = None,
     """Install the nightly launchd job.
 
     ``update=False`` schedules requalification only: the job re-runs the
-    synthetic checks for a changed Ollama, Gemma file or CLI and records a
+    synthetic checks for a changed Gemma model, Gemma file or CLI and records a
     new baseline when they pass, which is what releases a dependency hold
     without a person running the doctor by hand. It never installs a newer
     Codex release; version changes stay with the operator.

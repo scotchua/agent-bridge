@@ -116,7 +116,9 @@ it is queued, or fails an already queued job, with a fixed reason:
 
 This is separate from the `client_derived_routes` setting. That setting
 controls the cloud `peer` and `execution` routes. It does not open or close the
-local lane. Everything is off by default.
+local lane. It lives in `<state home>/operator-settings.json`
+(`agent-bridge-admin operator-settings migrate` folds in the legacy keys).
+Everything is off by default.
 
 The check is configured by four keys in the orchestration config. They are
 protected operator configuration, never request input, and they are all or
@@ -207,7 +209,8 @@ The default remains `private_worker` for compatibility. An operator may select
 selection currently refuses because verified nested process-tree termination
 is not yet available for this adapter. This route is intentionally narrow:
 
-- only `summarize` is admitted;
+- `summarize` is admitted by default, and `extract`, `classify` and
+  `log_triage` only through `gemma_pilot_tasks` (see the pilot section below);
 - the model digest, delegate source and receipt-validator source are pinned;
 - the installed delegate's `local-delegate/v2` receipt is validated against
   the exact invocation, input, output, options and parent queue job;
@@ -252,8 +255,13 @@ a foreground check and a background worker from running together. On restart,
 any job whose provider send may have started is marked `blocked` for manual
 reconciliation and is never automatically sent again.
 
+A compatible CLI update is advisory and queued jobs can continue. A missing
+executable, failed version check, or missing or unverifiable isolation flags
+holds jobs for that provider. Login readiness and admission checks still apply.
+The worker also schedules requalification when enabled.
+
 To refresh a drift hold after repairing a dependency, run the worker with
-`--refresh`. It repeats the metadata-only strict check and updates holds, but
+`--refresh`. It repeats the free version and help checks and updates holds, but
 does not record a baseline or dispatch a queued job. A held job's
 `execution_status` reports the fixed hold reason, check time and cache age.
 
@@ -264,14 +272,17 @@ as a per-user LaunchAgent. The template stores no credentials. Provider sign-in
 continues to use the CLIs' existing Keychain-backed subscription sessions.
 Set the template's Python path, account short name, Claude and Codex binary
 directories (the same directory twice if both CLIs live together), private
-configuration path and private log paths for the target Mac. A CLI's
-directory missing from `PATH` here means that provider's harness cannot
-discover its executable at run time (`codex_task.py` and `claude_task.py`
-both fall back to a bare `shutil.which()` lookup when no pinned executable
-is passed), and the job fails closed with `Codex executable unavailable` or
-`Claude executable unavailable` rather than silently searching elsewhere.
+configuration path and private log paths for the target Mac. The worker uses a
+usable configured executable first, then searches its `PATH` if that path is
+missing or unusable. It passes the resolved path to the harness. If neither
+works, dispatch fails with `provider_executable_unavailable`.
 Keep the filled-in plist out of the repository. Load it in the logged-in
 user's GUI launchd domain, not as root or a system daemon.
+
+Keyed execution submissions are serialized across processes. If an earlier
+submission wrote its request but not its receipt, a retry returns
+`idempotency_incomplete_requires_reconciliation`. Preserve the request for
+operator reconciliation instead of submitting another job under a new key.
 
 ## After updating the checkout
 
@@ -310,8 +321,9 @@ pass, since that needs this machine's own signed-in CLIs.
 Verification commands are checked once, at admission, against the policy
 both harnesses enforce (`src/agent_bridge/execution/verify_policy.py`): a
 fixed set of programs named without a path (`git`, `pytest`, `python`,
-`python3`, `npm`, `pnpm`, `yarn`, `cargo`, `go`), Python limited to
-`-m pytest` or `-m unittest`, git limited to `diff` and `status`, and no
+`python3`, `npm`, `pnpm`, `yarn`, `cargo`, `go`, `claude`), Python limited to
+`-m pytest` or `-m unittest`, git limited to `diff` and `status`, Claude
+limited to `plugin test`, and no
 NUL, carriage return or line feed in any argument (other characters are
 passed through as the harness receives them). A command outside that policy is refused by
 `execution_dispatch` as `verify_argv_rejected: <reason>` before a job exists;
@@ -403,10 +415,17 @@ shell tool inside that boundary. Neither lane claims filesystem-read
 confinement; `-s workspace-write` restricts writes, not reads, exactly like
 the consultation peer's documented limitation. The Codex harness additionally
 walks every ancestor of its own disposable task-root directory (never the
-worktree/repository itself) for `AGENTS.md`/`.rules`/`CLAUDE.md`/`.codexrules`
+worktree/repository itself) for `AGENTS.md`/`AGENTS.override.md`/`.rules`/`.codexrules`
 before every run, because `--ignore-user-config`/`--ignore-rules` do not stop
 Codex from discovering `AGENTS.md` by walking upward from its working
-directory. The isolated `CODEX_HOME` defaults to the same path
+directory. It also checks the `project_doc_fallback_filenames` in the job's
+isolated `CODEX_HOME/config.toml`, using a selected profile's list in place
+of the top-level list. This includes `CLAUDE.md` only when configured as a
+fallback or when the config is unreadable or invalid; missing config uses
+defaults. Consultation uses the same check and always includes `CLAUDE.md`
+for Claude peers. The separate isolated-home config guard still applies.
+The Codex review runner uses the same ancestor check with its own isolated home.
+The isolated `CODEX_HOME` defaults to the same path
 `config/broker.json` documents for consultation
 (`~/.agent-bridge/codex-home`), so one `codex login` covers both lanes; the
 harness never copies credentials into it and never falls back to the shared

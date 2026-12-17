@@ -308,7 +308,9 @@ overstate any of them:
      Ask which repositories, one at a time, and never classify one for them.
    * start Codex once and accept the hook in `/hooks`, or the Codex half does
      not run at all.
-   * record capacity for a route before work is dispatched to it.
+   * list the routes installed on this machine under `declared_available` in
+     that same routing-policy file. No assistant can declare capacity for
+     itself or its peer.
 3. **What it cannot do, stated plainly.** A tool call names files, not the
    task, so the gate compels the dispatch but the brief's words are the
    assistant's. A local model does not edit files, so a file edit is never
@@ -329,7 +331,10 @@ overstate any of them:
 Uninstall follows the same pattern as ordinary removal: `onboard uninstall --delegation-only`
 removes only the orchestration MCP entries and LaunchAgent file it can still
 identify as its own, preserves the ordinary consultation bridge, and retains
-the private orchestration config for inspection. Do not claim Linux or Windows
+the private orchestration config for inspection. It does not remove the
+delegation gate hook; remove that separately with
+`bin/agent-bridge-gate-hook install --root . --config <orchestration.json> --remove --apply`.
+Do not claim Linux or Windows
 support for automatic delegation: `onboard plan` and `onboard apply` refuse it
 on both, and only macOS has been independently tested. Report that refusal
 rather than assuming it away or offering a partial install.

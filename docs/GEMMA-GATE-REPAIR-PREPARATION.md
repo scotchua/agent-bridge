@@ -1,4 +1,12 @@
-# Gemma receipt gate repair — proposed, not installed
+# Gemma receipt gate repair
+
+Status: the recognizer described below is implemented on main (commit 6e7e99b,
+with a quote-handling fix in 54b4c24). The code is
+`src/agent_bridge/orchestration/literal_records.py`, called from the task gate in
+`src/agent_bridge/orchestration/gate.py` (denial reason
+`literal_receipt_unresolved`), with tests in `tests/test_automatic_gate.py`. The
+text below is the original proposal, kept as written. This repository records
+no review receipt for it.
 
 The operator authorized Gemma ownership reconciliation and preparation of an
 independently reviewed gate repair on November 15, 2026. Login remains his
@@ -102,8 +110,10 @@ and local-worker tests with isolated fixture state. The synthetic writer
 roundtrip only creates a temporary test receipt and verifies exclusive create;
 it is not a live Gemma save or successful nightly launch.
 
-No changes are installed in the active checkout. Independent other-provider
-review is in progress; a real consultation succeeded after login was restored.
+This paragraph was written before the change merged: it described no install
+in the active checkout and a review in progress. Whether an installed gate
+matches main must be checked on the installed copy, and no review outcome is
+recorded in this repository.
 After acceptance and authorized installation,
 recheck the exact installed gate and supported receipt workflow before saving
 the pending native-repair evidence. Only then may the separately reviewed

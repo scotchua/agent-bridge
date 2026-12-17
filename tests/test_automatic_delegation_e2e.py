@@ -32,6 +32,7 @@ Everything else here is the production code path.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 # Suppress desktop alerts in tests, including subprocesses that inherit this environment.
@@ -248,7 +249,12 @@ class Workflow(unittest.TestCase):
 
         # The model service, for the local lane.
         ModelService.requests = []
-        self.http = ThreadingHTTPServer(("127.0.0.1", 0), ModelService)
+        try:
+            self.http = ThreadingHTTPServer(("127.0.0.1", 0), ModelService)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                self.skipTest(f"loopback bind refused: {exc}")
+            raise
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self._stop_http)
@@ -1287,6 +1293,144 @@ class RestartRecovery(Workflow):
         self.assertTrue(harness["error_detail"])
         # It names the actual problem, not the exception class.
         self.assertIn("authenticated", harness["error_detail"].lower())
+
+class LocalBackendFailureLoop(unittest.TestCase):
+    """Offline queue, executor loop, and real child adapters."""
+
+    def setUp(self):
+        import copy
+        from agent_bridge import drift
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.config = self.root / "config.json"
+        self.config.write_text('{}', encoding="utf-8")
+        self.baseline = {
+            "version": 1, "at": 1.0, "config_path": str(self.config),
+            "executables": {"claude": {}, "codex": {}},
+            "ollama": {"path": "/synthetic/ollama", "client_version": "1",
+                       "version": "1", "running": True,
+                       "configured_digest": "old", "model_present": True},
+            "gemma": {"delegate": {}, "validator": {}}, "paths": {},
+            "hooks": {"claude": {}, "codex": {}}, "consumers": [],
+            "codex_default_model": None,
+        }
+        self.current = copy.deepcopy(self.baseline)
+        self.current["ollama"].update(running=False, version=None)
+        drift._quick_cache.clear()
+        self.addCleanup(drift._quick_cache.clear)
+
+    def dependency(self):
+        from agent_bridge import drift
+        with mock.patch.object(drift, "inventory", return_value=self.current), \
+             mock.patch.object(drift, "_read_baseline", return_value=self.baseline), \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)), \
+             mock.patch.object(drift, "_bridge", return_value=None):
+            report = drift.quick_check(str(self.config), home=str(self.root), force_refresh=True)
+        return next(iter(report["local_blocking_changed"]), None)
+
+    def run_loop(self, service):
+        from agent_bridge.orchestration.server import Server
+        server = Server.__new__(Server)
+        server.service = service
+        server._state_root = None
+        server._dependency_check = self.dependency
+        server.interval = 0.01
+        server._stop = mock.Mock()
+        server._stop.is_set.side_effect = [False, True]
+        server._executor()
+
+    def submit(self, service):
+        return service.queue.submit(task_type="summarize", input="Synthetic log text.",
+                                    params={}, priority="interactive", classification="synthetic",
+                                    caller="codex", purpose="test")["job_id"]
+
+    def assert_terminal(self, service, job_id, status):
+        for view in (service.queue.status(job_id), service.queue.result(job_id)):
+            self.assertEqual(view["status"], status, view)
+            self.assertTrue(view.get("error"), view)
+            self.assertNotIn("waiting_on_dependency:ollama", json.dumps(view))
+        self.assertTrue(service.queue.result(job_id)["ready"])
+
+    def test_private_worker_connection_refused_fails_visibly(self):
+        import socket
+        from agent_bridge.localq.service import Service
+        # Bind without listening and retain the socket, so the port cannot be
+        # reused by another process before the worker attempts its connection.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(sock.close)
+        try:
+            sock.bind(("127.0.0.1", 0))
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                self.skipTest(f"loopback bind refused: {exc}")
+            raise
+        state = self.root / "worker-state"
+        state.mkdir()
+        (state / "endpoint.txt").write_text(f"http://127.0.0.1:{sock.getsockname()[1]}")
+        worker = self.root / "local-worker"
+        shutil.copy(FAKES / "fake_local_worker.py", worker)
+        os.chmod(worker, 0o755)
+        service = Service(str(self.root / "queue"), str(worker), str(state), sampler=PortableSampler())
+        job_id = self.submit(service)
+        self.assertEqual(service.queue.status(job_id)["status"], "queued")
+        self.run_loop(service)
+        self.assert_terminal(service, job_id, "failed")
+        self.assertIn("private worker rejected request", service.queue.result(job_id)["error"])
+
+    @unittest.skipUnless(os.name == "posix", "certified backend requires POSIX process groups")
+    def test_certified_delegate_connection_refused_fails_visibly(self):
+        import hashlib
+        from types import SimpleNamespace
+        from agent_bridge.localq.backend_select import build_backend_and_caps
+        from agent_bridge.localq.service import Service
+        delegate = self.root / "delegate.py"
+        delegate.write_text('import sys\nprint("delegate: could not reach the configured Ollama endpoint", file=sys.stderr)\nsys.exit(1)\n')
+        validator = self.root / "validator.py"
+        shutil.copy(FAKES / "fake_receipt_validator.py", validator)
+        receipts = self.root / "receipts"
+        receipts.mkdir()
+        digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+        cfg = SimpleNamespace(local_backend="gemma_certified", gemma_delegate_executable=str(delegate),
+                              gemma_python_executable=os.path.realpath(sys.executable),
+                              gemma_receipt_root=str(receipts), gemma_receipt_validator_executable=str(validator),
+                              gemma_delegate_sha256=digest(delegate), gemma_receipt_validator_sha256=digest(validator),
+                              gemma_model_digest="ab" * 32)
+        root = str(self.root / "queue")
+        backend, caps, kinds = build_backend_and_caps(cfg, root)
+        service = Service(root, "unused", "unused", sampler=PortableSampler(), backend=backend,
+                          caps=caps, allowed_task_types=kinds, backend_id="gemma_certified")
+        job_id = self.submit(service)
+        self.run_loop(service)
+        self.assert_terminal(service, job_id, "failed")
+        self.assertIn("gemma_delegate_endpoint_unreachable", service.queue.result(job_id)["error"])
+
+    def test_hung_child_reaches_execution_timeout(self):
+        from agent_bridge.localq.service import Service
+        from agent_bridge.localq.spool import QueueCaps, SubprocessBackend
+        backend = SubprocessBackend([sys.executable, "-c", "import time; time.sleep(30)"])
+        service = Service(str(self.root / "queue"), "unused", "unused", sampler=PortableSampler(),
+                          backend=backend, caps=QueueCaps(timeout_seconds=0.2))
+        job_id = self.submit(service)
+        self.run_loop(service)
+        self.assert_terminal(service, job_id, "unknown")
+        self.assertEqual(service.queue.result(job_id)["error"], "execution_timeout")
+
+    def test_changed_gemma_digest_holds_until_check_passes(self):
+        from agent_bridge.localq.service import Service
+        from agent_bridge.localq.spool import FakeBackend
+        self.current["ollama"]["configured_digest"] = "new"
+        service = Service(str(self.root / "queue"), "unused", "unused", sampler=PortableSampler(),
+                          backend=FakeBackend(lambda payload: {"draft": payload["input"]}))
+        job_id = self.submit(service)
+        self.run_loop(service)
+        held = service.queue.status(job_id)
+        self.assertEqual(held["status"], "queued")
+        self.assertEqual(held["error"], "waiting_on_dependency:gemma_model")
+        # A successful check records the new digest in the baseline.
+        self.baseline["ollama"]["configured_digest"] = "new"
+        self.run_loop(service)
+        self.assertEqual(service.queue.result(job_id)["status"], "complete")
 
 
 if __name__ == "__main__":

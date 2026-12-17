@@ -12,8 +12,12 @@ support automatic routing, so a snapshot is never evidence that a route *is*
 available.  It is good evidence that a route is not: usage inside a window
 only rises until the window resets, so a window at or over the ceiling stays
 there until ``resets_at``.  The feeder therefore never writes
-``available=True``, never retracts a row, and never shortens a fresh refusal,
-its own included.  Anyone able to run it can only narrow capacity.
+``available=True`` or touches another writer's row.  It may expire its own
+fresh refusal early only when a newer valid snapshot shows that every window
+which caused it has reset.  A lower number alone never shortens a refusal,
+and it never ends a refusal while it covers an earlier writer's refusal.
+Anyone able to run it can only narrow capacity or remove this feeder's own
+refusal on reset evidence.
 
 **Fail closed.**  A missing, unreadable, malformed, stale or future-dated
 snapshot, or one whose window has already reset, writes nothing.  Nothing
@@ -68,6 +72,8 @@ SOURCES = {"codex": "codex", "claude": "claude"}
 _CODEX_LIMIT = re.compile(r"codex|legacy|bucket_[a-f0-9]{16}|bucket_[0-9]+")
 #: The only bucket states other than ``available`` the snapshot writer emits.
 _UNKNOWN_STATES = {"unknown (absent)", "unknown (partial)"}
+#: A reset's replacement window must move materially, not merely jitter.
+RESET_ADVANCE_SECONDS = 10 * 60
 
 
 def _number(value: Any, *, low: float | None = None,
@@ -150,7 +156,14 @@ def usable_buckets(snapshot: dict | None, source: str, now: float, *,
         used, fresh, reset = values["used_percent"], values["freshness_at"], values["resets_at"]
         if fresh > now + CLOCK_SKEW_SECONDS or now - fresh > max_age_seconds or reset <= now:
             continue
-        usable.append({"used_percent": used, "resets_at": float(reset)})
+        if source == "codex":
+            window = values["window_minutes"]
+            # JSON 300 and 300.0 describe the same bounded numeric window.
+            window_text = str(int(window)) if float(window).is_integer() else str(window)
+            key = f"codex|{bucket['scope']}|{bucket['limit']}|{window_text}"
+        else:
+            key = f"claude|{bucket['window']}"
+        usable.append({"key": key, "used_percent": used, "resets_at": float(reset)})
     return ("ok" if usable else "no_usable_window"), usable
 
 
@@ -162,6 +175,88 @@ def _fresh_refusal(rows: list[dict], route: str, now: float) -> dict | None:
     return None
 
 
+def _causes(text: str | None) -> list[dict] | None:
+    """Read only cause records produced by this feeder's narrow schema."""
+    try:
+        causes = json.loads(text) if text is not None else None
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(causes, list) or not causes:
+        return None
+    result = []
+    for cause in causes:
+        if not isinstance(cause, dict) or set(cause) != {"key", "resets_at", "used_percent"}:
+            return None
+        key = cause["key"]
+        reset = _number(cause["resets_at"], low=0, high=MAX_EPOCH)
+        used = _number(cause["used_percent"], low=0, high=100)
+        if not isinstance(key, str) or not key or reset is None or used is None:
+            return None
+        result.append({"key": key, "resets_at": float(reset), "used_percent": used})
+    return result
+
+
+def _merge_causes(*groups: list[dict]) -> str:
+    """Combine cause sets by key, retaining the stronger/latest evidence."""
+    merged: dict[str, dict] = {}
+    for group in groups:
+        for cause in group:
+            old = merged.get(cause["key"])
+            if old is None:
+                merged[cause["key"]] = dict(cause)
+            else:
+                old["resets_at"] = max(old["resets_at"], cause["resets_at"])
+                old["used_percent"] = max(old["used_percent"], cause["used_percent"])
+    return json.dumps([merged[key] for key in sorted(merged)], sort_keys=True,
+                      separators=(",", ":"))
+
+
+def _has_reset_evidence(causes: list[dict], usable: list[dict], ceiling_percent: float,
+                        now: float) -> bool:
+    by_key: dict[str, list[dict]] = {}
+    for bucket in usable:
+        by_key.setdefault(bucket["key"], []).append(bucket)
+    if any(len(buckets) != 1 for buckets in by_key.values()):
+        # The snapshot does not identify which duplicate describes the
+        # window, so none of it is reset evidence.
+        return False
+    for cause in causes:
+        if cause["resets_at"] <= now:
+            continue
+        matching = by_key.get(cause["key"], [])
+        if len(matching) != 1:
+            return False
+        bucket = matching[0]
+        if (bucket["resets_at"] < cause["resets_at"] + RESET_ADVANCE_SECONDS
+                or bucket["used_percent"] >= ceiling_percent
+                or bucket["used_percent"] >= cause["used_percent"]):
+            return False
+    return True
+
+
+def _matching_record(router: StageRouter, route: str, existing: dict) -> tuple[dict | None, list[dict] | None]:
+    """Return the exact cause row and parseable causes for a current refusal."""
+    record = router.refusal_causes(route)
+    if (record is None or record["source"] != existing["source"]
+            or record["observed_at"] != existing["observed_at"]):
+        return record, None
+    return record, _causes(record["causes"])
+
+
+def _hold_until(existing: dict | None, record: dict | None,
+                causes: list[dict] | None) -> float | None:
+    """The earlier refusal this feeder must not supersede by lifting."""
+    holds: list[float] = []
+    if existing is not None:
+        if existing["source"] != FEED_SOURCE or causes is None:
+            holds.append(float(existing["fresh_until"]))
+        if record is not None and causes is not None:
+            prior_hold = _number(record["hold_until"], low=0, high=MAX_EPOCH)
+            if prior_hold is not None:
+                holds.append(float(prior_hold))
+    return max(holds) if holds else None
+
+
 def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
          now: float | None = None, dry_run: bool = False) -> list[dict]:
     """One pass over every source.  Returns what was decided for each route."""
@@ -170,8 +265,9 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
     now = router.clock() if now is None else now
     results = []
     for source, route in sorted(SOURCES.items()):
+        snapshot_data = load_snapshot(snapshot_dir, source)
         reason, usable = usable_buckets(
-            load_snapshot(snapshot_dir, source), source, now,
+            snapshot_data, source, now,
             max_age_seconds=MAX_AGE_SECONDS_BY_ROUTE.get(route, MAX_AGE_SECONDS))
         over = [b for b in usable if b["used_percent"] >= ceiling_percent]
         result: dict[str, Any] = {"route": route, "action": "none", "reason": reason,
@@ -179,6 +275,32 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
         if not over:
             if reason == "ok":
                 result["reason"] = "under_ceiling"
+                existing = _fresh_refusal(router.capacity_rows(), route, now)
+                if existing is not None and existing["source"] == FEED_SOURCE:
+                    record, causes = _matching_record(router, route, existing)
+                    held = (_number(record["hold_until"], low=0, high=MAX_EPOCH)
+                            if record is not None else None)
+                    if causes is None:
+                        result["action"] = "kept_existing_refusal"
+                        result["reason"] = "no_cause_record"
+                    elif held is not None and held >= now:
+                        result["action"] = "kept_existing_refusal"
+                        result["reason"] = "covers_earlier_refusal"
+                    elif snapshot_data["received_at"] <= existing["observed_at"]:
+                        result["action"] = "kept_existing_refusal"
+                        result["reason"] = "evidence_not_newer"
+                    elif not _has_reset_evidence(causes, usable, ceiling_percent, now):
+                        result["action"] = "kept_existing_refusal"
+                        result["reason"] = "no_reset_evidence"
+                    elif dry_run:
+                        result["action"] = "would_end_refusal"
+                        result["reason"] = "reset_observed"
+                    elif router.end_refusal(route, source=FEED_SOURCE,
+                                            observed_at=existing["observed_at"], now=now):
+                        result["action"] = "ended_own_refusal"
+                        result["reason"] = "reset_observed"
+                    else:
+                        result["reason"] = "refusal_changed"
             results.append(result)
             continue
         # Refused until the last over-ceiling window resets, within the
@@ -191,12 +313,24 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
             # Never shorten a fresh refusal, this feeder's own included: a
             # long window missing from this snapshot has not reset.
             result["action"] = "kept_existing_refusal"
+            if not dry_run and existing["source"] == FEED_SOURCE:
+                _record, old = _matching_record(router, route, existing)
+                if old is not None:
+                    router.update_refusal_causes(
+                        route, source=FEED_SOURCE, observed_at=existing["observed_at"],
+                        causes=_merge_causes(old, over))
         elif dry_run:
             result["action"] = "would_refuse"
         else:
-            router.observe_capacity(CapacityObservation(
+            record = None
+            prior_causes = None
+            if existing is not None and existing["source"] == FEED_SOURCE:
+                record, prior_causes = _matching_record(router, route, existing)
+            router.record_refusal(CapacityObservation(
                 route=route, observed_at=now, fresh_until=fresh_until,
-                available=False, source=FEED_SOURCE), trusted=True)
+                available=False, source=FEED_SOURCE),
+                causes=_merge_causes(prior_causes or [], over),
+                hold_until=_hold_until(existing, record, prior_causes))
             result["action"] = "refused"
         results.append(result)
     return results

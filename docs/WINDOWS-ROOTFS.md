@@ -119,6 +119,12 @@ the manifest content and not over a formatting of it.
 Regressions cover the unsigned, wrong-key and wrong-signature cases, and one
 genuinely signed positive case built with the test-only signer.
 
+`tools/make_test_image.py` builds a tiny, reproducible image signed with a
+published, worthless test key, so the whole trust chain has an end-to-end
+fixture. That key is refused as a release anchor, and CI checks the image with
+`--check`. `tools/release_signing.py verify` re-checks an existing anchor
+against a manifest.
+
 Releasing therefore requires, all of it, before the word is used: real observed
 pins in both `amd64.json` and `arm64.json`, a built image for both
 architectures, a published signature over each manifest, and the matching
@@ -157,7 +163,8 @@ A recipe is refused by `validate_recipe` unless every one of these is fixed:
   extraction; an unverified archive extracted as root is the whole supply chain
   in one step
 * the `@anthropic-ai/claude-code` and `@openai/codex` versions and the npm
-  integrity of each package tarball, verified before npm executes anything
+  integrity of each wrapper tarball and each architecture-native tarball (four
+  pins), verified before npm executes anything
 
 The guest runner's sha256 is computed from the copy in this checkout and checked
 again inside the build, so a build cannot silently ship a different runner than

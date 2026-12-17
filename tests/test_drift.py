@@ -316,6 +316,77 @@ class IsolatedDriftTests(unittest.TestCase):
         checks = drift._staging_checks("/ignored", bridge=self.bridge(Path("/ignored")), default_model=None, runner=catalog_only)
         self.assertFalse(checks["ok"]); self.assertFalse(any("DRIFT_DOCTOR_WORD" in str(call) for call in calls))
 
+    def test_pinned_model_check_ignores_cli_default_model(self) -> None:
+        catalog = lambda *a, **k: completed('{"models":[{"slug":"good","supported_reasoning_levels":[{"effort":"low"}]}]}')
+        pinned = drift._model_check("/ignored", configured_model="good", configured_effort="low",
+                                    default_model="newer-only", runner=catalog)
+        self.assertEqual(pinned, {"ok": True, "status": "ok"})
+        # A missing pinned model, or an unsupported effort, is still reported.
+        missing = drift._model_check("/ignored", configured_model="gone", configured_effort="low",
+                                     default_model="good", runner=catalog)
+        self.assertEqual(missing["status"], "needs_you"); self.assertIn("gone", missing["reason"])
+        effort = drift._model_check("/ignored", configured_model="good", configured_effort="high",
+                                    default_model="newer-only", runner=catalog)
+        self.assertEqual(effort["status"], "needs_you"); self.assertIn("reasoning effort high", effort["reason"])
+        self.assertNotIn("newer-only", effort["reason"])
+        # With no pinned model (or codex_task's "default", which passes no -m)
+        # the config default is still checked, as a conservative check.
+        unpinned = drift._model_check("/ignored", configured_model=None, configured_effort=None,
+                                      default_model="newer-only", runner=catalog)
+        self.assertFalse(unpinned["ok"]); self.assertIn("newer-only", unpinned["reason"])
+        spelled_default = drift._model_check("/ignored", configured_model="default", configured_effort=None,
+                                             default_model="good", runner=catalog)
+        self.assertFalse(spelled_default["ok"])  # "default" itself is not a catalog slug
+
+    def test_pinned_model_check_keeps_retirement_paths(self) -> None:
+        catalog = lambda *a, **k: completed('{"models":[{"slug":"good","supported_reasoning_levels":[{"effort":"low"}]}]}')
+        bridge = self.bridge(Path("/ignored"))
+        held = {"state": "held", "reason": "consent_missing"}
+        with mock.patch.object(drift, "_record_retirement", return_value=held):
+            report = drift._model_check("/ignored", configured_model="gone", configured_effort="low",
+                                        default_model="newer-only", runner=catalog, bridge=bridge)
+        self.assertEqual(report["status"], "needs_you")
+        self.assertEqual(report["reason"], drift._RETIREMENT_MESSAGES["consent_missing"])
+        with mock.patch.object(drift, "_record_retirement", return_value={"state": "candidate"}):
+            report = drift._model_check("/ignored", configured_model="gone", configured_effort="low",
+                                        default_model="newer-only", runner=catalog, bridge=bridge)
+        self.assertEqual(report["status"], "pending")
+        with mock.patch.object(drift, "_record_retirement", return_value={"state": "ok"}):
+            report = drift._model_check("/ignored", configured_model="gone", configured_effort="low",
+                                        default_model="newer-only", runner=catalog, bridge=bridge)
+        self.assertEqual(report, {"ok": True, "status": "ok"})
+
+    def test_doctor_does_not_fail_codex_on_cli_default_model_outside_catalog(self) -> None:
+        current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current["codex_default_model"] = "newer-only"
+        def free_ok(argv, **kwargs):
+            if "debug" in argv:
+                return completed('{"models":[{"slug":"good","supported_reasoning_levels":[{"effort":"low"}]}]}')
+            return completed(" ".join(drift.CODEX_FLAGS if "codex" in argv[0] else drift.CLAUDE_FLAGS))
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "run_cli_check", return_value={"ok": True}):
+            report = drift.doctor(str(self.config), home=str(self.home), bridge=self.bridge(self.home / "codex"), runner=free_ok)
+        self.assertEqual(report["checks"]["codex_models"], {"ok": True, "status": "ok"})
+        self.assertFalse(any("newer-only" in line for line in report["needs_you"]))
+        self.assertNotEqual(report["checks"].get("codex", {}).get("reason"), "model_check_failed")
+
+    def test_quick_check_does_not_alert_on_cli_default_model_outside_catalog(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current["codex_default_model"] = "newer-only"
+        catalog = lambda *a, **k: completed('{"models":[{"slug":"good","supported_reasoning_levels":[{"effort":"low"}]}]}')
+        bridge = self.bridge(self.home / "codex"); bridge.state_root = str(self.home / "state")
+        from agent_bridge import model_retirement
+        with mock.patch.object(drift, "_bridge", return_value=bridge), \
+             mock.patch.object(drift, "_quick_run", side_effect=catalog), \
+             mock.patch.object(drift, "_record_retirement", return_value=None), \
+             mock.patch.object(model_retirement, "upgrade_candidate", return_value=None):
+            report = self.quick_with_baseline(current, baseline, config=str(self.config))
+            self.assertEqual(report["attention"], [])
+            bridge.peer.return_value = {"executable": str(self.home / "codex"), "model": "gone"}
+            report = self.quick_with_baseline(current, baseline, config=str(self.config))
+        self.assertEqual(report["attention"], ["Codex model gone is not available in this CLI's model catalog."])
+
     def test_doctor_skips_both_codex_paid_checks_when_model_check_fails(self) -> None:
         current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
         def free_failure(argv, **kwargs):
@@ -445,6 +516,31 @@ class IsolatedDriftTests(unittest.TestCase):
                          runner=runner, live_components={"claude"})
         gemma.assert_not_called()
 
+    def test_runtime_update_is_recorded_without_gemma_qualification(self) -> None:
+        old, current = self.inventory(), self.inventory()
+        old["ollama"] = {"version": "1", "model_present": True, "configured_digest": "abc"}
+        current["ollama"] = {**old["ollama"], "version": "2"}
+        drift._write_baseline(str(self.home), old)
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "run_gemma_check") as gemma:
+            report = drift.doctor(str(self.config), home=str(self.home), bridge=self.bridge(self.home / "codex"))
+        gemma.assert_not_called()
+        self.assertNotIn("gemma", report["requalified"])
+        self.assertEqual(drift._read_baseline(str(self.home))["ollama"]["version"], "2")
+        self.assertNotIn("ollama", drift._qualification_components({"changed": ["ollama"]}))
+
+    def test_model_digest_change_requires_gemma_check(self) -> None:
+        old, current = self.inventory(), self.inventory()
+        old["ollama"] = {"version": "1", "configured_digest": "old", "model_present": True}
+        current["ollama"] = {"version": "1", "configured_digest": "new", "model_present": True}
+        drift._write_baseline(str(self.home), old)
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "run_gemma_check", return_value={"ok": False}) as gemma:
+            report = drift.doctor(str(self.config), home=str(self.home), bridge=self.bridge(self.home / "codex"))
+        gemma.assert_called_once()
+        self.assertNotIn("gemma", report["requalified"])
+        self.assertEqual(drift._read_baseline(str(self.home))["ollama"]["configured_digest"], "old")
+
     def test_passing_gemma_check_records_ollama_inventory(self) -> None:
         old, current = self.inventory(), self.inventory()
         current["ollama"] = {"version": "1", "model_present": True}
@@ -459,7 +555,7 @@ class IsolatedDriftTests(unittest.TestCase):
         self.assertEqual(baseline["ollama"], current["ollama"])
         self.assertNotIn("ollama", drift.changes(current, baseline))
 
-    def test_failed_gemma_check_preserves_ollama_baseline(self) -> None:
+    def test_failed_gemma_check_preserves_model_baseline(self) -> None:
         old, current = self.inventory(), self.inventory()
         current["ollama"] = {"version": "1", "model_present": True}
         # A passing CLI check forces a baseline merge despite Gemma's failure.
@@ -474,8 +570,8 @@ class IsolatedDriftTests(unittest.TestCase):
         self.assertNotIn("gemma", report["requalified"])
         baseline = drift._read_baseline(str(self.home))
         self.assertEqual(baseline["executables"]["claude"], current["executables"]["claude"])
-        self.assertEqual(baseline["ollama"], old["ollama"])
-        self.assertIn("ollama", drift.changes(current, baseline))
+        self.assertEqual(baseline["ollama"], {"version": "1"})
+        self.assertIn("gemma_model", drift.changes(current, baseline))
 
     def test_schedule_is_nightly_and_uses_launchctl_wrapper(self) -> None:
         with mock.patch.object(drift, "_schedule_launchctl") as launcher, mock.patch.object(drift, "discover_config", return_value=str(self.config)):
@@ -536,6 +632,62 @@ class IsolatedDriftTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["changed"], ["codex"])
         self.assertEqual(report["attention"], [])
+
+    def test_ollama_availability_and_runtime_update_in_quick_check(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        baseline["ollama"] = {"path": "/ollama", "client_version": "1", "version": "1", "sha256": "a", "running": True, "configured_digest": "abc", "model_present": True}
+        current = json.loads(json.dumps(baseline))
+        current["ollama"].update(version="2", client_version="2", sha256="b")
+        drift._write_baseline(str(self.home), baseline)
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)):
+            drift._quick_cache.clear()
+            report = drift.quick_check(str(self.config), home=str(self.home))
+            self.assertEqual(report["local_blocking_changed"], [])
+            self.assertIn("ollama", report["changed"])
+            self.assertTrue(report["attention"])
+            self.assertEqual(drift._read_baseline(str(self.home))["ollama"]["version"], "2")
+            model_changed = json.loads(json.dumps(current))
+            model_changed["ollama"]["configured_digest"] = "different"
+            with mock.patch.object(drift, "inventory", return_value=model_changed):
+                report = drift.quick_check(str(self.config), home=str(self.home), force_refresh=True)
+                self.assertIn("gemma_model", report["local_blocking_changed"])
+            for field, value in (("path", None), ("client_version", None), ("running", False)):
+                broken = json.loads(json.dumps(current))
+                broken["ollama"][field] = value
+                with mock.patch.object(drift, "inventory", return_value=broken):
+                    report = drift.quick_check(str(self.config), home=str(self.home), force_refresh=True)
+                    self.assertNotIn("ollama", report["local_blocking_changed"])
+
+    def test_machine_without_ollama_is_not_held(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        baseline["ollama"] = {"path": None, "client_version": None, "version": None, "running": False,
+                              "configured_digest": None, "model_present": "unknown"}
+        drift._write_baseline(str(self.home), baseline)
+        with mock.patch.object(drift, "inventory", return_value=json.loads(json.dumps(baseline))), \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)):
+            drift._quick_cache.clear()
+            report = drift.quick_check(str(self.config), home=str(self.home))
+        self.assertEqual(report["local_blocking_changed"], [])
+
+    def test_compatible_bump_and_missing_flags_control_blocking(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current = json.loads(json.dumps(baseline))
+        current["executables"]["codex"]["version"] = "2"
+        with mock.patch.object(drift, "_claude_help_has_flags", return_value={"ok": True}), \
+             mock.patch.object(drift, "_help_has_flags", return_value={"ok": True}) as flags:
+            report = self.quick_with_baseline(current, baseline, config=str(self.config))
+            self.assertEqual(report["changed"], ["codex"])
+            self.assertEqual(report["blocking_changed"], [])
+            flags.return_value = {"ok": False, "missing": ["--ignore-rules"]}
+            report = self.quick_with_baseline(current, baseline, config=str(self.config))
+            self.assertEqual(report["blocking_changed"], ["codex"])
+            unchanged = self.quick_with_baseline(baseline, baseline, config=str(self.config))
+            self.assertEqual(unchanged["changed"], [])
+            self.assertEqual(unchanged["blocking_changed"], ["codex"])
+            current["executables"]["codex"]["version"] = None
+            report = self.quick_with_baseline(current, baseline, config=str(self.config))
+            self.assertIn("codex", report["blocking_changed"])
 
     def test_failed_and_successful_version_probes_do_not_flap_or_write_baseline(self) -> None:
         from agent_bridge import qualification, store
@@ -742,6 +894,7 @@ class IsolatedDriftTests(unittest.TestCase):
         (root / "package.json").write_text('{"name":"@openai/codex"}')
         launcher = root / "bin" / "codex.js"
         launcher.write_text((ROOT / "tests/fixtures/codex_npm_launcher.js").read_text())
+        launcher.chmod(0o755)
         return launcher
 
     def test_native_fingerprint_follows_optional_package_and_vendor_fallback(self) -> None:

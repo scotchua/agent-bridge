@@ -18,7 +18,8 @@ import sys
 import time
 from pathlib import Path
 
-from .. import health, preflight
+from .. import health, preflight, runner
+from .. import config as bridge_config
 from ..execution import claude_config, claude_task, codex_promotion, codex_task
 from ..platform import platform as host_platform
 from .. import revision
@@ -54,9 +55,13 @@ READINESS_UNAVAILABLE = "provider_readiness_unavailable"
 
 
 def _provider_executable(provider: str) -> str | None:
-    """Find the same PATH-selected CLI the POSIX harness will use."""
+    """Resolve the CLI used for readiness and dispatch."""
 
-    executable = shutil.which(provider, path=os.environ.get("PATH"))
+    try:
+        cfg = bridge_config.load()
+    except (OSError, ValueError):
+        cfg = None
+    executable = preflight.resolve_executable(cfg, provider)
     return executable if executable and os.path.isabs(executable) else None
 
 
@@ -99,11 +104,12 @@ def _codex_ready() -> bool:
         # Match the execution lane exactly: admission holds its shared lock,
         # rejects a maintenance gate or invalid promotion record, and returns
         # the verified executable instead of a mutable PATH launcher.
-        node_bin = shutil.which("node", path=codex_task._env()["PATH"])
+        child_env = runner.env_with_script_runtime(executable, codex_task._env())
+        node_bin = shutil.which("node", path=child_env["PATH"])
         with codex_promotion.admit(Path(executable), node_bin=node_bin) as admission:
             report = health.auth_status(
                 "codex", str(admission.exec_path),
-                {**codex_task._env(), "CODEX_HOME": str(home)})
+                {**child_env, "CODEX_HOME": str(home)})
     except Exception:
         # A probe exception is unknown readiness, never permission to claim.
         return False
@@ -345,7 +351,8 @@ def select_executor(cfg, *, os_name: str | None = None):
         codex=cfg.codex_task_executable, claude=cfg.claude_task_executable,
         python=cfg.python_executable,
         claude_config_dir=cfg.claude_config_dir,
-        codex_review=Path(__file__).resolve().parents[1] / "execution" / "codex_review.py"),
+        codex_review=Path(__file__).resolve().parents[1] / "execution" / "codex_review.py",
+        provider_executable=_provider_executable),
         client_derived_routes=cfg.client_derived_routes,
         state_root=str(cfg.state_root) if getattr(cfg, "state_root", None) is not None else None)
 
@@ -423,7 +430,7 @@ def run(config_path: str, *, once: bool, interval: float,
             def _run_checked_once(*, force_refresh: bool = False) -> dict | None:
                 from .. import drift
                 status = drift.quick_check(config_path, force_refresh=force_refresh)
-                changed = set(status["changed"])
+                changed = set(status.get("blocking_changed", []))
                 drift.report_attention(None, status)
                 # This only schedules the existing doctor path after explicit
                 # consent.  It is non-blocking and every error leaves these
@@ -465,7 +472,7 @@ def run(config_path: str, *, once: bool, interval: float,
                 # baseline and never sends a queued job.
                 from .. import drift
                 status = drift.quick_check(config_path, force_refresh=True)
-                changed = set(status["changed"])
+                changed = set(status.get("blocking_changed", []))
                 drift.report_attention(None, status)
                 try:
                     drift.requalify_on_detect(config_path, status)

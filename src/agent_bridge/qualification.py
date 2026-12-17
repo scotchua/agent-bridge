@@ -58,6 +58,9 @@ def identity(component: str, inventory: dict[str, Any]) -> dict[str, Any]:
                      ("lane", "configured_model", "effort", "candidate_model")}}
     elif component == "ollama":
         value = inventory.get("ollama", {})
+    elif component == "gemma_model":
+        entry = inventory.get("ollama", {})
+        value = {key: entry.get(key) for key in ("configured_digest", "model_present")}
     elif component == "gemma_delegate":
         value = inventory.get("gemma", {}).get("delegate", {})
     elif component == "gemma_validator":

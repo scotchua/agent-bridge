@@ -131,7 +131,9 @@ class LocalStatusTests(unittest.TestCase):
     def test_delegate_setup_codes_are_reported_for_direct_and_nested_failures(self):
         codes = ("gemma_delegate_config_invalid", "gemma_delegate_usage_error",
                  "gemma_delegate_import_error", "gemma_delegate_model_mismatch",
-                 "gemma_delegate_endpoint_unreachable", "gemma_delegate_input_invalid")
+                 "gemma_delegate_endpoint_unreachable", "gemma_delegate_input_invalid",
+                 "gemma_summary_input_too_short", "gemma_summary_budget_refused",
+                 "gemma_delegate_invalid_result", "gemma_delegate_internal_error")
         prefix = "RuntimeError: child exited unsuccessfully: GemmaRefusal: "
         for code in codes:
             self.job(status="failed", task="summarize", error=prefix + code)
@@ -146,14 +148,17 @@ class LocalStatusTests(unittest.TestCase):
             **{(task, code): 1 for task in ("summarize", "extract", "classify") for code in codes},
             ("summarize", "unknown_failure"): 1,
         })
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            self.assertEqual(local_status.main(["--config", str(self.config)]), 0)
-        for code in codes:
-            self.assertIn(code, out.getvalue())
-        self.assertNotIn("SECRET", out.getvalue())
-        self.assertNotIn("/private/path", out.getvalue())
-        self.assertNotIn("[R42]", out.getvalue())
+        for flags in ([], ["--work-split"], ["--json"], ["--json", "--work-split"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(local_status.main(["--config", str(self.config), *flags]), 0)
+            for code in codes:
+                self.assertIn(code, out.getvalue())
+            if "--json" in flags:
+                self.assertEqual(json.loads(out.getvalue())["failed_jobs"], result["failed_jobs"])
+            self.assertNotIn("SECRET", out.getvalue())
+            self.assertNotIn("/private/path", out.getvalue())
+            self.assertNotIn("[R42]", out.getvalue())
 
     def test_checkpoint_refusals_show_fixed_triage_reasons_without_contents(self):
         with contextlib.closing(sqlite3.connect(self.queue / "routing.sqlite3")) as db, db:

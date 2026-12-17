@@ -278,6 +278,7 @@ printf '%s' '{\"verdict\":\"approve\",\"findings\":[]}' > \"$out\"
 
     def test_fake_codex_schema_output_and_read_only_argv(self) -> None:
         """Exercise the full review runner without a real subscription call."""
+        (Path(self.temp.name) / "CLAUDE.md").write_text("synthetic ancestor instruction\n", encoding="utf-8")
         brief = Path(self.temp.name) / "brief.md"; brief.write_text("review")
         fake = Path(self.temp.name) / "fake-codex"
         fake.write_text("""#!/bin/sh
@@ -299,6 +300,14 @@ exit 0
                 author_provider="claude", codex_bin=fake, task_root=Path(self.temp.name) / "jobs",
                 codex_home=Path(self.temp.name) / "home")
         self.assertEqual(result["status"], "complete")
+        home = Path(self.temp.name) / "home"
+        (home / "config.toml").write_text('project_doc_fallback_filenames = ["CLAUDE.md"]\n', encoding="utf-8")
+        with mock.patch.object(codex_review.codex_promotion, "admit", return_value=nullcontext(admission)):
+            with self.assertRaisesRegex(codex_review.TaskError, "workspace_contaminated"):
+                codex_review.run_review(
+                    brief=brief, repo=self.repo, base=self.base, classification="synthetic",
+                    author_provider="claude", codex_bin=fake, task_root=Path(self.temp.name) / "jobs",
+                    codex_home=home)
         argv = codex_review._review_command(fake, None, None, self.repo, Path(self.temp.name) / "out")
         self.assertIn("-s", argv); self.assertEqual(argv[argv.index("-s") + 1], "read-only")
         self.assertNotIn("workspace-write", argv)

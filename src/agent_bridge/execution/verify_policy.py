@@ -8,7 +8,8 @@ and reported as a bare ``TaskError`` twenty seconds later (jobs d8e5763d,
 
 The policy is deliberately small: a fixed allowlist of programs named without
 a path, Python limited to its two test runners as modules, git limited to
-read-only subcommands, and no control characters anywhere in an argument.
+read-only subcommands, Claude limited to plugin tests, and no control characters
+anywhere in an argument.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ class VerifyPolicyError(ValueError):
 
 
 ALLOWED_VERIFY_PROGRAMS = frozenset(
-    {"git", "pytest", "python", "python3", "npm", "pnpm", "yarn", "cargo", "go"})
+    {"git", "pytest", "python", "python3", "npm", "pnpm", "yarn", "cargo", "go", "claude"})
 PYTHON_PROGRAMS = frozenset({"python", "python3"})
 PYTHON_TEST_MODULES = ("pytest", "unittest")
 GIT_READ_ONLY = frozenset({"diff", "status"})
@@ -104,6 +105,8 @@ def check_verify_argv(commands: object) -> list[list[str]]:
             raise VerifyPolicyError(MESSAGE_SHAPE)
         program = command[0]
         if not _bare_name(program) or program not in ALLOWED_VERIFY_PROGRAMS:
+            raise VerifyPolicyError(MESSAGE_PROGRAM)
+        if program == "claude" and command[1:3] != ["plugin", "test"]:
             raise VerifyPolicyError(MESSAGE_PROGRAM)
         if program in PYTHON_PROGRAMS and (
                 len(command) < 3 or command[1] != "-m"

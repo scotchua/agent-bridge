@@ -367,6 +367,51 @@ class CapacityIsEvidenceNotAnAssertion(unittest.TestCase):
                                 expected_revision=0)
         self.assertEqual(blocked["state"], "blocked")
 
+    def test_refusal_causes_are_atomic_and_compare_and_set(self):
+        refusal = CapacityObservation("codex", self.clock(), self.clock() + 60,
+                                      False, "quota:over-ceiling")
+        with self.assertRaisesRegex(RoutingError, "refusal_must_be_unavailable"):
+            self.router.record_refusal(CapacityObservation(
+                "codex", self.clock(), self.clock() + 60, True, "quota:over-ceiling"),
+                causes="[]")
+        self.router.record_refusal(refusal, causes='[{"key":"codex|primary|codex|300"}]')
+        self.assertEqual(self.router.refusal_causes("codex")["source"], "quota:over-ceiling")
+        self.assertFalse(self.router.update_refusal_causes(
+            "codex", source="other", observed_at=self.clock(), causes="changed"))
+        self.assertFalse(self.router.end_refusal(
+            "codex", source="other", observed_at=self.clock(), now=self.clock()))
+        self.assertTrue(self.router.update_refusal_causes(
+            "codex", source="quota:over-ceiling", observed_at=self.clock(), causes="changed"))
+        self.assertTrue(self.router.end_refusal(
+            "codex", source="quota:over-ceiling", observed_at=self.clock(), now=self.clock()))
+        row = self.router.capacity_rows()[0]
+        self.assertEqual((row["available"], row["source"]), (0, "quota:over-ceiling"))
+        self.assertLess(row["fresh_until"], self.clock())
+        self.assertEqual(self.router.refusal_causes("codex")["ended_at"], self.clock())
+
+    def test_refusal_cause_hold_is_stored_and_prevents_ending(self):
+        refusal = CapacityObservation("codex", self.clock(), self.clock() + 60,
+                                      False, "quota:over-ceiling")
+        with self.assertRaisesRegex(RoutingError, "refusal_must_be_unavailable"):
+            self.router.record_refusal(CapacityObservation(
+                "codex", self.clock(), self.clock() + 60, True, "quota:over-ceiling"),
+                causes="[]")
+        self.router.record_refusal(refusal, causes='[{"key":"bucket"}]',
+                                   hold_until=self.clock() + 30)
+        record = self.router.refusal_causes("codex")
+        self.assertEqual(record["hold_until"], self.clock() + 30)
+        before = self.router.capacity_rows()[0].copy()
+        self.assertFalse(self.router.end_refusal(
+            "codex", source="quota:over-ceiling", observed_at=self.clock(), now=self.clock()))
+        self.assertEqual(self.router.capacity_rows()[0], before)
+        self.assertFalse(self.router.end_refusal(
+            "codex", source="quota:over-ceiling", observed_at=self.clock() + 1,
+            now=self.clock()))
+        self.router.observe_capacity(CapacityObservation(
+            "codex", self.clock(), self.clock() + 60, True, "available-source"), trusted=True)
+        self.assertFalse(self.router.end_refusal(
+            "codex", source="available-source", observed_at=self.clock(), now=self.clock()))
+
 
 class TheCapacityFingerprint(unittest.TestCase):
     """What a receipt records so a capacity change re-decides at once."""

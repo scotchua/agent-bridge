@@ -43,7 +43,7 @@ def auth_status(peer: str, executable: str, env: dict[str, str]) -> dict[str, An
                          if peer == "claude" else ["login", "status"])]
     # No caller cwd, stdin, raw output, or credentials enter the report.
     with tempfile.TemporaryDirectory(prefix="agent-bridge-health-") as cwd:
-        result = runner.run(argv, cwd=cwd, env=env, stdin_data="", timeout=20,
+        result = runner.run(argv, cwd=cwd, env=runner.env_with_script_runtime(executable, env), stdin_data="", timeout=20,
                             grace=1, stdout_cap=32768, stderr_cap=32768)
     report: dict[str, Any] = {"state": "unknown", "returncode": result.returncode,
                               "network_verified": False}
@@ -87,7 +87,7 @@ def inspect_peer(cfg: Config, peer: str) -> dict[str, Any]:
     spec = cfg.peer(peer)
     env = peer_env(cfg, peer)
     path_cli = preflight.discover_executable(peer)
-    executable = spec.get("executable") or path_cli
+    executable = preflight.resolve_executable(cfg, peer)
     report: dict[str, Any] = {
         "peer": peer, "executable": executable,
         "realpath": os.path.realpath(executable) if executable else None,
@@ -100,8 +100,7 @@ def inspect_peer(cfg: Config, peer: str) -> dict[str, Any]:
     }
     validated: dict[str, Any] | None = None
     try:
-        # check_peer runs the configured executable's pinned version command.
-        # PATH discovery is reported for diagnostics only and is never run.
+        # check_peer verifies the resolved executable and its version policy.
         validated = preflight.check_peer(cfg, peer)
         if peer == "codex":
             preflight.assert_peer_home_has_no_config(env["CODEX_HOME"])
@@ -115,6 +114,7 @@ def inspect_peer(cfg: Config, peer: str) -> dict[str, Any]:
         report["preflight"] = exc.category.value
     if report["preflight"] == "ok":
         validated_target = validated["realpath"]
+        env = runner.env_with_script_runtime(validated["executable"], env)
         report["auth"] = auth_status(peer, validated_target, env)
         report["operator_login_argv"] = [
             validated_target,

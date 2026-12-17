@@ -2,8 +2,16 @@
 
 ## Dependency updates and automatic requalification
 
-When the bridge sees a changed Claude, Codex, Ollama, or certified Gemma
-dependency, it continues to hold only work that needs that dependency. If you
+A compatible Claude or Codex update is reported as drift but does not hold
+queued work. The worker holds that provider if its executable is missing, its
+version check fails, or its required isolation flags cannot be verified. Other
+readiness and admission checks still apply. An Ollama runtime version or binary
+update is recorded as non-blocking attention and does not require a Gemma check.
+Ollama being missing or down does not hold local work; a local job sent then
+fails with an error the caller can see, instead of waiting. Changes to the
+certified Gemma model digest, delegate, or validator still require the Gemma
+check and hold local work until it passes. A stale configured executable path
+is checked against PATH without changing the configuration. If you
 accepted automatic requalification in the upgrade guide, or installed the
 nightly doctor schedule, it starts one detached requalification using the
 normal doctor checks. `auto_requalify: false` overrides an installed schedule;
@@ -65,7 +73,7 @@ This checks both pinned CLIs and their local login visibility. It does not sign 
 | Claude signed out in normal Terminal too | Ask the operator to review the recent failure before authorizing login with the **bridge-pinned** executable. Signing into Claude Desktop is not this check. |
 | Codex signed out | Review the isolated `CODEX_HOME` shown by health. A working desktop/default-home login does not establish this peer's status. |
 | Version mismatch or missing executable | Have the maintainer verify a candidate through the existing canary/promotion process. Do not clear the allowlist or rerun setup to silently select a different CLI. |
-| Different PATH CLI | This is a maintenance warning. The bridge keeps its tested pin. It is not proof of an authentication failure. |
+| Different PATH CLI | This is a maintenance warning. The bridge keeps a usable configured executable; if it is missing or unusable, the bridge searches PATH. It is not proof of an authentication failure. |
 | Structured-output retries exhausted | Claude failed to produce the required response format after its own retries. Ask the maintainer to inspect the CLI/schema interaction; do not log in again or repeatedly resend the same review. No review was completed. |
 | Peer timeout | The configured time limit was reached. Keep the job ID; do not assume this is an authentication failure or raise limits without review. |
 | Unknown | The CLI did not report recognizable status, timed out, or could not be checked. Do not treat unknown as logged out. |

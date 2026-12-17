@@ -21,7 +21,8 @@ peer received it, its classification and its outcome. Never share the state
 directory, config, canary output or backups as troubleshooting attachments.
 
 Client-derived content is refused by default. If the operator enables the
-`peer` or `execution` entry in `client_derived_routes`, the corresponding
+`peer` or `execution` entry in `client_derived_routes` (in
+`<state home>/operator-settings.json`), the corresponding
 local state can contain client-derived prompts, classifications and receipts;
 the setting does not relax the refusals for secrets or credentials.
 
@@ -57,8 +58,8 @@ it still does not schedule cleanup.
 The optional Agent Room keeps its own owner-only state directory (default
 `~/.agent-bridge/chat`): a SQLite file with room messages, jobs, sessions,
 preferences and peer rounds, plus short-lived runtime files holding loopback
-credentials. Round payloads are cleared when a round ends; room history stays
-until you delete the room. See [peer rounds](PEER-ROUNDS.md#context-and-privacy).
+credentials. Round payloads are cleared when a round ends, and terminal round
+records are deleted after 30 days. Room history stays until you delete the room. See [peer rounds](PEER-ROUNDS.md#context-and-privacy).
 
 Hermes job directories live under the room state and are deleted once the reply
 is read; unread directories older than 24 hours are removed at the next Agent
@@ -72,6 +73,11 @@ The optional output router keeps each routed command's full output under the
 orchestration state root (`routing/inline-output/`, owner-only) for 30 days,
 and records content-free metadata (bytes, repository, outcome) in
 `routing/inline-output-routing.jsonl`.
+
+The orchestration state root (`local-queue/`, `execution-queue/`, `routing/`)
+can hold local-worker inputs and drafts, execution briefs and receipts, and
+routing receipts. `agent-bridge-admin cleanup` does not remove these. Only
+`routing/inline-output/` is pruned automatically.
 
 ## Uninstall and provider records
 

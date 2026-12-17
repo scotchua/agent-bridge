@@ -43,7 +43,7 @@ PEER = "codex"
 def _executable(cfg: Config) -> str:
     """The peer binary: the pinned path if configured, otherwise discovered."""
     from .. import preflight
-    return cfg.peer(PEER).get("executable") or preflight.discover_executable(PEER) or PEER
+    return preflight.resolve_executable(cfg, PEER) or PEER
 
 #: Event carrying the session identifier, and the field within it.
 THREAD_STARTED_EVENT = "thread.started"
@@ -172,6 +172,7 @@ def run_consultation(
     env = runner.scrubbed_env(
         {**cfg.peer_extra_env(PEER), "CODEX_HOME": codex_home}
     )
+    env = runner.env_with_script_runtime(argv[0], env)
     result = runner.run(
         argv,
         cwd=workspace,

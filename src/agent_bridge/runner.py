@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -64,6 +65,28 @@ class RunResult:
     def sanitized_argv(self) -> list[str]:
         """argv shape for provenance. Paths kept, no secrets are ever in argv."""
         return list(self.argv)
+
+
+def env_with_script_runtime(executable: str, env: dict[str, str]) -> dict[str, str]:
+    """Add only the Node directory needed by an env-node launcher."""
+    child = dict(env)
+    try:
+        with open(executable, "rb") as handle:
+            first = handle.readline(256).strip()
+    except OSError:
+        return child
+    current_path = child.get("PATH", "")
+    if first != b"#!/usr/bin/env node" or (current_path and shutil.which("node", path=current_path)):
+        return child
+    for directory in (os.path.dirname(os.path.abspath(executable)),
+                      os.path.dirname(os.path.realpath(executable)),
+                      os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin"):
+        node = shutil.which("node", path=directory) if directory else None
+        if node:
+            node_dir = os.path.dirname(os.path.abspath(node))
+            child["PATH"] = node_dir + (os.pathsep + current_path if current_path else "")
+            break
+    return child
 
 
 def run(

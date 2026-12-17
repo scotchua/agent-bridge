@@ -214,6 +214,7 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
     except UnicodeDecodeError as exc:
         raise TaskError("brief must be UTF-8") from exc
     env = codex_task._env()
+    runtime_env = codex_task.runner.env_with_script_runtime(str(codex_bin), env)
     review = compute_range(repo, base, head, env=env)
     task_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(task_root, 0o700)
@@ -242,16 +243,16 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
     codex_task._atomic_json(job / "receipt.json", receipt)
     cleanup = False
     try:
-        node_bin = shutil.which("node", path=env["PATH"])
+        node_bin = shutil.which("node", path=runtime_env["PATH"])
         with codex_promotion.admit(codex_bin, promotion_dir=promotion_dir, node_bin=node_bin) as admission:
             executable = admission.exec_path
-            version = codex_task._run([str(executable), "--version"], cwd=executable.parent, env=env, timeout=30)
+            version = codex_task._run([str(executable), "--version"], cwd=executable.parent, env=runtime_env, timeout=30)
             if version.returncode:
                 raise TaskError("could not identify Codex executable")
             admission.check_reported_version(version.stdout.decode("utf-8", "replace"))
             receipt["codex_cli_version"] = version.stdout.decode("utf-8", "replace").strip()
             receipt["cli_admission"] = admission.receipt()
-            codex_task._assert_no_ancestor_contamination(job)
+            codex_task._assert_no_ancestor_contamination(job, codex_home)
             codex_task.store.secure_mkdir(str(codex_home))
             codex_task.preflight.assert_peer_home_has_no_config(str(codex_home))
             receipt["auth"] = codex_task._auth(executable, codex_home, env)
@@ -262,7 +263,7 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
             output = job / "codex-output.json"
             argv = _review_command(executable, model, reasoning_effort, worktree, output)
             result = codex_task._run(argv,
-                                     cwd=worktree, env={**env, "CODEX_HOME": str(codex_home)},
+                                     cwd=worktree, env={**runtime_env, "CODEX_HOME": str(codex_home)},
                                      timeout=timeout, input_bytes=prompt)
             (job / "codex.stdout").write_bytes(result.stdout)
             (job / "codex.stderr").write_bytes(result.stderr)

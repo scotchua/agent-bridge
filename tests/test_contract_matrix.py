@@ -179,7 +179,8 @@ class MatrixTests(unittest.TestCase):
         outcome = PeerOutcome(category=ErrorCategory.OK, argv=argv, raw_stdout=output['stdout'],
                               raw_last_message=output['last_message'])
         inv = {'executables': {'codex': {'path': '/fixture/codex'}}}
-        with mock.patch.object(codex_backend, 'run_consultation', return_value=outcome) as run:
+        with mock.patch.object(codex_backend, '_executable', return_value='/fixture/codex'), \
+             mock.patch.object(codex_backend, 'run_consultation', return_value=outcome) as run:
             result = drift._consultation_matrix('codex', cfg, inv)
         run.assert_called_once()
         self.assertEqual(result, matrix.evaluate(lane, argv, output))

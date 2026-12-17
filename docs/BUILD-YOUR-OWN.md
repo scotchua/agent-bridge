@@ -41,7 +41,7 @@ implementation this brief is derived from began at about 4,000 lines with
 2,500 lines of tests, and its first version went through four adversarial review
 rounds that produced 40 findings, including two separate cases where two
 correct-looking fixes defeated each other. The current repository is much
-larger, at roughly 50,000 lines of source and 65,000 lines of tests when counted
+larger, at roughly 60,000 lines of source and 80,000 lines of tests when counted
 with `wc -l` over `src/` and `tests/`, because it has since gained
 orchestration, the local lane and Windows work that this brief does not cover. A first build from this brief will be a working v1 with the known
 traps pre-avoided. It will not be as hardened. If you can get a copy of a
@@ -177,8 +177,14 @@ prompt you send:
   by `codex exec` at 0.147.0. Verify this yourself with a bogus key under
   `--strict-config`, with a positive control.
 - Codex discovers `AGENTS.md` by walking **upward** from its working directory.
-  Walk to the filesystem root checking for `AGENTS.md`, `CLAUDE.md`, `.rules`
-  and `.codexrules`, and fail closed on any ancestor you cannot enumerate.
+  Walk to the filesystem root checking for `AGENTS.md`, `AGENTS.override.md`,
+  `.rules` and `.codexrules`, and fail closed on any ancestor you cannot
+  enumerate. For Codex, also check the `project_doc_fallback_filenames` from
+  the job's isolated `CODEX_HOME/config.toml`, with the selected profile's
+  list overriding the top-level list. `CLAUDE.md` is a contaminant for Codex
+  only when configured as a fallback, or when that config cannot be read or
+  parsed (a missing config uses defaults). For Claude peers, always check
+  `CLAUDE.md`. Keep the separate isolated-home config guard in place.
 
 ## The response contract, and the one thing that will waste your money
 
@@ -203,7 +209,7 @@ Shape:
 
 ```json
 {
-  "contract_version": "1",
+  "contract_version": "2",
   "status": "answer | needs_context | refusal",
   "summary": "concise answer",
   "analysis": ["substantive point"],
@@ -389,7 +395,9 @@ legitimate path with no symlink components, and the delete lands on its target.
 
 Every `start` and `continue` requires a `source_classification`. Accept only
 non-sensitive categories in v1 and refuse anything client-derived or
-confidential outright, under every spelling you can think of. Reject unknown
+confidential outright, under every spelling you can think of. (The reference repository
+later added an explicit operator opt-in, `client_derived_routes`; a first build
+should still refuse outright.) Reject unknown
 fields. Apply explicit input and output caps.
 
 ## Tests

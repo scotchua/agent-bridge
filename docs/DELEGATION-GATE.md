@@ -2,7 +2,7 @@
 
 The gate makes the routing decision come first. Neither Claude Code nor the
 Codex CLI can edit a repository through its editing tools until a durable
-routing receipt names the route that owns the work, except for the attended quota override described below. A client whose route
+routing receipt names the route that owns the work, except for the attended quota override and completed-job landing exemption described below. A client whose route
 does not own it is told to dispatch instead of editing. This is enforced by
 the host's own hook mechanism: the tool call is refused by Claude Code or
 Codex when the hook says deny, not by a sentence in an instruction file.
@@ -33,6 +33,11 @@ Covered, with the hook installed and trusted:
   A writing shell command that names a path in another repository
   (`git -C /other commit`, `cd /other && ...`, `cp x /other/y`) needs that
   repository's receipt as well as the working directory's.
+  For opaque commands after a literal directory change, the gate also charges
+  the effective directory’s enclosing repositories and any linked worktree’s
+  shared owner. Unresolved directory changes, including variable expansions,
+  cannot be located; the gate retains its existing working-directory charge.
+  Relative directory changes resolve against the tracked directory and ignore CDPATH.
 * The gate's own state and the hook files. An editing tool, or a shell
   command the heuristic reads as a write, aimed under the state root, at
   the orchestration config, at the stage router's database (and its
@@ -76,6 +81,11 @@ Not covered, stated plainly:
 * A Codex hook that has not been trusted once in Codex's `/hooks` view
   shows "New hook - review required" and does not run. The `report`
   subcommand says whether trust has been recorded.
+* A single literal `git merge --ff-only <remote>/<branch>`, `git pull
+  --ff-only` (optionally `-q`/`--quiet`) or `git fetch` with a fixed safe flag
+  set is not classified as a write. A destination or `+` refspec, `-c`/`--exec`
+  or shell syntax keeps the write classification, and protected-path checks
+  still apply.
 * Shell commands that write in a way the text heuristic does not recognise.
   The heuristic (redirection, `tee`, `sed -i`, `rm`/`mv`/`cp`/`touch`/...,
   writing `git` subcommands including `init`, `clone`, `submodule` and a
@@ -107,7 +117,7 @@ Every decision on a gated call is logged to
 `<state_root>/routing/gate-events.jsonl`: each deny, each allow by receipt,
 each allow outside a repository, and an internal failure once the state root
 is known. Calls the gate classifies as reads or as non-editing tools are not
-logged, so a shell write the heuristic misses leaves no trace here; the log
+logged (except a read that survives the read gate's fast path, see Read gate), so a shell write the heuristic misses leaves no trace here; the log
 shows what the gate judged, not what it did not see.
 
 `git worktree list` (including its flags) and `git worktree prune -n` or
@@ -124,6 +134,45 @@ the exemption. These allows are logged with `worktree_prune_root`, distinct
 from reads and from receipt-backed writes. Git itself refuses to remove a
 checkout with modified or untracked files without `--force`.
 
+## Landing a completed execution job
+
+Patch operands of `git apply` and `git am`, including `--check`, are reads.
+`checkout` and `switch` operands are parsed separately: branch creation does
+not turn a later patch source into a mutation target. Explicit checkout paths
+still undergo protected-path checks. Output redirects to `/dev/null`, including
+`2>/dev/null`, do not count as writes. Real writes into runtime state, routing
+records, or hook files remain denied as `gate_state_protected`.
+
+Claude can land a Codex execution result in the routed stage's repository.
+The gate reads the private execution queue's durable request, completion
+receipt, and captured harness output. The item, stage and repository must
+match the routing receipt; earlier job owners and revisions qualify too.
+The request must name Claude as caller and Codex as provider. The job must
+be complete with `harness_ok: true`,
+a zero process return code and all recorded verification return codes zero.
+The capture must match its recorded stdout hash, and its `patch_sha256` must
+match the current bytes of that job's own `harness/.../changes.patch` under
+the runtime execution queue. Missing, unreadable or mismatched evidence grants
+no landing permission. Existing receipt expiry and live stage ownership
+checks still apply.
+
+This permits literal `git apply [--check] <that-patch>`, branch creation with
+`checkout -b` or `switch -c`/`--create`, `add`, `commit -m`/`--message`, and
+`push [-u|--set-upstream] REMOTE BRANCH` with one explicit remote name and
+one plain branch name. Bare pushes, refspecs containing a colon, leading
+`+`, names starting with `refs`, the symbolic `HEAD`, and pushes to `main`,
+`master` or the remote's default branch (when its local
+`refs/remotes/REMOTE/HEAD` is readable)
+do not qualify. Merging remains with Scott. Commands may use `git -C` and `&&`
+sequencing with literal `cd`. Config overrides, wrappers, redirects and other
+Git operations do not qualify. This is a command-limited landing exemption;
+other implementation writes still receive `routed_elsewhere`. Landing allows
+are logged as `execution_job_landing`, with the matching job IDs; the routing
+receipt continues to name Codex as implementation owner. A refusal for a
+stage with a completed job names that job and its patch landing path instead
+of asking to dispatch the stage again. A changed patch still requires its
+original verified bytes before it can be applied.
+
 ## Automatic routing
 
 ### What decides
@@ -134,7 +183,9 @@ and the order is the point:
 
 1. **Privacy and eligibility.** A repository the operator has not classified
    is retained, always. `client_derived` work is retained unless the operator
-   opted in: either `execution` is listed in `client_derived_routes`, or the
+   opted in: either `execution` is listed in `client_derived_routes` (from
+   `operator-settings.json`; legacy copies in the routing policy apply only by
+   intersection), or the
    repository allows the `local` route, is marked `mechanical_ok`, and the
    policy's local classifications include `client_derived`. Capacity is
    checked last precisely so it can never override this.
@@ -232,7 +283,10 @@ route as unavailable, sourced `quota:over-ceiling`, until the window resets
 available: every snapshot carries an unverified account binding, which
 cannot support routing, but usage inside a window only rises until it
 resets, so an over-ceiling window is good evidence of a refusal. It never
-withdraws a row and never shortens another writer's refusal. A missing,
+withdraws another writer's row. It can expire only its own refusal early when
+a newer valid snapshot shows every causing window reset; a lower number alone
+does not shorten it, and it retains a hold whenever it replaced an earlier
+refusal so it cannot end that refusal early. A missing,
 malformed, stale or future-dated snapshot writes nothing. There is no
 default ceiling; the operator sets it, and the command refuses to run
 without one. A lowered ceiling takes effect on the next run; a raised one
@@ -680,8 +734,9 @@ record). `--json` for the full record. It reports:
    reassigning the stage does. Edits from the other route are denied
    (`routed_elsewhere`) with the instruction to use `execution_dispatch`.
    An expired receipt denies (`routing_receipt_expired`) and says to
-   `stage_renew` then `routing_decide` again. No receipt denies
-   (`no_routing_receipt`) and names the three calls to make.
+   `stage_renew` then `routing_decide` again. `no_routing_receipt` appears
+   when no automatic decision produced a receipt (for example with automatic
+   routing off) and names the three calls to make.
 
 Targets outside any git repository are not gated (`outside_repository`). A
 tool call touching files in two repositories needs a receipt for each. If
@@ -710,7 +765,9 @@ That prints the plan. Add `--apply` to write it. The installer:
 
 Then, once, start Codex and accept the new hook in `/hooks`. Until then
 Codex shows "New hook - review required" and the gate does not run there.
-`--clients claude` or `--clients codex` installs one side only. `--remove`
+`--clients claude` or `--clients codex` installs one side only.
+`--include-post` also installs the Claude-only `PostToolUse` (`Bash`) entry
+used for inline-output measurement. `--remove`
 with `--apply` takes out only our entries and the managed block.
 
 ## Report

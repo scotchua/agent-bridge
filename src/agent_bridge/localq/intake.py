@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .spool import (ALLOWED_CLASSIFICATIONS, MECHANICAL_TASKS, COORDINATOR_CHORES, UNSUPPORTED_KIND_REASON,
-                    AdmissionError, LocalQueue, QueueCaps)
+                    SUMMARY_INPUT_REFUSAL, AdmissionError, LocalQueue, QueueCaps)
 
 
 #: Recognized but not refused: this intake feeds only the on-device model, so
@@ -615,13 +615,13 @@ class AutomaticIntake:
                 submitted = self.queue.submit(
                     task_type=task_type, input=input, params=params, priority=priority,
                     classification=classification, caller=caller, purpose=purpose,
-                    idempotency_key="route:" + request_key)
+                    idempotency_key="route:" + request_key, summary_preflight=True)
             except AdmissionError as exc:
                 if str(exc) in HEALTH_REFUSAL_REASONS:
                     self._record_health_refusal(checkpoint_id=checkpoint_id,
                                                 classification=classification, reason=str(exc))
-                if str(exc) == "quality_disabled":
-                    decision, reason = "refused", "quality_disabled"
+                if str(exc) in {"quality_disabled", SUMMARY_INPUT_REFUSAL}:
+                    decision, reason = "refused", str(exc)
                 else:
                     raise
             else:

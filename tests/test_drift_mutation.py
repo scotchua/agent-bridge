@@ -79,6 +79,7 @@ class DriftMutationTests(unittest.TestCase):
     def test_executable_returns_configured_file(self) -> None:
         executable = self.home / "invented-cli"
         executable.write_bytes(b"invented")
+        executable.chmod(0o755)
         bridge = mock.Mock()
         bridge.peer.return_value = {"executable": str(executable)}
         self.assertEqual(drift._executable("codex", bridge), str(executable.resolve()))
@@ -121,7 +122,8 @@ class DriftMutationTests(unittest.TestCase):
         key = ("invented-config", str(self.home))
         drift._quick_cache[key] = (100 - drift.CACHE_SECONDS, {"cached": True})
         self.addCleanup(drift._quick_cache.pop, key, None)
-        current = {"paths": {}, "gemma": {"delegate": {}, "validator": {}}}
+        current = {"paths": {}, "gemma": {"delegate": {}, "validator": {}},
+                   "executables": {"claude": {}, "codex": {}}}
         with mock.patch.object(drift, "discover_config", return_value="invented-config"), \
              mock.patch.object(drift, "inventory", return_value=current) as inventory, \
              mock.patch.object(drift, "_read_baseline", return_value=None), \
@@ -134,7 +136,8 @@ class DriftMutationTests(unittest.TestCase):
         key = ("invented-config", str(self.home))
         drift._quick_cache[key] = (100.0, {"cached": True})
         self.addCleanup(drift._quick_cache.pop, key, None)
-        current = {"paths": {}, "gemma": {"delegate": {}, "validator": {}}}
+        current = {"paths": {}, "gemma": {"delegate": {}, "validator": {}},
+                   "executables": {"claude": {}, "codex": {}}}
         with mock.patch.object(drift, "discover_config", return_value="invented-config"), \
              mock.patch.object(drift, "inventory", return_value=current) as inventory, \
              mock.patch.object(drift, "_read_baseline", return_value=None), \

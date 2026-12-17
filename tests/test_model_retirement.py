@@ -99,12 +99,15 @@ class RetirementTests(unittest.TestCase):
             self.assertEqual(self.state(catalog("gpt-6-terra")),
                              {"state": "held", "reason": "consent_missing"})
 
-    def test_held_reports_missing_default(self):
+    def test_held_does_not_report_cli_default_when_pinned(self):
+        # The CLI default comes from the user's config.toml, which every
+        # bridge Codex call ignores (--ignore-user-config), so it is not a
+        # reason to hold anything while a model is pinned.
         with patch.object(drift, "_model_catalog", return_value=catalog("gpt-6-sol")):
             result = drift._model_check("fake", configured_model="gpt-5-terra", configured_effort="high",
                                         default_model="missing-default", bridge=self.cfg, home=self.sb.root)
         self.assertIn("no eligible replacement", result["reason"].lower())
-        self.assertIn("missing-default", result["reason"])
+        self.assertNotIn("missing-default", result["reason"])
 
     def test_held_reports_unsupported_effort(self):
         value = {"models": [{"slug": "gpt-5-terra", "supported_reasoning_levels": [{"effort": "low"}]}]}
@@ -112,7 +115,7 @@ class RetirementTests(unittest.TestCase):
              patch.object(drift, "_record_retirement", return_value={"state": "held", "reason": "settings_refused"}):
             result = drift._model_check("fake", configured_model="gpt-5-terra", configured_effort="high",
                                         default_model="missing-default", bridge=self.cfg, home=self.sb.root)
-        self.assertIn("missing-default", result["reason"])
+        self.assertNotIn("missing-default", result["reason"])
         self.assertIn("does not support reasoning effort high", result["reason"])
 
     def test_attention_is_confined_to_supplied_home(self):

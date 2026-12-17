@@ -53,6 +53,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import sqlite3
@@ -397,26 +398,58 @@ def repo_key(path: str) -> str | None:
         current = parent
 
 
-def enclosing_repos(path: str) -> list[str]:
-    """EVERY ancestor of ``path`` that holds ``.git``, outermost last.
+def _linked_worktree_of(worktree: str, repo: str) -> bool:
+    """Verify both directions of Git's linked-worktree administrative links."""
+    try:
+        marker = os.path.join(worktree, ".git")
+        common = os.path.join(repo, ".git")
+        if (os.path.islink(marker) or not os.path.isfile(marker)
+                or os.path.islink(common) or not os.path.isdir(common)):
+            return False
+        with open(marker, encoding="utf-8") as f:
+            line = f.read().strip()
+        if not line.startswith("gitdir: ") or "\n" in line:
+            return False
+        admin = os.path.realpath(os.path.join(worktree, line[8:]))
+        admin_root = os.path.join(os.path.realpath(common), "worktrees")
+        if os.path.dirname(admin) != admin_root or not os.path.isdir(admin):
+            return False
+        with open(os.path.join(admin, "gitdir"), encoding="utf-8") as f:
+            back = f.read().strip()
+        with open(os.path.join(admin, "commondir"), encoding="utf-8") as f:
+            shared = f.read().strip()
+        return (bool(back) and bool(shared)
+                and os.path.realpath(os.path.join(admin, back)) == os.path.realpath(marker)
+                and os.path.realpath(os.path.join(admin, shared)) == os.path.realpath(common))
+    except (OSError, ValueError, UnicodeError):
+        return False
 
-    ``repo_key`` returns the nearest one, which is the right answer for
-    *keying* a receipt and the wrong answer for *judging* a call. An
-    adversarial review found the gap and it was reachable end to end with
-    gate-allowed commands only: a client denied at a routed repository root
-    ran ``git init vendor``, which the shell heuristic did not read as a
-    write, and ``vendor`` became its own receipt key. That key had no policy
-    entry, so the automatic decision retained it, and the client then edited
-    and overwrote files inside the very repository it had been routed away
-    from, including files that already existed. Worse, a repository that
-    already contains a submodule or a linked worktree has the same hole with
-    no command at all.
 
-    So judgment considers the whole chain. ``repo_key`` is deliberately left
-    alone: it is also what ``record_decision`` and ``read_receipt`` key
-    receipts by, and repointing it would re-key every receipt already on
-    disk.
-    """
+
+def _worktree_shared_owner(worktree: str) -> str | None:
+    """Find the common repository only after validating both Git links."""
+    try:
+        marker = os.path.join(worktree, ".git")
+        if not stat.S_ISREG(os.lstat(marker).st_mode):
+            return None
+        fd = os.open(marker, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            line = f.read(4096).decode("utf-8").strip()
+        if not line.startswith("gitdir: ") or "\n" in line:
+            return None
+        admin = os.path.realpath(os.path.join(worktree, line[8:]))
+        common = os.path.dirname(os.path.dirname(admin))
+        if os.path.basename(common) != ".git":
+            return None
+        owner = os.path.dirname(common)
+        return owner if _linked_worktree_of(worktree, owner) else None
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
+def _all_enclosing_repos(path: str) -> list[str]:
     found: list[str] = []
     current = os.path.realpath(os.path.abspath(path))
     while True:
@@ -426,6 +459,194 @@ def enclosing_repos(path: str) -> list[str]:
         if parent == current:
             return found
         current = parent
+
+
+def enclosing_repos(path: str) -> list[str]:
+    """Judge every enclosing repo except a verified worktree's own parent.
+
+    Independent nested repositories and submodules cannot shadow an outer
+    receipt. Only a worktree with matching Git administrative links excludes
+    its particular parent; other ancestors remain. Realpath resolution keeps
+    writes through links or paths escaping the worktree charged to the outer
+    repository. Shared Git writes are charged separately by the judge.
+    ``repo_key`` remains unchanged so receipt keys stay stable.
+    """
+    found = _all_enclosing_repos(path)
+    return [repo for i, repo in enumerate(found)
+            if not any(_linked_worktree_of(inner, repo) for inner in found[:i])]
+
+
+# Programs with directly understood operands or read-only behavior. Everything
+# else (including shells, interpreters, wrappers and executable paths) is opaque.
+_TRANSPARENT_SHELL_PROGRAMS = frozenset({
+    "echo", "printf", "ls", "cat", "grep", "egrep", "fgrep", "rg", "head",
+    "tail", "wc", "true", "false", "test", "[", "pwd", "type", "which",
+    "sha256sum", "shasum", "md5", "md5sum", "cksum", "stat", "file", "date",
+    "basename", "dirname", "realpath", "readlink", "cd", "git", "cp", "copy",
+    "xcopy", "robocopy", "rm", "mv", "touch", "mkdir", "rmdir", "tee",
+    "sed", "ln", "install", "chmod", "chown", "truncate", "dd", "tar",
+})
+
+
+def _literal_directory(word: str, current: str | None) -> str | None:
+    if not word or word.startswith("-") or any(c in word for c in "$`*?["):
+        return None
+    if word.startswith("~"):
+        if word != "~" and not word.startswith("~/"):
+            return None
+        word = os.path.expanduser(word)
+    if current is None:
+        return os.path.realpath(word) if os.path.isabs(word) else None
+    return os.path.realpath(os.path.join(current, word))
+
+
+def _effective_directories(commands: list, cwd: str) -> list[str | None]:
+    """Directory before each command; None means a change could not be resolved."""
+    current = os.path.realpath(cwd)
+    stack: list[str | None] = []
+    result: list[str | None] = []
+    for words, _ in commands:
+        result.append(current)
+        if not words:
+            continue
+        name = _program_name(words[0]).lower()
+        if name in {"cd", "pushd"}:
+            args = words[1:]
+            if name == "cd" and len(args) == 2 and args[0] in {"--", "-P", "-L"}:
+                args = args[1:]
+            target = _literal_directory(args[0], current) if len(args) == 1 else None
+            if name == "pushd" and target is not None:
+                stack.append(current)
+            current = target
+        elif name == "popd":
+            current = stack.pop() if current is not None and len(words) == 1 and stack else None
+    return result
+
+
+def _opaque_shell_command(words: list[str]) -> bool:
+    if not words:
+        return False
+    program = words[0]
+    return ("/" in program or "\\" in program
+            or _program_name(program).lower() not in _TRANSPARENT_SHELL_PROGRAMS)
+
+
+def _fallback_directories(command: str, cwd: str) -> set[str]:
+    """Add-only candidates for syntax the shell parser cannot represent."""
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|(){}\n")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words = list(lexer)
+    except Exception:
+        return set()
+    origin = os.path.realpath(cwd)
+    current = origin
+    result: set[str] = set()
+    change = False
+    for word in words:
+        if word in {"cd", "pushd"}:
+            change = True
+            continue
+        if change and word in {"--", "-P", "-L"}:
+            continue
+        if not word or word.startswith("-") or all(c in ";&|(){}\n" for c in word):
+            change = False
+            continue
+        candidates = [_literal_directory(word, origin), _literal_directory(word, current)]
+        for candidate in candidates:
+            if candidate and os.path.isdir(candidate):
+                result.add(candidate)
+        if change and candidates[1] and os.path.isdir(candidates[1]):
+            current = candidates[1]
+        change = False
+    return result
+
+
+def _legacy_git_working_directories(commands: list, cwd: str) -> list[str]:
+    """Resolve literal cd and Git -C options, including attached -C paths."""
+    current = os.path.realpath(cwd)
+    result = []
+    for words, _ in commands:
+        if not words:
+            continue
+        name = _program_name(words[0]).lower()
+        if name == "cd" and len(words) == 2:
+            current = os.path.realpath(os.path.join(current, words[1]))
+        elif name == "git":
+            target = current
+            index = 1
+            git_dir = False
+            work_tree = None
+            while index < len(words):
+                word = words[index]
+                if word == "-C" and index + 1 < len(words):
+                    index += 1
+                    target = os.path.realpath(os.path.join(target, words[index]))
+                elif word.startswith("-C") and len(word) > 2:
+                    target = os.path.realpath(os.path.join(target, word[2:]))
+                elif word in ("--git-dir", "--work-tree") and index + 1 < len(words):
+                    index += 1
+                    if word == "--git-dir":
+                        git_dir = True
+                    else:
+                        work_tree = words[index]
+                elif word.startswith("--git-dir="):
+                    git_dir = True
+                elif word.startswith("--work-tree="):
+                    work_tree = word.split("=", 1)[1]
+                elif word in ("-c", "--namespace"):
+                    index += 1
+                elif not word.startswith("-"):
+                    break
+                index += 1
+            if _simple_shell_writes(words) or _simple_shell_writes([words[0], *words[index:]]):
+                if git_dir and work_tree is not None:
+                    target = os.path.realpath(os.path.join(target, work_tree))
+                result.append(target)
+    return result
+
+
+
+def _git_working_directories(commands: list, cwd: str) -> list[str]:
+    """Resolve literal cd and Git -C options, including attached -C paths."""
+    result = []
+    for (words, _), current in zip(commands, _effective_directories(commands, cwd)):
+        if not words:
+            continue
+        name = _program_name(words[0]).lower()
+        if name == "git":
+            target = current if current is not None else os.path.realpath(cwd)
+            index = 1
+            git_dir = False
+            work_tree = None
+            while index < len(words):
+                word = words[index]
+                if word == "-C" and index + 1 < len(words):
+                    index += 1
+                    target = os.path.realpath(os.path.join(target, words[index]))
+                elif word.startswith("-C") and len(word) > 2:
+                    target = os.path.realpath(os.path.join(target, word[2:]))
+                elif word in ("--git-dir", "--work-tree") and index + 1 < len(words):
+                    index += 1
+                    if word == "--git-dir":
+                        git_dir = True
+                    else:
+                        work_tree = words[index]
+                elif word.startswith("--git-dir="):
+                    git_dir = True
+                elif word.startswith("--work-tree="):
+                    work_tree = word.split("=", 1)[1]
+                elif word in ("-c", "--namespace"):
+                    index += 1
+                elif not word.startswith("-"):
+                    break
+                index += 1
+            if _simple_shell_writes(words) or _simple_shell_writes([words[0], *words[index:]]):
+                if git_dir and work_tree is not None:
+                    target = os.path.realpath(os.path.join(target, work_tree))
+                result.append(target)
+    return list(dict.fromkeys([*result, *_legacy_git_working_directories(commands, cwd)]))
 
 
 def receipt_name(repo: str, retained_by: str | None = None) -> str:
@@ -1361,7 +1582,7 @@ def _shell_write_targets(command: str, cwd: str) -> list[tuple[str, bool]] | Non
     for command_index, (raw_words, redirects) in enumerate(commands):
         words = [_shell_words(raw)[0] for raw in raw_words]
         for operator, target in redirects:
-            if operator != "<":
+            if operator != "<" and _shell_words(target)[0] != "/dev/null":
                 add(_shell_words(target)[0], target)
         if not words:
             continue
@@ -1494,10 +1715,32 @@ def _shell_write_targets(command: str, cwd: str) -> list[tuple[str, bool]] | Non
             if index >= len(args):
                 return None
             subcommand = args[index]
-            if subcommand == "checkout":
-                # Checkout operands can be branches or paths, and checkout
-                # can write the latter. Keep the conservative operand scan.
-                return None
+            if subcommand in {"checkout", "switch"}:
+                # Branch names/revisions are not file destinations. Explicit
+                # path operands (and ambiguous checkout operands) still are.
+                operands = args[index + 1:]
+                raw_operands = raw_args[index + 1:]
+                position = 0
+                branch = False
+                while position < len(operands):
+                    operand = operands[position]
+                    if operand in {"-b", "-B", "-c", "-C", "--create", "--force-create"}:
+                        position += 2
+                        branch = True
+                        continue
+                    if operand == "--":
+                        for value, raw in zip(operands[position + 1:], raw_operands[position + 1:]):
+                            resolved = _command_paths(shlex.quote(value), base)
+                            if _shell_target_expands(raw):
+                                return None
+                            targets.extend((path, False) for path in resolved)
+                        break
+                    if not operand.startswith("-") and subcommand == "checkout" and not branch:
+                        if _shell_target_expands(raw_operands[position]):
+                            return None
+                        targets.extend((path, False) for path in
+                                       _command_paths(shlex.quote(operand), base))
+                    position += 1
             if any(_shell_target_expands(raw) for raw in raw_args[index + 1:]):
                 return None
             # Unless both locations are explicit, git may discover its
@@ -1587,6 +1830,9 @@ def shell_writes(command: str) -> bool:
         return False
     commands = _shell_commands(command)
     if commands is not None:
+        # Keep redirect envelopes for the reader/device check in _judge_write:
+        # a null sink does not make an otherwise opaque command read-only.
+        # _shell_write_targets omits the null sink itself as a mutation target.
         return any(any(operator != "<" for operator, _ in redirects)
                    or _simple_shell_writes(words) for words, redirects in commands)
     return (any(pattern.search(command) for pattern in _WRITE_PATTERNS)
@@ -2847,7 +3093,150 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
             return task_decision
     # Every enclosing repository, so a nested .git cannot shadow an outer
     # routed decision. See enclosing_repos for the escape this closes.
-    repos = tuple(sorted({repo for path in paths for repo in enclosing_repos(path)}))
+    repo_set = {repo for path in paths for repo in enclosing_repos(
+        os.path.realpath(os.path.join(cwd, path)) if kind == "edit" else path)}
+    if kind == "shell":
+        commands = _shell_commands(command)
+        # The shared parser conservatively rejects some literal readers. Parse
+        # those through its existing reader grammar without changing the parser.
+        fallback_reader = False
+        if commands is None:
+            match = re.match(r"^(\s*)(\[|which|stat|file|date|basename|dirname|realpath|readlink)(?=\s|$)", command)
+            if match:
+                rewritten = match.group(1) + "test" + command[match.end():]
+                parsed = _shell_commands(rewritten)
+                parsed_targets = _shell_write_targets(rewritten, cwd)
+                if parsed is not None and parsed_targets is not None:
+                    parsed[0][0][0] = match.group(2)
+                    commands, targets = parsed, parsed_targets
+                    resolved_targets = fallback_reader = True
+        git_paths = _git_working_directories(commands, cwd) if commands is not None else []
+        # A shell write from a linked worktree can affect its owner.
+        redirects = [target for _, entries in commands for operator, target in entries
+                     if operator != "<"] if commands is not None else []
+        def null_sink(path: str, has_input: bool = False) -> bool:
+            # Shell redirect targets are POSIX spellings on every platform
+            # (Git Bash on Windows too), so normalize them as POSIX paths.
+            normalized = posixpath.normpath(path)
+            if normalized.startswith("//"):
+                normalized = normalized[1:]
+            return (normalized in {"/dev/null", os.devnull, "/dev/tty"}
+                    or (not has_input and (normalized in {"/dev/stdout", "/dev/stderr"}
+                        or re.fullmatch(r"/dev/fd/\d+", normalized) is not None)))
+
+        safe_readers = {"echo", "printf", "ls", "cat", "grep", "egrep", "fgrep",
+                        "rg", "head", "tail", "wc", "true", "false", "test", "[",
+                        "pwd", "type", "which", "sha256sum", "shasum", "md5",
+                        "md5sum", "cksum", "stat", "file", "date", "basename",
+                        "dirname", "realpath", "readlink", "cd"}
+
+        def safe_command(words: list[str]) -> bool:
+            if not words:
+                return True
+            name = _program_name(words[0]).lower()
+            if name == "git":
+                return (len(words) > 1 and words[1] in {
+                    "status", "log", "show", "rev-parse", "ls-files"}
+                    and not any(arg.startswith(("--output", "-o")) for arg in words[2:]))
+            return name in safe_readers and not _simple_shell_writes(words)
+
+        null_only = (resolved_targets and commands is not None and redirects
+                     and all(safe_command(words) for words, _ in commands)
+                     and all(null_sink(target, any(op in {"<", "<>"} for op, _ in entries))
+                             for _, entries in commands for operator, target in entries
+                             if operator != "<")
+                     and (fallback_reader or all(null_sink(path) for path in paths))
+                     and all(null_sink(path) for path, _ in targets))
+        if null_only and fallback_reader:
+            repo_set.clear()
+        if not null_only:
+            extra_dirs = set()
+            if commands is None:
+                extra_dirs.update(_fallback_directories(command, cwd))
+            else:
+                for (words, entries), directory in zip(commands, _effective_directories(commands, cwd)):
+                    if directory is None or directory == os.path.realpath(cwd) or not words:
+                        continue
+                    relative = (any(not os.path.isabs(target) for _, target in entries)
+                                or (_program_name(words[0]).lower() not in {"echo", "printf"}
+                                    and any(not arg.startswith("-") and not os.path.isabs(arg)
+                                            for arg in words[1:])))
+                    if _opaque_shell_command(words) or (not resolved_targets and relative
+                                                        and _program_name(words[0]).lower() not in {"cd", "pushd", "popd"}):
+                        extra_dirs.add(directory)
+            for directory in extra_dirs:
+                repo_set.update(enclosing_repos(directory))
+                for worktree in _all_enclosing_repos(directory):
+                    owner = _worktree_shared_owner(worktree)
+                    if owner:
+                        repo_set.add(owner)
+        if not null_only:
+            # Charge target chains and each linked worktree's shared owner.
+            for path in [*paths, *git_paths]:
+                chain = _all_enclosing_repos(path)
+                repo_set.update(chain)
+                for worktree in chain:
+                    owner = _worktree_shared_owner(worktree)
+                    if owner:
+                        repo_set.add(owner)
+        if not null_only:
+            for worktree in _all_enclosing_repos(cwd):
+                owner = _worktree_shared_owner(worktree)
+                if owner:
+                    repo_set.update((worktree, owner))
+    else:
+        raw_paths = _edit_paths(client, tool_input, "")
+        edit_targets = list(paths)
+        ecma_whitespace = ("\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
+                           "\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+                           "\u2007\u2008\u2009\u200a\u2028\u2029\u202f"
+                           "\u205f\u3000\ufeff")
+        for raw in raw_paths:
+            trimmed = raw.strip(ecma_whitespace)
+            if raw != trimmed or trimmed.startswith("~"):
+                edit_targets.append(os.path.join(cwd, os.path.expanduser(trimmed)))
+                for worktree in _all_enclosing_repos(cwd):
+                    owner = _worktree_shared_owner(worktree)
+                    if owner:
+                        repo_set.add(owner)
+        for path in edit_targets:
+            lexical = os.path.normpath(os.path.join(cwd, path))
+            repo_set.update(enclosing_repos(lexical))
+            repo_set.update(enclosing_repos(os.path.realpath(os.path.join(cwd, path))))
+            resolved = os.path.realpath(os.path.join(cwd, path))
+            entry = os.path.join(os.path.realpath(os.path.dirname(os.path.join(cwd, path))),
+                                 os.path.basename(path))
+            repo_set.update(enclosing_repos(os.path.dirname(entry)))
+            # Walk lexical ancestors too: resolving the target first can hide
+            # the worktree when a link points outside it.
+            current = lexical
+            worktrees = set(_all_enclosing_repos(resolved))
+            while True:
+                worktrees.add(current)
+                parent = os.path.dirname(current)
+                if parent == current:
+                    break
+                current = parent
+            for worktree in worktrees:
+                owner = _worktree_shared_owner(worktree)
+                if not owner:
+                    continue
+                def git_component(target: str) -> bool:
+                    return any(part.casefold() == ".git" for part in target.split(os.sep))
+
+                try:
+                    info = os.lstat(resolved)
+                    linked = stat.S_ISREG(info.st_mode) and info.st_nlink > 1
+                except FileNotFoundError:
+                    linked = False
+                except (OSError, ValueError):
+                    linked = True
+                if (git_component(os.path.join(cwd, path)) or git_component(resolved)
+                        or not _under(resolved, worktree)
+                        or not _under(os.path.dirname(entry), worktree)
+                        or os.pardir in path.split(os.sep) or linked):
+                    repo_set.add(owner)
+    repos = tuple(sorted(repo_set))
     if not repos:
         return Decision("allow", "outside_repository",
                         "no repository holds the target; the gate covers repositories")
@@ -2988,6 +3377,7 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
     def judge_held() -> Decision:
         governing: dict[str, dict[str, Any]] = {}
         overrides: list[Decision] = []
+        landing_jobs: dict[str, list[str]] = {}
         for repo in repos:
             if monotonic() >= budget_ends:
                 return out_of_time()
@@ -3045,6 +3435,27 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                     f"{_receipt_repair_advice(receipt, decide is not None)}.", repos, receipt)
             if receipt["owner_route"] != client:
                 route = receipt["owner_route"]
+                from . import landing
+                completed = landing.completed_jobs(state_root, repo, receipt, client)
+                if completed and kind == "shell" and landing.permits(command, cwd, repo, completed):
+                    if capacity_db is not None:
+                        stale = stage_binding(capacity_db, receipt, now)
+                        if stale is not None:
+                            return Decision("deny", stale, "landing stage ownership is no longer live", repos, receipt)
+                    governing[repo] = receipt
+                    landing_jobs[repo] = [job for job, _ in completed]
+                    continue
+                if not completed:
+                    completed = landing.completed_jobs(state_root, repo, receipt, client, verify_patch=False)
+                if completed:
+                    job, patch = completed[0]
+                    return Decision(
+                        "deny", "routed_elsewhere",
+                        f"delegation-first gate: stage {receipt.get('item_id')}/{receipt.get('stage')} "
+                        f"in {repo} is routed to {route}. Completed job {job} is ready to land: "
+                        f"create a branch, git apply {shlex.quote(patch)}, then add/commit/push in that repository "
+                        "after the patch hash validates. "
+                        "Other implementation writes remain routed to the assigned provider.", repos, receipt)
                 call = "work_route_local" if route == "local" else "execution_dispatch"
                 automatic = ((" The routing decision was made automatically: "
                               + str(receipt.get("code", "")) + ".")
@@ -3074,6 +3485,10 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
             return Decision(first.permission, first.code, first.reason, first.repos, first.receipt,
                             extra=first.extra, also_log=tuple(rest))
         receipt = governing[repos[0]]
+        if landing_jobs:
+            return Decision("allow", "execution_job_landing",
+                            "landing a verified completed execution job; implementation ownership is unchanged",
+                            repos, receipt, extra={"landing_jobs": landing_jobs})
         return Decision("allow", "routing_receipt_valid",
                         f"stage {receipt.get('item_id')}/{receipt.get('stage')} is owned by this route",
                         repos, receipt)

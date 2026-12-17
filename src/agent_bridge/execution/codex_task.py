@@ -263,9 +263,7 @@ MAX_SNAPSHOT_BYTES=256*1024*1024
 MAX_SNAPSHOT_FILE_BYTES=64*1024*1024
 SNAPSHOT_CHUNK_BYTES=1024*1024
 
-def _relevant_paths(repo:Path,env)->list[str]:
-    """Every path git considers not-clean, from a single NUL-delimited status."""
-    raw=_git(repo,"status","--porcelain=v2","--untracked-files=all","-z",env=env)
+def _parse_porcelain_v2_z(raw:str)->list[str]:
     paths=[];fields=raw.split("\x00");i=0
     while i<len(fields):
         entry=fields[i];i+=1
@@ -282,7 +280,12 @@ def _relevant_paths(repo:Path,env)->list[str]:
             paths.append(entry.split(" ",10)[-1] if kind=="u" else entry[2:])
     return sorted(set(p for p in paths if p))
 
-def _content_snapshot(repo:Path,env)->dict:
+def _relevant_paths(repo:Path,env)->list[str]:
+    """Every path git considers not-clean, from a single NUL-delimited status."""
+    raw=_git(repo,"status","--porcelain=v2","--untracked-files=all","-z",env=env)
+    return _parse_porcelain_v2_z(raw)
+
+def _content_snapshot(repo:Path,env,*,raw_status:str|None=None)->dict:
     """Bounded hash of the content of every not-clean file.
 
     Bounded, and a breach of the bound is a refusal rather than a smaller
@@ -290,7 +293,7 @@ def _content_snapshot(repo:Path,env)->dict:
     never checked. The bound is deliberately far above any repository this
     lane is meant to run in.
     """
-    paths=_relevant_paths(repo,env)
+    paths=_relevant_paths(repo,env) if raw_status is None else _parse_porcelain_v2_z(raw_status)
     if len(paths)>MAX_SNAPSHOT_FILES:
         raise TaskError("source snapshot exceeds the file bound; refusing to run without integrity coverage")
     digest=hashlib.sha256();total=0
@@ -375,10 +378,11 @@ def _hash_regular_file(target:Path,digest,budget:int)->int:
         os.close(descriptor)
 
 def _source_state(repo:Path,env):
+    raw_status=_git(repo,"status","--porcelain=v2","--untracked-files=all","-z",env=env)
     return {"head":_git(repo,"rev-parse","HEAD",env=env),
-            "status":_git(repo,"status","--porcelain=v2","--untracked-files=all",env=env),
+            "status":raw_status,
             "config_sha256":_sha(repo/".git"/"config"),
-            "content":_content_snapshot(repo,env)}
+            "content":_content_snapshot(repo,env,raw_status=raw_status)}
 
 def _source_integrity_reasons(before,after):
     """Return the closed, operator-safe names of changed source components."""
@@ -694,7 +698,7 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
     result.duration_seconds=time.monotonic()-started
     return result
 
-def _assert_no_ancestor_contamination(job:Path):
+def _assert_no_ancestor_contamination(job:Path,codex_home:Path):
     """Refuse if anything above this disposable job directory is contaminated.
 
     Deliberately does not inspect the worktree itself: that is the caller's
@@ -705,7 +709,9 @@ def _assert_no_ancestor_contamination(job:Path):
     instruction file nobody meant to expose to this job.
     """
     try:
-        preflight.assert_workspace_clean(str(job))
+        preflight.assert_workspace_clean(
+            str(job), peer="codex", codex_home=str(codex_home),
+            record_to=str(job/"last-contamination.json"))
     except BrokerError as exc:
         raise TaskError(f"ancestor instruction-file check failed: {exc.category.value}") from exc
 
@@ -718,11 +724,12 @@ def run_task(*,codex_bin:Path,promotion_dir:Path|None=None,job_source:Path|None=
     codex_promotion.py. The task then executes the path admission verified,
     never the launcher name.
     """
-    node_bin=shutil.which("node",path=_env()["PATH"])
+    runtime_env=runner.env_with_script_runtime(str(codex_bin),_env())
+    node_bin=shutil.which("node",path=runtime_env["PATH"])
     try:
         with codex_promotion.admit(codex_bin,promotion_dir=promotion_dir,node_bin=node_bin) as admission:
             return _run_admitted(codex_bin=admission.exec_path,admission=admission,
-                                 job_source=job_source,**kwargs)
+                                 job_source=job_source,runtime_env=runtime_env,**kwargs)
     except codex_promotion.AdmissionRefused as exc:
         raise TaskError(f"Codex CLI admission refused: {exc}") from exc
 
@@ -732,7 +739,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
                   client_derived_routes: tuple[str, ...] = (),exception_id:str|None=None,
                   verify_argv:list[list[str]]|None=None,base:str="HEAD",timeout:int=900,
                   verify_timeout:int|None=None,cleanup_timeout:int=60,job_source:Path|None=None,
-                  verification_default:str|None=None):
+                  verification_default:str|None=None,runtime_env:dict[str,str]|None=None):
     # The operator settings file decides; the argument is the legacy fallback.
     client_derived_routes=operator_settings.client_derived_routes(legacy=[client_derived_routes])
     if classification not in ALLOWED_CLASSIFICATIONS and not (
@@ -764,6 +771,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
     except verify_policy.VerifyPolicyError as exc:
         raise TaskError(str(exc)) from None
     env=_env()
+    codex_runtime_env=runtime_env or runner.env_with_script_runtime(str(codex_bin),env)
     manifest,manifest_sha256,pinned_git_dir=_pinned_source(job_source,base)
     source_before=None if manifest is not None else _source_state(repo,env)
     source_checks=[]
@@ -778,7 +786,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
     backend=_require_confinement(classification,client_derived_opt_in=(
         classification == "client_derived" and "execution" in client_derived_routes))
     base_sha=manifest["commit"] if manifest is not None else _git(repo,"rev-parse","--verify",f"{base}^{{commit}}",env=env)
-    version=_run([str(codex_bin),"--version"],cwd=codex_bin.parent,env=env,timeout=30)
+    version=_run([str(codex_bin),"--version"],cwd=codex_bin.parent,env=codex_runtime_env,timeout=30)
     if version.returncode: raise TaskError("could not identify Codex executable")
     admission.check_reported_version(version.stdout.decode("utf-8","replace"))
     task_root.mkdir(mode=0o700,parents=True,exist_ok=True); os.chmod(task_root,0o700)
@@ -808,13 +816,13 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
     _atomic_json(job/"receipt.json",receipt)
     pending_exc=None
     try:
-        _assert_no_ancestor_contamination(job)
+        _assert_no_ancestor_contamination(job,codex_home)
         store.secure_mkdir(str(codex_home))
         try:
             preflight.assert_peer_home_has_no_config(str(codex_home))
         except BrokerError as exc:
             raise TaskError(f"isolated CODEX_HOME carries unexpected config: {exc.category.value}") from exc
-        receipt["auth"]=_auth(codex_bin,codex_home,env)
+        receipt["auth"]=_auth(codex_bin,codex_home,codex_runtime_env)
         receipt["codex_home_inventory"]=preflight.peer_home_inventory(str(codex_home))
         if manifest is not None:
             _source_checkpoint(job_source,manifest,"before_generation_worktree",source_checks)
@@ -824,7 +832,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
         marker=(gen/".git").read_bytes()
         last_message_file=job/"codex-last-message.txt"
         argv=_command(codex_bin,model,reasoning_effort,gen,last_message_file)
-        codex_env={**env,"CODEX_HOME":str(codex_home)}
+        codex_env={**codex_runtime_env,"CODEX_HOME":str(codex_home)}
         outbound=("TASK BRIEF\n\n"+brief_text).encode()
         _release_send(outbound,"codex",classification,job,client_derived_routes,exception_id)
         r=_run(argv,cwd=gen,env=codex_env,timeout=timeout,input_bytes=outbound)

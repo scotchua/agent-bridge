@@ -25,10 +25,21 @@ version-specific fact.
 | Claude | whatever `agent-bridge-setup` pinned | `2.1.229 (Claude Code)` |
 | Codex | whatever `agent-bridge-setup` pinned | `codex-cli 0.147.0` |
 
-A second Claude install exists at `claude`, on
-`$PATH`, which reported `2.1.235` during this build and auto-updated mid-session
-from `2.1.234`. The bridge pins by absolute path **and** asserts the version, so
+These two rows are the original measurements. Later evidence in this
+repository names newer versions: a canary run at `codex-cli 0.153.3`
+(`docs/canary-runs/2026-09-04-codex-cli-0.153.3.md`), `codex-cli 0.160.1`
+(`docs/DELEGATION-GATE.md`) and Claude Code `2.1.277` (`README.md`).
+
+A second Claude install exists on `$PATH`. It
+reported `2.1.235` during this build and auto-updated mid-session from
+`2.1.234`. The bridge pins by absolute path **and** asserts the version, so
 whichever install is first on `$PATH` cannot silently become the peer.
+
+The drift doctor requires every flag in `CODEX_FLAGS` and `CLAUDE_FLAGS`
+(`src/agent_bridge/drift.py`) to appear in the CLI's `--help`. Only some of
+those flags have behavioural measurements below. The rest are checked for
+presence only, including `--ignore-rules`, `--effort`, `--permission-mode` and
+`--no-session-persistence`.
 
 ## Re-verifying a new peer version
 
@@ -348,7 +359,8 @@ closed rather than guessed around.
 `-s read-only` restricts writes. It is not a filesystem read boundary and is
 not claimed as one anywhere in this implementation. This is the same scoped
 acceptance the existing `codex-bridge` carries, not a new or smaller risk. The
-controls that actually apply are: client-derived content is refused, the
+controls that actually apply are: client-derived content is refused unless the
+operator opts a route in through `client_derived_routes`, the
 workspace is empty and per-conversation, no user config or `.rules` are loaded,
 the environment is scrubbed of credentials, and the peer is instructed not to
 inspect the filesystem. An instruction is not a control. Treat it as one layer,
@@ -447,8 +459,10 @@ gap in this project is named rather than assumed away.
   is used by this gate, on either host, so one receipt continues to mean
   one thing regardless of which host is asking.
 
-**Baseline hook wall time, before any code in this build exists.** `Read` is
-not in any matcher today, so `gate.classify` returns `("other", [])` and the
+**Baseline hook wall time, before any code in this build exists.** (The read
+gate has since shipped: `Read` is now in the Claude matcher, `MATCHERS` and
+`READ_TOOLS` in `gate.py`.) At the time of this baseline `Read` was not in any
+matcher, so `gate.classify` returns `("other", [])` and the
 call is allowed, unlogged. Invoking the installed gate module 20 times with
 a synthetic `Read` `PreToolUse` payload measured a median of 86 ms per call
 (mean 86 ms, min 82 ms, max 93 ms) on this machine: interpreter start,

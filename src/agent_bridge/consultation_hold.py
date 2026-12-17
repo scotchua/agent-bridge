@@ -45,8 +45,41 @@ def mark(cfg: Any, job_id: str, peer: str, *, model: bool = False) -> None:
                           worker_pid=None, attempts=attempts, hold_order=request.get("submission_order", 0), hold_remaining=remaining, **scope)
 
 
+def _peer_only_inventory(cfg: Any, resolved: str | None,
+                         peer_paths: dict[str, str | None]) -> dict[str, Any]:
+    """Probe only consultation peer executables, skipping Ollama and local-model checks."""
+    executables = {name: {"path": peer_paths[name]} for name in ("claude", "codex")}
+    for name, item in executables.items():
+        item.update(
+            version=drift._version(item["path"], drift._quick_run),
+            sha256=drift._sha256(item["path"]),
+        )
+        if name == "codex":
+            item["native_kind"], item["native_sha256"] = drift._codex_native_identity(
+                item["path"], drift._quick_run,
+            )
+            uses_node, node = drift._codex_node(item["path"])
+            if uses_node and not node:
+                item["runtime_missing"] = "node"
+        else:
+            item["native_kind"] = "file_v1"
+            item["native_sha256"] = (
+                item["sha256"] if drift._is_native_executable(item["path"]) else None
+            )
+    return {
+        "version": 1,
+        "at": time.time(),
+        "config_path": resolved,
+        "executables": executables,
+    }
+
+
 def _inventory(cfg: Any) -> dict[str, Any]:
-    return drift.inventory(home=drift._home(), bridge=cfg)
+    home = drift._home()
+    resolved = drift.discover_config(None, home=home)
+    peer_paths = {name: drift._executable(name, cfg) for name in ("claude", "codex")}
+    return _peer_only_inventory(cfg, resolved, peer_paths)
+
 
 
 def schedule(cfg: Any, peer: str, candidate: dict[str, Any] | None = None, *, model: bool = False) -> dict[str, Any]:

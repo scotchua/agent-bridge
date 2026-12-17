@@ -14,7 +14,7 @@ from typing import Any
 
 from . import drift
 from .localq import quality
-from .localq.spool import COORDINATOR_CHORES, MECHANICAL_TASKS, failure_code
+from .localq.spool import COORDINATOR_CHORES, MECHANICAL_TASKS, SUMMARY_INPUT_REFUSAL, failure_code
 from .localq.intake import CHORE_WAIVER_REASONS, CLOSED_REFUSAL_REASONS
 from .orchestration.config import load, OrchestrationConfigError
 
@@ -33,6 +33,22 @@ def _checkpoint_refusals(db: sqlite3.Connection, start: float, now: float) -> li
                 CASE WHEN caller IN ('claude','codex') THEN caller ELSE 'unknown' END,
                 fixed_task_type(task_type), fixed_refusal_reason(reason), COUNT(*)
                 FROM checkpoints WHERE created_at >= ? AND created_at <= ? AND status='refused'
+                GROUP BY 1,2,3 ORDER BY 1,2,3""", (start, now))]
+
+
+def _intake_refusals(db: sqlite3.Connection, start: float, now: float) -> list[dict[str, Any]]:
+    # Preflight refusals have a routing receipt but no failed job, and do not
+    # alter the checkpoint. Older databases may have only checkpoints.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='routing_receipts'").fetchone():
+        return []
+    reasons = CLOSED_REFUSAL_REASONS | {SUMMARY_INPUT_REFUSAL}
+    db.create_function("fixed_intake_reason", 1,
+                       lambda reason: reason if reason in reasons else "unknown_refusal")
+    return [{"caller": caller, "task_type": task, "reason": reason, "count": count}
+            for caller, task, reason, count in db.execute("""SELECT
+                CASE WHEN caller IN ('claude','codex') THEN caller ELSE 'unknown' END,
+                fixed_task_type(task_type), fixed_intake_reason(reason), COUNT(*)
+                FROM routing_receipts WHERE created_at >= ? AND created_at <= ? AND decision='refused'
                 GROUP BY 1,2,3 ORDER BY 1,2,3""", (start, now))]
 
 
@@ -195,6 +211,7 @@ def report(config_path: str, days: int = 7, *, now: float | None = None) -> dict
                            GROUP BY caller, status ORDER BY caller, status""", (start, now))]
         chores = _chore_counts(db, start, now)
         checkpoint_refusals = _checkpoint_refusals(db, start, now)
+        intake_refusals = _intake_refusals(db, start, now)
     feedback_rows = []
     for task, counts in sorted(feedback.items()):
         reviewed = sum(counts[key] for key in ("used", "reworked", "discarded"))
@@ -210,6 +227,7 @@ def report(config_path: str, days: int = 7, *, now: float | None = None) -> dict
                      for (day, caller, purpose, outcome), count in sorted(jobs.items())],
             "feedback": feedback_rows, "checkpoints": checkpoints,
             "failed_jobs": failures, "checkpoint_refusals": checkpoint_refusals,
+            "intake_refusals": intake_refusals,
             "quality_backend_id": cfg.local_backend, "quality_window_days": 14,
             "quality": [{"task_type": task, **row} for task, row in quality_rows.items()],
             "disabled_for_quality": sorted(disabled),
@@ -317,5 +335,8 @@ def main(argv: list[str] | None = None) -> int:
             print("{task_type}\t{error_code}\t{count}".format(**row))
         print("Refused checkpoints by caller, task type and fixed reason:")
         for row in result["checkpoint_refusals"]:
+            print("{caller}\t{task_type}\t{reason}\t{count}".format(**row))
+        print("Refused intake units by caller, task type and fixed reason:")
+        for row in result["intake_refusals"]:
             print("{caller}\t{task_type}\t{reason}\t{count}".format(**row))
     return 0
