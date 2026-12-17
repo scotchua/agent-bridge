@@ -9,7 +9,7 @@ from . import screen
 
 
 class Adapter(Protocol):
-    def run(self, wake_id, session_record, prompt, ceiling) -> tuple[str, str]: ...
+    def run(self, wake_id, session_record, prompt, ceiling, timeout) -> tuple[str, str]: ...
 
 
 class FakeAdapter:
@@ -18,8 +18,9 @@ class FakeAdapter:
         self.reply, self.outcome, self.exception = reply, outcome, exception
         self.prompt = self.ceiling = None
 
-    def run(self, wake_id, session_record, prompt, ceiling):
+    def run(self, wake_id, session_record, prompt, ceiling, timeout):
         self.prompt, self.ceiling = prompt, ceiling
+        self.timeout = timeout
         if self.exception is not None:
             raise self.exception
         return self.outcome, self.reply
@@ -34,9 +35,12 @@ class WakeResult:
 
 
 class WakeCoordinator:
-    def __init__(self, registry, messages, lifecycle, caps, switches, adapter, audit):
+    def __init__(self, registry, messages, lifecycle, caps, switches, adapter, audit, *, timeout=1200):
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float('inf'):
+            raise ValueError('Invalid wake timeout')
         self.registry, self.messages, self.lifecycle = registry, messages, lifecycle
         self.caps, self.switches, self.adapter, self.audit = caps, switches, adapter, audit
+        self.timeout = timeout
 
     def deliver(self, message_id, target_session_id):
         if not self.switches.is_enabled(target_session_id):
@@ -44,7 +48,7 @@ class WakeCoordinator:
             return WakeResult('refused', False)
         routing = self.messages.routing(message_id, target_session_id)
         target = self.registry.lookup_session(target_session_id)
-        if not routing or not target or not self.registry.is_opted_in(target_session_id):
+        if not routing or not target or not self.registry.is_opted_in(target_session_id) or not self.messages.wake_eligible(message_id, target_session_id):
             return WakeResult('refused', False)
         sender, classification, metadata, thread_id = routing
         if not self.caps.check_and_consume(thread_id, target_session_id):
@@ -76,7 +80,7 @@ class WakeCoordinator:
             if not self.switches.is_enabled(target_session_id):
                 outcome = 'cancelled'
                 return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
-            adapter_outcome, reply = self.adapter.run(wake_id, target, prompt, ceiling)
+            adapter_outcome, reply = self.adapter.run(wake_id, target, prompt, ceiling, self.timeout)
             if adapter_outcome == 'reply_posted':
                 result = self.messages.submit(target, sender, reply, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
                 if result == WITHHELD:
@@ -85,6 +89,8 @@ class WakeCoordinator:
                     reply_id, outcome = result, 'reply_posted'
             elif adapter_outcome in ('reply_failed', 'cancelled', 'timed_out'):
                 outcome = adapter_outcome
+        except TimeoutError:
+            outcome = 'timed_out'
         except Exception:
             outcome = 'reply_failed'
         finally:

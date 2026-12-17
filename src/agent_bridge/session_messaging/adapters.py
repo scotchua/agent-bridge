@@ -22,7 +22,7 @@ class CodexAdapter:
                        '-c', 'approval_policy="never"', '--json', '-'),
                       {'CODEX_HOME': self.home}, session_record.cwd, prompt)
 
-    def run(self, wake_id, session_record, prompt, ceiling):
+    def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         # Launch verification, hook checks, R16 accounting and lifecycle tracking
         # are not implemented. A runner here is an offline test double only.
         raise RuntimeError('Codex wakes unavailable: launch not verified')
@@ -43,6 +43,6 @@ class ClaudeAdapter:
                        '--output-format', 'stream-json', '--', prompt),
                       {'CLAUDE_CONFIG_DIR': self.home}, session_record.cwd, '')
 
-    def run(self, wake_id, session_record, prompt, ceiling):
+    def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         launch = self.build(session_record, prompt, ceiling)
         raise RuntimeError('Claude wakes unavailable: launch not verified')

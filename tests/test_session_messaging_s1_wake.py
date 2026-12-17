@@ -3,7 +3,7 @@ import unittest
 import sqlite3
 from pathlib import Path
 
-from agent_bridge.session_messaging.audit import Audit
+from agent_bridge.session_messaging.audit import Audit, is_approval_evidence
 from agent_bridge.session_messaging.caps import Caps
 from agent_bridge.session_messaging.lifecycle import Lifecycle
 from agent_bridge.session_messaging.messages import MessageStore, WITHHELD
@@ -35,6 +35,7 @@ class WakeTests(unittest.TestCase):
     def deliver(self): return self.coordinator.deliver(self.mid, 'target')
 
     def test_full_cycle(self):
+        """Live routes remain disabled until their host-level negative test passes."""
         result = self.deliver()
         self.assertEqual(result.outcome, 'reply_posted'); self.assertTrue(result.released)
         self.assertIn('hello back', self.messages.read(result.reply_id, 'sender'))
@@ -43,6 +44,20 @@ class WakeTests(unittest.TestCase):
         outside = self.adapter.prompt.split('--- BEGIN AGENT DATA ', 1)[0]
         self.assertNotIn('kind', outside)
         self.assertNotIn('message', outside)
+        self.assertNotIn('origin', self.adapter.prompt.lower())
+        self.assertTrue(all(not is_approval_evidence(record) for record in self.audit.records()))
+
+    def test_reply_never_wakes(self):
+        result = self.deliver()
+        self.switches.set_session('sender', True, 'yes')
+        self.assertEqual(self.coordinator.deliver(result.reply_id, 'sender').outcome, 'refused')
+
+    def test_timeout_is_passed_and_released(self):
+        self.adapter.exception = TimeoutError()
+        result = self.deliver()
+        self.assertEqual(self.adapter.timeout, 1200)
+        self.assertEqual(result.outcome, 'timed_out')
+        self.assertTrue(result.released)
 
     def test_instruction_metadata_key_refused_at_submit(self):
         self.assertIsNone(self.messages.submit(self.sender, 'target', 'hello', 'internal',
