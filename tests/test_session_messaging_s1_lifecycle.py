@@ -1,0 +1,63 @@
+import tempfile
+import unittest
+from pathlib import Path
+from agent_bridge.session_messaging.audit import Audit
+from agent_bridge.session_messaging.lifecycle import Lifecycle
+
+
+class Processes:
+    def __init__(self, log): self.log, self.survives = log, False
+    def find(self, wake): self.log.append('find'); return ['child']
+    def terminate(self, wake, found): self.log.append('terminate')
+    def confirm_none_survive(self, wake): self.log.append('confirm'); return not self.survives
+
+class Branches:
+    def __init__(self, log): self.log, self.fails = log, False
+    def create(self, wake): self.log.append('create')
+    def delete(self, wake): self.log.append('delete')
+    def verify_gone(self, wake): self.log.append('verify'); return not self.fails
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name); self.log = []
+        self.audit = Audit(self.path/'audit'); self.p = Processes(self.log); self.b = Branches(self.log)
+        self.l = Lifecycle(self.path/'db', self.audit, self.p, self.b, approval_verifier=lambda x: x == 'valid')
+        self.addCleanup(self.l.close)
+
+    def test_second_instance_refused(self):
+        with self.assertRaises(RuntimeError):
+            Lifecycle(self.path/'db', self.audit, self.p, self.b)
+
+    def test_outcomes_and_exclusive(self):
+        for i, outcome in enumerate(('reply_posted', 'reply_failed', 'cancelled', 'timed_out')):
+            self.assertTrue(self.l.acquire('s', str(i)))
+            self.assertFalse(self.l.acquire('s', 'other'))
+            self.l.running(str(i)); self.assertTrue(self.l.finish(str(i), outcome))
+
+    def test_failure_and_approval(self):
+        self.l.acquire('s', 'w'); self.p.survives = True
+        self.assertFalse(self.l.finish('w'))
+        self.assertFalse(self.l.acquire('s', 'other'))
+        with self.assertRaises(ValueError): self.l.release_disabled('s', 'invalid')
+        with self.assertRaises(ValueError): self.l.release_disabled('s', 'valid')
+        self.p.survives = False; self.assertTrue(self.l.finish('w'))
+        self.l.release_disabled('s', 'valid'); self.assertTrue(self.l.acquire('s', 'other'))
+
+    def test_delete_failure(self):
+        self.l.acquire('s', 'w'); self.b.fails = True
+        self.assertFalse(self.l.finish('w')); self.assertFalse(self.l.acquire('s', 'other'))
+
+    def test_recovery(self):
+        self.l.acquire('s', 'w'); self.l.running('w'); self.log.clear()
+        self.l.close()
+        replacement = Lifecycle(self.path/'db', self.audit, self.p, self.b)
+        self.addCleanup(replacement.close)
+        self.assertEqual(self.log, ['find', 'terminate', 'confirm', 'delete', 'verify'])
+
+    def test_recovery_failure(self):
+        self.l.acquire('s', 'w'); self.p.survives = True
+        self.l.close()
+        l = Lifecycle(self.path/'db', self.audit, self.p, self.b)
+        self.addCleanup(l.close)
+        self.assertFalse(l.acquire('s', 'other')); self.assertNotIn('delete', self.log)

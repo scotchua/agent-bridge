@@ -1,0 +1,137 @@
+"""Durable wake lifecycle. Host supplies process, store and approval interfaces.
+
+ProcessTree exposes find(wake), terminate(wake, found), confirm_none_survive(wake).
+BranchStore exposes create(wake), delete(wake), verify_gone(wake).
+Only trusted operator paths may supply the approval verifier.
+"""
+import hashlib
+import sqlite3
+import time
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
+
+class Lifecycle:
+    def __init__(self, path, audit, processes, branches, *, clock=time.time,
+                 approval_verifier=lambda reference: False):
+        self.path, self.audit = Path(path), audit
+        self.processes, self.branches = processes, branches
+        self.clock, self.approval_verifier = clock, approval_verifier
+        self.ready = False
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = open(str(self.path.resolve()) + '.lock', 'a+b')
+        try:
+            if fcntl is not None:
+                fcntl.flock(self._lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                self._lock.seek(0)
+                msvcrt.locking(self._lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            self._lock.close()
+            raise RuntimeError('Lifecycle database already owned') from None
+        with sqlite3.connect(self.path) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS wakes (wake TEXT PRIMARY KEY, session TEXT NOT NULL, state TEXT NOT NULL, created REAL NOT NULL)')
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS active_wake ON wakes(session) WHERE state != 'released'")
+            db.execute('CREATE TABLE IF NOT EXISTS disabled (session TEXT PRIMARY KEY, reason TEXT NOT NULL)')
+        self.recover()
+
+    def close(self):
+        self.ready = False
+        if not self._lock.closed:
+            self._lock.close()
+
+    def acquire(self, session, wake):
+        if not self.ready or not session or not wake:
+            return False
+        try:
+            with sqlite3.connect(self.path) as db:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('SELECT 1 FROM disabled WHERE session=?', (session,)).fetchone():
+                    return False
+                db.execute('INSERT INTO wakes VALUES (?, ?, ?, ?)', (wake, session, 'registered', self.clock()))
+        except sqlite3.IntegrityError:
+            return False
+        try:
+            self.branches.create(wake)
+        except Exception:
+            self.finish(wake)
+            return False
+        return True
+
+    def running(self, wake):
+        if self._lock.closed:
+            raise RuntimeError('Lifecycle is closed')
+        with sqlite3.connect(self.path) as db:
+            cur = db.execute("UPDATE wakes SET state='running' WHERE wake=? AND state='registered'", (wake,))
+            if cur.rowcount != 1:
+                raise ValueError('Wake is not registered')
+
+    def _fail(self, wake, session, reason):
+        with sqlite3.connect(self.path) as db:
+            db.execute('INSERT OR REPLACE INTO disabled VALUES (?, ?)', (session, reason))
+        self.audit.append('wake_failure', hashlib.sha256(wake.encode()).hexdigest(), reason)
+        return False
+
+    def finish(self, wake, outcome=None):
+        if self._lock.closed:
+            raise RuntimeError('Lifecycle is closed')
+        if outcome not in (None, 'reply_posted', 'reply_failed', 'cancelled', 'timed_out'):
+            raise ValueError('Invalid outcome')
+        with sqlite3.connect(self.path) as db:
+            row = db.execute('SELECT session,state FROM wakes WHERE wake=?', (wake,)).fetchone()
+        if not row:
+            raise ValueError('Unknown wake')
+        session, state = row
+        if state == 'released':
+            return True
+        if state in ('registered', 'running'):
+            try:
+                found = self.processes.find(wake)
+                self.processes.terminate(wake, found)
+                if not self.processes.confirm_none_survive(wake):
+                    return self._fail(wake, session, 'termination_unconfirmed')
+            except Exception:
+                return self._fail(wake, session, 'termination_unconfirmed')
+            with sqlite3.connect(self.path) as db:
+                db.execute("UPDATE wakes SET state='ended' WHERE wake=?", (wake,))
+        try:
+            self.branches.delete(wake)
+            if not self.branches.verify_gone(wake):
+                return self._fail(wake, session, 'deletion_unconfirmed')
+        except Exception:
+            return self._fail(wake, session, 'deletion_unconfirmed')
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE wakes SET state='cleaned' WHERE wake=?", (wake,))
+            db.execute("UPDATE wakes SET state='released' WHERE wake=? AND state='cleaned'", (wake,))
+        self.audit.append('wake_release', hashlib.sha256(wake.encode()).hexdigest())
+        return True
+
+    def recover(self):
+        if self._lock.closed:
+            raise RuntimeError('Lifecycle is closed')
+        self.ready = False
+        with sqlite3.connect(self.path) as db:
+            wakes = [r[0] for r in db.execute("SELECT wake FROM wakes WHERE state != 'released'")]
+        for wake in wakes:
+            # Recheck even previously ended trees after a crash.
+            with sqlite3.connect(self.path) as db:
+                db.execute("UPDATE wakes SET state='registered' WHERE wake=?", (wake,))
+            self.finish(wake)
+        self.ready = True
+
+    def release_disabled(self, session, approval_reference):
+        if self._lock.closed:
+            raise RuntimeError('Lifecycle is closed')
+        if not approval_reference or not self.approval_verifier(approval_reference):
+            raise ValueError('Verified approval required')
+        with sqlite3.connect(self.path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("SELECT 1 FROM wakes WHERE session=? AND state != 'released'", (session,)).fetchone():
+                raise ValueError('Wake lease remains held')
+            db.execute('DELETE FROM disabled WHERE session=?', (session,))
+        self.audit.append('wake_enable', hashlib.sha256(session.encode()).hexdigest())

@@ -1,0 +1,35 @@
+"""Minimal bridge audit records; content and identifiers never enter this store."""
+import sqlite3
+import time
+from pathlib import Path
+
+_EVENTS = {'registration_accept', 'registration_refuse', 'message_submit',
+           'message_refuse', 'message_deliver', 'wake_failure', 'wake_release', 'wake_enable', 'cap_refuse', 'switch_change', 'wake_refuse'}
+_REASONS = {'', 'unverified_path', 'duplicate', 'invalid', 'classification',
+            'marker', 'termination_unconfirmed', 'deletion_unconfirmed', 'size', 'metadata', 'identifier', 'secret', 'screen error', 'thread', 'session_hour', 'global_day', 'on', 'off', 'switch_off'}
+
+
+class Audit:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.path) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS audit (event TEXT, digest TEXT, reason TEXT, created REAL, provenance TEXT)')
+            db.executescript('''CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'append only'); END;
+                CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'append only'); END;''')
+
+    def append(self, event, digest='', reason=''):
+        if event not in _EVENTS or reason not in _REASONS or (digest and (len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest))):
+            raise ValueError('Invalid audit record')
+        with sqlite3.connect(self.path) as db:
+            db.execute('INSERT INTO audit VALUES (?, ?, ?, ?, ?)', (event, digest, reason, time.time(), 'bridge_non_approval'))
+
+    def records(self):
+        with sqlite3.connect(self.path) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(row) for row in db.execute('SELECT * FROM audit ORDER BY rowid')]
+
+
+def is_approval_evidence(record):
+    """No bridge or restored session data establishes trusted human origin."""
+    return False

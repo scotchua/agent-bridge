@@ -1,0 +1,32 @@
+import tempfile
+import unittest
+from pathlib import Path
+from agent_bridge.session_messaging.audit import Audit
+from agent_bridge.session_messaging.registry import Registry, SessionRecord
+
+
+class RegistryTests(unittest.TestCase):
+    def test_registration_and_settings(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = Audit(Path(d)/'audit')
+            r = Registry(Path(d)/'db', a)
+            record = SessionRecord('codex', 'one', 10, 11, '/verified', '/work', 'start')
+            self.assertFalse(r.register(record))
+            r = Registry(Path(d)/'db', a, ['/verified'], process_info=lambda pid: 'start', approval_verifier=lambda ref: ref == 'approval')
+            self.assertTrue(r.register(record))
+            self.assertFalse(r.register(record))
+            self.assertFalse(r.register(SessionRecord('claude', 'two', 10, 12, '/verified', '/work', 'start')))
+            self.assertEqual(r.lookup_caller(10), record)
+            r.process_info = lambda pid: 'reused'
+            self.assertIsNone(r.lookup_caller(10))
+            r.process_info = lambda pid: 'start'
+            r.approval_verifier = lambda ref: False
+            with self.assertRaises(ValueError):
+                r.operator_settings('one', approval_reference='forged', ceiling='workspace-write')
+            r.approval_verifier = lambda ref: ref == 'approval'
+            self.assertIsNone(r.lookup_caller(11))
+            self.assertFalse(r.settings('one')['act'])
+            with self.assertRaises(ValueError):
+                r.operator_settings('one', approval_reference='', ceiling='workspace-write')
+            r.operator_settings('one', approval_reference='approval', ceiling='workspace-write', act=True)
+            self.assertTrue(r.settings('one')['act'])
