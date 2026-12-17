@@ -50,11 +50,15 @@ class LocalStatusTests(unittest.TestCase):
                 (self.now, "claude", "eligible"), (self.now, "claude", "eligible"),
                 (self.now, "codex", "refused"), (self.start - 1, "codex", "eligible")])
 
-    def job(self, status="complete", feedback=None, purpose="work", task="summarize", at=None, error=None):
+    def job(self, status="complete", feedback=None, purpose="work", task="summarize", at=None, error=None,
+            reason=None):
+        value = {"outcome": feedback}
+        if reason is not None:
+            value["reason"] = reason
         with contextlib.closing(sqlite3.connect(self.queue / "localq.sqlite3")) as db, db:
             db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?)", (
                 self.now if at is None else at, "claude", purpose, task, status,
-                json.dumps({"outcome": feedback}) if feedback else None, error,
+                json.dumps(value) if feedback else None, error,
                 "SECRET INPUT", "SECRET OUTPUT", "SECRET PROMPT"))
 
     def test_counts_window_feedback_and_content_exclusion(self):
@@ -83,6 +87,39 @@ class LocalStatusTests(unittest.TestCase):
             {"caller": "claude", "status": "eligible", "count": 2},
             {"caller": "codex", "status": "refused", "count": 1}])
         self.assertNotIn("SECRET", json.dumps(result))
+
+    def test_feedback_reason_counts_in_json_and_text(self):
+        for _ in range(2):
+            self.job(feedback="reworked", reason="wrong_fact")
+        self.job(feedback="discarded", reason="wrong_fact")
+        self.job(feedback="discarded", task="extract", reason="wrong_format")
+        self.job(feedback="discarded")
+        self.job(feedback="reworked")
+        self.job(feedback="used")
+        self.job()
+        self.job(feedback="discarded", reason="other", purpose="test")
+        self.job(feedback="discarded", reason="other", status="failed")
+        self.job(feedback="discarded", reason="other", at=self.start - 1)
+        expected = [
+            ("extract", "discarded", "wrong_format", 1),
+            ("summarize", "discarded", "no_reason", 1),
+            ("summarize", "discarded", "wrong_fact", 1),
+            ("summarize", "reworked", "no_reason", 1),
+            ("summarize", "reworked", "wrong_fact", 2),
+        ]
+        args = ["--config", str(self.config)]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(local_status.main([*args, "--json"]), 0)
+        keys = ("task_type", "outcome", "reason", "count")
+        self.assertEqual(json.loads(out.getvalue())["feedback_reasons"],
+                         [dict(zip(keys, row)) for row in expected])
+        for mode in ([], ["--work-split"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(local_status.main([*args, *mode]), 0)
+            for row in expected:
+                self.assertIn("\t".join(map(str, row)), out.getvalue().splitlines())
 
     def test_failures_have_closed_codes_grouped_by_type_and_window(self):
         prefix = "RuntimeError: child exited unsuccessfully: "

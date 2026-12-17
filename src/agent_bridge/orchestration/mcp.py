@@ -23,7 +23,7 @@ from typing import Any, Callable
 from ..capacity_router import RoutingError, StageRouter
 from ..localq import gemma_child, quality
 from ..localq.intake import CHORE_WAIVER_REASONS, KNOWN_FLAGS, AutomaticIntake
-from ..localq.spool import (ALLOWED_CLASSIFICATIONS, MECHANICAL_TASKS, AdmissionError, JobNotFound,
+from ..localq.spool import (ALLOWED_CLASSIFICATIONS, FEEDBACK_REASONS, MECHANICAL_TASKS, AdmissionError, JobNotFound,
                             LocalQueue, QueueCaps, UNSUPPORTED_KIND_REASON)
 from . import autodecide, autoroute, gate, localfirst
 from .execution_queue import ExecutionAdmissionError, ExecutionQueue
@@ -210,6 +210,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
     feedback = _schema({
         "job_id": {"type": "string"},
         "outcome": {"type": "string", "enum": ["used", "reworked", "discarded"]},
+        "reason": {"type": "string", "enum": sorted(FEEDBACK_REASONS)},
     }, ["job_id", "outcome"])
     # Content-free by construction: bounded task id, task type,
     # classification, a UTF-8 byte count and a nonblank-line count, risk
@@ -693,7 +694,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             "inputSchema": job, "handler": work_result,
         },
         "work_feedback": {
-            "description": "Record one immutable usefulness outcome for completed production work.",
+            "description": "Record one immutable usefulness outcome for completed production work. "
+                           "Give a reason when the outcome is reworked or discarded.",
             "inputSchema": feedback, "handler": lambda args: call(queue.feedback, args),
         },
         "stage_register": {

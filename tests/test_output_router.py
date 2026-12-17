@@ -390,7 +390,8 @@ class OutputRouterTests(unittest.TestCase):
         self.assertTrue(self.rows()[-1]["routed"])
         row = self.rows()[-1]
         self.assertIn(f"Job {row['job_id']}", text)
-        self.assertIn("work_feedback: used, reworked or discarded", text)
+        self.assertIn("work_feedback: used, reworked or discarded "
+                      "(optional reason code for reworked or discarded).]", text)
         self.assertIsNone(queue.result(row["job_id"])["feedback"])
         self.assertEqual(set(row), {"at", "caller", "bytes", "repo", "classification", "routed",
                                     "waiver_reason", "job_id", "duration"})
