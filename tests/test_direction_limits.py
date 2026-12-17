@@ -60,7 +60,7 @@ class DirectionHoldsAndSpendTests(unittest.TestCase):
         self._orig_reader = claude_token._reader
         claude_token._reader = lambda: None
         from harness import Sandbox
-        self.sb = Sandbox(limits={"max_concurrent_jobs": 1})
+        self.sb = Sandbox(limits={"max_concurrent_jobs": 3, "max_concurrent_jobs_per_direction": 1})
         self.addCleanup(self._cleanup)
 
     def _cleanup(self) -> None:
@@ -84,6 +84,20 @@ class DirectionHoldsAndSpendTests(unittest.TestCase):
                 broker.start(self.sb.cfg, "gemini", {"prompt": "five", "source_classification": "synthetic"}, peer="claude")
             self.assertEqual(caught2.exception.category, ErrorCategory.CONCURRENCY_LIMIT)
             self.assertEqual(registry.count_active(self.sb.cfg), 3)
+
+    def test_global_concurrency_cap_still_spans_every_direction(self) -> None:
+        from agent_bridge import broker, registry
+        from agent_bridge.errors import BrokerError, ErrorCategory
+        self.sb.cfg.raw["limits"]["max_concurrent_jobs"] = 2
+        self.sb.cfg.raw["limits"].pop("max_concurrent_jobs_per_direction", None)
+        with patch.object(broker, "_dispatch", side_effect=lambda cfg, peer, cid, jid: {"ok": True, "job_id": jid, "conversation_id": cid, "peer": peer}):
+            broker.start(self.sb.cfg, "codex", {"prompt": "one", "source_classification": "synthetic"})
+            broker.start(self.sb.cfg, "gemini", {"prompt": "two", "source_classification": "synthetic"}, peer="codex")
+            for caller, peer in (("claude", None), ("gemini", "claude"), ("codex", None)):
+                with self.assertRaises(BrokerError) as caught:
+                    broker.start(self.sb.cfg, caller, {"prompt": "three", "source_classification": "synthetic"}, peer=peer)
+                self.assertEqual(caught.exception.category, ErrorCategory.CONCURRENCY_LIMIT)
+            self.assertEqual(registry.count_active(self.sb.cfg), 2)
 
     def test_cross_direction_consultation_hold_refresh_and_legacy(self) -> None:
         from agent_bridge import broker, consultation_hold, registry, store

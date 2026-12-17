@@ -708,7 +708,7 @@ def start(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = 
         with _admission(cfg, deadline):
             if handoff and os.path.exists(cfg.conversation_path(conversation_id)):
                 raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
-            if registry.count_active(cfg, caller=caller, peer=peer) >= cfg.limit("max_concurrent_jobs"):
+            if _concurrency_full(cfg, caller, peer):
                 raise BrokerError(ErrorCategory.CONCURRENCY_LIMIT)
             registry.create_conversation(cfg, {
                 "conversation_id": conversation_id,
@@ -776,7 +776,7 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | Non
     deadline = budget_started + cfg.request_timeout(peer)
     try:
         with _admission(cfg, deadline):
-            if registry.count_active(cfg, caller=caller, peer=peer) >= cfg.limit("max_concurrent_jobs"):
+            if _concurrency_full(cfg, caller, peer):
                 raise BrokerError(ErrorCategory.CONCURRENCY_LIMIT)
             registry.claim_conversation_slot(
                 cfg, conversation_id, caller, job_id, cfg.limit("max_turns_per_conversation"),
@@ -816,6 +816,24 @@ def _admission(cfg: Config, deadline: float | None = None) -> Any:
         category = ErrorCategory.PEER_TIMEOUT if deadline is not None and time.monotonic() >= deadline \
             else ErrorCategory.GATE_TIMEOUT
         raise BrokerError(category) from exc
+
+
+def _concurrency_full(cfg: Config, caller: str, peer: str) -> bool:
+    """True when a new consultation would exceed a concurrency limit.
+
+    ``limits.max_concurrent_jobs`` stays the machine-wide cap across every
+    direction, exactly as before a third caller existed, so adding callers
+    never multiplies the number of peer processes. The optional
+    ``limits.max_concurrent_jobs_per_direction`` caps one caller->peer
+    direction on top of it, so one caller cannot take every global slot.
+    """
+    if registry.count_active(cfg) >= cfg.limit("max_concurrent_jobs"):
+        return True
+    limits = cfg.raw.get("limits")
+    if not isinstance(limits, dict) or limits.get("max_concurrent_jobs_per_direction") is None:
+        return False
+    return (registry.count_active(cfg, caller=caller, peer=peer)
+            >= cfg.limit("max_concurrent_jobs_per_direction"))
 
 
 def _release_quietly(cfg: Config, conversation_id: str, job_id: str) -> None:
