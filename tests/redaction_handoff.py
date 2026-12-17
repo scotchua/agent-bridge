@@ -76,7 +76,7 @@ class Preparation:
                              key: json.loads(json.dumps(self.receipt[key])) for key in bindings}}
         self.clearance = {
             "contract": "redaction-peer-handoff/v1", "human_reviewed": True,
-            "assembly": {"peer": peer, "contract_version": sb.cfg.contract_version,
+            "assembly": {"caller": broker.PEER_OF[peer], "peer": peer, "contract_version": sb.cfg.contract_version,
                          "contract_schema_sha256": schema_sha, "mode": "continuation" if self.resume else "initial",
                          "conversation_id": self.cid, "peer_session_id": self.session_id},
         }

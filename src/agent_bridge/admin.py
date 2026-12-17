@@ -426,13 +426,16 @@ def cmd_local_first(cfg: Config, args: argparse.Namespace) -> int:
     that left no record into one that does.
     """
     rows = _reporting_rows(cfg)
-    of_peer = [r for r in rows if r.get("peer") == args.peer]
+    caller = getattr(args, "caller", None) or {"claude": "codex", "codex": "claude"}[args.peer]
+    of_peer = [r for r in rows if r.get("peer") == args.peer
+               and r.get("caller", {"claude": "codex", "codex": "claude"}.get(args.peer)) == caller]
     pre = [r for r in of_peer if "local_first" not in r]
     not_required = [r for r in of_peer if "local_first" in r and r.get("local_first") is None]
     declared = [r for r in of_peer if "local_first" in r and r.get("local_first") is not None]
 
     print(f"ledger records                 {len(rows)}")
     print(f"  peer={args.peer}                    {len(of_peer)}")
+    print(f"  caller={caller}")
     print(f"  before this phase existed    {len(pre)}   (no local_first key at all)")
     print(f"  not required for the call    {len(not_required)}")
     print(f"  carried a declaration        {len(declared)}")
@@ -803,6 +806,7 @@ def main(argv: list[str] | None = None) -> int:
     local_first = sub.add_parser(
         "local-first", help="Consultation accountability: local_first declarations by peer and reason.")
     local_first.add_argument("--peer", default="claude", choices=("claude", "codex"))
+    local_first.add_argument("--caller", choices=("claude", "codex", "gemini"))
     sub.add_parser("indeterminate", help="List conversations held as indeterminate.")
     resolve = sub.add_parser("resolve", help="Clear an indeterminate conversation.")
     resolve.add_argument("conversation_id")

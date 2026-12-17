@@ -1,6 +1,6 @@
 #!/bin/sh
 # Local Claude/Codex consultation bridge, stdio MCP server.
-# Requires --caller codex|claude. Consultation only; see README.md.
+# Requires --caller codex|claude|gemini. Consultation only; see README.md.
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO=$(dirname -- "$HERE")

@@ -101,7 +101,7 @@ def _cleared_prompt(
         conversation = registry.load_conversation(cfg, request["conversation_id"])
         if (conversation.get("peer") != request["peer"]
                 or conversation.get("caller") != request["caller"]
-                or broker.PEER_OF[request["caller"]] != request["peer"]
+                or request["peer"] not in broker.PEERS_OF.get(request["caller"], ())
                 or conversation.get("peer_session_id") != peer_session_id
                 or resume != request["resume"]):
             raise ValueError("conversation changed")
@@ -117,7 +117,7 @@ def _cleared_prompt(
         prompt_bytes = prompt.encode("utf-8")
         checked = broker.validate_handoff(
             cfg, args, request["peer"], request["conversation_id"], peer_session_id,
-            resume=resume, prompt_bytes=prompt_bytes,
+            resume=resume, prompt_bytes=prompt_bytes, caller=request["caller"],
         )
         if checked != pinned:
             raise ValueError("preparation changed")

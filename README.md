@@ -556,6 +556,7 @@ After review, record a new `clearance.json` with exactly these fields:
   "candidate_review_sha256": "<SHA-256 of candidates.txt bytes>",
   "prompt_sha256": "<SHA-256 of prompt.txt bytes>",
   "assembly": {
+    "caller": "codex",
     "peer": "claude",
     "contract_version": "2",
     "contract_schema_sha256": "<SHA-256 of the configured schema file bytes>",
@@ -805,3 +806,7 @@ A local signed-in result does not test network connectivity or token refresh.
 On macOS, repeat a negative restricted-shell check in normal Terminal with
 Keychain access before replacing login. See the [health runbook](docs/bridge-health.md)
 and [September 6 investigation](docs/audits/connectivity-investigation-2026-09-06.md).
+
+The `gemini` caller can consult the existing Claude and Codex peers. It is
+internal-only by default: client-derived input also requires the explicit
+`gemini_client_derived_enabled` broker setting and the normal peer route opt-in.

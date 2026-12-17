@@ -58,6 +58,19 @@ class StateCase(unittest.TestCase):
         return operator_settings.resolve(legacy=legacy)
 
 
+class GeminiSettingTests(StateCase):
+    def test_opt_in_requires_trusted_valid_document(self):
+        self.assertFalse(operator_settings.gemini_client_derived_enabled())
+        self.write({"version": 1, "client_derived_routes": ["peer"], "gemini_client_derived_enabled": True})
+        self.assertTrue(operator_settings.gemini_client_derived_enabled())
+        self.write({"version": 1, "client_derived_routes": ["bad"], "gemini_client_derived_enabled": True})
+        self.assertFalse(operator_settings.gemini_client_derived_enabled())
+        self.write("{")
+        self.assertFalse(operator_settings.gemini_client_derived_enabled())
+        self.write({"version": 1, "gemini_client_derived_enabled": True}, mode=0o666)
+        self.assertFalse(operator_settings.gemini_client_derived_enabled())
+
+
 class AuthoritativeFileTests(StateCase):
     def test_valid_file_decides(self):
         for listed in ([], ["peer"], ["execution"], ["peer", "execution"]):

@@ -143,7 +143,7 @@ class BrokerMutationTests(unittest.TestCase):
     def test_validate_handoff_accepts_matching_preparation(self) -> None:
         prep = redaction_handoff.Preparation(self.sandbox, "claude")
         pinned = broker.validate_handoff(self.sandbox.cfg, prep.args, "claude", prep.cid,
-                                         prep.session_id, resume=False)
+                                         prep.session_id, resume=False, caller="codex")
         self.assertEqual(pinned["contract"], broker.PEER_HANDOFF_CONTRACT)
 
     def test_sqlite_uri_path_escapes_path_metacharacters(self) -> None:

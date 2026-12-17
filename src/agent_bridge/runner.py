@@ -355,6 +355,7 @@ def scrubbed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     # only claude_token.child_auth_env(), merged after scrubbing by a Claude
     # launcher, may introduce this variable.
     env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    env["AGENT_BRIDGE_DEPTH"] = "1"
     return env
 
 

@@ -22,6 +22,7 @@ from typing import Any, Iterable
 
 from . import config as broker_config
 from . import drift, store
+from .broker import PEERS_OF
 from .errors import ErrorCategory
 from .orchestration import config as orchestration_config
 from . import runner
@@ -290,7 +291,7 @@ def _consultations(root: Path, since: float) -> dict[str, Any]:
         if observed < since:
             continue
         caller, peer = status.get("caller"), status.get("peer")
-        directions.append(f"{caller}->{peer}" if caller in {"claude", "codex"} and peer in {"claude", "codex"} else "unrecognized")
+        directions.append(f"{caller}->{peer}" if caller in PEERS_OF and peer in PEERS_OF[caller] else "unrecognized")
         outcomes.append(_fixed(status.get("status"), frozenset({"queued", "running", "complete", "failed", "timed_out", "cancelled"})))
         category = status.get("error_category")
         if category is not None and category != "ok":

@@ -114,6 +114,10 @@ class Config:
         return tuple(self.raw.get("allowed_source_classifications") or ())
 
     @property
+    def gemini_client_derived_enabled(self) -> bool:
+        return operator_settings.gemini_client_derived_enabled()
+
+    @property
     def client_derived_routes(self) -> frozenset[str]:
         """Operator opt-ins for client-derived data, empty in a fresh clone.
 
