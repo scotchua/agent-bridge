@@ -68,7 +68,7 @@ def schema(properties, required):
 
 
 class PeerServer(Server):
-    def __init__(self, caller, client):
+    def __init__(self, caller, client, *, session_messaging_enabled=False, registry=None, messages=None, resolver=None):
         registered = client.registered_participants() if hasattr(client, 'registered_participants') else getattr(client, 'participants', PARTICIPANTS)
         if caller not in registered: raise ValueError('Unknown caller')
         self.caller, self.client = caller, client
@@ -92,6 +92,10 @@ class PeerServer(Server):
                 'description': 'Inspect existing adapter readiness without sending a question.',
                 'inputSchema': schema({}, []), 'handler': client.status},
         }
+
+        if session_messaging_enabled is True:
+            from .session_messaging.mcp_tools import tools, unavailable_resolver
+            self.tools.update(tools(registry, messages, resolver or unavailable_resolver))
 
     def handle(self, message):
         # The original initialize response assumes exactly two callers. Keep its
@@ -129,7 +133,10 @@ def main(argv=None):
     parser.add_argument('action', nargs='?', choices=['mcp', 'prepare', 'read', 'status'], default='mcp')
     parser.add_argument('--round-id')
     args = parser.parse_args(argv)
-    server = PeerServer(args.caller, RoomClient(args.caller, args.state_dir))
+    from . import config
+    enabled = config.load().raw.get('session_messaging_enabled', False) is True
+    server = PeerServer(args.caller, RoomClient(args.caller, args.state_dir),
+                        session_messaging_enabled=enabled)
     if args.action == 'mcp': return server.serve()
     try:
         if args.action == 'prepare':
