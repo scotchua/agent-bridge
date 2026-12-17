@@ -114,6 +114,10 @@ class Config:
         return tuple(self.raw.get("allowed_source_classifications") or ())
 
     @property
+    def gemini_client_derived_enabled(self) -> bool:
+        return operator_settings.gemini_client_derived_enabled()
+
+    @property
     def client_derived_routes(self) -> frozenset[str]:
         """Operator opt-ins for client-derived data, empty in a fresh clone.
 
@@ -155,6 +159,17 @@ class Config:
                 f"peers.{peer}.reasoning_effort must be one of "
                 f"{list(self.EFFORT_LEVELS)}, got {value!r}")
         return value
+
+    def peer_max_budget_usd(self, peer: str, caller: str | None = None) -> Any:
+        """Per-call spend ceiling for a peer, optionally overridden by caller."""
+        spec = self.peer(peer)
+        by_caller = spec.get("max_budget_usd_by_caller")
+        if by_caller is not None:
+            if not isinstance(by_caller, dict):
+                raise ValueError(f"peers.{peer}.max_budget_usd_by_caller must be a mapping")
+            if caller is not None and caller in by_caller:
+                return by_caller[caller]
+        return spec.get("max_budget_usd")
 
     def peer_allowed_classifications(self, peer: str) -> tuple[str, ...]:
         """What a specific peer may receive.

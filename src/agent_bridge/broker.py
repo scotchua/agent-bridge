@@ -21,11 +21,29 @@ from pathlib import Path
 from typing import Any
 
 from . import claude_token, consultation_hold, envelope, preflight, provenance, receipts, registry, send_binding, store
-from .config import Config, canonical_uuid
+from .config import Config, PEERS, canonical_uuid
 from .errors import BrokerError, ErrorCategory, hint, is_retryable, category_from_status
 
-CALLERS = ("claude", "codex")
-PEER_OF = {"codex": "claude", "claude": "codex"}
+CALLERS = ("claude", "codex", "gemini")
+PEERS_OF = {caller: tuple(peer for peer in PEERS if peer != caller) for caller in CALLERS}
+PEER_OF = {caller: peers[0] for caller, peers in PEERS_OF.items() if len(peers) == 1}
+
+
+def resolve_peer(caller: str, peer: str | None = None) -> str:
+    allowed = PEERS_OF.get(caller)
+    if not allowed:
+        raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
+    if peer is None:
+        if len(allowed) == 1:
+            return allowed[0]
+        raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
+    if peer not in allowed:
+        raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
+    return peer
+
+def _record_peer(record: dict[str, Any]) -> str | None:
+    return record.get("peer") if "peer" in record else PEER_OF.get(record.get("caller"))
+
 
 HANDOFF_FIELDS = {"preparation_dir", "clearance_sha256"}
 START_FIELDS = {"prompt", "source_classification", "label", "local_first", "exception_id",
@@ -82,7 +100,7 @@ def _client_derived(args: dict[str, Any]) -> bool:
 
 
 def _validate_common(cfg: Config, args: dict[str, Any], allowed: set[str],
-                     peer: str, operation: str = "start") -> None:
+                     peer: str, operation: str = "start", *, caller: str | None = None) -> None:
     if not isinstance(args, dict):
         raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
     unknown = set(args) - allowed
@@ -102,7 +120,8 @@ def _validate_common(cfg: Config, args: dict[str, Any], allowed: set[str],
         raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
     normalized = classification.strip().lower()
     client_derived = normalized in {"client-derived", "client_derived"}
-    if ((client_derived and "peer" not in cfg.client_derived_routes)
+    if ((client_derived and caller == "gemini" and cfg.gemini_client_derived_enabled is not True)
+            or (client_derived and "peer" not in cfg.client_derived_routes)
             or normalized in {
                 c.lower() for c in cfg.refused_classifications
                 if c.lower() not in {"client-derived", "client_derived"}
@@ -323,10 +342,13 @@ def _initial_handoff_identity(args: dict[str, Any]) -> str:
 def validate_handoff(
     cfg: Config, args: dict[str, Any], peer: str, conversation_id: str,
     peer_session_id: str | None, *, resume: bool, prompt_bytes: bytes | None = None,
+    caller: str | None = None,
 ) -> dict[str, Any]:
     """Re-read all pinned snapshots; return only hashes safe to persist."""
+    if caller not in PEERS_OF or peer not in PEERS_OF[caller]:
+        raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
     _validate_common(cfg, args, CONTINUE_FIELDS if resume else START_FIELDS,
-                     peer, "continue" if resume else "start")
+                     peer, "continue" if resume else "start", caller=caller)
     try:
         clearance = _read_clearance(args)
         root = Path(args["preparation_dir"])
@@ -384,7 +406,7 @@ def validate_handoff(
                      else envelope.build_initial(args["prompt"], schema, cfg.contract_version))
         actual_bytes = assembled.encode("utf-8") if prompt_bytes is None else prompt_bytes
         assembly = {
-            "peer": peer, "contract_version": cfg.contract_version,
+            "caller": caller, "peer": peer, "contract_version": cfg.contract_version,
             "contract_schema_sha256": schema_sha, "mode": "continuation" if resume else "initial",
             "conversation_id": conversation_id, "peer_session_id": peer_session_id,
         }
@@ -554,7 +576,7 @@ def _validate_identifier_request(args: Any, field: str) -> str:
     return canonical_uuid(args.get(field))
 
 
-def _authorize_job_caller(cfg: Config, caller: str, job_id: str) -> None:
+def _authorize_job_caller(cfg: Config, caller: str, job_id: str, peer: str | None = None) -> None:
     """Check immutable job ownership before reconciliation can mutate state.
 
     reconcile() can terminalise a dead worker and reap an orphaned peer.  A
@@ -565,7 +587,8 @@ def _authorize_job_caller(cfg: Config, caller: str, job_id: str) -> None:
     request = store.read_json_or_none(os.path.join(cfg.job_dir(job_id), "request.json"))
     if (not isinstance(request, dict)
             or request.get("job_id") != job_id
-            or request.get("caller") != caller):
+            or request.get("caller") != caller
+            or (peer is not None and _record_peer(request) != peer)):
         raise BrokerError(ErrorCategory.JOB_NOT_FOUND)
 
 
@@ -654,17 +677,17 @@ def _request_preflight(cfg: Config, peer: str, prompt: str,
     return None
 
 
-def start(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
+def start(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = None, client_info: dict[str, str] | None = None) -> dict[str, Any]:
     budget_started = time.monotonic()
-    peer = PEER_OF[caller]
-    _validate_common(cfg, args, START_FIELDS, peer)
+    peer = resolve_peer(caller, peer)
+    _validate_common(cfg, args, START_FIELDS, peer, caller=caller)
     # Consume local-first receipts once at admission, not on handoff rechecks.
     _validate_local_first(cfg, args["prompt"], args.get("local_first"))
     handoff = bool(HANDOFF_FIELDS & set(args))
     conversation_id = _initial_handoff_identity(args) if handoff else str(uuid.uuid4())
     peer_session_id = conversation_id if handoff and peer == "claude" else None
     if handoff:
-        validate_handoff(cfg, args, peer, conversation_id, peer_session_id, resume=False)
+        validate_handoff(cfg, args, peer, conversation_id, peer_session_id, resume=False, caller=caller)
     failure = _request_preflight(cfg, peer, args["prompt"], budget_started)
     if failure is not None and not failure.get("hold"):
         return failure
@@ -685,7 +708,7 @@ def start(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
         with _admission(cfg, deadline):
             if handoff and os.path.exists(cfg.conversation_path(conversation_id)):
                 raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
-            if registry.count_active(cfg) >= cfg.limit("max_concurrent_jobs"):
+            if _concurrency_full(cfg, caller, peer):
                 raise BrokerError(ErrorCategory.CONCURRENCY_LIMIT)
             registry.create_conversation(cfg, {
                 "conversation_id": conversation_id,
@@ -706,16 +729,16 @@ def start(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
                 "updated_at": store.utc_now(),
             })
             _prepare_job(cfg, caller, peer, conversation_id, job_id, args, resume=False,
-                         budget_started=budget_started)
+                         budget_started=budget_started, client_info=client_info)
             if failure and failure.get("hold"):
-                consultation_hold.mark(cfg, job_id, peer)
+                consultation_hold.mark(cfg, job_id, peer, caller=caller)
     except BrokerError as exc:
         _release_quietly(cfg, conversation_id, job_id)
         if exc.category is ErrorCategory.PEER_TIMEOUT:
             return _timeout_response(cfg, peer, args["prompt"], budget_started)
         raise
     if failure and failure.get("hold"):
-        consultation_hold.schedule_waiter(cfg, job_id, peer)
+        consultation_hold.schedule_waiter(cfg, job_id, peer, caller=caller)
         return ok_response(job_id=job_id, conversation_id=conversation_id, peer=peer,
                            status=f"waiting_on_dependency:{peer}:consultation")
     try:
@@ -725,15 +748,15 @@ def start(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
         raise
 
 
-def continue_(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
+def continue_(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = None, client_info: dict[str, str] | None = None) -> dict[str, Any]:
     budget_started = time.monotonic()
-    peer = PEER_OF[caller]
-    _validate_common(cfg, args, CONTINUE_FIELDS, peer, "continue")
+    peer = resolve_peer(caller, peer)
+    _validate_common(cfg, args, CONTINUE_FIELDS, peer, "continue", caller=caller)
     _validate_local_first(cfg, args["prompt"], args.get("local_first"))
     conversation_id = canonical_uuid(args.get("conversation_id"))
 
     conversation = registry.load_conversation(cfg, conversation_id)
-    if conversation.get("peer") != peer:
+    if conversation.get("caller") != caller or _record_peer(conversation) != peer:
         raise BrokerError(ErrorCategory.CONVERSATION_NOT_FOUND)
     research = args.get("research", False) is True
     # Early refusal before preflight; the claim below re-checks under lock.
@@ -741,7 +764,7 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
         raise BrokerError(ErrorCategory.SOURCE_CLASSIFICATION_REFUSED)
     if HANDOFF_FIELDS & set(args):
         validate_handoff(cfg, args, peer, conversation_id,
-                         conversation.get("peer_session_id"), resume=True)
+                         conversation.get("peer_session_id"), resume=True, caller=caller)
     failure = _request_preflight(cfg, peer, args["prompt"], budget_started)
     if failure is not None and not failure.get("hold"):
         return failure
@@ -753,7 +776,7 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
     deadline = budget_started + cfg.request_timeout(peer)
     try:
         with _admission(cfg, deadline):
-            if registry.count_active(cfg) >= cfg.limit("max_concurrent_jobs"):
+            if _concurrency_full(cfg, caller, peer):
                 raise BrokerError(ErrorCategory.CONCURRENCY_LIMIT)
             registry.claim_conversation_slot(
                 cfg, conversation_id, caller, job_id, cfg.limit("max_turns_per_conversation"),
@@ -761,16 +784,16 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
                 client_derived=_client_derived(args), research=research,
             )
             _prepare_job(cfg, caller, peer, conversation_id, job_id, args, resume=True,
-                         budget_started=budget_started)
+                         budget_started=budget_started, client_info=client_info)
             if failure and failure.get("hold"):
-                consultation_hold.mark(cfg, job_id, peer)
+                consultation_hold.mark(cfg, job_id, peer, caller=caller)
     except BrokerError as exc:
         _release_quietly(cfg, conversation_id, job_id)
         if exc.category is ErrorCategory.PEER_TIMEOUT:
             return _timeout_response(cfg, peer, args["prompt"], budget_started)
         raise
     if failure and failure.get("hold"):
-        consultation_hold.schedule_waiter(cfg, job_id, peer)
+        consultation_hold.schedule_waiter(cfg, job_id, peer, caller=caller)
         return ok_response(job_id=job_id, conversation_id=conversation_id, peer=peer,
                            status=f"waiting_on_dependency:{peer}:consultation")
     try:
@@ -795,6 +818,24 @@ def _admission(cfg: Config, deadline: float | None = None) -> Any:
         raise BrokerError(category) from exc
 
 
+def _concurrency_full(cfg: Config, caller: str, peer: str) -> bool:
+    """True when a new consultation would exceed a concurrency limit.
+
+    ``limits.max_concurrent_jobs`` stays the machine-wide cap across every
+    direction, exactly as before a third caller existed, so adding callers
+    never multiplies the number of peer processes. The optional
+    ``limits.max_concurrent_jobs_per_direction`` caps one caller->peer
+    direction on top of it, so one caller cannot take every global slot.
+    """
+    if registry.count_active(cfg) >= cfg.limit("max_concurrent_jobs"):
+        return True
+    limits = cfg.raw.get("limits")
+    if not isinstance(limits, dict) or limits.get("max_concurrent_jobs_per_direction") is None:
+        return False
+    return (registry.count_active(cfg, caller=caller, peer=peer)
+            >= cfg.limit("max_concurrent_jobs_per_direction"))
+
+
 def _release_quietly(cfg: Config, conversation_id: str, job_id: str) -> None:
     """Best-effort claim release on a failed launch. Never raises.
 
@@ -813,14 +854,14 @@ def _release_quietly(cfg: Config, conversation_id: str, job_id: str) -> None:
 def _prepare_job(
     cfg: Config, caller: str, peer: str, conversation_id: str,
     job_id: str, args: dict[str, Any], *, resume: bool,
-    budget_started: float | None = None,
+    budget_started: float | None = None, client_info: dict[str, str] | None = None,
 ) -> str:
     """Write the request and the first status. Runs inside the admission gate."""
     handoff = None
     if HANDOFF_FIELDS & set(args):
         conversation = registry.load_conversation(cfg, conversation_id)
         handoff = validate_handoff(cfg, args, peer, conversation_id,
-                                   conversation.get("peer_session_id"), resume=resume)
+                                   conversation.get("peer_session_id"), resume=resume, caller=caller)
     job_dir = store.secure_mkdir(cfg.job_dir(job_id))
     if budget_started is None:
         budget_started = time.monotonic()
@@ -844,6 +885,7 @@ def _prepare_job(
         "conversation_id": conversation_id,
         "caller": caller,
         "peer": peer,
+        "client_info": client_info,
         "submission_order": consultation_hold.submission_order(cfg),
         "prompt": args["prompt"],
         "source_classification": args["source_classification"].strip().lower(),
@@ -905,14 +947,15 @@ def _size_details_from_status(category: ErrorCategory,
     return {}
 
 
-def poll(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
+def poll(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = None) -> dict[str, Any]:
+    peer = resolve_peer(caller, peer)
     job_id = _validate_identifier_request(args, "job_id")
-    _authorize_job_caller(cfg, caller, job_id)
+    _authorize_job_caller(cfg, caller, job_id, peer)
     status = registry.read_status(cfg, job_id)
-    if status.get("caller") != caller:
+    if status.get("caller") != caller or (peer is not None and _record_peer(status) != peer):
         raise BrokerError(ErrorCategory.JOB_NOT_FOUND)
     if registry.is_held(str(status.get("status", ""))):
-        consultation_hold.refresh(cfg)
+        consultation_hold.refresh(cfg, caller=caller, peer=peer)
     status = registry.reconcile(cfg, job_id)
     payload: dict[str, Any] = {
         "job_id": job_id,
@@ -940,11 +983,12 @@ def poll(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
     return ok_response(**payload)
 
 
-def read(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
+def read(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = None) -> dict[str, Any]:
+    peer = resolve_peer(caller, peer)
     job_id = _validate_identifier_request(args, "job_id")
-    _authorize_job_caller(cfg, caller, job_id)
+    _authorize_job_caller(cfg, caller, job_id, peer)
     status = registry.reconcile(cfg, job_id)
-    if status.get("caller") != caller:
+    if status.get("caller") != caller or (peer is not None and _record_peer(status) != peer):
         raise BrokerError(ErrorCategory.JOB_NOT_FOUND)
     if status.get("status") not in registry.TERMINAL_STATUSES:
         raise BrokerError(ErrorCategory.JOB_NOT_COMPLETE)
@@ -998,12 +1042,13 @@ def read(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def cancel(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
+def cancel(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = None) -> dict[str, Any]:
+    peer = resolve_peer(caller, peer)
     job_id = _validate_identifier_request(args, "job_id")
-    _authorize_job_caller(cfg, caller, job_id)
+    _authorize_job_caller(cfg, caller, job_id, peer)
     with registry.admission_gate(cfg):
         status = registry.read_status(cfg, job_id)
-        if status.get("caller") != caller:
+        if status.get("caller") != caller or (peer is not None and _record_peer(status) != peer):
             raise BrokerError(ErrorCategory.JOB_NOT_FOUND)
         if registry.is_held(str(status.get("status", ""))):
             status = registry.write_status(cfg, job_id, "cancelled",
@@ -1012,10 +1057,11 @@ def cancel(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
         return ok_response(job_id=job_id, status=status["status"])
 
 
-def close(cfg: Config, caller: str, args: dict[str, Any]) -> dict[str, Any]:
+def close(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = None) -> dict[str, Any]:
+    peer = resolve_peer(caller, peer)
     conversation_id = _validate_identifier_request(args, "conversation_id")
     conversation = registry.load_conversation(cfg, conversation_id)
-    if conversation.get("caller") != caller:
+    if conversation.get("caller") != caller or (peer is not None and _record_peer(conversation) != peer):
         raise BrokerError(ErrorCategory.CONVERSATION_NOT_FOUND)
     updated = registry.update_conversation(
         cfg, conversation_id, closed=True, closed_at=store.utc_now()

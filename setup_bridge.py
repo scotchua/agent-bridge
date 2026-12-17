@@ -45,11 +45,11 @@ def main(argv: list[str] | None = None) -> int:
         return windows_setup.main(rest)
     if command == "serve-peer":
         import argparse
+        from agent_bridge import broker, mcp_server
         parser = argparse.ArgumentParser(prog="setup_bridge.py serve-peer")
-        parser.add_argument("--caller", choices=("codex", "claude"), required=True)
+        parser.add_argument("--caller", choices=broker.CALLERS, required=True)
         parser.add_argument("--config")
         args = parser.parse_args(rest)
-        from agent_bridge import mcp_server
         forwarded = ["--caller", args.caller]
         if args.config:
             forwarded.extend(("--config", args.config))

@@ -680,7 +680,7 @@ def _index_active(cfg: Config, job_id: str, status: str) -> None:
         pass
 
 
-def count_active(cfg: Config) -> int:
+def count_active(cfg: Config, *, caller: str | None = None, peer: str | None = None) -> int:
     """Count jobs in flight, including ones still inside their spawn window.
 
     An earlier version required a live worker pid, which excluded every job in
@@ -693,7 +693,18 @@ def count_active(cfg: Config) -> int:
     active = 0
     for entry in os.scandir(root):
         if _job_still_running(cfg, entry.name):
-            active += 1
+            if caller is None and peer is None:
+                active += 1
+                continue
+            try:
+                status = read_status(cfg, entry.name)
+                job_peer = status.get("peer")
+                job_caller = status.get("caller", {"claude": "codex", "codex": "claude"}.get(job_peer))
+                if job_caller == caller and job_peer == peer:
+                    active += 1
+            except (OSError, ValueError, BrokerError):
+                # An unreadable active job cannot safely be excluded.
+                active += 1
         else:
             # Stale index entry, for instance a worker killed before it could
             # write a terminal status. Drop it so the index cannot grow without

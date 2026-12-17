@@ -125,7 +125,7 @@ class _Refused(Exception):
         self.reason = reason
 
 
-def _read_trusted(path: str) -> str | None:
+def _read_trusted(path: str, *, owner_only: bool = False) -> str | None:
     """The file's text, None when it is absent, or _Refused when it cannot be trusted.
 
     There is no existence check first: a path that cannot be looked up (a
@@ -166,7 +166,8 @@ def _read_trusted(path: str) -> str | None:
             # Checked on the descriptor before it is read, so a directory or
             # a FIFO that won the race is refused without a read.
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or not _trusted(st):
+            if (not stat.S_ISREG(st.st_mode) or not _trusted(st)
+                    or (owner_only and st.st_mode & (stat.S_IRWXG | stat.S_IRWXO))):
                 raise _Refused(REASON_UNTRUSTED)
             chunks = []
             while chunk := os.read(fd, 65536):
@@ -200,10 +201,10 @@ def parse_routes(value: Any) -> frozenset[str] | None:
     return frozenset(value)
 
 
-def _read_document(path: str) -> tuple[dict[str, Any] | None, str | None]:
+def _read_document(path: str, *, owner_only: bool = False) -> tuple[dict[str, Any] | None, str | None]:
     """(document, reason). A document of None with reason None means absent."""
     try:
-        text = _read_trusted(path)
+        text = _read_trusted(path, owner_only=True) if owner_only else _read_trusted(path)
     except _Refused as exc:
         return None, exc.reason
     if text is None:
@@ -273,6 +274,16 @@ def resolve(home: str | os.PathLike[str] | None = None,
     if merged is None:
         return RouteSetting(frozenset(), SOURCE_DEFAULT, fallback_reason, path)
     return RouteSetting(merged, SOURCE_LEGACY, fallback_reason, path)
+
+
+def gemini_client_derived_enabled() -> bool:
+    """Only a valid, descriptor-verified operator document can opt in."""
+    document, _ = _read_document(settings_path(), owner_only=True)
+    if document is None or not _supported_version(document.get("version")):
+        return False
+    if "client_derived_routes" in document and parse_routes(document["client_derived_routes"]) is None:
+        return False
+    return document.get("gemini_client_derived_enabled") is True
 
 
 def client_derived_routes(home: str | os.PathLike[str] | None = None,

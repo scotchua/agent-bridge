@@ -357,7 +357,11 @@ def cmd_reporting(cfg: Config, args: argparse.Namespace) -> int:
     """How often a peer's CLI reports its model and cost, by version."""
     rows = _reporting_rows(cfg)
     peer = args.peer
+    caller = getattr(args, "caller", None)
     of_peer = [r for r in rows if r.get("peer") == peer]
+    if caller is not None:
+        legacy_caller = {"claude": "codex", "codex": "claude"}.get(peer)
+        of_peer = [r for r in of_peer if r.get("caller", legacy_caller) == caller]
     # Three distinct populations, and conflating them is the easy mistake:
     # records written before the instrumentation existed have no key at all,
     # records from a backend that does not report these carry an explicit
@@ -369,6 +373,8 @@ def cmd_reporting(cfg: Config, args: argparse.Namespace) -> int:
 
     print(f"ledger records            {len(rows)}")
     print(f"  peer={peer}             {len(of_peer)}")
+    if caller is not None:
+        print(f"  caller={caller}")
     print(f"  before instrumentation  {len(pre)}   (cannot contribute)")
     if unsupported:
         print(f"  backend reports neither {len(unsupported)}")
@@ -426,13 +432,16 @@ def cmd_local_first(cfg: Config, args: argparse.Namespace) -> int:
     that left no record into one that does.
     """
     rows = _reporting_rows(cfg)
-    of_peer = [r for r in rows if r.get("peer") == args.peer]
+    caller = getattr(args, "caller", None) or {"claude": "codex", "codex": "claude"}[args.peer]
+    of_peer = [r for r in rows if r.get("peer") == args.peer
+               and r.get("caller", {"claude": "codex", "codex": "claude"}.get(args.peer)) == caller]
     pre = [r for r in of_peer if "local_first" not in r]
     not_required = [r for r in of_peer if "local_first" in r and r.get("local_first") is None]
     declared = [r for r in of_peer if "local_first" in r and r.get("local_first") is not None]
 
     print(f"ledger records                 {len(rows)}")
     print(f"  peer={args.peer}                    {len(of_peer)}")
+    print(f"  caller={caller}")
     print(f"  before this phase existed    {len(pre)}   (no local_first key at all)")
     print(f"  not required for the call    {len(not_required)}")
     print(f"  carried a declaration        {len(declared)}")
@@ -798,11 +807,13 @@ def main(argv: list[str] | None = None) -> int:
     reporting = sub.add_parser(
         "reporting", help="How often a peer's CLI reported its model and cost.")
     reporting.add_argument("--peer", default="claude", choices=("claude", "codex"))
+    reporting.add_argument("--caller", default=None, choices=("claude", "codex", "gemini"))
     reporting.add_argument("--min-sample", type=int, default=30,
                            help="Below this, print counts rather than a rate.")
     local_first = sub.add_parser(
         "local-first", help="Consultation accountability: local_first declarations by peer and reason.")
     local_first.add_argument("--peer", default="claude", choices=("claude", "codex"))
+    local_first.add_argument("--caller", choices=("claude", "codex", "gemini"))
     sub.add_parser("indeterminate", help="List conversations held as indeterminate.")
     resolve = sub.add_parser("resolve", help="Clear an indeterminate conversation.")
     resolve.add_argument("conversation_id")
