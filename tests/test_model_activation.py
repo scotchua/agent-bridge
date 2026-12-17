@@ -77,7 +77,8 @@ class ModelActivationTests(unittest.TestCase):
         argv += ["--json", "--ignore-user-config", "--ignore-rules", "--strict-config",
                  "--skip-git-repo-check", "--output-schema", os.path.join(job_dir, "contract.schema.json"),
                  "--output-last-message", os.path.join(job_dir, "attempts", "1", "last_message.txt"),
-                 "-c", 'sandbox_mode="read-only"', "-c", 'model_reasoning_effort="high"',
+                 "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"',
+                 "-c", 'model_reasoning_effort="high"',
                  "-c", 'web_search="disabled"']
         if not thread_id:
             argv += ["-s", "read-only", "-C", self.sb.cfg.workspace("codex", conversation_id),

@@ -440,7 +440,11 @@ def _command(codex_bin:Path,model:str|None,reasoning_effort:str|None,workspace:P
           "--strict-config","--skip-git-repo-check",
           "--output-last-message",str(last_message_file),
           "-c",'sandbox_mode="workspace-write"',
-          "-c",'sandbox_workspace_write.network_access=false']
+          "-c",'sandbox_workspace_write.network_access=false',
+          # Unattended: there is nobody to approve an escalation.  Say so up
+          # front so Codex works inside the sandbox instead of spending turns
+          # on requests `codex exec` rejects.  The sandbox is unchanged.
+          "-c",'approval_policy="never"']
     if reasoning_effort:
         argv+=["-c",f'model_reasoning_effort="{reasoning_effort}"']
     argv+=["-s","workspace-write","-C",str(workspace)]

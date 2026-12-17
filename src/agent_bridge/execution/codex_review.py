@@ -88,7 +88,10 @@ def _review_command(codex_bin: Path, model: str | None, effort: str | None,
     argv = [str(codex_bin), "exec", "--json", "--ignore-user-config", "--ignore-rules",
             "--strict-config", "--skip-git-repo-check", "--output-schema", str(SCHEMA_PATH),
             "--output-last-message", str(output), "-c", 'sandbox_mode="read-only"',
-            "-c", 'sandbox_workspace_write.network_access=false', "-s", "read-only", "-C", str(workspace)]
+            "-c", 'sandbox_workspace_write.network_access=false',
+            # Unattended run: no approvals possible; the sandbox is unchanged.
+            "-c", 'approval_policy="never"',
+            "-s", "read-only", "-C", str(workspace)]
     if effort:
         argv += ["-c", f'model_reasoning_effort="{effort}"']
     if model and model != "default":
