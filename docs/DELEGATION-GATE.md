@@ -157,7 +157,8 @@ no landing permission. Existing receipt expiry and live stage ownership
 checks still apply.
 
 This permits literal `git apply [--check] <that-patch>`, branch creation with
-`checkout -b` or `switch -c`/`--create`, `add`, `commit -m`/`--message`, and
+`checkout -b` or `switch -c`/`--create`, `add`, and commit with
+`-m`/`--message` or `-F`/`--file` (optionally preceded by `-q`/`--quiet`), and
 `push [-u|--set-upstream] REMOTE BRANCH` with one explicit remote name and
 one plain branch name. Bare pushes, refspecs containing a colon, leading
 `+`, names starting with `refs`, the symbolic `HEAD`, and pushes to `main`,
@@ -165,7 +166,13 @@ one plain branch name. Bare pushes, refspecs containing a colon, leading
 `refs/remotes/REMOTE/HEAD` is readable)
 do not qualify. Merging remains with Scott. Commands may use `git -C` and `&&`
 sequencing with literal `cd`. Config overrides, wrappers, redirects and other
-Git operations do not qualify. This is a command-limited landing exemption;
+Git operations do not qualify. Commit requires the entire index to equal the
+tree produced by applying one validated patch to HEAD. Push requires the
+named branch to be checked out, with a single-parent tip whose entire delta
+matches one validated patch. These comparisons use a temporary index and
+object store. Invoke commit and push separately from earlier landing writes
+so the gate can inspect their resulting content before authorizing them.
+This is a command-limited landing exemption;
 other implementation writes still receive `routed_elsewhere`. Landing allows
 are logged as `execution_job_landing`, with the matching job IDs; the routing
 receipt continues to name Codex as implementation owner. A refusal for a

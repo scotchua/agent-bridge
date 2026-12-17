@@ -5,6 +5,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -99,6 +102,59 @@ def _remote_default(repo: str, remote: str) -> str | None:
         return None
 
 
+def _matches_patch(repo: str, patches: set[str], branch: str | None = None) -> bool:
+    """Compare the entire index (commit) or branch delta (push) to a patch.
+
+    Apply to a private index/object store, never the caller's worktree/index.
+    A push must name the checked-out single-parent commit. This also prevents
+    a valid patch from authorizing an unrelated local branch.
+    """
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_SYSTEM=os.devnull, GIT_OPTIONAL_LOCKS="0")
+
+    def git(*args: str, environment: dict[str, str] = env) -> bytes:
+        return subprocess.run(["git", "-C", repo, *args], env=environment,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              check=True, timeout=10, shell=False).stdout.strip()
+
+    try:
+        head = git("rev-parse", "--verify", "HEAD").decode("ascii")
+        baseline = head
+        if branch is not None:
+            if git("symbolic-ref", "--quiet", "HEAD") != f"refs/heads/{branch}".encode():
+                return False
+            parents = git("rev-list", "--parents", "-n", "1", head).split()
+            if len(parents) != 2:
+                return False
+            baseline = parents[1].decode("ascii")
+            actual = git("rev-parse", f"{head}^{{tree}}")
+        objects = git("rev-parse", "--git-path", "objects").decode()
+        index = git("rev-parse", "--git-path", "index").decode()
+        with tempfile.TemporaryDirectory(prefix="bridge-landing-") as temporary:
+            root = Path(temporary)
+            (root / "objects").mkdir()
+            private = dict(env, GIT_INDEX_FILE=str(root / "index"),
+                           GIT_OBJECT_DIRECTORY=str(root / "objects"),
+                           GIT_ALTERNATE_OBJECT_DIRECTORIES=os.path.realpath(os.path.join(repo, objects)))
+            if branch is None:
+                shutil.copyfile(os.path.join(repo, index), root / "index")
+                actual = git("write-tree", environment=private)
+            for patch in patches:
+                git("read-tree", baseline, environment=private)
+                try:
+                    git("apply", "--cached", "--", patch, environment=private)
+                except subprocess.CalledProcessError:
+                    continue
+                expected = git("write-tree", environment=private)
+                if expected == actual and expected != git("rev-parse", f"{baseline}^{{tree}}"):
+                    return True
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        pass
+    return False
+
+
 def permits(command: str, cwd: str, repo: str, jobs: list[tuple[str, str]]) -> bool:
     # Reuse the gate's literal parser, but permit only && sequencing and no
     # redirects, wrappers, config overrides, aliases or unknown Git options.
@@ -143,7 +199,12 @@ def permits(command: str, cwd: str, repo: str, jobs: list[tuple[str, str]]) -> b
             if not operands or any(arg.startswith("-") and arg not in {"--", "-A", "--all"} for arg in operands):
                 return False
         elif verb == "commit":
-            if len(operands) != 2 or operands[0] not in {"-m", "--message"}:
+            # The former two-argument -m-only grammar rejected the advertised
+            # quiet/file-message landing. Bind every accepted form to the index.
+            if operands[:1] in (["-q"], ["--quiet"]):
+                operands = operands[1:]
+            if (len(operands) != 2 or operands[0] not in {"-m", "--message", "-F", "--file"}
+                    or writes or not _matches_patch(base, patches)):
                 return False
         elif verb == "push":
             if operands[:1] in (["-u"], ["--set-upstream"]):
@@ -158,6 +219,8 @@ def permits(command: str, cwd: str, repo: str, jobs: list[tuple[str, str]]) -> b
             if (re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", branch) is None
                     or branch.startswith("refs")
                     or branch in {"HEAD", "main", "master", _remote_default(base, remote)}):
+                return False
+            if writes or not _matches_patch(base, patches, branch):
                 return False
         else:
             return False

@@ -1541,6 +1541,9 @@ def _simple_shell_writes(words: list[str]) -> bool:
             if word == "-C":
                 index += 2
                 continue
+            if word in {"--no-pager", "--paginate"}:
+                index += 1
+                continue
             # Config can replace a subcommand with an alias or select hooks
             # and helpers; an executable override is equally opaque.
             if word == "-c" or word.startswith("--exec"):
@@ -1549,8 +1552,14 @@ def _simple_shell_writes(words: list[str]) -> bool:
     text = " ".join(word.split("=", 1)[0] + "=" + shlex.quote(word.split("=", 1)[1])
                     if word.startswith("--") and "=" in word else shlex.quote(word)
                     for word in normalized)
+    # The specialized scanners search text. Quoted search text in established
+    # readers must not become a write verb. Preserve the conservative scan for
+    # unrecognized global options and operations.
+    git_reader = (name == "git" and index < len(normalized) and normalized[index] in {
+        "log", "status", "diff", "show", "grep", "ls-files", "ls-tree", "rev-parse"})
     return (any(pattern.match(text) for pattern in _WRITE_PATTERNS)
-            or (name == "git" and (_git_worktree_writes(text) or _git_tag_writes(text)))
+            or (name == "git" and not git_reader
+                and (_git_worktree_writes(text) or _git_tag_writes(text)))
             or (bool(_FORMATTERS.match(text)) and _formatter_writes(text))
             or (name.lower().startswith(("agent-bridge-", "setup_bridge", "python"))
                 and _launches_bridge(text)))

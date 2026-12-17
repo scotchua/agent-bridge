@@ -2,6 +2,9 @@
 import hashlib
 import json
 import shlex
+import subprocess
+
+from git_fixture import git_env, make_git_repo
 
 from test_delegation_gate import GateCase
 from agent_bridge.capacity_router import CapacityObservation, StageRouter
@@ -11,11 +14,14 @@ from agent_bridge.orchestration import gate, landing
 class CompletedLandingTests(GateCase):
     def setUp(self):
         super().setUp()
+        make_git_repo(self.repo)
         self.receipt(owner_route="codex")
         self.job = self.state / "execution-queue" / ("a" * 32)
         self.patch = self.job / "harness" / ("b" * 32) / "changes.patch"
         self.patch.parent.mkdir(parents=True)
-        self.patch.write_bytes(b"synthetic patch, never executed\n")
+        (self.repo / "tracked.txt").write_text("landed\n")
+        self.patch.write_bytes(self.git("diff", "--binary"))
+        self.git("checkout", "--", "tracked.txt")
         self.request = dict(job_id=self.job.name, caller="claude", provider="codex",
                             repo=str(self.repo), item_id="item-1", stage="implement",
                             owner_id="claude-session", stage_revision=1)
@@ -25,6 +31,16 @@ class CompletedLandingTests(GateCase):
         self.outcome = dict(harness_ok=True, returncode=0, verification=[dict(returncode=0)])
         self.state_value = "complete"
         self.save()
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], env=git_env(),
+                              check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+    def prepare_push(self, branch="fix"):
+        self.git("switch", "-c", branch)
+        self.git("apply", str(self.patch))
+        self.git("add", "tracked.txt")
+        self.git("commit", "-m", "land result")
 
     def save(self):
         capture = json.dumps(self.harness).encode() + b"\n"
@@ -42,8 +58,7 @@ class CompletedLandingTests(GateCase):
         prefix = f"git -C {shlex.quote(str(self.repo))}"
         commands = [f"{prefix} checkout -b fix origin/main",
                     f"{prefix} switch -c fix", f"{prefix} apply {self.patch}",
-                    f"{prefix} apply --check {self.patch}", f"{prefix} add app.py",
-                    f"{prefix} commit -m 'land result'", f"{prefix} push -u origin fix"]
+                    f"{prefix} apply --check {self.patch}", f"{prefix} add tracked.txt"]
         for command in commands + [commands[0] + " && " + commands[2]]:
             with self.subTest(command=command):
                 self.assertEqual(self.shell(command).permission, "allow", self.shell(command))
@@ -51,14 +66,67 @@ class CompletedLandingTests(GateCase):
     def test_other_implementation_stays_routed_and_names_completed_job(self):
         for command in ("touch app.py", "git reset --hard", "git commit --amend --no-edit",
                         f"git apply {self.base}/changes.patch", f"git push {self.state}",
-                        "git -c core.hooksPath=x commit -m x"):
+                        "git -c core.hooksPath=x commit -m x",
+                        f"git --git-dir={self.repo}/.git worktree add other"):
             decision = self.shell(command)
             self.assertEqual(decision.code, "routed_elsewhere")
             self.assertIn(self.job.name, decision.reason)
             self.assertIn(str(self.patch), decision.reason)
             self.assertNotIn("Call execution_dispatch", decision.reason)
 
+    def test_advertised_sequence_executes_with_both_commit_message_forms(self):
+        remote = self.base / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(remote)], env=git_env(),
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.git("remote", "add", "origin", str(remote))
+        message = self.base / "message.txt"
+        message.write_text("land result\n")
+        for args in (("-q", "-m", "land result"), ("-q", "-F", str(message))):
+            branch = "fix-message" if "-m" in args else "fix-file"
+            if "-F" in args:
+                self.git("checkout", "--detach", "HEAD~1")
+            commands = [f"git switch -c {branch}", f"git apply {self.patch}",
+                        "git add tracked.txt", shlex.join(["git", "commit", *args]),
+                        f"git push -u origin {branch}"]
+            for command in commands:
+                with self.subTest(command=command):
+                    self.assertEqual(self.shell(command).code, "execution_job_landing")
+                    subprocess.run(shlex.split(command), cwd=self.repo, env=git_env(),
+                                   check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(self.git("ls-remote", "origin", f"refs/heads/{branch}").split()[0],
+                             self.git("rev-parse", "HEAD").strip())
+
+    def test_commit_requires_exact_staged_patch_and_push_requires_matching_tip(self):
+        self.assertEqual(self.shell("git commit -q -m result").code, "routed_elsewhere")
+        self.git("switch", "-c", "fix")
+        self.git("apply", str(self.patch))
+        self.git("add", "tracked.txt")
+        index = self.repo / ".git" / "index"
+        before = index.read_bytes()
+        for args in ("-m result", "-q -m result", "--quiet --message result",
+                     f"-q -F {self.base}/message.txt", "-m -q"):
+            self.assertEqual(self.shell(f"git commit {args}").code, "execution_job_landing")
+        self.assertEqual(index.read_bytes(), before)
+        (self.repo / "unrelated.txt").write_text("unrelated\n")
+        self.git("add", "unrelated.txt")
+        for args in ("-q -m result", f"-q -F {self.base}/message.txt"):
+            self.assertEqual(self.shell(f"git commit {args}").code, "routed_elsewhere")
+        self.git("commit", "-m", "unrelated content")
+        self.assertEqual(self.shell("git push origin fix").code, "routed_elsewhere")
+        self.assertEqual(self.shell("touch other.txt").code, "routed_elsewhere")
+
+    def test_reads_stay_reads_even_when_searching_for_write_commands(self):
+        for command in ("git log -5 --oneline", "git status --short", "git diff", "git show HEAD",
+                        "git log --grep='git tag created'", "git log --grep='git worktree add'",
+                        "git --no-pager log --grep='git tag created'", "git grep 'git worktree add'",
+                        "grep 'git commit' tracked.txt", "rg 'touch|git push' .", "ls", "cat tracked.txt",
+                        "git log --oneline | grep 'git tag created'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.shell(command).permission, "allow")
+                self.assertFalse(gate.shell_writes(command))
+
     def test_push_requires_one_explicit_remote_and_plain_nonprotected_branch(self):
+        self.prepare_push()
         refused = (
             "git push", "git push origin", "git push origin HEAD:main",
             "git push origin main", "git push origin fix:master", "git push origin +fix",
@@ -71,11 +139,12 @@ class CompletedLandingTests(GateCase):
             with self.subTest(command=command):
                 self.assertEqual(self.shell(command).code, "routed_elsewhere")
         for command in ("git push origin fix", "git push -u origin fix",
-                        "git push --set-upstream origin feature/fix"):
+                        "git push --set-upstream origin fix"):
             with self.subTest(command=command):
                 self.assertEqual(self.shell(command).code, "execution_job_landing")
 
     def test_push_refuses_locally_recorded_default_for_the_selected_remote(self):
+        self.prepare_push()
         head = self.repo / ".git" / "refs" / "remotes" / "upstream" / "HEAD"
         head.parent.mkdir(parents=True)
         head.write_text("ref: refs/remotes/upstream/release/stable\n", encoding="utf-8")
@@ -85,20 +154,20 @@ class CompletedLandingTests(GateCase):
                                  "routed_elsewhere")
                 self.assertEqual(self.shell(f"git push {flag}upstream fix").code,
                                  "execution_job_landing")
+        self.git("branch", "-m", "release/stable")
         self.assertEqual(self.shell("git push origin release/stable").code,
                          "execution_job_landing")
 
     def test_push_checks_default_in_linked_worktrees_shared_refs(self):
-        shared = self.repo / ".git"
-        admin = shared / "worktrees" / "linked"
-        admin.mkdir(parents=True)
-        (admin / "commondir").write_text("../..\n", encoding="utf-8")
-        head = shared / "refs" / "remotes" / "origin" / "HEAD"
+        linked = self.base / "linked"
+        self.git("worktree", "add", "-b", "fix", str(linked))
+        for args in (("apply", str(self.patch)), ("add", "tracked.txt"),
+                     ("commit", "-m", "land result")):
+            subprocess.run(["git", "-C", str(linked), *args], env=git_env(), check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        head = self.repo / ".git" / "refs" / "remotes" / "origin" / "HEAD"
         head.parent.mkdir(parents=True)
         head.write_text("ref: refs/remotes/origin/develop\n", encoding="utf-8")
-        linked = self.base / "linked"
-        linked.mkdir()
-        (linked / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
         for branch, allowed in (("develop", False), ("fix", True)):
             with self.subTest(branch=branch):
                 self.assertEqual(landing.permits(f"git push origin {branch}", str(linked),
@@ -146,6 +215,7 @@ class CompletedLandingTests(GateCase):
         self.assertEqual(self.shell(f"git apply {self.patch}").code, "routed_elsewhere")
 
     def test_landing_checks_live_stage_ownership_and_receipt_expiry(self):
+        self.prepare_push()
         db = str(self.base / "capacity.sqlite3")
         router = StageRouter(db, clock=self.clock)
         router.observe_capacity(CapacityObservation(
