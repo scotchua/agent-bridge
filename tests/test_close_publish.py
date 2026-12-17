@@ -627,6 +627,32 @@ class EvidenceTests(CloseCase):
         self.refused("shift_mismatch", {"stored": lambda v: v["deadlines"].update(
             hard_stop=v["deadlines"]["hard_stop"] + 60)})
 
+    def test_integer_report_cutoff_matches_native_float_cutoff(self):
+        def native_float_cutoff(shift):
+            self.assertIsInstance(shift["wall_end"], float)
+
+        def integer_cutoff(outcome):
+            shift = outcome["shift"]
+            outcome["shift"] = dict(shift, wall_end=int(shift["wall_end"]))
+
+        self.night(D1, {"stored": native_float_cutoff, "outcome": integer_cutoff})
+        self.assertEqual(self.run_cp()["status"], "published")
+
+    def test_report_cutoff_must_match_native_to_the_second(self):
+        def earlier_cutoff(outcome):
+            shift = outcome["shift"]
+            outcome["shift"] = dict(shift, wall_end=int(shift["wall_end"]) - 1)
+
+        self.refused("shift_mismatch", {"outcome": earlier_cutoff})
+
+    def test_string_native_cutoff_is_rejected(self):
+        self.refused("shift_mismatch", {"stored": lambda v: v.update(
+            wall_end=str(v["wall_end"]))})
+
+    def test_other_shift_numbers_keep_canonical_type_matching(self):
+        self.refused("shift_mismatch", {"stored": lambda v: v.update(
+            wall_start=int(v["wall_start"]))})
+
     def test_model_binding_must_match_assignment(self):
         self.refused("outcome_mismatch", {"shift": lambda v: v["model_binding"].update(
             model_digest="sha256:" + "c" * 64)})
