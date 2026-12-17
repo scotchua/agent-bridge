@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 _EVENTS = {'registration_accept', 'registration_refuse', 'message_submit',
-           'message_refuse', 'message_deliver', 'wake_failure', 'wake_release', 'wake_enable', 'cap_refuse', 'switch_change', 'wake_refuse'}
+           'message_refuse', 'message_deliver', 'wake_failure', 'wake_release', 'wake_enable', 'cap_refuse', 'thread_continue', 'switch_change', 'wake_refuse'}
 _REASONS = {'', 'unverified_path', 'duplicate', 'invalid', 'classification',
             'marker', 'termination_unconfirmed', 'deletion_unconfirmed', 'size', 'metadata', 'identifier', 'secret', 'screen error', 'thread', 'session_hour', 'global_day', 'on', 'off', 'switch_off'}
 

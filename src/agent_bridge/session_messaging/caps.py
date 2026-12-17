@@ -21,10 +21,29 @@ class Caps:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS reservations (thread TEXT NOT NULL, session TEXT NOT NULL, created REAL NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS continuations (thread TEXT NOT NULL, created REAL NOT NULL)')
 
     @property
     def limits(self):
         return self._limits
+
+    def blocked_threads(self):
+        with sqlite3.connect(self.path) as db:
+            return [row[0] for row in db.execute('SELECT thread FROM reservations GROUP BY thread HAVING COUNT(*) >= ? * (1 + (SELECT COUNT(*) FROM continuations WHERE continuations.thread = reservations.thread))', (self._limits['thread'],))]
+
+    def continue_thread(self, thread):
+        if not isinstance(thread, str) or not thread:
+            raise ValueError('Thread required')
+        with sqlite3.connect(self.path, timeout=30) as db:
+            db.execute('ATTACH DATABASE ? AS audit_db', (str(self.audit.path),))
+            db.execute('BEGIN IMMEDIATE')
+            count = db.execute('SELECT COUNT(*) FROM reservations WHERE thread=?', (thread,)).fetchone()[0]
+            continuations = db.execute('SELECT COUNT(*) FROM continuations WHERE thread=?', (thread,)).fetchone()[0]
+            if not count or self._limits['thread'] == 0 or count < self._limits['thread'] * (1 + continuations):
+                raise ValueError('Thread is not blocked')
+            now = self.clock()
+            db.execute('INSERT INTO continuations VALUES (?, ?)', (thread, now))
+            db.execute('INSERT INTO audit_db.audit VALUES (?, ?, ?, ?, ?)', ('thread_continue', hashlib.sha256(thread.encode()).hexdigest(), 'thread', now, 'bridge_non_approval'))
 
     def check_and_consume(self, thread, session):
         if not isinstance(thread, str) or not thread or not isinstance(session, str) or not session:
@@ -33,7 +52,7 @@ class Caps:
         with sqlite3.connect(self.path, timeout=30) as db:
             db.execute('BEGIN IMMEDIATE')
             counts = (
-                db.execute('SELECT COUNT(*) FROM reservations WHERE thread=?', (thread,)).fetchone()[0],
+                db.execute('SELECT COUNT(*) FROM reservations WHERE thread=?', (thread,)).fetchone()[0] - self._limits['thread'] * db.execute('SELECT COUNT(*) FROM continuations WHERE thread=?', (thread,)).fetchone()[0],
                 db.execute('SELECT COUNT(*) FROM reservations WHERE session=? AND created>?', (session, now - 3600)).fetchone()[0],
                 db.execute('SELECT COUNT(*) FROM reservations WHERE created>?', (now - 86400,)).fetchone()[0],
             )

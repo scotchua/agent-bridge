@@ -22,6 +22,8 @@ def render(coordinator):
     html = table('Sessions', ('ID', 'Provider', 'Label', 'Opted in', 'Switch enabled'), session_rows)
     html += '<div id="session-stops">' + ''.join('<button type="button" data-session="' + escape(sid, quote=True) + '">Stop ' + escape(sid) + '</button>' for sid, *_ in sessions) + '</div>'
     html += table('Threads', ('Message ID', 'Thread', 'Kind', 'Sender', 'Target', 'Created', 'Delivered', 'Digest'), messages)
+    blocked = coordinator.caps.blocked_threads() if coordinator.caps is not None else []
+    html += '<h2>Blocked threads</h2>' + ''.join('<div>' + escape(thread) + ' <button type="button" data-thread="' + escape(thread, quote=True) + '">Continue thread</button></div>' for thread in blocked)
     html += table('Wakes', ('Wake', 'Session', 'State', 'Created'), wakes)
     html += table('Audit', ('Event', 'Digest', 'Reason', 'Time'), ((a['event'], a['digest'], a['reason'], a['created']) for a in audit))
     return html.encode('utf-8')

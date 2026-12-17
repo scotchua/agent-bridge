@@ -1,6 +1,7 @@
 """Loopback-only authenticated JSON API and explicit static asset allowlist."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 from pathlib import Path
 import secrets
 import threading
@@ -99,6 +100,11 @@ def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rou
                 parts = path.strip('/').split('/')
                 if session_ui and path == '/api/sessions' and self.command == 'GET':
                     return self.send(200, render_sessions(session_coordinator), 'text/html')
+                elif session_ui and len(parts) == 5 and parts[:3] == ['api', 'sessions', 'threads'] and parts[4] == 'continue' and self.command == 'POST':
+                    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', parts[3]) or session_coordinator.caps is None:
+                        raise ValueError('Invalid thread')
+                    session_coordinator.caps.continue_thread(parts[3])
+                    result = {'ok': True}
                 elif session_ui and path == '/api/sessions/stop' and self.command == 'POST':
                     result = {'ok': session_coordinator.stop_all()}
                 elif session_ui and len(parts) == 4 and parts[:2] == ['api', 'sessions'] and parts[3] == 'stop' and self.command == 'POST':

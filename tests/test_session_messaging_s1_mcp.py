@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_bridge.peer_mcp import PeerServer
+from agent_bridge.session_messaging.caps import Caps
 from agent_bridge.session_messaging.audit import Audit
 from agent_bridge.session_messaging.registry import Registry, SessionRecord
 from agent_bridge.session_messaging.messages import MessageStore
@@ -54,7 +55,7 @@ class SessionMCPTests(unittest.TestCase):
 
     def test_round_trip_and_forbidden_methods(self):
         server = self.server(session_messaging_enabled=True, registry=self.registry, messages=self.messages, resolver=lambda: self.current)
-        with patch.object(Registry, 'operator_settings', side_effect=AssertionError), patch.object(Switches, 'set_global', side_effect=AssertionError), patch.object(Switches, 'set_session', side_effect=AssertionError), patch.object(Lifecycle, 'release_disabled', side_effect=AssertionError), patch.object(WakeCoordinator, 'deliver', side_effect=AssertionError):
+        with patch.object(Caps, 'continue_thread', side_effect=AssertionError), patch.object(Registry, 'operator_settings', side_effect=AssertionError), patch.object(Switches, 'set_global', side_effect=AssertionError), patch.object(Switches, 'set_session', side_effect=AssertionError), patch.object(Lifecycle, 'release_disabled', side_effect=AssertionError), patch.object(WakeCoordinator, 'deliver', side_effect=AssertionError):
             for record in self.records:
                 self.current = record
                 self.assertFalse(self.call(server, 'register_session')['isError'])

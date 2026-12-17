@@ -13,6 +13,8 @@ async function stop(path) {
 }
 document.getElementById('stop-all').onclick = () => stop('/api/sessions/stop');
 document.getElementById('sessions').onclick = event => {
+  const thread = event.target.dataset.thread;
+  if (thread) stop('/api/sessions/threads/' + encodeURIComponent(thread) + '/continue');
   const id = event.target.dataset.session;
   if (id) stop('/api/sessions/' + encodeURIComponent(id) + '/stop');
 };

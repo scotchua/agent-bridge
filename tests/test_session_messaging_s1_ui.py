@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from agent_bridge.chat.server import create_server
+from agent_bridge.session_messaging.caps import Caps
 from agent_bridge.session_messaging.audit import Audit
 from agent_bridge.session_messaging.registry import Registry, SessionRecord
 from agent_bridge.session_messaging.messages import MessageStore
@@ -43,7 +44,7 @@ class UI(unittest.TestCase):
         switches.set_session('one', True, 'yes')
         lifecycle = Lifecycle(p / 'lifecycle', self.audit, Resources(), Resources())
         self.addCleanup(lifecycle.close)
-        self.coordinator = WakeCoordinator(registry, messages, lifecycle, None, switches, None, self.audit)
+        self.coordinator = WakeCoordinator(registry, messages, lifecycle, Caps(p / 'caps', self.audit, {'thread': 2, 'session_hour': 100, 'global_day': 100}), switches, None, self.audit)
         self.server = None
 
     def start(self, enabled=True):
@@ -65,6 +66,25 @@ class UI(unittest.TestCase):
         handler.send = lambda status, data, content_type='application/json': result.append((status, data.decode() if isinstance(data, bytes) else json.dumps(data)))
         handler.handle_request()
         return result[0]
+
+    def test_continue_thread(self):
+        caps = self.coordinator.caps
+        self.assertTrue(caps.check_and_consume('thread1', 'one'))
+        self.assertTrue(caps.check_and_consume('thread1', 'one'))
+        self.assertFalse(caps.check_and_consume('thread1', 'one'))
+        self.start()
+        self.assertIn('Continue thread', self.request('GET', '/api/sessions')[1])
+        path = '/api/sessions/threads/thread1/continue'
+        for headers in ({'Origin': 'https://evil.example'}, {'Authorization': ''}, {'Host': 'evil.example'}):
+            self.assertEqual(self.request('POST', path, headers)[0], 403)
+        self.assertFalse(caps.check_and_consume('thread1', 'one'))
+        self.assertEqual(self.request('POST', path)[0], 200)
+        self.assertEqual(self.request('POST', path)[0], 400)
+        self.assertTrue(caps.check_and_consume('thread1', 'one'))
+        self.assertTrue(caps.check_and_consume('thread1', 'one'))
+        self.assertFalse(caps.check_and_consume('thread1', 'one'))
+        self.assertEqual(sum(r['event'] == 'thread_continue' for r in self.audit.records()), 1)
+        self.assertEqual(self.request('POST', '/api/sessions/threads/bad.id/continue')[0], 400)
 
     def test_disabled(self):
         self.start(False)
