@@ -14,7 +14,7 @@ from typing import Any
 
 from . import drift
 from .localq import quality
-from .localq.spool import COORDINATOR_CHORES, MECHANICAL_TASKS, SUMMARY_INPUT_REFUSAL, failure_code
+from .localq.spool import COORDINATOR_CHORES, FEEDBACK_REASONS, MECHANICAL_TASKS, SUMMARY_INPUT_REFUSAL, failure_code
 from .localq.intake import CHORE_WAIVER_REASONS, CLOSED_REFUSAL_REASONS
 from .orchestration.config import load, OrchestrationConfigError
 
@@ -158,6 +158,7 @@ def report(config_path: str, days: int = 7, *, now: float | None = None) -> dict
     jobs: Counter = Counter()
     split_jobs: Counter = Counter()
     feedback: dict[str, Counter] = defaultdict(Counter)
+    feedback_reasons: Counter = Counter()
     # Do not select content, blob paths, disposition, or error text. Derive
     # dependency classes and closed failure codes inside SQLite.
     with closing(_connect(cfg.local_queue_root / "localq.sqlite3")) as db:
@@ -186,6 +187,11 @@ def report(config_path: str, days: int = 7, *, now: float | None = None) -> dict
                 if observation not in {"used", "reworked", "discarded", "unreviewed"}:
                     raise ValueError("feedback_invalid")
                 feedback[task][observation] += 1
+                if observation in {"reworked", "discarded"}:
+                    reason = value.get("reason", "no_reason")
+                    if "reason" in value and (not isinstance(reason, str) or reason not in FEEDBACK_REASONS):
+                        raise ValueError("feedback_reason_invalid")
+                    feedback_reasons[(task, observation, reason)] += 1
             if purpose == "work":
                 split_jobs[(task, outcome, observation)] += 1
         quality_jobs = quality.job_rows(db)
@@ -226,6 +232,8 @@ def report(config_path: str, days: int = 7, *, now: float | None = None) -> dict
                       "outcome": outcome, "count": count}
                      for (day, caller, purpose, outcome), count in sorted(jobs.items())],
             "feedback": feedback_rows, "checkpoints": checkpoints,
+            "feedback_reasons": [{"task_type": task, "outcome": outcome, "reason": reason, "count": count}
+                                 for (task, outcome, reason), count in sorted(feedback_reasons.items())],
             "failed_jobs": failures, "checkpoint_refusals": checkpoint_refusals,
             "intake_refusals": intake_refusals,
             "quality_backend_id": cfg.local_backend, "quality_window_days": 14,
@@ -330,6 +338,9 @@ def main(argv: list[str] | None = None) -> int:
               (str(sum(row["count"] for row in split["unaccounted_chores"]))
                if split["chore_accounting_available"] else "accounting unavailable"))
     if not args.json:
+        print("Feedback reasons by task type and outcome (submission window):")
+        for row in result["feedback_reasons"]:
+            print("{task_type}\t{outcome}\t{reason}\t{count}".format(**row))
         print("Failed jobs by task type and fixed error code (submission window):")
         for row in result["failed_jobs"]:
             print("{task_type}\t{error_code}\t{count}".format(**row))

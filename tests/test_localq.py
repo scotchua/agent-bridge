@@ -475,6 +475,10 @@ class LocalQueueTests(unittest.TestCase):
     def test_feedback_is_immutable_and_work_only(self):
         job = self.submit()
         self.queue.run_once("runner")
+        handler = mcp.build_tools(self.queue)["local_feedback"]["handler"]
+        refused = handler({"job_id": job["job_id"], "outcome": "reworked", "reason": "other"})
+        self.assertFalse(refused["ok"])
+        self.assertIsNone(self.queue.result(job["job_id"])["feedback"])
         self.assertEqual(self.queue.feedback(job["job_id"], "used")["feedback"]["outcome"], "used")
         with self.assertRaisesRegex(AdmissionError, "feedback_immutable"):
             self.queue.feedback(job["job_id"], "discarded")
@@ -482,6 +486,33 @@ class LocalQueueTests(unittest.TestCase):
         self.queue.run_once("runner")
         with self.assertRaisesRegex(AdmissionError, "feedback_not_eligible"):
             self.queue.feedback(test_job["job_id"], "used")
+
+    def test_feedback_stores_each_reason_and_is_immutable(self):
+        reasons = ("missed_key_point", "wrong_fact", "too_long", "too_short", "wrong_format", "other")
+        for outcome in ("reworked", "discarded"):
+            for reason in reasons:
+                with self.subTest(outcome=outcome, reason=reason):
+                    job_id = self.submit(input=f"{outcome} {reason}")["job_id"]
+                    self.queue.run_once("runner")
+                    self.queue.feedback(job_id, outcome, reason=reason)
+                    with self.assertRaisesRegex(AdmissionError, "^feedback_immutable$"):
+                        self.queue.feedback(job_id, "discarded", reason="other")
+                    self.assertEqual(self.queue.result(job_id)["feedback"], {
+                        "outcome": outcome, "recorded_at": self.clock(), "reason": reason,
+                    })
+
+    def test_invalid_feedback_reasons_leave_legacy_feedback_available(self):
+        job_id = self.submit()["job_id"]
+        self.queue.run_once("runner")
+        for outcome, reason in (("used", "other"), ("reworked", "unknown"), ("discarded", [])):
+            with self.subTest(outcome=outcome, reason=reason):
+                with self.assertRaisesRegex(AdmissionError, "^feedback_reason_invalid$"):
+                    self.queue.feedback(job_id, outcome, reason=reason)
+                self.assertIsNone(self.queue.result(job_id)["feedback"])
+        self.queue.feedback(job_id, "reworked")
+        with self.queue._db() as db:
+            stored = db.execute("SELECT feedback_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()[0]
+        self.assertEqual(stored, '{"outcome":"reworked","recorded_at":1000.0}')
 
     def test_execution_rechecks_resources_and_reports_metadata_only(self):
         job = self.submit(priority="bulk")

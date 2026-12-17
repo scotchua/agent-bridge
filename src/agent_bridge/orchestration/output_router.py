@@ -404,7 +404,8 @@ def route_output(output: bytes, *, state_root: str, repo: str, classification: s
                     if tail:
                         sys.stdout.write(tail + "\n")
                     sys.stdout.write(f"[Job {job_id}: after relying on or rejecting this digest, "
-                                     "record feedback with work_feedback: used, reworked or discarded.]\n")
+                                     "record feedback with work_feedback: used, reworked or discarded "
+                                     "(optional reason code for reworked or discarded).]\n")
                     _record(state_root, bytes_count=len(output), repo=repo, classification=classification, caller=caller,
                             routed=True, waiver_reason=None, job_id=job_id,
                             duration=clock() - started)
