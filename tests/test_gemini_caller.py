@@ -359,5 +359,216 @@ class ReliabilityReportDirectionTests(unittest.TestCase):
         )
 
 
+class ItemDMatrixAndHardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._orig_reader = claude_token._reader
+        claude_token._reader = lambda: None
+        self.sb = Sandbox()
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self) -> None:
+        claude_token._reader = self._orig_reader
+        self.sb.cleanup()
+
+    def test_caller_peer_tool_ownership_matrix(self) -> None:
+        expected_tools = {
+            "codex": {f"claude_{op}" for op in EXPECTED_SUFFIXES},
+            "claude": {f"codex_{op}" for op in EXPECTED_SUFFIXES},
+            "gemini": {f"{peer}_{op}" for peer in ("claude", "codex") for op in EXPECTED_SUFFIXES},
+        }
+        for caller, allowed in expected_tools.items():
+            server = mcp_server.Server(caller, self.sb.cfg)
+            self.assertEqual(set(server.tools), allowed)
+            for peer in ("claude", "codex"):
+                for op in EXPECTED_SUFFIXES:
+                    tool = f"{peer}_{op}"
+                    if tool not in allowed:
+                        res = server.call_tool({"name": tool, "arguments": {}})
+                        self.assertTrue(res["isError"])
+                        self.assertEqual(res["structuredContent"]["error_category"],
+                                         ErrorCategory.INPUT_SCHEMA_INVALID.value)
+
+        # Ownership across all (caller, peer) combinations.
+        owned: list[tuple[str, str, str, str]] = []
+        for caller, peer in (("codex", "claude"), ("claude", "codex"), ("gemini", "claude"), ("gemini", "codex")):
+            started = broker.start(self.sb.cfg, caller, {"prompt": f"own {caller}->{peer}", "source_classification": "synthetic"}, peer=peer)
+            self.sb.wait(started["job_id"])
+            owned.append((caller, peer, started["job_id"], started["conversation_id"]))
+
+        for owner_caller, owner_peer, job_id, conv_id in owned:
+            for other_caller, allowed in expected_tools.items():
+                server = mcp_server.Server(other_caller, self.sb.cfg)
+                for peer in ("claude", "codex"):
+                    if (other_caller, peer) == (owner_caller, owner_peer):
+                        continue
+                    if f"{peer}_poll" in allowed:
+                        for op in ("poll", "read", "cancel"):
+                            r = server.call_tool({"name": f"{peer}_{op}", "arguments": {"job_id": job_id}})
+                            self.assertEqual(r["structuredContent"]["error_category"], ErrorCategory.JOB_NOT_FOUND.value)
+                        r_cont = server.call_tool({"name": f"{peer}_continue", "arguments": {
+                            "conversation_id": conv_id, "prompt": "hijack", "source_classification": "synthetic"}})
+                        self.assertEqual(r_cont["structuredContent"]["error_category"], ErrorCategory.CONVERSATION_NOT_FOUND.value)
+                        r_close = server.call_tool({"name": f"{peer}_close", "arguments": {"conversation_id": conv_id}})
+                        self.assertEqual(r_close["structuredContent"]["error_category"], ErrorCategory.CONVERSATION_NOT_FOUND.value)
+
+    def test_args_cannot_override_peer_all_verbs(self) -> None:
+        server = mcp_server.Server("gemini", self.sb.cfg)
+        cid = "00000000-0000-4000-8000-000000000001"
+        for tool, args in (
+            ("claude_start", {"prompt": "hi", "source_classification": "synthetic", "peer": "codex"}),
+            ("claude_continue", {"conversation_id": cid, "prompt": "hi", "source_classification": "synthetic", "peer": "codex"}),
+            ("claude_poll", {"job_id": cid, "peer": "codex"}),
+            ("claude_cancel", {"job_id": cid, "peer": "codex"}),
+            ("claude_read", {"job_id": cid, "peer": "codex"}),
+            ("claude_close", {"conversation_id": cid, "peer": "codex"}),
+        ):
+            with self.subTest(tool=tool):
+                res = server.call_tool({"name": tool, "arguments": args})
+                self.assertEqual(res["structuredContent"]["error_category"], ErrorCategory.INPUT_UNKNOWN_FIELD.value)
+
+    def test_legacy_records_without_peer_authorize_single_peer_only(self) -> None:
+        cid = "00000000-0000-4000-8000-000000000777"
+        jid = "00000000-0000-4000-8000-000000000888"
+        jdir = store.secure_mkdir(self.sb.cfg.job_dir(jid))
+        store.atomic_write_json(os.path.join(jdir, "request.json"), {
+            "job_id": jid, "conversation_id": cid, "caller": "codex",
+            "prompt": "legacy", "source_classification": "synthetic",
+        })
+        registry.write_status(self.sb.cfg, jid, "queued", conversation_id=cid, caller="codex", attempts=0)
+        polled = broker.poll(self.sb.cfg, "codex", {"job_id": jid}, peer="claude")
+        self.assertTrue(polled["ok"])
+        with self.assertRaises(BrokerError) as caught:
+            broker.poll(self.sb.cfg, "gemini", {"job_id": jid}, peer="claude")
+        self.assertEqual(caught.exception.category, ErrorCategory.JOB_NOT_FOUND)
+
+    def test_cross_caller_continue_never_reaches_preflight(self) -> None:
+        started = broker.start(self.sb.cfg, "codex", {"prompt": "owner codex", "source_classification": "synthetic"})
+        self.sb.wait(started["job_id"])
+        with mock.patch.object(broker, "validate_handoff") as vh, \
+             mock.patch.object(broker, "_request_preflight") as rp:
+            with self.assertRaises(BrokerError) as caught:
+                broker.continue_(self.sb.cfg, "gemini", {
+                    "conversation_id": started["conversation_id"],
+                    "prompt": "follow up",
+                    "source_classification": "synthetic",
+                }, peer="claude")
+            self.assertEqual(caught.exception.category, ErrorCategory.CONVERSATION_NOT_FOUND)
+            vh.assert_not_called()
+            rp.assert_not_called()
+
+    def test_client_info_persisted_and_three_arg_handler_supported(self) -> None:
+        server = mcp_server.Server("gemini", self.sb.cfg)
+        init_resp = server.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"clientInfo": {"name": "Antigravity", "version": "2.0.1"}},
+        })
+        self.assertIsNotNone(init_resp)
+        start_res = server.call_tool({
+            "name": "claude_start",
+            "arguments": {"prompt": "check client_info", "source_classification": "synthetic"},
+        })
+        self.assertTrue(start_res["structuredContent"]["ok"])
+        job_id = start_res["structuredContent"]["job_id"]
+        self.sb.wait(job_id)
+        req = store.read_json_atomic(os.path.join(self.sb.cfg.job_dir(job_id), "request.json"))
+        self.assertEqual(req["client_info"], {"name": "Antigravity", "version": "2.0.1"})
+
+        seen = []
+        server.tools["claude_start"]["handler"] = lambda cfg, caller, args: (seen.append((caller, args)) or {"ok": True})
+        custom = server.call_tool({"name": "claude_start", "arguments": {"prompt": "p", "source_classification": "synthetic"}})
+        self.assertTrue(custom["structuredContent"]["ok"])
+        self.assertEqual(seen[0][0], "gemini")
+
+    def test_worker_cleared_prompt_refuses_cross_peer_replay(self) -> None:
+        import redaction_handoff
+        from agent_bridge import worker
+        prep = redaction_handoff.Preparation(self.sb, "claude")
+        prep.clearance["assembly"]["caller"] = "gemini"
+        prep.publish()
+        conv_id = prep.cid
+        job_id = "00000000-0000-4000-8000-000000000999"
+        workspace = store.secure_mkdir(self.sb.cfg.workspace("codex", conv_id))
+        registry.create_conversation(self.sb.cfg, {
+            "conversation_id": conv_id, "caller": "gemini", "peer": "codex",
+            "peer_session_id": None, "workspace": workspace, "turns": 0, "closed": False,
+        })
+        schema, _ = self.sb.cfg.load_schema()
+        schema_file = os.path.join(self.sb.root, "schema.json")
+        store.atomic_write_bytes(schema_file, json.dumps(schema, indent=2, sort_keys=True).encode("utf-8"))
+        jdir = store.secure_mkdir(self.sb.cfg.job_dir(job_id))
+        pinned = broker.validate_handoff(self.sb.cfg, prep.args, "claude", conv_id, prep.session_id, resume=False, caller="gemini")
+        req = {
+            "job_id": job_id, "conversation_id": conv_id, "caller": "gemini", "peer": "codex",
+            "resume": False, "prompt": prep.args["prompt"], "source_classification": prep.args["source_classification"],
+            "preparation_dir": prep.args["preparation_dir"], "clearance_sha256": prep.args["clearance_sha256"],
+            "redaction_handoff": pinned,
+        }
+        store.atomic_write_json(os.path.join(jdir, "request.json"), req)
+        with self.assertRaises(BrokerError) as caught:
+            worker._cleared_prompt(self.sb.cfg, req, pinned, prep.args["prompt"], schema, schema_file, None, False)
+        self.assertEqual(caught.exception.category, ErrorCategory.INPUT_SCHEMA_INVALID)
+
+    def test_mcp_disabled_verification_and_depth_guard(self) -> None:
+        from agent_bridge import preflight
+        from agent_bridge.backends import claude_backend, codex_backend
+
+        for peer in ("claude", "codex"):
+            started = broker.start(self.sb.cfg, "gemini", {"prompt": f"mcp check {peer}", "source_classification": "synthetic"}, peer=peer)
+            status = self.sb.wait(started["job_id"])
+            self.assertEqual(status["status"], "complete", status)
+            prov = self.sb.provenance(started["job_id"])
+            notes = prov["attempts"][0]["notes"]
+            self.assertTrue(notes.get("mcp_disabled_verified"), notes)
+
+        schema, _ = self.sb.cfg.load_schema()
+        c_argv = claude_backend.build_argv(self.sb.cfg, schema, "sid-1", False, caller="gemini")
+        preflight.assert_peer_mcp_disabled("claude", c_argv, {"AGENT_BRIDGE_DEPTH": "1"})
+        with self.assertRaises(BrokerError):
+            preflight.assert_peer_mcp_disabled("claude", c_argv, {})
+        with self.assertRaises(BrokerError):
+            preflight.assert_peer_mcp_disabled("claude", [a for a in c_argv if a != "--strict-mcp-config"], {"AGENT_BRIDGE_DEPTH": "1"})
+
+        codex_home = os.path.expanduser(self.sb.cfg.peer("codex")["codex_home"])
+        store.secure_mkdir(codex_home)
+        x_argv = codex_backend.build_argv(self.sb.cfg, schema_file="/s", last_message_file="/m", thread_id=None, workspace=self.sb.root)
+        preflight.assert_peer_mcp_disabled("codex", x_argv, {"AGENT_BRIDGE_DEPTH": "1", "CODEX_HOME": codex_home}, codex_home=codex_home)
+        with self.assertRaises(BrokerError):
+            preflight.assert_peer_mcp_disabled("codex", x_argv + ["-c", "mcp_servers.x={}"], {"AGENT_BRIDGE_DEPTH": "1", "CODEX_HOME": codex_home}, codex_home=codex_home)
+
+        env = dict(os.environ, AGENT_BRIDGE_DEPTH="1", PYTHONPATH=os.path.join(REPO, "src"))
+        proc = subprocess.run(
+            [sys.executable, "-m", "agent_bridge.mcp_server", "--caller", "gemini", "--config", self.sb.config_path],
+            capture_output=True, text=True, cwd=REPO, env=env, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("recursive bridge invocation refused", proc.stderr)
+
+    def test_bin_agent_bridge_mcp_and_canaries_support_gemini(self) -> None:
+        sys.path.insert(0, os.path.join(REPO, "canaries"))
+        import run_canaries
+        canary = run_canaries.Canary(self.sb.cfg, "gemini", 30.0, peer="claude")
+        self.assertEqual(canary.peer, "claude")
+        with self.assertRaises(BrokerError):
+            run_canaries.Canary(self.sb.cfg, "gemini", 30.0)
+        cfg_dict = run_canaries.timeout_canary_config(self.sb.cfg, "gemini", peer="codex")
+        self.assertTrue(cfg_dict["state_root"].endswith(os.path.join("canary-timeout", "gemini-codex")))
+        with self.assertRaises(BrokerError):
+            run_canaries.timeout_canary_config(self.sb.cfg, "gemini")
+        with self.assertRaises(BrokerError):
+            run_canaries.reachability_probe(self.sb.cfg, "gemini", 10.0)
+
+        payload = (
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n"
+        )
+        proc = subprocess.run(
+            [os.path.join(REPO, "bin", "agent-bridge-mcp"), "--caller", "gemini", "--config", self.sb.config_path],
+            input=payload.encode("utf-8"), capture_output=True, cwd=REPO, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        responses = [json.loads(line) for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(responses[1]["result"]["tools"]), 12)
+
+
 if __name__ == "__main__":
     unittest.main()

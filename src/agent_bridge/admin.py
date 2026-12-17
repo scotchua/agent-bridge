@@ -357,7 +357,11 @@ def cmd_reporting(cfg: Config, args: argparse.Namespace) -> int:
     """How often a peer's CLI reports its model and cost, by version."""
     rows = _reporting_rows(cfg)
     peer = args.peer
+    caller = getattr(args, "caller", None)
     of_peer = [r for r in rows if r.get("peer") == peer]
+    if caller is not None:
+        legacy_caller = {"claude": "codex", "codex": "claude"}.get(peer)
+        of_peer = [r for r in of_peer if r.get("caller", legacy_caller) == caller]
     # Three distinct populations, and conflating them is the easy mistake:
     # records written before the instrumentation existed have no key at all,
     # records from a backend that does not report these carry an explicit
@@ -369,6 +373,8 @@ def cmd_reporting(cfg: Config, args: argparse.Namespace) -> int:
 
     print(f"ledger records            {len(rows)}")
     print(f"  peer={peer}             {len(of_peer)}")
+    if caller is not None:
+        print(f"  caller={caller}")
     print(f"  before instrumentation  {len(pre)}   (cannot contribute)")
     if unsupported:
         print(f"  backend reports neither {len(unsupported)}")
@@ -801,6 +807,7 @@ def main(argv: list[str] | None = None) -> int:
     reporting = sub.add_parser(
         "reporting", help="How often a peer's CLI reported its model and cost.")
     reporting.add_argument("--peer", default="claude", choices=("claude", "codex"))
+    reporting.add_argument("--caller", default=None, choices=("claude", "codex", "gemini"))
     reporting.add_argument("--min-sample", type=int, default=30,
                            help="Below this, print counts rather than a rate.")
     local_first = sub.add_parser(

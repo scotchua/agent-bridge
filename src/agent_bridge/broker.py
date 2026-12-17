@@ -731,14 +731,14 @@ def start(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = 
             _prepare_job(cfg, caller, peer, conversation_id, job_id, args, resume=False,
                          budget_started=budget_started, client_info=client_info)
             if failure and failure.get("hold"):
-                consultation_hold.mark(cfg, job_id, peer)
+                consultation_hold.mark(cfg, job_id, peer, caller=caller)
     except BrokerError as exc:
         _release_quietly(cfg, conversation_id, job_id)
         if exc.category is ErrorCategory.PEER_TIMEOUT:
             return _timeout_response(cfg, peer, args["prompt"], budget_started)
         raise
     if failure and failure.get("hold"):
-        consultation_hold.schedule_waiter(cfg, job_id, peer)
+        consultation_hold.schedule_waiter(cfg, job_id, peer, caller=caller)
         return ok_response(job_id=job_id, conversation_id=conversation_id, peer=peer,
                            status=f"waiting_on_dependency:{peer}:consultation")
     try:
@@ -786,14 +786,14 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | Non
             _prepare_job(cfg, caller, peer, conversation_id, job_id, args, resume=True,
                          budget_started=budget_started, client_info=client_info)
             if failure and failure.get("hold"):
-                consultation_hold.mark(cfg, job_id, peer)
+                consultation_hold.mark(cfg, job_id, peer, caller=caller)
     except BrokerError as exc:
         _release_quietly(cfg, conversation_id, job_id)
         if exc.category is ErrorCategory.PEER_TIMEOUT:
             return _timeout_response(cfg, peer, args["prompt"], budget_started)
         raise
     if failure and failure.get("hold"):
-        consultation_hold.schedule_waiter(cfg, job_id, peer)
+        consultation_hold.schedule_waiter(cfg, job_id, peer, caller=caller)
         return ok_response(job_id=job_id, conversation_id=conversation_id, peer=peer,
                            status=f"waiting_on_dependency:{peer}:consultation")
     try:
@@ -937,7 +937,7 @@ def poll(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = N
     if status.get("caller") != caller or (peer is not None and _record_peer(status) != peer):
         raise BrokerError(ErrorCategory.JOB_NOT_FOUND)
     if registry.is_held(str(status.get("status", ""))):
-        consultation_hold.refresh(cfg)
+        consultation_hold.refresh(cfg, caller=caller, peer=peer)
     status = registry.reconcile(cfg, job_id)
     payload: dict[str, Any] = {
         "job_id": job_id,

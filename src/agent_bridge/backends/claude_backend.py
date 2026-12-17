@@ -25,7 +25,7 @@ import os
 import uuid
 from typing import Any
 
-from .. import claude_token, runner, token_usage
+from .. import claude_token, preflight, runner, token_usage
 from .. import model_rejection
 from ..config import Config
 from ..errors import ErrorCategory
@@ -49,7 +49,7 @@ RESEARCH_TOOLS = "WebSearch,WebFetch"
 
 
 def build_argv(cfg: Config, schema: dict[str, Any], session_id: str, resume: bool,
-               research: bool = False) -> list[str]:
+               research: bool = False, *, caller: str | None = None) -> list[str]:
     spec = cfg.peer(PEER)
     argv: list[str] = [
         _executable(cfg),
@@ -66,8 +66,13 @@ def build_argv(cfg: Config, schema: dict[str, Any], session_id: str, resume: boo
     effort = cfg.peer_reasoning_effort(PEER)
     if effort:
         argv += ["--effort", effort]
-    if spec.get("max_budget_usd") is not None:
-        argv += ["--max-budget-usd", str(spec["max_budget_usd"])]
+    max_budget = (
+        cfg.peer_max_budget_usd(PEER, caller=caller)
+        if hasattr(cfg, "peer_max_budget_usd")
+        else spec.get("max_budget_usd")
+    )
+    if max_budget is not None:
+        argv += ["--max-budget-usd", str(max_budget)]
     argv += [
         "--safe-mode",
         "--strict-mcp-config",
@@ -113,12 +118,15 @@ def run_consultation(
     attempt_dir: str | None = None,
     deadline: float | None = None,
     research: bool = False,
+    caller: str | None = None,
 ) -> PeerOutcome:
     spec = cfg.peer(PEER)
-    argv = build_argv(cfg, schema, session_id, resume, research=research)
+    argv = build_argv(cfg, schema, session_id, resume, research=research, caller=caller)
     env = runner.scrubbed_env(cfg.peer_extra_env(PEER))
+    env.setdefault("AGENT_BRIDGE_DEPTH", "1")
     env.update(claude_token.child_auth_env())
     env = runner.env_with_script_runtime(argv[0], env)
+    preflight.assert_peer_mcp_disabled(PEER, argv, env)
     result = runner.run(
         argv,
         cwd=workspace,
@@ -143,6 +151,7 @@ def run_consultation(
         raw_stderr=result.stderr,
         notes={"credential_context": runner.credential_context(env),
                "credential_source": "setup_token" if env.get("CLAUDE_CODE_OAUTH_TOKEN") else "login",
+               "mcp_disabled_verified": True,
                "research": research},
     )
 

@@ -176,7 +176,9 @@ def run_consultation(
     env = runner.scrubbed_env(
         {**cfg.peer_extra_env(PEER), "CODEX_HOME": codex_home}
     )
+    env.setdefault("AGENT_BRIDGE_DEPTH", "1")
     env = runner.env_with_script_runtime(argv[0], env)
+    preflight.assert_peer_mcp_disabled(PEER, argv, env, codex_home=codex_home)
     result = runner.run(
         argv,
         cwd=workspace,
@@ -199,7 +201,9 @@ def run_consultation(
         group_kill=result.group_kill,
         raw_stdout=result.stdout,
         raw_stderr=result.stderr,
-        notes={"credential_context": runner.credential_context(env), "research": research},
+        notes={"credential_context": runner.credential_context(env),
+               "mcp_disabled_verified": True,
+               "research": research},
     )
 
     if result.spawn_failed:

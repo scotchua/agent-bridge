@@ -7,8 +7,9 @@ unpinned binary.
 
 from __future__ import annotations
 
-import os
 import hashlib
+import json
+import os
 import shutil
 import subprocess
 import tomllib
@@ -344,6 +345,68 @@ def assert_peer_home_has_no_config(codex_home: str) -> None:
         raise BrokerError(ErrorCategory.PEER_HOME_CONFIG_PRESENT) from None
     if set(parsed) - PEER_HOME_ALLOWED_CONFIG_TABLES:
         raise BrokerError(ErrorCategory.PEER_HOME_CONFIG_PRESENT)
+
+
+def _argv_flag_values(argv: list[str], flag: str) -> list[str]:
+    """Return every argument value supplied for ``flag`` in ``argv``."""
+    values: list[str] = []
+    prefix = flag + "="
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == flag and i + 1 < len(argv):
+            values.append(argv[i + 1])
+            i += 2
+            continue
+        if token.startswith(prefix):
+            values.append(token[len(prefix):])
+        i += 1
+    return values
+
+
+def assert_peer_mcp_disabled(
+    peer: str,
+    argv: list[str],
+    env: dict[str, str],
+    *,
+    codex_home: str | None = None,
+) -> None:
+    """Verify the peer launch disables MCP servers and sets recursion depth."""
+    depth = env.get("AGENT_BRIDGE_DEPTH")
+    if not isinstance(depth, str) or not depth.strip() or depth.strip() == "0":
+        raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+
+    if peer == "claude":
+        if "--safe-mode" not in argv or "--strict-mcp-config" not in argv:
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        setting_sources = _argv_flag_values(argv, "--setting-sources")
+        if not setting_sources or any(val != "" for val in setting_sources):
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        mcp_configs = _argv_flag_values(argv, "--mcp-config")
+        if len(mcp_configs) != 1:
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        try:
+            parsed = json.loads(mcp_configs[0])
+        except ValueError as exc:
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE) from exc
+        if not isinstance(parsed, dict) or parsed.get("mcpServers") != {}:
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        return
+
+    if peer == "codex":
+        if any(flag not in argv for flag in ("--ignore-user-config", "--ignore-rules", "--strict-config")):
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        for flag in ("-c", "--config"):
+            for value in _argv_flag_values(argv, flag):
+                if "mcp_servers" in value.lower():
+                    raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        if codex_home is not None:
+            if env.get("CODEX_HOME") != codex_home:
+                raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+            assert_peer_home_has_no_config(codex_home)
+        return
+
+    raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
 
 
 def peer_home_inventory(codex_home: str) -> dict[str, Any]:

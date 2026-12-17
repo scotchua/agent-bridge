@@ -160,6 +160,17 @@ class Config:
                 f"{list(self.EFFORT_LEVELS)}, got {value!r}")
         return value
 
+    def peer_max_budget_usd(self, peer: str, caller: str | None = None) -> Any:
+        """Per-call spend ceiling for a peer, optionally overridden by caller."""
+        spec = self.peer(peer)
+        by_caller = spec.get("max_budget_usd_by_caller")
+        if by_caller is not None:
+            if not isinstance(by_caller, dict):
+                raise ValueError(f"peers.{peer}.max_budget_usd_by_caller must be a mapping")
+            if caller is not None and caller in by_caller:
+                return by_caller[caller]
+        return spec.get("max_budget_usd")
+
     def peer_allowed_classifications(self, peer: str) -> tuple[str, ...]:
         """What a specific peer may receive.
 

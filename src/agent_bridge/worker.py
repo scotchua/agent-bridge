@@ -68,6 +68,7 @@ def _run_peer(
     deadline: float,
     research: bool = False,
     model_override: str | None = None,
+    caller: str | None = None,
 ) -> PeerOutcome:
     # Backends accept text; their pipe writers encode UTF-8 without translation.
     if isinstance(prompt, bytes):
@@ -77,7 +78,7 @@ def _run_peer(
         return claude_backend.run_consultation(
             cfg, prompt=prompt, schema=schema, session_id=session_id,
             resume=resume, workspace=workspace, attempt_dir=attempt_dir,
-            deadline=deadline, research=research,
+            deadline=deadline, research=research, caller=caller,
         )
     return codex_backend.run_consultation(
         cfg, prompt=prompt, schema_file=schema_file,
@@ -245,8 +246,8 @@ def execute(job_dir: str) -> int:
                 raise BrokerError(ErrorCategory.PEER_MODEL_UNAVAILABLE)
             if candidate and (source != "activated" or candidate != active):
                 with registry.admission_gate(cfg):
-                    consultation_hold.mark(cfg, job_id, peer, model=True)
-                consultation_hold.schedule_waiter(cfg, job_id, peer, model=True)
+                    consultation_hold.mark(cfg, job_id, peer, model=True, caller=caller)
+                consultation_hold.schedule_waiter(cfg, job_id, peer, model=True, caller=caller)
                 return 0
         schema, schema_sha = cfg.load_schema()
         peer_info = preflight.check_peer(cfg, peer, deadline=deadline)
@@ -367,7 +368,7 @@ def execute(job_dir: str) -> int:
                 cfg, peer, prompt=send_prompt, schema=schema, schema_file=schema_file,
                 peer_session_id=peer_session_id, resume=resume,
                 workspace=workspace, attempt_dir=attempt_dir,
-                deadline=deadline, research=research,
+                deadline=deadline, research=research, caller=caller,
                 **({"model_override": effective_codex_model} if peer == "codex" and model_source == "activated" else {}),
             )
             stages.extend({**stage, "attempt": attempt} for stage in outcome.elapsed_stages)
@@ -403,17 +404,18 @@ def execute(job_dir: str) -> int:
                         store.atomic_write_json(os.path.join(job_dir, "request.json"), request)
                         with registry.admission_gate(cfg):
                             registry.assert_conversation_ownership(cfg, conversation_id, job_id)
-                            consultation_hold.mark(cfg, job_id, peer, model=True)
+                            consultation_hold.mark(cfg, job_id, peer, model=True, caller=caller)
                             # Commit the pre-output rejection before retiring its
                             # marker; the held job retains the conversation claim.
                             store.append_ledger(cfg.ledger_path, {
                                 "job_id": job_id, "conversation_id": conversation_id,
+                                "caller": caller, "peer": peer, "direction": f"{caller}->{peer}",
                                 "status": "waiting_on_model:codex:consultation",
                                 "error_category": ErrorCategory.PEER_MODEL_UNAVAILABLE.value,
                                 "model_rejection": rejection, "attempts": attempts_log,
                             })
                             registry.retire_attempt_markers(cfg, job_id)
-                        consultation_hold.schedule_waiter(cfg, job_id, peer, model=True)
+                        consultation_hold.schedule_waiter(cfg, job_id, peer, model=True, caller=caller)
                         return 0
                 elif peer == "claude":
                     import re
@@ -513,8 +515,8 @@ def execute(job_dir: str) -> int:
             from . import consultation_hold
             if consultation_hold.allowed(cfg):
                 with registry.admission_gate(cfg):
-                    consultation_hold.mark(cfg, job_id, peer)
-                consultation_hold.schedule_waiter(cfg, job_id, peer)
+                    consultation_hold.mark(cfg, job_id, peer, caller=caller)
+                consultation_hold.schedule_waiter(cfg, job_id, peer, caller=caller)
                 return 0
         category = exc.category
         size_details = exc.size_details()
@@ -543,6 +545,7 @@ def execute(job_dir: str) -> int:
         "conversation_id": conversation_id,
         "caller": caller,
         "peer": peer,
+        "direction": f"{caller}->{peer}",
         "source_classification": request["source_classification"],
         "label": request.get("label"),
         # Consultation accountability (design section 2.8): a digest receipt
@@ -592,6 +595,11 @@ def execute(job_dir: str) -> int:
         "peer_requested_alias_in_observed": (
             (final.notes or {}).get("requested_alias_in_observed_model")
             if final else None),
+        "peer_max_budget_usd": (
+            cfg.peer_max_budget_usd(peer, caller=caller)
+            if peer == "claude" and hasattr(cfg, "peer_max_budget_usd")
+            else (cfg.peer(peer).get("max_budget_usd") if peer == "claude" else None)
+        ),
         "peer_cost_usd": final.cost_usd if final else None,
         # Usage is provider-reported metadata, and its producing CLI version
         # is retained in the same block as well as in peer_observed_version.

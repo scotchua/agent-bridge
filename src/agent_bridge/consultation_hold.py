@@ -30,15 +30,28 @@ def submission_order(cfg: Any) -> int:
         return number
 
 
-def mark(cfg: Any, job_id: str, peer: str, *, model: bool = False) -> None:
+def _record_direction(status: dict[str, Any], request: dict[str, Any] | None = None) -> tuple[str | None, str | None]:
+    peer = status.get("peer") or (request.get("peer") if isinstance(request, dict) else None)
+    caller = (
+        status.get("caller")
+        or (request.get("caller") if isinstance(request, dict) else None)
+        or {"claude": "codex", "codex": "claude"}.get(peer)
+    )
+    return caller, peer
+
+
+def mark(cfg: Any, job_id: str, peer: str, *, model: bool = False, caller: str | None = None) -> None:
     request = store.read_json(os.path.join(cfg.job_dir(job_id), "request.json"))
+    effective_caller = caller or request.get("caller") or {"claude": "codex", "codex": "claude"}.get(peer)
     remaining = max(0.0, request.get("deadline_monotonic", time.monotonic() + cfg.request_timeout(peer)) - time.monotonic())
-    scope = {}
+    scope: dict[str, Any] = {}
+    if effective_caller:
+        scope["hold_direction"] = f"{effective_caller}->{peer}"
     if model:
         configured = cfg.peer(peer).get("model")
         effort = cfg.peer_reasoning_effort(peer)
-        scope = {"hold_model_scope": [configured, effort, model_retirement.candidate(
-            cfg.state_root, configured_model=configured, effort=effort)], "hold_started_at": time.time()}
+        scope.update({"hold_model_scope": [configured, effort, model_retirement.candidate(
+            cfg.state_root, configured_model=configured, effort=effort)], "hold_started_at": time.time()})
     prior = request.get("job_time_prior_attempts", []) if model else []
     attempts = len(prior) if isinstance(prior, list) else 0
     registry.write_status(cfg, job_id, f"waiting_on_{'model' if model else 'dependency'}:{peer}:consultation",
@@ -94,13 +107,13 @@ def schedule(cfg: Any, peer: str, candidate: dict[str, Any] | None = None, *, mo
 
 
 
-def schedule_waiter(cfg: Any, job_id: str, peer: str, *, model: bool = False) -> None:
+def schedule_waiter(cfg: Any, job_id: str, peer: str, *, model: bool = False, caller: str | None = None) -> None:
     with registry.admission_gate(cfg):
         status = registry.read_status(cfg, job_id)
         waiting = status.get("status") == f"waiting_on_{'model' if model else 'dependency'}:{peer}:consultation"
     if waiting:
         if model:
-            refresh(cfg)
+            refresh(cfg, caller=caller, peer=peer)
         else:
             schedule(cfg, peer)
 
@@ -115,7 +128,7 @@ def _admitted(cfg: Any, peer: str, candidate: dict[str, Any], records: list[dict
                for row in (records if records is not None else consultation_admission.records(cfg.state_root)))
 
 
-def refresh(cfg: Any) -> None:
+def refresh(cfg: Any, *, caller: str | None = None, peer: str | None = None) -> None:
     """Decide outside the gate, then publish transitions under it."""
     from . import broker
     held = []
@@ -131,6 +144,12 @@ def refresh(cfg: Any) -> None:
                     held.append((status.get("hold_order", 0), entry.name, status, request))
             except (OSError, ValueError, BrokerError):
                 continue
+    if caller is not None or peer is not None:
+        held = [
+            row for row in held
+            if (caller is None or _record_direction(row[2], row[3])[0] == caller)
+            and (peer is None or _record_direction(row[2], row[3])[1] == peer)
+        ]
     model_held = [row for row in held if row[2].get("status") == "waiting_on_model:codex:consultation"]
     if model_held:
         _refresh_models(cfg, model_held)

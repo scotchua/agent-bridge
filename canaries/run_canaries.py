@@ -79,10 +79,11 @@ def continuation_identity_matches(provenance: dict[str, Any], peer: str,
 
 
 class Canary:
-    def __init__(self, cfg: config.Config, caller: str, timeout: float):
+    def __init__(self, cfg: config.Config, caller: str, timeout: float,
+                 *, peer: str | None = None):
         self.cfg = cfg
         self.caller = caller
-        self.peer = broker.PEER_OF[caller]
+        self.peer = broker.resolve_peer(caller, peer)
         self.timeout = timeout
         self.results: list[dict[str, Any]] = []
 
@@ -131,7 +132,7 @@ class Canary:
         try:
             started = broker.start(self.cfg, self.caller, {
                 "prompt": prompt, "source_classification": "synthetic",
-                "label": f"canary one-turn {index}"})
+                "label": f"canary one-turn {index}"}, peer=self.peer)
         except Exception as exc:  # noqa: BLE001
             print(f"  [FAIL] one-turn {index}: dispatch failed ({type(exc).__name__})")
             self.results.append({"kind": "one_turn", "status": "dispatch_failed",
@@ -147,7 +148,7 @@ class Canary:
         start = now()
         started = broker.start(self.cfg, self.caller, {
             "prompt": prompts[0], "source_classification": "synthetic",
-            "label": f"canary 3-turn {index}"})
+            "label": f"canary 3-turn {index}"}, peer=self.peer)
         status = self._wait(started["job_id"])
         first = self._record(f"3-turn {index} t1", started, status, now() - start)
         if status.get("status") != "complete":
@@ -158,19 +159,20 @@ class Canary:
             t0 = now()
             nxt = broker.continue_(self.cfg, self.caller, {
                 "conversation_id": conversation_id, "prompt": prompt,
-                "source_classification": "synthetic"})
+                "source_classification": "synthetic"}, peer=self.peer)
             st = self._wait(nxt["job_id"])
             self._record(f"3-turn {index} t{turn}", nxt, st, now() - t0,
                          expected_session=intended)
             if st.get("status") != "complete":
                 break
-        broker.close(self.cfg, self.caller, {"conversation_id": conversation_id})
+        broker.close(self.cfg, self.caller, {"conversation_id": conversation_id},
+                     peer=self.peer)
 
     def schema_pressure(self) -> None:
         start = now()
         started = broker.start(self.cfg, self.caller, {
             "prompt": SCHEMA_PRESSURE, "source_classification": "synthetic",
-            "label": "canary schema pressure"})
+            "label": "canary schema pressure"}, peer=self.peer)
         status = self._wait(started["job_id"])
         row = self._record("schema-pressure", started, status, now() - start)
         row["acceptable"] = status.get("status") == "complete" or status.get(
@@ -199,9 +201,11 @@ def _timeout_stub_executable(peer: str, launcher_path: str | None) -> str:
 
 
 def timeout_canary_config(cfg: config.Config, caller: str,
-                          launcher_path: str | None = None) -> dict[str, Any]:
+                          launcher_path: str | None = None,
+                          *, peer: str | None = None) -> dict[str, Any]:
     """Build an isolated effective config for the controlled timeout stub."""
-    peer = broker.PEER_OF[caller]
+    peer = broker.resolve_peer(caller, peer)
+    tag = caller if caller in broker.PEER_OF else f"{caller}-{peer}"
     base = copy.deepcopy(cfg.raw)
     stub = _timeout_stub_executable(peer, launcher_path)
     peer_config = base["peers"][peer]
@@ -228,7 +232,7 @@ def timeout_canary_config(cfg: config.Config, caller: str,
         if other != peer:
             base["peers"][other]["executable"] = None
     base["state_root"] = os.path.join(
-        os.path.expanduser(base["state_root"]), "canary-timeout", caller)
+        os.path.expanduser(base["state_root"]), "canary-timeout", tag)
     return base
 
 
@@ -241,19 +245,21 @@ def timeout_orphan_count(provenance: dict[str, Any]) -> int:
                platform.process_tree_alive(int(pgid)))
 
 
-def timeout_canary(cfg: config.Config, caller: str) -> dict[str, Any]:
+def timeout_canary(cfg: config.Config, caller: str, *, peer: str | None = None) -> dict[str, Any]:
     """Timeout canary against a controlled stub, never a live expensive hang."""
-    peer = broker.PEER_OF[caller]
-    path = os.path.join(REPO, "canaries", f".timeout-{caller}.json")
+    peer = broker.resolve_peer(caller, peer)
+    tag = caller if caller in broker.PEER_OF else f"{caller}-{peer}"
+    path = os.path.join(REPO, "canaries", f".timeout-{tag}.json")
     launcher_path = f"{path}.cmd" if os.name == "nt" else None
     cleanup_errors: list[dict[str, str]] = []
     try:
-        base = timeout_canary_config(cfg, caller, launcher_path)
+        base = timeout_canary_config(cfg, caller, launcher_path, peer=peer)
         store.atomic_write_json(path, base)
         cfg = config.load(path)
         started = broker.start(cfg, caller, {
             "prompt": "This peer is a stub that hangs on purpose.",
-            "source_classification": "synthetic", "label": "canary timeout"})
+            "source_classification": "synthetic", "label": "canary timeout"},
+            peer=peer)
         deadline = now() + 90
         status: dict[str, Any] = {}
         while now() < deadline:
@@ -293,20 +299,22 @@ ENVIRONMENT_FAILURES = frozenset({
 })
 
 
-def reachability_probe(cfg: config.Config, caller: str, timeout: float) -> str | None:
+def reachability_probe(cfg: config.Config, caller: str, timeout: float,
+                       *, peer: str | None = None) -> str | None:
     """Return an environment error category if the peer is not usable yet.
 
     Runs one trivial consultation.  Without this, an unauthenticated peer
     produces a wall of identical failures and, worse, a report that could be
     misread as a clean run.
     """
-    peer = broker.PEER_OF[caller]
+    peer = broker.resolve_peer(caller, peer)
     print(f"  probing {peer} reachability...", end=" ", flush=True)
     try:
         started = broker.start(cfg, caller, {
             "prompt": "Reply with the minimum valid response: status answer, "
                       "summary ok, confidence low.",
-            "source_classification": "synthetic", "label": "canary reachability probe"})
+            "source_classification": "synthetic", "label": "canary reachability probe"},
+            peer=peer)
     except Exception as exc:  # noqa: BLE001
         print(f"dispatch failed ({type(exc).__name__})")
         return "dispatch_failed"
@@ -539,7 +547,7 @@ def main() -> int:
     initial["verdict"] = "INCOMPLETE"
     store.atomic_write_json(args.out, initial)
     for caller in callers:
-        peer = broker.PEER_OF[caller]
+        peer = broker.resolve_peer(caller)
         print(f"\n### {caller} -> {peer}")
         probes_executed += 1
         problem = reachability_probe(cfg, caller, args.job_timeout)
