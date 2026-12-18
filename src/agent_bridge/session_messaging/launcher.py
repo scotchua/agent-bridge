@@ -7,6 +7,9 @@ import select
 import socket
 import sys
 import time
+import threading
+import sqlite3
+from pathlib import Path
 
 from .. import config
 
@@ -64,8 +67,64 @@ def start_hook():
 
 
 HOOKS = {
+    'codex': {'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'agent-bridge session-hook start', 'timeout': 10}]}]}},
     'claude': {'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'agent-bridge session-hook start'}]}]}},
 }
+
+
+def _state(cfg):
+    from .audit import Audit
+    from .switches import Switches
+    root = Path(cfg.get('state_dir', Path.home() / '.agent-bridge' / 'session-messaging'))
+    audit = Audit(root / 'audit.db')
+    return root, audit, Switches(root / 'switches.db', audit)
+
+
+def build_broker(cfg):
+    from .broker import IdentityBroker, ProcessTable
+    from .registry import Registry
+    root, audit, switches = _state(cfg)
+    processes = ProcessTable()
+    registry = Registry(root / 'registry.db', audit, process_info=lambda pid: (p.start if (p := processes.get(pid)) else None))
+    providers = cfg.get('providers', {})
+    verified = cfg.get('verified_launch_paths', {})
+    # JSON configuration expresses provider and mode as nested keys.
+    verified = {(provider, mode): paths for provider, modes in verified.items()
+                for mode, paths in modes.items()}
+    broker = IdentityBroker(registry, providers, verified, process_table=processes)
+    broker.switches = switches
+    return broker
+
+
+def build_coordinator(cfg):
+    from .messages import MessageStore
+    from .caps import Caps
+    from .lifecycle import Lifecycle
+    from .wake import WakeCoordinator
+    broker = build_broker(cfg)
+    root, audit, switches = _state(cfg)
+    # No verified process/branch implementation is configured by default.
+    # Recovery and wake acquisition fail closed until one is supplied.
+    class Unavailable:
+        def find(self, wake): raise RuntimeError('process tracking unavailable')
+        def create(self, wake): raise RuntimeError('branch storage unavailable')
+    lifecycle = Lifecycle(root / 'lifecycle.db', audit, Unavailable(), Unavailable())
+    messages = MessageStore(root / 'messages.db', broker.registry, audit)
+    return WakeCoordinator(broker.registry, messages, lifecycle, Caps(root / 'caps.db', audit), switches, None, audit)
+
+
+def _allowed(cfg):
+    if cfg.get('enabled') is not True:
+        return False
+    return _state(cfg)[2].global_enabled()
+
+
+def deliver_once(coordinator):
+    coordinator.messages.expire()
+    with sqlite3.connect(coordinator.messages.path) as db:
+        rows = db.execute('SELECT id, target FROM messages WHERE delivered IS NULL AND body IS NOT NULL ORDER BY id').fetchall()
+    for message_id, target in rows:
+        coordinator.deliver(message_id, target)
 
 
 def main(argv=None):
@@ -74,11 +133,30 @@ def main(argv=None):
     hook = commands.add_parser('session-hook').add_subparsers(dest='action', required=True)
     hook.add_parser('start')
     messaging = commands.add_parser('session-messaging').add_subparsers(dest='action', required=True)
+    messaging.add_parser('deliver-once')
+    broker_command = commands.add_parser('session-broker').add_subparsers(dest='action', required=True)
+    broker_command.add_parser('serve')
     snippet = messaging.add_parser('hook-config')
     snippet.add_argument('--provider', required=True, choices=tuple(HOOKS))
     args = parser.parse_args(argv)
     if args.command == 'session-hook':
         return start_hook()
+    if args.command == 'session-broker' or args.action == 'deliver-once':
+        cfg = settings()
+        if not _allowed(cfg):
+            print('session messaging is disabled', file=sys.stderr)
+            return 2
+        if args.command == 'session-broker':
+            broker = build_broker(cfg)
+            with broker.bind(cfg['socket']) as sock:
+                broker.serve_forever(sock, threading.Event())
+        else:
+            coordinator = build_coordinator(cfg)
+            try:
+                deliver_once(coordinator)
+            finally:
+                coordinator.lifecycle.close()
+        return 0
     print(json.dumps(HOOKS[args.provider], indent=2))
     return 0
 

@@ -67,6 +67,20 @@ def schema(properties, required):
     return {'type': 'object', 'additionalProperties': False, 'properties': properties, 'required': required}
 
 
+def broker_resolver(socket_path, registry):
+    def resolve():
+        try:
+            from .session_messaging.launcher import request
+            result = request(socket_path, {'action': 'identity'})
+            if not isinstance(result, dict) or result.get('ok') is not True:
+                return None
+            record = registry.lookup_session(result.get('session_id'))
+            return record if record and record.provider == result.get('provider') else None
+        except Exception:
+            return None
+    return resolve
+
+
 class PeerServer(Server):
     def __init__(self, caller, client, *, session_messaging_enabled=False, registry=None, messages=None, resolver=None):
         registered = client.registered_participants() if hasattr(client, 'registered_participants') else getattr(client, 'participants', PARTICIPANTS)
@@ -136,8 +150,16 @@ def main(argv=None):
     from . import config
     messaging = config.load().raw.get('session_messaging', {})
     enabled = isinstance(messaging, dict) and messaging.get('enabled') is True
+    registry = messages = resolver = None
+    if enabled:
+        from .session_messaging.launcher import build_broker
+        from .session_messaging.messages import MessageStore
+        broker = build_broker(messaging)
+        registry = broker.registry
+        messages = MessageStore(registry.path.parent / 'messages.db', registry, registry.audit)
+        resolver = broker_resolver(messaging.get('socket'), registry)
     server = PeerServer(args.caller, RoomClient(args.caller, args.state_dir),
-                        session_messaging_enabled=enabled)
+                        session_messaging_enabled=enabled, registry=registry, messages=messages, resolver=resolver)
     if args.action == 'mcp': return server.serve()
     try:
         if args.action == 'prepare':

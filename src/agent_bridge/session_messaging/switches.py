@@ -33,6 +33,11 @@ class Switches:
             raise ValueError('Session required')
         self._set('session:' + session, enabled, approval_reference)
 
+    def global_enabled(self):
+        with sqlite3.connect(self.path) as db:
+            row = db.execute("SELECT enabled FROM switches WHERE scope='global'").fetchone()
+        return bool(row and row[0])
+
     def is_enabled(self, session):
         if not isinstance(session, str) or not session:
             return False

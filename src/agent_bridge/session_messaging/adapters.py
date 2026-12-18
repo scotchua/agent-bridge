@@ -42,7 +42,10 @@ class CodexAdapter:
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         # Launch verification, hook checks, R16 accounting and lifecycle tracking
         # are not implemented. A runner here is an offline test double only.
-        raise RuntimeError('Codex wakes unavailable: launch not verified')
+        if self.runner is None:
+            raise RuntimeError('Codex wakes unavailable: launch not verified')
+        outcome, reply = self.runner(self.build(session_record, prompt, ceiling), timeout)
+        return outcome, reply, [None]
 
 
 # Spec r11 R11-1 (Scott 2026-12-17): Claude wakes run on the real Claude
@@ -75,4 +78,7 @@ class ClaudeAdapter:
 
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         launch = self.build(session_record, prompt, ceiling)
-        raise RuntimeError('Claude wakes unavailable: launch not verified')
+        if self.runner is None:
+            raise RuntimeError('Claude wakes unavailable: launch not verified')
+        outcome, reply = self.runner(launch, timeout)
+        return outcome, reply, [None]
