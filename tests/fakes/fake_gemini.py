@@ -87,6 +87,31 @@ def _emit_turn_events(cid: str, response_text: str, *, resume: bool = False) -> 
 _AGENT = [None]
 
 
+def _tool_gate_check() -> dict:
+    """Like agy: load .agents/hooks.json from the workspace and run its
+    PreToolUse command for a tool call and for finish, reporting decisions."""
+    import subprocess
+    path = os.path.join(os.getcwd(), ".agents", "hooks.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            config = json.load(handle)
+    except Exception:  # noqa: BLE001
+        return {"present": False}
+    decisions = {}
+    for hook_name, events in config.items():
+        for group in events.get("PreToolUse", []):
+            for handler in group.get("hooks", []):
+                for tool in ("manage_task", "finish"):
+                    proc = subprocess.run(
+                        ["/bin/sh", "-c", handler["command"]],
+                        cwd=os.path.dirname(path),
+                        input=json.dumps({"toolCall": {"name": tool, "args": {}}}),
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    decisions[f"{hook_name}:{tool}"] = json.loads(proc.stdout).get("decision")
+    return {"present": True, "decisions": decisions}
+
+
 def main() -> int:
     argv = sys.argv[1:]
     # Like agy: the init event names the agent selected with --agent.
@@ -135,6 +160,7 @@ def main() -> int:
                 "prompt": prompt,
                 "agent_bridge_depth": os.environ.get("AGENT_BRIDGE_DEPTH"),
                 "banned_env_present": banned_present,
+                "tool_gate": _tool_gate_check(),
             }) + "\n")
 
     if mode == "hang":

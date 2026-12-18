@@ -178,6 +178,50 @@ class PreflightGeminiTests(unittest.TestCase):
                          b'{"event":"init"}', b'{"event":"init","init":{"agent":"agent-bridge-consult"}}'):
             self.assertIsNotNone(gemini_backend.detect_tool_call_line(bad_init), bad_init)
 
+    def test_tool_gate_denies_everything_but_finish(self) -> None:
+        # Review GP2-C1 (new approach): the agy PreToolUse gate itself.
+        import subprocess
+        from agent_bridge.backends import gemini_tool_gate as gate
+        allow = {"decision": "allow"}
+        for raw, want in (
+            ('{"toolCall":{"name":"finish","args":{}}}', allow),
+            ('{"toolCall":{"name":"manage_task","args":{"Action":"kill"}}}', None),
+            ('{"toolCall":{"name":"run_command"}}', None),
+            ('{"toolCall":{"name":"Finish"}}', None),
+            ('{"toolCall":{"name":["finish"]}}', None),
+            ('{"toolCall":"finish"}', None),
+            ('{"name":"finish"}', None),
+            ("[]", None), ("", None), ("not json", None), ("null", None),
+        ):
+            with self.subTest(raw=raw):
+                got = gate.decide(raw)
+                if want is None:
+                    self.assertEqual(got["decision"], "deny")
+                    self.assertTrue(got["reason"])
+                else:
+                    self.assertEqual(got, want)
+        # As agy runs it: isolated interpreter, absolute path, one JSON line, exit 0.
+        config = gemini_backend.tool_gate_config()
+        handler = config["agent-bridge-tool-gate"]["PreToolUse"][0]
+        self.assertEqual(handler["matcher"], "*")
+        command = handler["hooks"][0]["command"]
+        self.assertIn(" -I ", command)
+        for raw, decision in (('{"toolCall":{"name":"manage_task"}}', "deny"),
+                              ('{"toolCall":{"name":"finish"}}', "allow"),
+                              ("\xff garbage", "deny")):
+            proc = subprocess.run(["/bin/sh", "-c", command], input=raw, capture_output=True,
+                                  text=True, timeout=30, env={})
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = proc.stdout.splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(json.loads(lines[0])["decision"], decision)
+        with self.assertRaises(BrokerError):
+            gemini_backend.tool_gate_config("python3")  # never a bare name on PATH
+        with tempfile.TemporaryDirectory() as ws:
+            path = gemini_backend.write_tool_gate(ws)
+            self.assertTrue(path.endswith(".agents/hooks.json"))
+            self.assertEqual(json.loads(Path(path).read_text()), config)
+
     def test_stream_guard_requires_init_first_and_never_raises(self) -> None:
         # Review GP2-C8 / GP2-C9.
         name = gemini_backend.new_agent_name()
@@ -374,6 +418,12 @@ class GeminiPeerLifecycleTests(unittest.TestCase):
             self.assertEqual(entry["agent_bridge_depth"], "1")
             self.assertEqual(entry["banned_env_present"], [])
             self.assertIn("workspace", entry["cwd"])
+            # Review GP2-C1 (new approach): every turn, fresh and resumed, runs
+            # with the PreToolUse gate that denies tools and allows finish.
+            self.assertEqual(entry["tool_gate"], {"present": True, "decisions": {
+                "agent-bridge-tool-gate:manage_task": "deny",
+                "agent-bridge-tool-gate:finish": "allow",
+            }}, entry["tool_gate"])
             if idx % 2 == 1:
                 self.assertIn("--conversation", argv)
                 self.assertEqual(argv[argv.index("--conversation") + 1], "agy-conv-abc123")

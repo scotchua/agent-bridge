@@ -27,6 +27,8 @@ import math
 import os
 import re
 import secrets
+import shlex
+import sys
 import time
 from typing import Any
 
@@ -124,6 +126,51 @@ def write_agent_definition(peer_workspace: str, agent_name: str) -> str:
     agents_dir = store.secure_mkdir(os.path.join(peer_workspace, ".agents", "agents"))
     path = os.path.join(agents_dir, f"{agent_name}.md")
     data = agent_definition(agent_name).encode("utf-8")
+    store.atomic_write_bytes(path, data)
+    with open(path, "rb") as handle:
+        if handle.read() != data:
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+    return path
+
+
+#: Review GP2-C1 (new approach, approved by Scott 2026-12-18): agy keeps
+#: manage_task declared even under ``tools: [finish]``, so a workspace
+#: PreToolUse hook denies every tool except finish before it runs. Measured on
+#: agy 1.6.0: a forced manage_task call came back as TOOL_ERROR "tool call
+#: denied by pre-tool hook" and finish still delivered structured output.
+#: agy fails open on a workspace hook that errors, times out or prints
+#: unparseable output, so the gate is stdlib-only, always prints one JSON line,
+#: and the live stdout kill stays as the second layer.
+TOOL_GATE_HOOK_NAME = "agent-bridge-tool-gate"
+TOOL_GATE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gemini_tool_gate.py")
+TOOL_GATE_TIMEOUT_SECONDS = 10
+
+
+def tool_gate_config(python: str | None = None) -> dict[str, Any]:
+    interpreter = python or sys.executable
+    if not interpreter or not os.path.isabs(interpreter):
+        raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+    if not os.path.isfile(TOOL_GATE_SCRIPT):
+        raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+    return {
+        TOOL_GATE_HOOK_NAME: {
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": shlex.join([interpreter, "-I", TOOL_GATE_SCRIPT]),
+                    "timeout": TOOL_GATE_TIMEOUT_SECONDS,
+                }],
+            }],
+        },
+    }
+
+
+def write_tool_gate(peer_workspace: str) -> str:
+    """Write the PreToolUse gate into the attempt workspace and verify it."""
+    hooks_dir = store.secure_mkdir(os.path.join(peer_workspace, ".agents"))
+    path = os.path.join(hooks_dir, "hooks.json")
+    data = (json.dumps(tool_gate_config(), indent=2) + "\n").encode("utf-8")
     store.atomic_write_bytes(path, data)
     with open(path, "rb") as handle:
         if handle.read() != data:
@@ -344,6 +391,7 @@ def run_consultation(
     preflight.assert_workspace_empty(peer_workspace)
     agent_name = new_agent_name()
     write_agent_definition(peer_workspace, agent_name)
+    write_tool_gate(peer_workspace)
 
     configured_timeout = float(spec.get("timeout_seconds", 300))
     grace = float(spec.get("grace_seconds", 5))
