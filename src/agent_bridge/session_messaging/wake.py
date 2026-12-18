@@ -81,6 +81,11 @@ class WakeCoordinator:
             return WakeResult('refused', False)
         sender, classification, metadata, thread_id = routing
         route = self.provenance.provider_routes.get(target.provider) if self.provenance else None
+        # S1R-16: the provider config table is the routing source; a gate whose
+        # own map disagrees with it is refused rather than trusted.
+        configured = getattr(self, 'provider_routes', None)
+        if configured is not None and configured.get(target.provider) != route:
+            route = None
         if not self.provenance or self.provenance.adapter is not self.adapter or not self.provenance.route_enabled(route):
             self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'provenance_unverified')
             return WakeResult('refused', False)

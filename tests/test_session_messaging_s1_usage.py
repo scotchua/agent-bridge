@@ -82,6 +82,17 @@ class CoordinatorUsageTests(WakeTests):
         self.assertEqual(self.deliver().outcome, 'refused')
         self.assertIsNone(self.adapter.prompt)
 
+class RouteSourceTests(WakeTests):
+    def test_config_route_mismatch_refuses(self):
+        self.coordinator.provider_routes = {'codex': 'other_route', 'claude': 'claude_resume'}
+        self.assertEqual(self.deliver().outcome, 'refused')
+        self.assertEqual(self.audit.records()[-1]['reason'], 'provenance_unverified')
+
+    def test_config_route_match_allows(self):
+        self.coordinator.provider_routes = {'codex': 'codex_resume', 'claude': 'claude_resume'}
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+
+
 class StreamFramingTests(unittest.TestCase):
     def test_rejects_anthropic_sequence_and_usage_violations(self):
         start = {'type': 'message_start', 'message': {'usage': {'input_tokens': 1}}}
