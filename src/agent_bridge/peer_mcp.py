@@ -82,7 +82,7 @@ def broker_resolver(socket_path, registry):
 
 
 class PeerServer(Server):
-    def __init__(self, caller, client, *, session_messaging_enabled=False, registry=None, messages=None, resolver=None):
+    def __init__(self, caller, client, *, session_messaging_enabled=False, registry=None, messages=None, resolver=None, session_forward=None):
         registered = client.registered_participants() if hasattr(client, 'registered_participants') else getattr(client, 'participants', PARTICIPANTS)
         if caller not in registered: raise ValueError('Unknown caller')
         self.caller, self.client = caller, client
@@ -109,7 +109,7 @@ class PeerServer(Server):
 
         if session_messaging_enabled is True:
             from .session_messaging.mcp_tools import tools, unavailable_resolver
-            self.tools.update(tools(registry, messages, resolver or unavailable_resolver))
+            self.tools.update(tools(registry, messages, resolver or unavailable_resolver, forward=session_forward))
 
     def handle(self, message):
         # The original initialize response assumes exactly two callers. Keep its
@@ -150,16 +150,13 @@ def main(argv=None):
     from . import config
     messaging = config.load().raw.get('session_messaging', {})
     enabled = isinstance(messaging, dict) and messaging.get('enabled') is True
-    registry = messages = resolver = None
+    forward = None
     if enabled:
-        from .session_messaging.launcher import build_broker
-        from .session_messaging.messages import MessageStore
-        broker = build_broker(messaging)
-        registry = broker.registry
-        messages = MessageStore(registry.path.parent / 'messages.db', registry, registry.audit)
-        resolver = broker_resolver(messaging.get('socket'), registry)
+        from .session_messaging.launcher import request
+        def forward(name, arguments):
+            return request(messaging.get('socket'), {'action': name, 'arguments': arguments})
     server = PeerServer(args.caller, RoomClient(args.caller, args.state_dir),
-                        session_messaging_enabled=enabled, registry=registry, messages=messages, resolver=resolver)
+                        session_messaging_enabled=enabled, session_forward=forward)
     if args.action == 'mcp': return server.serve()
     try:
         if args.action == 'prepare':

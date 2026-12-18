@@ -5,7 +5,7 @@ def unavailable_resolver():
     return None
 
 
-def tools(registry, messages, resolver=unavailable_resolver):
+def tools(registry=None, messages=None, resolver=unavailable_resolver, *, forward=None):
     def schema(properties, required=()):
         return {'type': 'object', 'additionalProperties': False,
                 'properties': properties, 'required': list(required)}
@@ -61,8 +61,11 @@ def tools(registry, messages, resolver=unavailable_resolver):
     }
     result = {}
     for name, (handler, properties, required) in definitions.items():
-        def call(args, handler=handler):
+        def call(args, handler=handler, name=name):
             try:
+                if forward is not None:
+                    result = forward(name, args)
+                    return result if isinstance(result, dict) else {'ok': False}
                 record = resolver()
                 if record is None:
                     return {'ok': False, 'error': 'session messaging is not available'}

@@ -76,8 +76,13 @@ def _state(cfg):
     from .audit import Audit
     from .switches import Switches
     root = Path(cfg.get('state_dir', Path.home() / '.agent-bridge' / 'session-messaging'))
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
     audit = Audit(root / 'audit.db')
-    return root, audit, Switches(root / 'switches.db', audit)
+    os.chmod(root / 'audit.db', 0o600)
+    switches = Switches(root / 'switches.db', audit)
+    os.chmod(root / 'switches.db', 0o600)
+    return root, audit, switches
 
 
 def build_broker(cfg):
@@ -85,22 +90,29 @@ def build_broker(cfg):
     from .registry import Registry
     root, audit, switches = _state(cfg)
     processes = ProcessTable()
-    registry = Registry(root / 'registry.db', audit, process_info=lambda pid: (p.start if (p := processes.get(pid)) else None))
-    providers = cfg.get('providers', {})
-    # JSON config names providers; map names to the built-in classifiers.
-    # Store checks fail closed until a verified store check is configured
-    # (live unit), so start hooks cannot register from config alone.
-    from .broker import Provider as _Provider
-    from .providers import default_providers
-    if not all(isinstance(p, _Provider) for p in providers.values()):
-        known = default_providers({'claude': lambda sid: False, 'codex': lambda sid: False})
-        providers = {name: known[name] for name in providers if name in known}
+    from .providers import PROVIDER_CONFIG, configured_providers
+    from .messages import MessageStore
+    table = cfg.get('providers', PROVIDER_CONFIG)
+    from .broker import Provider
+    if table and all(isinstance(value, Provider) for value in table.values()):
+        providers = dict(table)
+        ceilings = {name: ('read', {'read'}) for name in table}
+        routes = {}
+    else:
+        table = {name: (PROVIDER_CONFIG[name] if not entry and name in PROVIDER_CONFIG else entry)
+                 for name, entry in table.items() if entry or name in PROVIDER_CONFIG}
+        providers, ceilings, routes = configured_providers(table, cfg.get('store_checks', {}))
+    registry = Registry(root / 'registry.db', audit, providers=ceilings, process_info=lambda pid: (p.start if (p := processes.get(pid)) else None))
+    os.chmod(root / 'registry.db', 0o600)
     verified = cfg.get('verified_launch_paths', {})
     # JSON configuration expresses provider and mode as nested keys.
     verified = {(provider, mode): paths for provider, modes in verified.items()
                 for mode, paths in modes.items()}
     broker = IdentityBroker(registry, providers, verified, process_table=processes)
     broker.switches = switches
+    broker.provider_routes = routes
+    broker.messages = MessageStore(root / 'messages.db', registry, audit, local_first_min_bytes=config.load().local_first_min_bytes())
+    os.chmod(root / 'messages.db', 0o600)
     return broker
 
 
@@ -117,8 +129,13 @@ def build_coordinator(cfg):
         def find(self, wake): raise RuntimeError('process tracking unavailable')
         def create(self, wake): raise RuntimeError('branch storage unavailable')
     lifecycle = Lifecycle(root / 'lifecycle.db', audit, Unavailable(), Unavailable())
-    messages = MessageStore(root / 'messages.db', broker.registry, audit)
-    return WakeCoordinator(broker.registry, messages, lifecycle, Caps(root / 'caps.db', audit), switches, None, audit)
+    os.chmod(root / 'lifecycle.db', 0o600)
+    messages = broker.messages
+    caps = Caps(root / 'caps.db', audit)
+    os.chmod(root / 'caps.db', 0o600)
+    coordinator = WakeCoordinator(broker.registry, messages, lifecycle, caps, switches, None, audit)
+    coordinator.provider_routes = broker.provider_routes
+    return coordinator
 
 
 def _allowed(cfg):

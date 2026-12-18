@@ -35,3 +35,42 @@ def default_providers(stores):
 
 
 VERIFIED_LAUNCH_PATHS = {}
+
+# Configuration is deliberately separate from verified paths and store checks.
+PROVIDER_CONFIG = {
+    'claude': {'executable': 'claude', 'classifier': 'claude', 'default_ceiling': 'read', 'allowed_ceilings': ['read', 'write'], 'route': 'claude_resume'},
+    'codex': {'executable': 'codex', 'classifier': 'codex', 'default_ceiling': 'read-only', 'allowed_ceilings': ['read-only', 'workspace-write'], 'route': 'codex_resume'},
+}
+
+
+def configured_providers(table, stores):
+    result = {}
+    ceilings = {}
+    routes = {}
+    for name, entry in table.items():
+        executable = entry['executable']
+        kind = entry['classifier']
+        default, allowed, route = entry['default_ceiling'], entry['allowed_ceilings'], entry['route']
+        if (not isinstance(name, str) or not name or not isinstance(executable, str)
+                or not executable or Path(executable).name != executable
+                or not isinstance(allowed, (list, tuple, set)) or not allowed
+                or any(not isinstance(x, str) or not x for x in allowed)
+                or default not in allowed or not isinstance(route, str) or not route):
+            raise ValueError('Invalid provider configuration')
+        if kind == 'generic':
+            headless, resume = entry['headless_tokens'], entry['resume_tokens']
+            if any(not isinstance(tokens, (list, tuple)) or not tokens or any(not isinstance(t, str) or not t for t in tokens) for tokens in (headless, resume)):
+                raise ValueError('Invalid generic classifier tokens')
+            def classify(process, ancestors, *, is_provider=lambda p: False, name=name, headless=tuple(headless), resume=tuple(resume)):
+                return _classify(process, ancestors, provider=name,
+                                 headless=lambda args: any(t in args for t in headless),
+                                 resume=lambda args: any(t in args for t in resume), is_provider=is_provider)
+        elif kind in ('claude', 'codex'):
+            classify = {'claude': claude_modes, 'codex': codex_modes}[kind]
+        else:
+            raise ValueError('Invalid classifier')
+        result[name] = Provider(lambda path, executable=executable: Path(path).name == executable,
+                                stores.get(name, lambda sid: False), classify)
+        ceilings[name] = (default, set(allowed))
+        routes[name] = route
+    return result, ceilings, routes

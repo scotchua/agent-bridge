@@ -184,7 +184,23 @@ class IdentityBroker:
         if not record:
             return {'ok': False}
         try:
+            if action in ('register_session', 'deregister_session', 'send_session_message',
+                          'read_session_inbox', 'read_session_thread', 'reply_session_message'):
+                from .mcp_tools import tools
+                args = request.get('arguments', {})
+                if not isinstance(args, dict):
+                    return {'ok': False}
+                if action == 'register_session' and not self.providers[record.provider].store(record.session_id):
+                    return {'ok': False}
+                spec = tools(self.registry, self.messages, resolver=lambda: record)[action]
+                shape = spec['inputSchema']
+                if set(args) - shape['properties'].keys() or not set(shape['required']) <= args.keys():
+                    return {'ok': False}
+                if action == 'send_session_message' and args.get('kind') not in ('question', 'request', 'notice'):
+                    return {'ok': False}
+                return spec['handler'](args)
             if action in ('register', 'update'):
+
                 if not self.providers[record.provider].store(record.session_id):
                     return {'ok': False}
                 self.registry.opt_in(record, request.get('label'), request.get('task_record'), ceiling_request=request.get('ceiling_request'))
