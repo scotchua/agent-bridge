@@ -122,10 +122,10 @@ class PinnedHarnessTests(unittest.TestCase):
         with mock.patch("agent_bridge.orchestration.execution_queue.subprocess.Popen",
                         new=recording_popen(b'{"status":"complete"}\n')) as popen:
             executor(request, self.job)
-        argv = popen.call_args.args[0]
+        argv = popen.call_args_list[0].args[0]
         self.assertIn("--job-source", argv)
         self.assertEqual(argv[argv.index("--job-source") + 1], str(self.job))
-        self.assertEqual(popen.call_args.kwargs["cwd"], self.job)
+        self.assertEqual(popen.call_args_list[0].kwargs["cwd"], self.job)
 
         request.pop("base_commit")
         request["base"] = "HEAD"
@@ -135,8 +135,8 @@ class PinnedHarnessTests(unittest.TestCase):
             legacy_job = self.root / "legacy-job"
             legacy_job.mkdir(mode=0o700)
             executor(request, legacy_job)
-        self.assertNotIn("--job-source", legacy_popen.call_args.args[0])
-        self.assertEqual(legacy_popen.call_args.kwargs["cwd"], str(self.operator))
+        self.assertNotIn("--job-source", legacy_popen.call_args_list[0].args[0])
+        self.assertEqual(legacy_popen.call_args_list[0].kwargs["cwd"], str(self.operator))
 
 
 @unittest.skipUnless(os.name == "posix", "pinned job sources are POSIX-only")

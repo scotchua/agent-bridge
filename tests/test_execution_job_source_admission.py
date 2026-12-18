@@ -232,7 +232,7 @@ class ExecutionJobSourceAdmissionTests(unittest.TestCase):
             pinned_job = self.root / "pinned-job"
             pinned_job.mkdir(mode=0o700)
             executor(request, pinned_job)
-        argv = popen.call_args.args[0]
+        argv = popen.call_args_list[0].args[0]
         self.assertEqual(argv[argv.index("--base") + 1], self.base_commit)
 
         request.pop("base_commit")
@@ -242,7 +242,7 @@ class ExecutionJobSourceAdmissionTests(unittest.TestCase):
             legacy_job = self.root / "legacy-job"
             legacy_job.mkdir(mode=0o700)
             executor(request, legacy_job)
-        argv = popen.call_args.args[0]
+        argv = popen.call_args_list[0].args[0]
         self.assertEqual(argv[argv.index("--base") + 1], "HEAD")
 
     def test_orphan_source_is_ignored_and_reported(self) -> None:
