@@ -302,7 +302,7 @@ def run_review(
         if stream_tool_calls > 0 and gate_count < stream_tool_calls:
             raise TaskError("Gemini review PreToolUse gate recorded zero invocations for tool-using stream")
         if parsed.get("agy_errors") or result.returncode:
-            detail_raw = parsed["agy_errors"][0] if parsed.get("agy_errors") else f"Gemini review exited with status {result.returncode}"
+            detail_raw = gemini_task._error_detail(parsed, res_obj, result.stderr, result.returncode, label="Gemini review")
             detail = gemini_task._redact_output(detail_raw.encode("utf-8", "replace"), env).decode("utf-8", "replace")
             raise TaskError(detail[:300])
         if not isinstance(res_obj, dict) or res_obj.get("status") != "SUCCESS":

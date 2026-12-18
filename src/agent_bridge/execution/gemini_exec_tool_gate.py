@@ -276,13 +276,10 @@ def _decide_with_paths(
     if name in TERMINAL_TOOLS:
         return {"decision": "allow"}, []
 
-    has_params = "parameters" in call and call["parameters"] is not None
-    has_args = "arguments" in call and call["arguments"] is not None
-    if has_params and has_args:
+    param_keys = [k for k in ("args", "parameters", "arguments") if k in call and call[k] is not None]
+    if len(param_keys) > 1:
         return _deny("ambiguous toolCall parameters and arguments"), []
-    params = call.get("parameters") if has_params else call.get("arguments")
-    if params is None:
-        params = {}
+    params = call[param_keys[0]] if param_keys else {}
     if not isinstance(params, dict):
         return _deny("tool parameters must be an object"), []
 

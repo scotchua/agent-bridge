@@ -272,6 +272,23 @@ class ToolGateTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(buf.getvalue())["decision"], "deny")
 
+            # Live agy 1.6.0 PreToolUse sends tool parameters under toolCall["args"]
+            args_ok = gemini_exec_tool_gate.decide(
+                json.dumps({"toolCall": {"name": "read_file", "args": {"Path": str(wt / "src.py")}}}),
+                worktree=str(wt), lane="execution",
+            )
+            self.assertEqual(args_ok["decision"], "allow")
+            args_deny = gemini_exec_tool_gate.decide(
+                json.dumps({"toolCall": {"name": "read_file", "args": {"Path": str(outside)}}}),
+                worktree=str(wt), lane="execution",
+            )
+            self.assertEqual(args_deny["decision"], "deny")
+            args_ambig = gemini_exec_tool_gate.decide(
+                json.dumps({"toolCall": {"name": "read_file", "args": {"Path": str(wt / "src.py")}, "parameters": {"Path": str(wt / "src.py")}}}),
+                worktree=str(wt), lane="execution",
+            )
+            self.assertEqual(args_ambig["decision"], "deny")
+
 
 class SessionDiscoveryAndConflictTests(unittest.TestCase):
     def test_discovery_gui_worktree_and_conflict_guard(self) -> None:

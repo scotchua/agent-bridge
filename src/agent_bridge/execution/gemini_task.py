@@ -169,7 +169,7 @@ def _agent_definition(name: str, *, readonly: bool = False) -> str:
             "---\n"
             f"name: {name}\n"
             "description: Read-only independent code review agent.\n"
-            "tools: [read_file, view_file, grep_search, find_by_name, list_dir, finish]\n"
+            "tools: [view_file, grep_search, find_by_name, list_dir, finish]\n"
             "---\n"
             "Perform an independent read-only code review of the repository and diff. "
             "Do not edit any file, run shell commands, or use web tools.\n"
@@ -178,12 +178,32 @@ def _agent_definition(name: str, *, readonly: bool = False) -> str:
         "---\n"
         f"name: {name}\n"
         "description: Bounded repository implementation agent inside this isolated git worktree.\n"
-        "tools: [read_file, view_file, write_file, write_to_file, edit_file, "
-        "replace_file_content, multi_replace_file_content, grep_search, find_by_name, list_dir, finish]\n"
+        "tools: [view_file, write_to_file, replace_file_content, "
+        "multi_replace_file_content, grep_search, find_by_name, list_dir, finish]\n"
         "---\n"
         "Implement the requested change inside the current git worktree using file tools only. "
         "Do not run shell commands, search the web, or spawn subagents.\n"
     )
+
+
+def _error_detail(
+    parsed: Mapping[str, Any],
+    res_obj: Mapping[str, Any] | None,
+    stderr_bytes: bytes,
+    returncode: int,
+    *,
+    label: str = "Gemini",
+) -> str:
+    agy_errors = parsed.get("agy_errors")
+    if isinstance(agy_errors, list) and agy_errors and isinstance(agy_errors[0], str) and agy_errors[0].strip():
+        return agy_errors[0].strip()
+    if isinstance(res_obj, Mapping) and isinstance(res_obj.get("error"), str) and res_obj["error"].strip():
+        return res_obj["error"].strip()
+    stderr_text = stderr_bytes.decode("utf-8", "replace")
+    for line in stderr_text.splitlines():
+        if line.strip():
+            return line.strip()
+    return f"{label} exited with status {returncode}"
 
 
 def _assert_not_symlink(path: Path) -> None:
@@ -723,7 +743,7 @@ def run_task(
         gate_count = _read_gate_invocations(gate_log, gate_nonce)
         receipt["gate_invocations"] = gate_count
         if parsed.get("agy_errors") or r.returncode:
-            detail_raw = parsed["agy_errors"][0] if parsed.get("agy_errors") else f"Gemini exited with status {r.returncode}"
+            detail_raw = _error_detail(parsed, res_obj, r.stderr, r.returncode, label="Gemini")
             detail = _redact_output(detail_raw.encode("utf-8", "replace"), env).decode("utf-8", "replace")
             raise TaskError(detail[:300])
         if not isinstance(res_obj, dict) or res_obj.get("status") != "SUCCESS":
