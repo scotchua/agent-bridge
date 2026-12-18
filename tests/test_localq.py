@@ -315,33 +315,55 @@ class LocalQueueTests(unittest.TestCase):
         self.assertEqual(recovered.result(job["job_id"])["disposition"]["reason"], "executor_lease_lost")
 
     def test_lease_renewal_keeps_a_live_long_job_from_losing_its_lease(self):
-        """A job outliving the lease is not recovered while its executor runs."""
+        """A job outliving the lease is not recovered while its executor runs.
+
+        Lease time is the test's clock, not the wall clock: it moves a third
+        of a lease at a time and waits for the renewer's beat before moving
+        again. A slow runner that delays a beat therefore delays the test, and
+        can never make a live lease look expired (the old wall-clock version
+        failed that way on CI with a 0.3 s lease).
+        """
         caps = dataclasses.replace(self.caps, lease_seconds=0.3, timeout_seconds=5)
-        sampler = Sampler(time.time)
         release = threading.Event()
         running = threading.Event()
 
         def long_job(data):
             running.set()
-            release.wait(5)
+            release.wait(120)  # longer than the loop's own worst case; set in finally
             return {"draft": "done"}
 
-        queue = LocalQueue(self.temp.name, sampler=sampler, backend=FakeBackend(long_job),
-                           caps=caps, clock=time.time)
+        queue = LocalQueue(self.temp.name, sampler=self.sampler, backend=FakeBackend(long_job),
+                           caps=caps, clock=self.clock)
         job = self.submit()
+
+        def leases():
+            with queue._db() as db:
+                held = db.execute("SELECT lease_until FROM jobs WHERE job_id=?",
+                                  (job["job_id"],)).fetchone()[0]
+                lock = db.execute("SELECT lease_until FROM executor_lock").fetchone()[0]
+            return held, lock
+
         results = []
         runner = threading.Thread(target=lambda: results.append(queue.run_once("alive")))
         runner.start()
         try:
-            self.assertTrue(running.wait(2))
-            time.sleep(0.9)  # three lease lengths without renewal
-            other = LocalQueue(self.temp.name, sampler=sampler, backend=FakeBackend(),
-                               caps=caps, clock=time.time)
+            self.assertTrue(running.wait(10))
+            step = caps.lease_seconds / 3
+            for _ in range(9):  # three lease lengths of queue time
+                self.clock.now += step
+                renewed_to = self.clock.now + caps.lease_seconds
+                deadline = time.monotonic() + 10
+                while min(leases()) < renewed_to - 1e-9:
+                    self.assertLess(time.monotonic(), deadline, "the renewer never beat")
+                    time.sleep(0.01)
+            other = LocalQueue(self.temp.name, sampler=self.sampler, backend=FakeBackend(),
+                               caps=caps, clock=self.clock)
             self.assertIsNone(other._run_once_under_lock("recovery"))
             self.assertEqual(queue.status(job["job_id"])["status"], "running")
         finally:
             release.set()
-            runner.join(5)
+            runner.join(60)
+        self.assertFalse(runner.is_alive(), "the executor did not return after release")
         self.assertEqual(results[0]["status"], "complete")
 
     def _running_under(self, job, lock_owner, lock_until, job_until):
@@ -360,6 +382,28 @@ class LocalQueueTests(unittest.TestCase):
             leased = db.execute("SELECT lease_until FROM jobs WHERE job_id=?", (job["job_id"],)).fetchone()[0]
             lock = db.execute("SELECT owner,lease_until FROM executor_lock").fetchone()
         return leased, tuple(lock), stop.wait.call_count
+
+    def test_renewal_beats_at_most_a_third_of_a_lease_apart(self):
+        """Two missed beats in a row still leave the lease live.
+
+        The long-job test drives lease time by hand and waits for each beat,
+        so it cannot see how far apart the beats are; this test does.
+        """
+        caps = dataclasses.replace(self.caps, lease_seconds=0.3)
+        queue = LocalQueue(self.temp.name, sampler=self.sampler, backend=self.backend,
+                           caps=caps, clock=self.clock)
+        job = self.submit()
+        now = self.clock()
+        self._running_under(job, "sleeper", now + 1, now + 1)
+        stop = mock.MagicMock()
+        stop.wait.side_effect = [False, False, True]
+        queue._renew_lease_while_running(job["job_id"], "sleeper", stop)
+        waits = [call.args[0] if call.args else call.kwargs["timeout"]
+                 for call in stop.wait.call_args_list]
+        self.assertEqual(len(waits), 3)  # it kept beating while it held the lease
+        for wait in waits:
+            self.assertGreater(wait, 0)
+            self.assertLessEqual(wait, caps.lease_seconds / 3 + 1e-9)
 
     def test_renewal_after_sleep_does_not_resurrect_an_expired_lease(self):
         job = self.submit()
