@@ -22,12 +22,20 @@ def _usage(data, cache=False):
 def _events(body):
     if isinstance(body, bytes):
         body = body.decode('utf-8')
-    # SSE records may use CRLF and multiple data lines.
-    for record in body.replace('\r\n', '\n').split('\n\n'):
+    body = body.replace('\r\n', '\n')
+    if not body.endswith('\n\n'):
+        raise ValueError('Incomplete SSE record')
+    for record in body[:-2].split('\n\n'):
         lines = record.split('\n')
+        if any(not line.startswith(('data:', 'event:', 'id:', 'retry:', ':')) for line in lines):
+            raise ValueError('Invalid SSE framing')
         data = '\n'.join(line[5:].lstrip(' ') for line in lines if line.startswith('data:'))
-        if data:
-            yield json.loads(data)
+        if not data:
+            raise ValueError('Missing SSE data')
+        event = json.loads(data)
+        if not isinstance(event, dict) or not isinstance(event.get('type'), str):
+            raise ValueError('Invalid event')
+        yield event
 
 
 def anthropic(body, streamed=False):
@@ -38,12 +46,23 @@ def anthropic(body, streamed=False):
         start = delta = None
         stopped = False
         for event in _events(body):
-            if event.get('type') == 'message_start':
+            kind = event['type']
+            if stopped:
+                return None
+            if kind == 'message_start':
+                if start is not None:
+                    return None
                 start = event['message']['usage']
-            elif event.get('type') == 'message_delta':
+            elif kind == 'message_delta':
+                if start is None:
+                    return None
                 delta = event['usage']
-            elif event.get('type') == 'message_stop':
+            elif kind == 'message_stop':
+                if start is None or delta is None:
+                    return None
                 stopped = True
+            elif start is None:
+                return None
         if (not stopped or not isinstance(start, dict) or not isinstance(delta, dict)
                 or ('output_tokens' in start and not _number(start['output_tokens']))):
             return None
@@ -57,10 +76,11 @@ def openai(body, streamed=False):
         if not streamed:
             obj = json.loads(body) if isinstance(body, (str, bytes)) else body
             return _usage(obj.get('usage'))
+        completed = []
         for event in _events(body):
-            if event.get('type') == 'response.completed':
-                return _usage(event['response']['usage'])
-        return None
+            if event['type'] == 'response.completed':
+                completed.append(_usage(event['response']['usage']))
+        return completed[0] if len(completed) == 1 else None
     except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
         return None
 

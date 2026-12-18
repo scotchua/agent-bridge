@@ -9,7 +9,7 @@ class Switches:
         self.path, self.audit, self.approval_verifier = Path(path), audit, approval_verifier
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(self.path) as db:
-            db.execute('CREATE TABLE IF NOT EXISTS switches (scope TEXT PRIMARY KEY, enabled INTEGER NOT NULL)')
+            db.execute("CREATE TABLE IF NOT EXISTS switches (scope TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(typeof(enabled) = 'integer' AND enabled IN (0, 1)))")
 
     def _set(self, scope, enabled, approval_reference):
         if type(enabled) is not bool:
@@ -19,7 +19,7 @@ class Switches:
         with sqlite3.connect(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
             old = db.execute('SELECT enabled FROM switches WHERE scope=?', (scope,)).fetchone()
-            changed = bool(old and old[0]) != enabled
+            changed = (old is None or type(old[0]) is not int or old[0] not in (0, 1) or bool(old[0]) != enabled)
             if changed:
                 db.execute('INSERT OR REPLACE INTO switches VALUES (?, ?)', (scope, int(enabled)))
         if changed:
@@ -36,11 +36,11 @@ class Switches:
     def global_enabled(self):
         with sqlite3.connect(self.path) as db:
             row = db.execute("SELECT enabled FROM switches WHERE scope='global'").fetchone()
-        return bool(row and row[0])
+        return bool(row and type(row[0]) is int and row[0] == 1)
 
     def is_enabled(self, session):
         if not isinstance(session, str) or not session:
             return False
         with sqlite3.connect(self.path) as db:
             rows = dict(db.execute('SELECT scope, enabled FROM switches WHERE scope IN (?, ?)', ('global', 'session:' + session)))
-        return bool(rows.get('global') and rows.get('session:' + session))
+        return all(type(rows.get(key)) is int and rows[key] == 1 for key in ('global', 'session:' + session))

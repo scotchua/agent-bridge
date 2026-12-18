@@ -37,7 +37,7 @@ class Registry:
     def _caller(self, record):
         return isinstance(record, SessionRecord) and self.lookup_caller(record.provider_pid) == record
 
-    def opt_in(self, caller_record, label=None, task_record=None):
+    def opt_in(self, caller_record, label=None, task_record=None, *, ceiling_request=None):
         from . import screen
         if not self._caller(caller_record):
             raise ValueError('Unregistered caller')
@@ -45,8 +45,10 @@ class Registry:
             raise ValueError('Invalid label')
         if task_record is not None and (not isinstance(task_record, str) or not task_record or len(task_record) > 4096 or any(ord(c) < 32 for c in task_record)):
             raise ValueError('Invalid task record')
+        if ceiling_request is not None and (not isinstance(ceiling_request, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', ceiling_request)):
+            raise ValueError('Invalid ceiling request')
         with sqlite3.connect(self.path) as db:
-            db.execute('UPDATE sessions SET opted_in=1, label=?, task_record=? WHERE provider=? AND session_id=? AND provider_pid=? AND hook_pid=? AND launch_path=? AND cwd=? AND provider_start=?', (label, task_record, *caller_record.__dict__.values()))
+            db.execute('UPDATE sessions SET opted_in=1, label=?, task_record=?, ceiling_request=? WHERE provider=? AND session_id=? AND provider_pid=? AND hook_pid=? AND launch_path=? AND cwd=? AND provider_start=?', (label, task_record, ceiling_request, *caller_record.__dict__.values()))
 
     def opt_out(self, caller_record):
         if not self._caller(caller_record):

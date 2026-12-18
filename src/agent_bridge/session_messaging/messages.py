@@ -73,7 +73,7 @@ class MessageStore:
             else:
                 cur = db.execute('INSERT INTO messages(digest,reason,created,automatic) VALUES(?,?,?,?)', (result.digest, result.reason, now, int(automatic)))
             msg_id = cur.lastrowid
-        self.audit.append('message_submit' if result.accepted else 'message_refuse', result.digest, result.reason)
+            self.audit.append('message_submit' if result.accepted else 'message_refuse', result.digest, result.reason)
         return msg_id if result.accepted else (WITHHELD if automatic else None)
 
     def expire(self):

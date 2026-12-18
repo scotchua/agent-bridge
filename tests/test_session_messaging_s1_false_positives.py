@@ -8,8 +8,9 @@ class ScreenExamples(unittest.TestCase):
                     'Review: this lock may be released before the worker exits.',
                     'Fix message expiry and preserve audit metadata']
         results = [screen(x, 'internal', {}).accepted for x in examples]
-        print('Screen examples accepted:', sum(results), '/', len(results))
-        self.assertEqual(len(results), 3)
+        for example, accepted in zip(examples, results):
+            with self.subTest(example=example):
+                self.assertTrue(accepted)
 
 class EntropyRegressionTests(unittest.TestCase):
     def test_paths_and_tokens(self):

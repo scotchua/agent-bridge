@@ -123,7 +123,7 @@ class IdentityBroker:
 
     def _provider(self, process):
         matches = [name for name, config in self.providers.items() if config.matches(process.executable)]
-        return matches[0] if len(matches) == 1 else None
+        return matches[0] if len(matches) == 1 else False if matches else None
 
     def _refuse(self, reason, session_id=''):
         digest = hashlib.sha256(str(session_id).encode()).hexdigest()
@@ -167,6 +167,8 @@ class IdentityBroker:
     def identity(self, caller_pid):
         for process in self._chain(caller_pid):
             name = self._provider(process)
+            if name is False:
+                return None
             if name:
                 record = self.registry.lookup_caller(process.pid)
                 return record if record and record.provider == name and record.provider_start == process.start else None
@@ -185,8 +187,7 @@ class IdentityBroker:
             if action in ('register', 'update'):
                 if not self.providers[record.provider].store(record.session_id):
                     return {'ok': False}
-                self.registry.opt_in(record, request.get('label'), request.get('task_record'))
-                self.registry.request_ceiling(record, request.get('ceiling_request'))
+                self.registry.opt_in(record, request.get('label'), request.get('task_record'), ceiling_request=request.get('ceiling_request'))
             elif action == 'deregister':
                 self.registry.opt_out(record)
             elif action == 'identity':

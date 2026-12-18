@@ -10,10 +10,10 @@ INHERITED_ENV = ('PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', '
 ORIGIN_ENV = ('CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CONFIG_DIR')
 
 
-def launch_env(overrides=None, parent=None):
+def launch_env(overrides=None, parent=None, *, allowed_overrides=(*INHERITED_ENV, 'CODEX_HOME')):
     parent = os.environ if parent is None else parent
     env = {key: parent[key] for key in INHERITED_ENV if key in parent}
-    env.update(overrides or {})
+    env.update({key: value for key, value in (overrides or {}).items() if key in allowed_overrides})
     for key in ORIGIN_ENV:
         env.pop(key, None)
     return env
@@ -37,7 +37,7 @@ class CodexAdapter:
         return Launch(('codex', 'exec', 'resume', session_record.session_id,
                        '-m', self.model, '-c', 'sandbox_mode="danger-full-access"',
                        '-c', 'approval_policy="never"', '--json', '-'),
-                      launch_env({'CODEX_HOME': self.home}), session_record.cwd, prompt)
+                      launch_env({'CODEX_HOME': self.home}, allowed_overrides=('CODEX_HOME',)), session_record.cwd, prompt)
 
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         # Launch verification, hook checks, R16 accounting and lifecycle tracking
@@ -74,7 +74,7 @@ class ClaudeAdapter:
                        '--allowedTools', 'Read,Grep,Glob',
                        '--disallowedTools', 'Bash,Edit,Write,NotebookEdit,Agent,Task',
                        '--output-format', 'stream-json', '--', prompt),
-                      launch_env(), self.wake_dir, '')
+                      launch_env(allowed_overrides=()), self.wake_dir, '')
 
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         launch = self.build(session_record, prompt, ceiling)
