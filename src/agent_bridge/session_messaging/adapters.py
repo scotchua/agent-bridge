@@ -1,5 +1,14 @@
 """Offline launch descriptions. These adapters do not enable a wake route."""
 from dataclasses import dataclass
+import os
+
+
+def launch_env(overrides=None):
+    env = os.environ.copy()
+    env.update(overrides or {})
+    for key in ('CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID'):
+        env.pop(key, None)
+    return env
 
 
 @dataclass(frozen=True)
@@ -20,7 +29,7 @@ class CodexAdapter:
         return Launch(('codex', 'exec', 'resume', session_record.session_id,
                        '-m', self.model, '-c', 'sandbox_mode="danger-full-access"',
                        '-c', 'approval_policy="never"', '--json', '-'),
-                      {'CODEX_HOME': self.home}, session_record.cwd, prompt)
+                      launch_env({'CODEX_HOME': self.home}), session_record.cwd, prompt)
 
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         # Launch verification, hook checks, R16 accounting and lifecycle tracking
@@ -54,7 +63,7 @@ class ClaudeAdapter:
                        '--allowedTools', 'Read,Grep,Glob',
                        '--disallowedTools', 'Bash,Edit,Write,NotebookEdit,Agent,Task',
                        '--output-format', 'stream-json', '--', prompt),
-                      {}, self.wake_dir, '')
+                      launch_env(), self.wake_dir, '')
 
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         launch = self.build(session_record, prompt, ceiling)

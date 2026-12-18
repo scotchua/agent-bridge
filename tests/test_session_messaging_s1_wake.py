@@ -10,6 +10,7 @@ from agent_bridge.session_messaging.messages import MessageStore, WITHHELD
 from agent_bridge.session_messaging.registry import Registry, SessionRecord
 from agent_bridge.session_messaging.switches import Switches
 from agent_bridge.session_messaging.wake import FakeAdapter, WakeCoordinator
+from agent_bridge.session_messaging.provenance import ProvenanceGate
 from test_session_messaging_s1_lifecycle import Processes, Branches
 
 
@@ -30,7 +31,10 @@ class WakeTests(unittest.TestCase):
         self.switches = Switches(p/'switches', self.audit, approval_verifier=lambda ref: True)
         self.switches.set_global(True, 'yes'); self.switches.set_session('target', True, 'yes')
         self.adapter = FakeAdapter(reply='hello back')
-        self.coordinator = WakeCoordinator(self.registry, self.messages, self.lifecycle, self.caps, self.switches, self.adapter, self.audit)
+        gate = ProvenanceGate(p/'provenance', self.adapter, {'codex_resume': 'test', 'claude_resume': 'test'}, provider_routes={'codex': 'codex_resume', 'claude': 'claude_resume', 'third': 'codex_resume'})
+        for route in ('codex_resume', 'claude_resume'):
+            gate.record_negative_test(route, gate.fingerprint(route), 'a' * 64)
+        self.coordinator = WakeCoordinator(self.registry, self.messages, self.lifecycle, self.caps, self.switches, self.adapter, self.audit, provenance=gate)
         self.mid = self.messages.submit(self.sender, 'target', 'hello', 'internal', {'kind': 'message'}, thread='thread', kind='request')
 
     def deliver(self): return self.coordinator.deliver(self.mid, 'target')

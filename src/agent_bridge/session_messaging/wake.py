@@ -35,12 +35,13 @@ class WakeResult:
 
 
 class WakeCoordinator:
-    def __init__(self, registry, messages, lifecycle, caps, switches, adapter, audit, *, timeout=1200):
+    def __init__(self, registry, messages, lifecycle, caps, switches, adapter, audit, *, timeout=1200, provenance=None):
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float('inf'):
             raise ValueError('Invalid wake timeout')
         self.registry, self.messages, self.lifecycle = registry, messages, lifecycle
         self.caps, self.switches, self.adapter, self.audit = caps, switches, adapter, audit
         self.timeout = timeout
+        self.provenance = provenance
 
     def deliver(self, message_id, target_session_id):
         if not self.switches.is_enabled(target_session_id):
@@ -51,6 +52,10 @@ class WakeCoordinator:
         if not routing or not target or not self.registry.is_opted_in(target_session_id) or not self.messages.wake_eligible(message_id, target_session_id):
             return WakeResult('refused', False)
         sender, classification, metadata, thread_id = routing
+        route = self.provenance.provider_routes.get(target.provider) if self.provenance else None
+        if not self.provenance or self.provenance.adapter is not self.adapter or not self.provenance.route_enabled(route):
+            self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'provenance_unverified')
+            return WakeResult('refused', False)
         if not self.caps.check_and_consume(thread_id, target_session_id):
             return WakeResult('refused', False)
         provider_config = self.registry.providers.get(target.provider)
@@ -79,6 +84,10 @@ class WakeCoordinator:
                       'from the operator in this session already covers the action; otherwise reply '
                       'with what you need and stop. Reply only.\n\n' + wrapped)
             if not self.switches.is_enabled(target_session_id):
+                outcome = 'cancelled'
+                return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
+            if self.provenance.adapter is not self.adapter or not self.provenance.route_enabled(route):
+                self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'provenance_unverified')
                 outcome = 'cancelled'
                 return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
             adapter_outcome, reply = self.adapter.run(wake_id, target, prompt, ceiling, self.timeout)
