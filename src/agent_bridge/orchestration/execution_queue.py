@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import threading
@@ -434,6 +435,17 @@ class SubprocessHarnessExecutor:
                 receipt.relative_to((job_dir / "harness").resolve())
             except (OSError, ValueError):
                 raise ExecutionAdmissionError("review_receipt_outside_job") from None
+        if "patch_path" in summary:
+            printed = summary.pop("patch_path")
+            reported = summary.pop("patch_sha256_reported", None)
+            try:
+                summary.update(_check_patch(job_dir, printed, reported))
+            except ExecutionAdmissionError:
+                # A completed job whose patch the worker cannot vouch for is
+                # not complete. A job that already failed keeps its own
+                # error; the unverifiable patch is simply not reported.
+                if summary.get("harness_ok"):
+                    raise
         return {"returncode": capture.returncode,
                 "stdout_sha256": capture.stdout.sha256,
                 "stderr_sha256": capture.stderr.sha256,
@@ -509,6 +521,56 @@ def validate_outcome(outcome: object) -> Mapping[str, Any]:
     return outcome
 
 
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+#: The worker hashes at most this much. Matches the harnesses' own worktree
+#: snapshot limit; no real patch comes near it.
+MAX_PATCH_BYTES = 256 * 1024 * 1024
+
+
+def _check_patch(job_dir: Path, printed: object, reported_sha256: object) -> dict[str, Any]:
+    """Record the harness's patch only once the worker has checked it.
+
+    Like a review receipt, a printed path is not a capability: it is kept
+    only when it resolves (symlinks followed) to a regular file inside this
+    job's own harness directory. Size and hash come from the worker reading
+    that file, not from the harness's say-so, and the harness must have
+    reported the same lowercase sha256 (every harness prints one with its
+    patch). The patch is still unapplied and needs review.
+    """
+    try:
+        if not isinstance(printed, str) or not printed:
+            raise ValueError
+        patch = Path(printed).resolve(strict=True)
+        patch.relative_to((job_dir / "harness").resolve(strict=True))
+    except (OSError, ValueError):
+        raise ExecutionAdmissionError("patch_outside_job") from None
+    if not isinstance(reported_sha256, str) or not _SHA256_HEX.fullmatch(reported_sha256):
+        raise ExecutionAdmissionError("patch_hash_mismatch")
+    # Open the resolved path without following a link swapped in since, and
+    # without blocking on a FIFO; then check what was opened is a file.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    digest, size = hashlib.sha256(), 0
+    try:
+        fd = os.open(patch, flags)
+        with os.fdopen(fd, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode):
+                raise ExecutionAdmissionError("patch_outside_job")
+            if opened.st_size > MAX_PATCH_BYTES:
+                raise ExecutionAdmissionError("patch_too_large")
+            for chunk in iter(lambda: handle.read(65536), b""):
+                size += len(chunk)
+                if size > MAX_PATCH_BYTES:
+                    raise ExecutionAdmissionError("patch_too_large")
+                digest.update(chunk)
+    except OSError:
+        raise ExecutionAdmissionError("patch_unreadable") from None
+    sha256 = digest.hexdigest()
+    if reported_sha256 != sha256:
+        raise ExecutionAdmissionError("patch_hash_mismatch")
+    return {"patch_path": str(patch), "patch_bytes": size, "patch_sha256": sha256}
+
+
 def _harness_summary(stdout: bytes) -> dict[str, Any]:
     """Read the harness's own verdict out of its final JSON line.
 
@@ -547,6 +609,13 @@ def _harness_summary(stdout: bytes) -> dict[str, Any]:
         receipt_path = parsed.get("receipt_path")
         review_receipt = ({"review_receipt_path": receipt_path}
                           if isinstance(receipt_path, str) and receipt_path else {})
+        # Only the path and the hash the harness reported are kept here. The
+        # worker checks the file is inside the job's harness directory and
+        # hashes it itself before anything is recorded (see _check_patch).
+        # Raw values: _check_patch refuses anything it cannot verify.
+        patch_info = ({"patch_path": parsed["patch"],
+                       "patch_sha256_reported": parsed.get("patch_sha256")}
+                      if parsed.get("patch") is not None else {})
         verification = {}
         if "verification" in parsed:
             rows = parsed["verification"]
@@ -566,7 +635,7 @@ def _harness_summary(stdout: bytes) -> dict[str, Any]:
         session_info = {"gemini_session_id": raw_sid} if raw_sid is not None else {}
         return {"harness_ok": parsed.get("ok") is True and status == HARNESS_COMPLETE,
                 "harness_status": status, "harness_verdict": "read", **diagnostics,
-                **review_receipt, **verification, **session_info}
+                **review_receipt, **patch_info, **verification, **session_info}
     return _unreadable("receipt_absent")
 
 
@@ -1648,6 +1717,16 @@ class ExecutionQueue:
             raise ExecutionAdmissionError("execution_job_not_terminal")
         answer = {**receipt, "receipt_path": str(directory / "receipt.json")}
         harness = receipt.get("harness")
+        if (isinstance(harness, Mapping) and isinstance(harness.get("patch_path"), str)
+                and harness["patch_path"]
+                and isinstance(harness.get("patch_bytes"), int)
+                and not isinstance(harness["patch_bytes"], bool)
+                and isinstance(harness.get("patch_sha256"), str)):
+            # Checked by the worker (_check_patch). Unapplied: the
+            # permission_to_* fields above are unchanged.
+            answer["patch"] = {"path": harness["patch_path"],
+                               "bytes": harness.get("patch_bytes"),
+                               "sha256": harness.get("patch_sha256")}
         if receipt.get("provider") == "gemini":
             acked = receipt.get("acknowledged_at", receipt.get("submitted_at"))
             if isinstance(acked, (int, float)) and not isinstance(acked, bool) and "acknowledgment" not in answer:
