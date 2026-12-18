@@ -56,7 +56,6 @@ from typing import Any
 from .. import runner
 from ..capacity_router import (CapacityObservation, MAX_FRESHNESS_SECONDS,
                                RoutingError, StageRouter)
-from ..execution import gemini_task
 from .config import OrchestrationConfigError, load
 
 #: Recorded on every refusal this feeder writes.  Not a replayed source, so
@@ -294,6 +293,10 @@ def collect_gemini_snapshot(agy_bin: str | Path, snapshot_dir: Path, *, now: flo
     exe = os.path.expanduser(str(agy_bin))
     if not os.path.isfile(exe) or not os.access(exe, os.X_OK):
         return None
+    # Imported here, not at module load: the gate hook imports this module, and
+    # gemini_task pulls in claude_task, whose DEFAULT_TASK_ROOT calls Path.home(),
+    # which raises on Windows when the hook runs with a scrubbed environment.
+    from ..execution import gemini_task
     env = runner.env_with_script_runtime(exe, gemini_task._env())
     account_binding = "unverified"
     account_domain: str | None = None
