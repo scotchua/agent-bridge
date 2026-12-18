@@ -44,7 +44,7 @@ class Server:
                  execution: ExecutionQueue | None = None, interval: float = 5.0,
                  state_root: str | None = None,
                  protected: tuple[str, ...] = (), dependency_check: object | None = None):
-        if caller not in {"claude", "codex"}:
+        if caller not in {"claude", "codex", "gemini"}:
             raise ValueError("caller_invalid")
         if interval <= 0:
             raise ValueError("interval_invalid")
@@ -212,7 +212,7 @@ class Server:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Standalone orchestration and local-worker MCP server. Does not install configuration.")
-    parser.add_argument("--caller", required=True, choices=["claude", "codex"])
+    parser.add_argument("--caller", required=True, choices=["claude", "codex", "gemini"])
     parser.add_argument("--config", required=True)
     args = parser.parse_args(argv)
     cfg = load(args.config)

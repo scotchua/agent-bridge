@@ -52,10 +52,16 @@ MIN_LOCAL_IDLE_RATIO = QueueCaps().min_cpu_idle_ratio
 
 #: Every route that exists. A paid API route is not absent by configuration,
 #: it is absent from the vocabulary.
-ROUTES = ("claude", "codex", "local")
+ROUTES = ("claude", "codex", "gemini", "local")
+PROVIDER_ROUTES = ("claude", "codex", "gemini")
 #: Not a route: the outcome where the asking assistant keeps the work.
 RETAIN = "retain"
+# Legacy two-provider alias; all callers use PEERS_FOR_CLIENT.
 PEER_FOR_CLIENT = {"claude": "codex", "codex": "claude"}
+PEERS_FOR_CLIENT = {
+    client: tuple(peer for peer in PROVIDER_ROUTES if peer != client)
+    for client in PROVIDER_ROUTES
+}
 
 #: Classifications this project admits at all. ``client_derived`` is listed so
 #: a decision can refuse it by name rather than by falling off the end of a
@@ -447,7 +453,7 @@ class Signal:
     author_route: str | None = None
 
     def __post_init__(self) -> None:
-        if self.client not in PEER_FOR_CLIENT:
+        if self.client not in PEERS_FOR_CLIENT:
             raise PolicyError(f"unknown client {self.client!r}")
         if self.task_type not in TASK_TYPES:
             raise PolicyError(f"unknown task type {self.task_type!r}")
@@ -492,15 +498,46 @@ CODES = frozenset({
 })
 
 
-def handoff_peer_allowed(signal: Signal, policy: Policy) -> bool:
-    """Whether the peer may receive an over-ceiling handoff now."""
-    peer = PEER_FOR_CLIENT[signal.client]
+def _peer_classifications(policy: Policy, peer: str, *, client_peer_enabled: bool | None = None) -> frozenset[str]:
+    if peer in policy.route_classifications:
+        return policy.route_classifications[peer]
+    enabled = ("execution" in policy.client_derived_routes) if client_peer_enabled is None else client_peer_enabled
+    return (policy.peer_classifications | {"client_derived"}) if enabled else policy.peer_classifications
+
+
+def rank_peers(policy: Policy, candidates: list[str] | tuple[str, ...]) -> list[str]:
+    order = {route: index for index, route in enumerate(policy.prefer)}
+    return [
+        peer for _, _, peer in sorted(
+            ((order.get(peer, len(order)), idx, peer) for idx, peer in enumerate(candidates)),
+            key=lambda item: (item[0], item[1]),
+        )
+    ]
+
+
+_rank_peers = rank_peers
+
+
+def eligible_handoff_peers(signal: Signal, policy: Policy) -> list[str]:
     repo_policy = policy.for_repo(signal.repo)
-    classifications = policy.route_classifications.get(peer, policy.peer_classifications)
-    return (peer in repo_policy.allowed_routes
-            and repo_policy.classification in classifications
-            and repo_policy.classification != "client_derived"
-            and not (signal.is_review and signal.author_route == peer))
+    if repo_policy.classification == "client_derived":
+        return []
+    eligible = []
+    for peer in rank_peers(policy, PEERS_FOR_CLIENT[signal.client]):
+        classes = policy.route_classifications.get(peer, policy.peer_classifications)
+        if (peer in repo_policy.allowed_routes
+                and repo_policy.classification in classes
+                and not (signal.is_review and signal.author_route == peer)):
+            eligible.append(peer)
+    return eligible
+
+
+_eligible_handoff_peers = eligible_handoff_peers
+
+
+def handoff_peer_allowed(signal: Signal, policy: Policy) -> bool:
+    """Whether any peer may receive an over-ceiling handoff now."""
+    return bool(eligible_handoff_peers(signal, policy))
 
 
 def decide(signal: Signal, policy: Policy, *, fresh_routes: frozenset[str],
@@ -520,11 +557,13 @@ def decide(signal: Signal, policy: Policy, *, fresh_routes: frozenset[str],
     it is recorded honestly rather than treated as any particular value.
     """
     repo_policy = policy.for_repo(signal.repo)
-    peer = PEER_FOR_CLIENT[signal.client]
+    candidate_peers = _rank_peers(policy, PEERS_FOR_CLIENT[signal.client])
+    primary_peer = candidate_peers[0]
     idle_known = isinstance(cpu_idle_ratio, (int, float)) and not isinstance(cpu_idle_ratio, bool)
     considered: dict[str, object] = {
         "client": signal.client,
-        "peer": peer,
+        "peer": primary_peer,
+        "candidate_peers": list(candidate_peers),
         "task_type": signal.task_type,
         "classification": repo_policy.classification,
         "allowed_routes": list(repo_policy.allowed_routes),
@@ -534,7 +573,7 @@ def decide(signal: Signal, policy: Policy, *, fresh_routes: frozenset[str],
         # this policy: a per-route list is used as written, and only the global
         # set gains client_derived from the execution opt-in (as in step 4).
         "client_derived_peer_routes": sorted(
-            route for route in PEER_FOR_CLIENT.values()
+            route for route in PROVIDER_ROUTES
             if ("client_derived" in policy.route_classifications[route]
                 if route in policy.route_classifications
                 else "execution" in policy.client_derived_routes)),
@@ -623,71 +662,81 @@ def decide(signal: Signal, policy: Policy, *, fresh_routes: frozenset[str],
             "client-derived material goes only to the local model; it is never "
             "dispatched to a peer")
 
-    # 4. Capacity, for the peer route.
+    # 4. Capacity, for the peer routes.
     # A per-route list is the operator's narrower choice for that provider and
     # is used as written. Only the global set gains client_derived from the
     # execution opt-in, so restricting one provider still restricts it.
-    if peer in policy.route_classifications:
-        peer_classifications = policy.route_classifications[peer]
-    else:
-        peer_classifications = policy.peer_classifications
-        if client_peer_enabled:
-            peer_classifications = peer_classifications | {"client_derived"}
-    peer_allowed = (peer in repo_policy.allowed_routes
-                    and repo_policy.classification in peer_classifications)
-    if signal.is_review and signal.author_route == peer:
-        # The gap this closes. The guard below only fired when the client was
-        # itself the author, so a review of the *peer's* work fell through to
-        # the ordinary branch and was routed straight back to the peer, which
-        # is the author. Independence is not a preference: the asking client
-        # is the independent reviewer here, so it keeps the work.
-        return retain(
-            "retained_review_independence",
-            f"this is a review of {peer}'s own work, so it is not routed back "
-            f"to {peer}; {signal.client} is the independent reviewer")
+    allowed_peers = [
+        p for p in candidate_peers
+        if p in repo_policy.allowed_routes
+        and repo_policy.classification in _peer_classifications(
+            policy, p, client_peer_enabled=client_peer_enabled)
+    ]
+    independent_peers = [p for p in allowed_peers if p != signal.author_route]
     if signal.is_review and signal.author_route == signal.client:
-        # Independence is not a preference. If the only other route is not
-        # available, the work is retained and says so, never reviewed by its
-        # own author.
-        if not peer_allowed:
+        # Independence is not a preference: an author cannot review itself.
+        if not independent_peers:
             return retain(
                 "retained_no_eligible_route",
                 f"this is a review of {signal.client}'s own work and no other "
                 f"route is eligible, so it is not routed and not self-reviewed")
-        if peer not in fresh_routes:
+        fresh_reviewers = [p for p in independent_peers if p in fresh_routes]
+        if not fresh_reviewers:
+            names = ", ".join(independent_peers)
             return retain(
                 "retained_no_fresh_capacity",
-                f"this is a review of {signal.client}'s own work and {peer} has "
+                f"this is a review of {signal.client}'s own work and {names} has "
                 f"no fresh capacity observation")
-        return Decision(peer, "routed_peer_review_independence",
-                        f"a review of {signal.client}'s own work goes to {peer} so the "
+        reviewer = fresh_reviewers[0]
+        considered["peer"] = reviewer
+        return Decision(reviewer, "routed_peer_review_independence",
+                        f"a review of {signal.client}'s own work goes to {reviewer} so the "
                         f"author does not review itself", considered)
+    if signal.is_review and signal.author_route in candidate_peers:
+        fresh_reviewers = [p for p in independent_peers if p in fresh_routes]
+        if fresh_reviewers and (
+            signal.client not in repo_policy.allowed_routes
+            or _prefers(policy, fresh_reviewers[0], signal.client)
+        ):
+            reviewer = fresh_reviewers[0]
+            considered["peer"] = reviewer
+            return Decision(reviewer, "routed_peer_review_independence",
+                            f"a review of {signal.author_route}'s work goes to independent "
+                            f"reviewer {reviewer}", considered)
+        return retain(
+            "retained_review_independence",
+            f"this is a review of {signal.author_route}'s own work, so it is not routed back "
+            f"to {signal.author_route}; {signal.client} is the independent reviewer")
 
-    if peer_allowed and peer in fresh_routes:
+    fresh_peers = [p for p in allowed_peers if p in fresh_routes]
+    if fresh_peers:
+        best_peer = fresh_peers[0]
+        considered["peer"] = best_peer
         if signal.client in repo_policy.allowed_routes and \
-                _prefers(policy, signal.client, peer):
-            if signal.client not in fresh_routes and handoff_peer_allowed(signal, policy):
-                return Decision(peer, "routed_peer_client_over_ceiling",
+                _prefers(policy, signal.client, best_peer):
+            if signal.client not in fresh_routes and best_peer in _eligible_handoff_peers(signal, policy):
+                return Decision(best_peer, "routed_peer_client_over_ceiling",
                                 f"{signal.client} has no fresh capacity on its own route; "
-                                f"{peer} is allowed and has fresh capacity", considered)
+                                f"{best_peer} is allowed and has fresh capacity", considered)
             return retain(
                 "retained_is_the_policy",
-                f"both {signal.client} and {peer} are eligible and the policy "
+                f"both {signal.client} and {best_peer} are eligible and the policy "
                 f"prefers {signal.client} for this repository")
-        return Decision(peer, "routed_peer_implementation",
+        return Decision(best_peer, "routed_peer_implementation",
                         f"{signal.task_type} work in a {repo_policy.classification} "
-                        f"repository, {peer} is allowed and has fresh capacity",
+                        f"repository, {best_peer} is allowed and has fresh capacity",
                         considered)
 
-    if peer_allowed:
+    if allowed_peers:
+        considered["peer"] = allowed_peers[0]
         return retain(
             "retained_no_fresh_capacity",
-            f"{peer} is allowed for {signal.repo} but has no fresh capacity "
+            f"{allowed_peers[0]} is allowed for {signal.repo} but has no fresh capacity "
             f"observation, and a stale one never makes a route eligible")
 
     return retain(
         "retained_is_the_policy",
-        f"the policy for {signal.repo} does not permit {peer} for "
+        f"the policy for {signal.repo} does not permit {primary_peer} for "
         f"{repo_policy.classification} work, so {signal.client} keeps it")
 
 
@@ -828,8 +877,8 @@ def parse_policy(document: object) -> Policy:
         raise PolicyError("route_classifications must be an object")
     route_classifications: dict[str, frozenset[str]] = {}
     for route, classes in raw_route_classifications.items():
-        if route not in PEER_FOR_CLIENT:
-            raise PolicyError(f"route_classifications key {route!r} must be claude or codex")
+        if route not in PEERS_FOR_CLIENT:
+            raise PolicyError(f"route_classifications key {route!r} must be claude, codex or gemini")
         if (not isinstance(classes, list) or not classes
                 or any(not isinstance(c, str) or c not in peer_classes for c in classes)):
             raise PolicyError(
@@ -857,12 +906,13 @@ def parse_policy(document: object) -> Policy:
         raise PolicyError("reserved_models must be a list of non-empty strings")
     raw_apps = document.get("attended_apps", {})
     if not isinstance(raw_apps, dict):
-        raise PolicyError("attended_apps must be an object with claude and/or codex keys")
-    unknown = set(raw_apps) - {"claude", "codex"}
+        raise PolicyError("attended_apps must be an object with claude, codex and/or gemini keys")
+    unknown = set(raw_apps) - set(PROVIDER_ROUTES)
     if unknown:
         raise PolicyError(f"attended_apps.{sorted(unknown)[0]} is unknown")
     apps = {"claude": ("/Applications/Claude.app",),
-            "codex": ("/Applications/ChatGPT.app",)}
+            "codex": ("/Applications/ChatGPT.app",),
+            "gemini": ("/Applications/Antigravity.app",)}
     for client, values in raw_apps.items():
         if (not isinstance(values, list) or len(values) > 16
                 or any(not isinstance(value, str) or not value.strip() or value != value.strip()

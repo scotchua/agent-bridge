@@ -44,7 +44,24 @@ class HarnessReadinessProbe:
         # Native POSIX harness readiness says nothing about the WSL lane.
         executables = {}
         if os.name == "posix":
-            for provider in ("claude", "codex"):
+            for provider in ("claude", "codex", "gemini"):
+                if provider == "gemini":
+                    configured_harness = getattr(cfg, "gemini_task_executable", None)
+                    configured_bin = getattr(cfg, "gemini_executable", None)
+                    if configured_harness is None and configured_bin is None:
+                        continue
+                    harness = configured_harness or (
+                        Path(__file__).resolve().parents[1] / "execution" / "gemini_task.py"
+                    )
+                    if configured_bin is None:
+                        which_agy = shutil.which("agy")
+                        configured_bin = Path(which_agy) if which_agy else None
+                    if (cfg.python_executable and cfg.python_executable.is_file()
+                            and os.access(cfg.python_executable, os.X_OK)
+                            and harness and harness.is_file()
+                            and configured_bin and configured_bin.is_file()):
+                        executables["gemini"] = configured_bin.resolve()
+                    continue
                 harness = getattr(cfg, f"{provider}_task_executable")
                 if (cfg.python_executable and cfg.python_executable.is_file()
                         and os.access(cfg.python_executable, os.X_OK)
@@ -72,6 +89,15 @@ class HarnessReadinessProbe:
             env["CLAUDE_CONFIG_DIR"] = str(directory)
             env.update(claude_token.child_auth_env())
             auth = ["--safe-mode", "--setting-sources", "", "auth", "status", "--json"]
+        elif provider == "gemini":
+            directory = self.home
+            from ..execution import gemini_task
+            env = gemini_task._env()
+            if "PATH" in self.env:
+                env["PATH"] = self.env["PATH"]
+            if "HOME" in self.env:
+                env["HOME"] = self.env["HOME"]
+            auth = ["login", "--status"]
         else:
             return False
         if directory is None or not directory.is_dir():
@@ -95,6 +121,16 @@ class HarnessReadinessProbe:
                 text = (result.stdout + result.stderr).decode("utf-8", "replace").lower()
                 return ("logged in using chatgpt" in text
                         and "not logged in" not in text and "no credentials" not in text)
+            if provider == "gemini":
+                text = (result.stdout + result.stderr).decode("utf-8", "replace")
+                low = text.lower()
+                from ..execution import gemini_task
+                return (
+                    bool(gemini_task._SIGNED_IN_RE.search(text))
+                    and not any(bad in low for bad in (
+                        "not authenticated", "not logged in", "not signed in", "api key", "vertex",
+                    ))
+                )
             status = json.loads(result.stdout)
             return (isinstance(status, dict) and status.get("loggedIn") is True
                     and status.get("authMethod") == "claude.ai"

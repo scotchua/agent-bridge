@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,10 @@ class OrchestrationConfig:
     execution_queue_root: Path | None = None
     codex_task_executable: Path | None = None
     claude_task_executable: Path | None = None
+    gemini_task_executable: Path | None = None
+    gemini_review_executable: Path | None = None
+    gemini_executable: Path | None = None
+    gemini_allowed_account_domains: tuple[str, ...] = ()
     python_executable: Path | None = None
     # Optional at load so an existing config keeps working and Codex jobs keep
     # running. The Claude execution lane itself fails closed without it.
@@ -71,6 +76,8 @@ _KEYS = frozenset({
     "config_version", "state_root", "local_queue_root", "capacity_db",
     "worker_executable", "worker_state", "interval_seconds",
     "execution_queue_root", "codex_task_executable", "claude_task_executable",
+    "gemini_task_executable", "gemini_review_executable", "gemini_executable",
+    "gemini_allowed_account_domains",
     "python_executable", "claude_config_dir", "windows_wsl_runtime_root", "windows_wsl_rootfs_path",
     "windows_wsl_manifest_path", "windows_wsl_sidecar_path",
     "local_backend", "gemma_delegate_executable", "gemma_python_executable",
@@ -291,6 +298,24 @@ def load(path: str | Path) -> OrchestrationConfig:
     raw_config_dir = raw.get("claude_config_dir")
     claude_config_dir = (None if raw_config_dir is None
                          else _absolute_path(raw_config_dir, "claude_config_dir"))
+    gemini_task_executable = (
+        None if raw.get("gemini_task_executable") is None
+        else _absolute_path(raw.get("gemini_task_executable"), "gemini_task_executable")
+    )
+    gemini_review_executable = (
+        None if raw.get("gemini_review_executable") is None
+        else _absolute_path(raw.get("gemini_review_executable"), "gemini_review_executable")
+    )
+    gemini_executable = (
+        None if raw.get("gemini_executable") is None
+        else _absolute_path(raw.get("gemini_executable"), "gemini_executable")
+    )
+    raw_domains = raw.get("gemini_allowed_account_domains", [])
+    if (not isinstance(raw_domains, list)
+            or any(not isinstance(d, str) or not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", d.strip().lower())
+                   for d in raw_domains)):
+        raise OrchestrationConfigError("gemini_allowed_account_domains_invalid")
+    gemini_allowed_account_domains = tuple(dict.fromkeys(d.strip().lower() for d in raw_domains))
     windows_paths = _windows_paths(raw)
     gemma_paths = _gemma_paths(raw)
     health = _client_data_health(raw)
@@ -302,7 +327,12 @@ def load(path: str | Path) -> OrchestrationConfig:
         capacity_db=capacity_db, worker_executable=worker,
         worker_state=worker_state, interval_seconds=float(interval),
         execution_queue_root=execution_paths[0], codex_task_executable=execution_paths[1],
-        claude_task_executable=execution_paths[2], python_executable=execution_paths[3],
+        claude_task_executable=execution_paths[2],
+        gemini_task_executable=gemini_task_executable,
+        gemini_review_executable=gemini_review_executable,
+        gemini_executable=gemini_executable,
+        gemini_allowed_account_domains=gemini_allowed_account_domains,
+        python_executable=execution_paths[3],
         claude_config_dir=claude_config_dir,
         client_derived_routes=operator_settings.client_derived_routes(legacy=[client_routes]),
         worktree_prune_roots=prune_roots,

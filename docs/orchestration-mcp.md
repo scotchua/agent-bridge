@@ -63,12 +63,13 @@ Copy `config/orchestration.example.json` to a private location and replace all
 placeholder paths with absolute paths. This repository does not install that
 file or edit Claude Desktop or Codex configuration automatically.
 
-The two app entries use the same private configuration and differ only in
+The three app entries use the same private configuration and differ only in
 caller identity:
 
 ```text
 bin/agent-bridge-orchestration --caller claude --config /absolute/private/orchestration.json
 bin/agent-bridge-orchestration --caller codex --config /absolute/private/orchestration.json
+bin/agent-bridge-orchestration --caller gemini --config /absolute/private/orchestration.json
 ```
 
 **There is no tool for declaring capacity.** There was one, `capacity_observe`,
@@ -431,17 +432,58 @@ The isolated `CODEX_HOME` defaults to the same path
 harness never copies credentials into it and never falls back to the shared
 desktop `~/.codex` home.
 
-## Read-only Codex review
+## Read-only Codex & Gemini review
 
-`review_dispatch` queues a Codex-only review of an explicit base and head.
+`review_dispatch` queues an independent review (`provider="codex"` or
+`provider="gemini"`) of an explicit base and head.
 The worker creates a detached worktree at the head, runs plain `codex exec`
-with a JSON findings schema, a read-only sandbox, and network disabled, then
-records the range, blob ids, diff and prompt hashes in its receipt. Repository
-content, including instructions in a changed file, is untrusted data. The
-reviewer must differ from the stage's author provider. If no stage author is
-available, a single `Authored-By: claude|codex|local` or
-`Co-Authored-By: claude|codex|local` trailer across the reviewed commits is
-required; unknown or conflicting provenance refuses dispatch.
+or subscription `agy --sandbox --json-schema` with a read-only sandbox/hook
+gate and network/shell tools disabled, then records the range, blob ids, diff
+and prompt hashes in its receipt. Repository content, including instructions in
+a changed file, is untrusted data. The reviewer must differ from the stage's
+author provider. If no stage author is available, a single
+`Authored-By: claude|codex|gemini|local` or
+`Co-Authored-By: claude|codex|gemini|local` trailer across the reviewed
+commits is required; unknown or conflicting provenance refuses dispatch.
+
+## Gemini implementation dispatch and Antigravity session discovery
+
+`execution_dispatch` also accepts `provider="gemini"` with `model` aliases
+(`default`, `pro`, `flash`, `flash_lite`, or `gemini-*` subscription models).
+The execution lane (`src/agent_bridge/execution/gemini_task.py`) uses the
+user's `agy login` subscription only: paid API/Vertex/ADC environment variables
+(`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `AGY_ADC_AUTH`)
+are stripped, non-Gemini third-party models are refused, `--dangerously-skip-permissions`
+is never passed, and a worktree-scoped `PreToolUse` hook (`gemini_exec_tool_gate.py`)
+plus `--settings` permission allowlist confine file operations strictly to the
+disposable generation worktree before fresh-worktree verification runs.
+
+Before dispatching work, callers can call `gemini_sessions` to discover:
+
+1. Running or idle Antigravity App GUI sessions via Antigravity's documented
+   `product.v1.ConversationService` (`ListConversations` / `GetConversation`)
+   plus local brain transcript repo matching;
+2. Resumable `agy` CLI sessions (`agy conversations list`); and
+3. Registered bridge sessions (`gemini-sessions.json`) and linked git worktrees.
+
+`execution_dispatch` automatically checks `gemini_sessions.check_active_conflict`
+when `provider="gemini"` and refuses duplicate execution or competing writers
+with `active_session_conflict` if an active Antigravity GUI session or an active
+unregistered/dirty linked Gemini worktree already owns that repo/branch/base,
+unless the caller explicitly passes `check_active_sessions=false`. Follow-up
+assignments and review fixes resume the prior CLI conversation automatically via
+`parent_job_id` or `resume_session_id` (`agy --conversation <id>`), and
+`execution_status` / `execution_result` return structured `acknowledgment`,
+step `progress`, and `gemini_session_id`.
+
+**Documented Antigravity limitation:** Antigravity's documented
+`ConversationService` exposes session creation, listing, state inspection,
+metadata updates, and deletion, but provides no documented API to inject a
+follow-up prompt into an already-running Antigravity GUI session. Accordingly,
+the bridge treats active Antigravity GUI sessions as protected owners (discovery
++ `active_session_conflict` guard) and runs programmatic implementation and
+resumable multi-turn follow-ups through subscription `agy` CLI in isolated
+disposable worktrees backed by shared durable receipts and `--conversation` IDs.
 
 Client-derived repositories are refused unless the operator settings file
 lists `execution` under `client_derived_routes`, the same setting used by the

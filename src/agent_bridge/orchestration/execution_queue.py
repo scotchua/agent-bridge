@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import functools
 import json
+import logging
 import os
 import re
 import subprocess
@@ -22,10 +23,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+_LOG = logging.getLogger(__name__)
+_GEMINI_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+def _valid_gemini_session_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or ".." in cleaned or not _GEMINI_SESSION_ID_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
 from agent_bridge.platform import platform as host_platform
 from agent_bridge.bounded_capture import capture_process
 
-from ..execution import claude_config, verify_policy
+from ..execution import claude_config, gemini_sessions, verify_policy
+from . import autoroute
 from ..execution import job_source
 from .. import claude_token, send_binding, model_resolver, model_rejection_memory
 from ..capacity_router import RoutingError, StageRouter
@@ -35,6 +49,11 @@ from . import windows_privacy as wpv
 ALLOWED_CLASSIFICATIONS = frozenset({"synthetic", "public", "internal_nonclient"})
 CLIENT_DERIVED = "client_derived"
 PROVIDER_FOR_CALLER = {"claude": "codex", "codex": "claude"}
+PROVIDERS_FOR_CALLER = {
+    "claude": ("codex", "gemini"),
+    "codex": ("claude", "gemini"),
+    "gemini": ("claude", "codex"),
+}
 TERMINAL = frozenset({"complete", "failed", "blocked"})
 
 # Execution is deliberately one finite job, not a generation call followed by
@@ -65,9 +84,11 @@ def _posix_job_sources_enabled() -> bool:
 class ExecutionAdmissionError(ValueError):
     """A dispatch request does not satisfy the execution-lane contract."""
 
-    def __init__(self, reason: str, *, suggested_model: str | None = None):
+    def __init__(self, reason: str, *, suggested_model: str | None = None,
+                 details: dict[str, Any] | None = None):
         super().__init__(reason)
         self.suggested_model = suggested_model
+        self.details = details
 
 
 @dataclass(frozen=True)
@@ -85,6 +106,9 @@ class Harnesses:
     # installation a named refusal rather than an implementation fallback.
     codex_review: Path | None = None
     provider_executable: Callable[[str], str | None] | None = None
+    gemini: Path | None = None
+    gemini_review: Path | None = None
+    gemini_allowed_account_domains: tuple[str, ...] = ()
 
 
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
@@ -244,8 +268,12 @@ class SubprocessHarnessExecutor:
         total_timeout = request.get("total_timeout_seconds")
         provider = request["provider"]
         is_review = request.get("kind") == "review"
-        if is_review and provider != "codex":
+        if is_review and provider not in {"codex", "gemini"}:
             raise ExecutionAdmissionError("review_provider_unsupported")
+        if provider == "gemini":
+            req_harness = self.harnesses.gemini_review if is_review else self.harnesses.gemini
+            if req_harness is None or not req_harness.is_absolute() or not req_harness.is_file():
+                raise ExecutionAdmissionError("gemini_harness_unavailable")
         if provider == "claude" and not claude_config.is_ready(
                 self.harnesses.claude_config_dir):
             # Checked before the platform check, on every platform. A missing
@@ -271,7 +299,7 @@ class SubprocessHarnessExecutor:
         base = request["base_commit"] if "base_commit" in request else request["base"]
         pinned_job_source = not is_review and "base_commit" in request
         if is_review:
-            harness = self.harnesses.codex_review
+            harness = self.harnesses.gemini_review if provider == "gemini" else self.harnesses.codex_review
             if harness is None or not harness.is_absolute() or not harness.is_file():
                 raise ExecutionAdmissionError("review_harness_unavailable")
             argv = [str(self.harnesses.python), "-P", str(harness), "run", request["brief"],
@@ -299,6 +327,13 @@ class SubprocessHarnessExecutor:
                 argv += ["--classification", request["classification"],
                          "--model", request["model"], "--reasoning-effort", request["effort"],
                          "--tasks-dir", str(job_dir / "harness")]
+        elif provider == "gemini":
+            if not is_review:
+                argv += ["--classification", request["classification"],
+                         "--model", request["model"], "--effort", request["effort"],
+                         "--task-root", str(job_dir / "harness")]
+                if request.get("resume_session_id"):
+                    argv += ["--resume-session-id", str(request["resume_session_id"])]
         else:
             # Fail closed rather than let the harness fall back to the shared
             # default store; an unisolated lane is the recurring login-loss
@@ -311,13 +346,16 @@ class SubprocessHarnessExecutor:
                      "--model", request["model"], "--effort", request["effort"],
                      "--task-root", str(job_dir / "harness"),
                      "--claude-config-dir", str(directory)]
+        if provider == "gemini":
+            for domain in self.harnesses.gemini_allowed_account_domains:
+                argv += ["--allowed-account-domain", domain]
         if "execution" in self.client_derived_routes and not is_review:
             argv += ["--client-derived-routes", "execution"]
         if request.get("exception_id") is not None and not is_review:
             argv += ["--exception-id", request["exception_id"]]
         if pinned_job_source:
             argv += ["--job-source", str(job_dir)]
-        if provider == "codex" and not is_review:
+        if provider in {"codex", "gemini"} and not is_review:
             # Legacy queued jobs already selected their checks too. Never
             # reload a newer repo default behind their recorded deadline.
             source = request.get("verification_default", "explicit" if request["verify_argv"] else "none")
@@ -522,9 +560,13 @@ def _harness_summary(stdout: bytes) -> dict[str, Any]:
                 return _unreadable("receipt_verification_invalid")
             verification["verification"] = [{"argv": command, "returncode": row["returncode"]}
                                               for command, row in zip(commands, rows)]
+        raw_sid = _valid_gemini_session_id(parsed.get("gemini_session_id"))
+        if raw_sid is None and isinstance(parsed.get("response_metadata"), Mapping):
+            raw_sid = _valid_gemini_session_id(parsed["response_metadata"].get("session_id"))
+        session_info = {"gemini_session_id": raw_sid} if raw_sid is not None else {}
         return {"harness_ok": parsed.get("ok") is True and status == HARNESS_COMPLETE,
                 "harness_status": status, "harness_verdict": "read", **diagnostics,
-                **review_receipt, **verification}
+                **review_receipt, **verification, **session_info}
     return _unreadable("receipt_absent")
 
 
@@ -577,7 +619,7 @@ def _clean_diagnostic(value: object) -> str | None:
 
 
 def _safe_rejection(value: object) -> dict[str, str] | None:
-    if (isinstance(value, dict) and value.get("provider") in {"codex", "claude"}
+    if (isinstance(value, dict) and value.get("provider") in {"codex", "claude", "gemini"}
             and value.get("code") == "model_not_found"
             and isinstance(value.get("model"), str) and value["model"]
             and _clean_diagnostic(value["model"]) == value["model"]):
@@ -1040,18 +1082,22 @@ class ExecutionQueue:
                idempotency_key: str | None = None, kind: str = "execution",
                head: str | None = None, author_provider: str | None = None,
                client_derived_admitted: bool = False,
-               exception_id: str | None = None) -> dict[str, Any]:
+               exception_id: str | None = None,
+               resume_session_id: str | None = None,
+               parent_job_id: str | None = None,
+               target_branch: str | None = None,
+               check_active_sessions: bool = True) -> dict[str, Any]:
         if exception_id is not None and (kind != "execution"
                                          or not send_binding.valid_exception_id(exception_id)):
             raise ExecutionAdmissionError("exception_id_invalid")
-        if caller not in PROVIDER_FOR_CALLER or provider != PROVIDER_FOR_CALLER[caller]:
+        if caller not in PROVIDERS_FOR_CALLER or provider not in PROVIDERS_FOR_CALLER[caller]:
             raise ExecutionAdmissionError("provider_not_eligible_for_caller")
         if paid_fallback:
             raise ExecutionAdmissionError("paid_fallback_forbidden")
         if kind not in {"execution", "review"}:
             raise ExecutionAdmissionError("job_kind_invalid")
         if kind == "review":
-            if provider != "codex" or not isinstance(head, str) or not head or author_provider not in {"claude", "codex", "local"}:
+            if provider not in {"codex", "gemini"} or not isinstance(head, str) or not head or author_provider not in {"claude", "codex", "gemini", "local"}:
                 raise ExecutionAdmissionError("review_request_invalid")
             if author_provider == provider:
                 raise ExecutionAdmissionError("review_direction_invalid")
@@ -1103,8 +1149,23 @@ class ExecutionQueue:
         # can name the reservation in an error the agent reads -- but it is
         # one caller of this method, and a rule that holds only at one caller
         # is a convention. Checked again at spawn: see run_once.
+        if model.startswith("-"):
+            raise ExecutionAdmissionError("model_invalid")
         self._refuse_reserved_model(model)
         effort = self._clean_text(effort, "effort")
+        if provider == "gemini":
+            effort = effort.lower()
+            if effort not in {"low", "medium", "high", "xhigh", "max", "default"}:
+                raise ExecutionAdmissionError("effort_invalid")
+            if self._resolver_state_root and (
+                    self._require_stage_binding
+                    or (Path(self._resolver_state_root) / "routing" / "routing-policy.json").is_file()):
+                try:
+                    policy = autoroute.load_policy(self._resolver_state_root)
+                except (OSError, ValueError, autoroute.PolicyError) as exc:
+                    raise ExecutionAdmissionError("classification_not_eligible") from exc
+                if provider not in policy.for_repo(str(repo_path)).allowed_routes:
+                    raise ExecutionAdmissionError("classification_not_eligible")
         try:
             catalog = self._model_catalog(provider) if self._model_catalog else None
         except Exception:
@@ -1154,12 +1215,67 @@ class ExecutionQueue:
             raise ExecutionAdmissionError("review_verify_argv_forbidden")
         if provider == "claude" and not checks:
             raise ExecutionAdmissionError("claude_verification_required")
+        if target_branch is not None:
+            target_branch = self._clean_text(target_branch, "target_branch")
+            if target_branch.startswith("-") or ".." in target_branch or not re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}", target_branch):
+                raise ExecutionAdmissionError("target_branch_invalid")
+            try:
+                ref_chk = subprocess.run(
+                    ["git", "check-ref-format", "--branch", target_branch],
+                    capture_output=True, text=True, check=False, timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                raise ExecutionAdmissionError("target_branch_invalid") from None
+            if ref_chk.returncode != 0:
+                raise ExecutionAdmissionError("target_branch_invalid")
+        if (resume_session_id is not None or parent_job_id is not None) and (
+                provider != "gemini" or kind != "execution"):
+            raise ExecutionAdmissionError("resume_session_mismatch")
+        if resume_session_id is not None:
+            resume_session_id = self._clean_text(resume_session_id, "resume_session_id")
+            validated_sid = _valid_gemini_session_id(resume_session_id)
+            if validated_sid is None:
+                raise ExecutionAdmissionError("resume_session_id_invalid")
+            resume_session_id = validated_sid
+        inherited_from_parent = False
+        if parent_job_id is not None:
+            parent_job_id = self._clean_text(parent_job_id, "parent_job_id")
+            parent_dir = self._directory(parent_job_id)
+            parent_request = _read_json(parent_dir / "request.json")
+            parent_receipt = _read_json(parent_dir / "receipt.json")
+            parent_repo = parent_request.get("repo")
+            parent_repo_real = os.path.realpath(parent_repo) if isinstance(parent_repo, str) and os.path.exists(parent_repo) else parent_repo
+            if (parent_receipt.get("state") not in TERMINAL
+                    or parent_receipt.get("provider") != provider
+                    or parent_receipt.get("caller") != caller
+                    or parent_receipt.get("classification") != classification
+                    or parent_repo_real != str(repo_path.resolve())):
+                raise ExecutionAdmissionError("resume_session_mismatch")
+            if resume_session_id is None and provider == "gemini":
+                parent_harness = parent_receipt.get("harness") if isinstance(parent_receipt.get("harness"), Mapping) else {}
+                inherited = _valid_gemini_session_id(parent_harness.get("gemini_session_id"))
+                if inherited is None and isinstance(parent_harness.get("response_metadata"), Mapping):
+                    inherited = _valid_gemini_session_id(parent_harness["response_metadata"].get("session_id"))
+                if inherited is not None:
+                    resume_session_id = inherited
+                    inherited_from_parent = True
+        if provider == "gemini" and resume_session_id is not None and not inherited_from_parent:
+            if not self._resolver_state_root:
+                raise ExecutionAdmissionError("resume_session_mismatch")
+            recorded = gemini_sessions.get_session(self._resolver_state_root, resume_session_id)
+            if not isinstance(recorded, Mapping):
+                raise ExecutionAdmissionError("resume_session_mismatch")
+            rec_repo = recorded.get("repo")
+            rec_repo_real = os.path.realpath(rec_repo) if isinstance(rec_repo, str) and os.path.exists(rec_repo) else rec_repo
+            rec_cls = recorded.get("classification")
+            if rec_repo_real != str(repo_path.resolve()) or rec_cls != classification:
+                raise ExecutionAdmissionError("resume_session_mismatch")
         try:
             # The harness's own policy, applied at admission. A command the
             # harness would refuse is refused here, now, with the harness's
             # words, instead of after a claim, a worker slot and a receipt
             # that said only "TaskError".
-            if provider == "codex" and kind == "execution":
+            if provider in {"codex", "gemini"} and kind == "execution":
                 checks, verification_default, verify_timeout_seconds = verify_policy.resolve_verification(
                     repo_path, verify_argv, timeout=requested_verify_timeout)
             else:
@@ -1198,11 +1314,43 @@ class ExecutionQueue:
                     "stage_assignment": stage_assignment, "kind": kind, "head": head,
                     "author_provider": author_provider,
                     "client_derived_admitted": client_derived_admitted}
-        if provider == "codex" and kind == "execution":
+        if provider in {"codex", "gemini"} and kind == "execution":
             identity["verification_default"] = verification_default
+        if resume_session_id is not None:
+            identity["resume_session_id"] = resume_session_id
+        if parent_job_id is not None:
+            identity["parent_job_id"] = parent_job_id
+        if target_branch is not None:
+            identity["target_branch"] = target_branch
         # Only when given, so jobs submitted before U3 keep the same identity.
         if exception_id is not None:
             identity["exception_id"] = exception_id
+
+        # Check idempotency before running active-session conflict checks so retries
+        # against a queued or running Gemini job return the existing job cleanly.
+        if key:
+            with self._lock:
+                existing = self._idempotent_job(caller, key, identity)
+                if existing is not None:
+                    return self.status(existing)
+
+        if provider == "gemini" and kind == "execution" and check_active_sessions:
+            if not self._resolver_state_root:
+                raise ExecutionAdmissionError("active_session_guard_unavailable")
+            agy_bin = self.executor.harnesses.provider_executable("gemini") if (
+                self.executor is not None and self.executor.harnesses.provider_executable
+            ) else None
+            conflict = gemini_sessions.check_active_conflict(
+                self._resolver_state_root,
+                str(repo_path),
+                base=base,
+                target_branch=target_branch,
+                item_id=item_id,
+                resume_session_id=resume_session_id,
+                agy_bin=agy_bin,
+            )
+            if conflict is not None:
+                raise ExecutionAdmissionError("active_session_conflict", details=conflict)
 
         # Reviews and non-POSIX workers keep their existing admission shape;
         # only POSIX execution jobs receive a private pinned source here.
@@ -1224,6 +1372,8 @@ class ExecutionQueue:
                             if pending != identity:
                                 raise ExecutionAdmissionError("idempotency_conflict")
                             self._admission_condition.wait()
+                    if provider == "gemini" and kind == "execution" and check_active_sessions:
+                        self._refuse_queued_gemini_conflict(str(repo_path), item_id, resume_session_id)
                     job_id = uuid.uuid4().hex
                     directory = self.root / job_id
                     directory.mkdir(mode=0o700)
@@ -1237,6 +1387,7 @@ class ExecutionQueue:
                 request = {"schema": 1, "job_id": job_id, **identity,
                            "base_commit": manifest["commit"],
                            "job_source_manifest_sha256": manifest["manifest_sha256"],
+                           "check_active_sessions": bool(check_active_sessions),
                            "paid_fallback": False, "idempotency_key": key,
                            "submitted_at": self.clock()}
                 with self._admission_condition:
@@ -1248,7 +1399,8 @@ class ExecutionQueue:
                         "verification_default": verification_default,
                         "permission_to_apply": False, "permission_to_commit": False,
                         "permission_to_push": False, "permission_to_merge": False,
-                        "submitted_at": request["submitted_at"]})
+                        "submitted_at": request["submitted_at"],
+                        "acknowledged_at": request["submitted_at"]})
                     self._record_idempotency_entry(caller, key, job_id)
                     if reservation is not None:
                         self._admitting.pop(reservation, None)
@@ -1274,6 +1426,8 @@ class ExecutionQueue:
                 existing = self._idempotent_job(caller, key, identity)
                 if existing is not None:
                     return self.status(existing)
+            if provider == "gemini" and kind == "execution" and check_active_sessions:
+                self._refuse_queued_gemini_conflict(str(repo_path), item_id, resume_session_id)
             job_id = uuid.uuid4().hex
             directory = self.root / job_id
             directory.mkdir(mode=0o700)
@@ -1283,6 +1437,7 @@ class ExecutionQueue:
             require_private_queue(directory, platform=self._platform,
                                   root=self.root)
             request = {"schema": 1, "job_id": job_id, **identity,
+                       "check_active_sessions": bool(check_active_sessions),
                        "paid_fallback": False, "idempotency_key": key,
                        "submitted_at": self.clock()}
             _atomic_json(directory / "request.json", request)
@@ -1292,9 +1447,42 @@ class ExecutionQueue:
                 "verification_default": verification_default,
                 "permission_to_apply": False, "permission_to_commit": False,
                 "permission_to_push": False, "permission_to_merge": False,
-                "submitted_at": request["submitted_at"]})
+                "submitted_at": request["submitted_at"],
+                "acknowledged_at": request["submitted_at"]})
             self._record_idempotency_entry(caller, key, job_id)
         return self.status(job_id)
+
+    def _refuse_queued_gemini_conflict(
+        self,
+        repo_path: str,
+        item_id: str,
+        resume_session_id: str | None,
+    ) -> None:
+        repo_real = os.path.realpath(repo_path) if os.path.exists(repo_path) else repo_path
+        for directory in self.root.iterdir():
+            if not directory.is_dir(follow_symlinks=False):
+                continue
+            rpath = directory / "receipt.json"
+            qpath = directory / "request.json"
+            if not rpath.is_file() or not qpath.is_file():
+                continue
+            rec = self._receipt_for_scan(rpath)
+            if rec is None or rec.get("state") not in {"queued", "running"}:
+                continue
+            if rec.get("provider") != "gemini":
+                continue
+            req = self._receipt_for_scan(qpath)
+            if req is None or req.get("kind") != "execution":
+                continue
+            req_repo = req.get("repo")
+            req_repo_real = os.path.realpath(req_repo) if isinstance(req_repo, str) and os.path.exists(req_repo) else req_repo
+            same_session = resume_session_id and req.get("resume_session_id") == resume_session_id
+            same_stage = req_repo_real == repo_real and req.get("item_id") == item_id
+            if same_session or same_stage:
+                raise ExecutionAdmissionError(
+                    "active_session_conflict",
+                    details={"reason": "queued_or_running_job_exists", "job_id": directory.name, "state": rec.get("state")},
+                )
 
     def _directory(self, job_id: str) -> Path:
         if (not isinstance(job_id, str) or len(job_id) != 32
@@ -1311,6 +1499,23 @@ class ExecutionQueue:
         answer = {"job_id": job_id, "state": receipt["state"],
                 "caller": receipt["caller"], "provider": receipt["provider"],
                 "classification": receipt["classification"]}
+        if receipt["provider"] == "gemini":
+            acked = receipt.get("acknowledged_at", receipt.get("submitted_at"))
+            if isinstance(acked, (int, float)) and not isinstance(acked, bool):
+                answer["acknowledgment"] = {
+                    "job_id": job_id,
+                    "provider": receipt["provider"],
+                    "acknowledged_at": acked,
+                }
+            steps = _read_steps(directory)
+            if steps:
+                answer["progress"] = [
+                    {"step": s.get("step"), "phase": s.get("phase"), "at": s.get("at")}
+                    for s in steps
+                ]
+            harness = receipt.get("harness")
+            if isinstance(harness, Mapping) and isinstance(harness.get("gemini_session_id"), str):
+                answer["gemini_session_id"] = harness["gemini_session_id"]
         # A harness snapshots its source checkout for the full provider run.
         # Naming that checkout while the job is running lets an operator avoid
         # concurrent Git operations.  It is not task or model output, and it
@@ -1356,7 +1561,7 @@ class ExecutionQueue:
             checked_at = receipt.get("drift_checked_at")
             cache_age = receipt.get("drift_cache_age_seconds")
             dependency = receipt.get("waiting_on_dependency")
-            if (dependency in {"codex", "claude"}
+            if (dependency in {"codex", "claude", "gemini"}
                     and isinstance(checked_at, (int, float)) and not isinstance(checked_at, bool)
                     and isinstance(cache_age, (int, float)) and not isinstance(cache_age, bool)
                     and checked_at >= 0 and cache_age >= 0):
@@ -1432,7 +1637,7 @@ class ExecutionQueue:
                 if receipt is None or receipt.get("state") != "queued":
                     continue
                 provider = receipt.get("provider")
-                if provider in PROVIDER_FOR_CALLER.values():
+                if provider in {"claude", "codex", "gemini"}:
                     providers.add(provider)
         return providers
 
@@ -1443,6 +1648,16 @@ class ExecutionQueue:
             raise ExecutionAdmissionError("execution_job_not_terminal")
         answer = {**receipt, "receipt_path": str(directory / "receipt.json")}
         harness = receipt.get("harness")
+        if receipt.get("provider") == "gemini":
+            acked = receipt.get("acknowledged_at", receipt.get("submitted_at"))
+            if isinstance(acked, (int, float)) and not isinstance(acked, bool) and "acknowledgment" not in answer:
+                answer["acknowledgment"] = {
+                    "job_id": job_id,
+                    "provider": receipt["provider"],
+                    "acknowledged_at": acked,
+                }
+            if isinstance(harness, Mapping) and isinstance(harness.get("gemini_session_id"), str):
+                answer.setdefault("gemini_session_id", harness["gemini_session_id"])
         rejection = _safe_rejection(harness.get("model_rejection")) if isinstance(harness, Mapping) else None
         if rejection and harness.get("error") == "ModelUnavailable":
             answer["error"] = "model_unavailable"
@@ -1546,6 +1761,26 @@ class ExecutionQueue:
             # actually start a provider process.
             self._require_live_stage_binding(request)
             _append_step(selected, "stage_rechecked", "commit", self.clock(), attempt)
+            if (request.get("provider") == "gemini"
+                    and request.get("kind") == "execution"
+                    and request.get("check_active_sessions", True)
+                    and self._resolver_state_root):
+                agy_bin = self.executor.harnesses.provider_executable("gemini") if (
+                    self.executor is not None and self.executor.harnesses.provider_executable
+                ) else None
+                conflict = gemini_sessions.check_active_conflict(
+                    self._resolver_state_root,
+                    request["repo"],
+                    base=request.get("base_commit") or request.get("base"),
+                    target_branch=request.get("target_branch"),
+                    item_id=request.get("item_id"),
+                    resume_session_id=request.get("resume_session_id"),
+                    agy_bin=agy_bin,
+                    exclude_worktrees=(selected,),
+                    exclude_job_id=selected.name,
+                )
+                if conflict is not None:
+                    raise ExecutionAdmissionError("active_session_conflict", details=conflict)
             if not getattr(self.executor, "records_provider_spawn", False):
                 # An executor that cannot mark its own spawn is treated as
                 # having sent from the moment it is called.
@@ -1556,6 +1791,26 @@ class ExecutionQueue:
             receipt.update(
                 state="complete" if outcome_is_success(outcome) else "failed",
                 harness=outcome, finished_at=self.clock())
+            if request.get("provider") == "gemini" and self._resolver_state_root:
+                sid = _valid_gemini_session_id(outcome.get("gemini_session_id"))
+                if sid is not None:
+                    try:
+                        gemini_sessions.record_session(
+                            self._resolver_state_root,
+                            sid,
+                            repo=request.get("repo"),
+                            classification=request.get("classification"),
+                            item_id=request.get("item_id"),
+                            stage=request.get("stage"),
+                            target_branch=request.get("target_branch"),
+                            base_commit=request.get("base_commit") or request.get("base"),
+                            last_job_id=selected.name,
+                            last_status=receipt["state"],
+                            last_patch_sha256=outcome.get("patch_sha256"),
+                            acknowledgment=receipt.get("acknowledged_at"),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        _LOG.warning("Failed to record Gemini session metadata for %s: %s", selected.name, type(exc).__name__)
         except Exception as exc:
             # The class name alone is not diagnostic evidence. Admission and OS
             # errors carry fixed reason codes or the OS's own text; both are

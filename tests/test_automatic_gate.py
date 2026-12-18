@@ -2498,7 +2498,7 @@ class PolicyParsing(unittest.TestCase):
         with self.assertRaises(autoroute.PolicyError):
             autoroute.parse_policy({"version": 1, "repos": {
                 "/tmp": {"allowed_routes": ["anthropic_api"]}}})
-        self.assertEqual(autoroute.ROUTES, ("claude", "codex", "local"))
+        self.assertEqual(autoroute.ROUTES, ("claude", "codex", "gemini", "local"))
 
     def test_reserved_models_is_empty_by_default(self):
         """A policy written before the field existed reserves nothing."""

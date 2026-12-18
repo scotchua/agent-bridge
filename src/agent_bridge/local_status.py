@@ -72,7 +72,7 @@ def _inline_output_counts(state_root: Path, start: float, now: float) -> tuple[l
             if not start <= at <= now:
                 continue
             caller = row.get("caller", "unknown")
-            if caller not in {"claude", "codex"}:
+            if caller not in {"claude", "codex", "gemini"}:
                 caller = "unknown"
             routed = row.get("routed")
             reason = None if routed else row.get("waiver_reason")
@@ -93,7 +93,7 @@ def _chore_counts(db: sqlite3.Connection, start: float, now: float) -> dict[str,
     for caller, task, reason, count in db.execute("""SELECT caller, task_type, reason, COUNT(*)
             FROM chore_waivers WHERE created_at >= ? AND created_at <= ?
             GROUP BY caller, task_type, reason ORDER BY caller, task_type, reason""", (start, now)):
-        if reason not in CHORE_WAIVER_REASONS or task not in COORDINATOR_CHORES or caller not in {"claude", "codex"}:
+        if reason not in CHORE_WAIVER_REASONS or task not in COORDINATOR_CHORES or caller not in {"claude", "codex", "gemini"}:
             raise ValueError("chore_waiver_invalid")
         waivers.append({"caller": caller, "task_type": task, "reason": reason, "count": count})
     unaccounted = [{"caller": caller, "task_type": task, "status": status, "count": count}

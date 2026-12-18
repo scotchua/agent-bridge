@@ -487,7 +487,7 @@ def _write_intent(state_root: str, *, receipt: dict[str, Any],
         "created_at": float(clock()),
         # The one thing the hook cannot supply, named rather than implied.
         "state": "awaiting_brief",
-        "next_call": ("execution_dispatch" if decision.route in ("claude", "codex")
+        "next_call": ("execution_dispatch" if decision.route in ("claude", "codex", "gemini")
                       else "work_route_local"),
     }
     store.append_ledger(os.path.join(gate.receipt_dir(state_root), gate.AUDIT_LEDGER),
@@ -607,7 +607,7 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
     that routes the work away ignores the flag and replaces the shared
     receipt, because a routed-away decision binds both clients.
     """
-    if client not in autoroute.PEER_FOR_CLIENT:
+    if client not in autoroute.PEERS_FOR_CLIENT:
         raise AutoDecisionError("client_invalid")
     repo_root = gate.repo_key(repo)
     if repo_root is None:
@@ -665,20 +665,22 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
         original = owner.removeprefix("gate-auto:") if isinstance(owner, str) else ""
         # The lease check is defence in depth; dropping it is an equivalent mutant
         # because record_decision also rejects an expired lease.
-        if (original not in autoroute.PEER_FOR_CLIENT or owner != owner_id_for(original)
+        if (original not in autoroute.PEERS_FOR_CLIENT or owner != owner_id_for(original)
                 or held.get("owner_id") != owner or held.get("assignment") != held.get("handoff_assignment")
-                or held.get("owner_route") != autoroute.PEER_FOR_CLIENT[original]
+                or held.get("owner_route") not in autoroute.PEERS_FOR_CLIENT[original]
                 or held.get("state") != "owned" or held.get("archived_at") is not None
                 or not isinstance(held.get("lease_until"), (int, float))
                 or not math.isfinite(held["lease_until"]) or held["lease_until"] <= now):
             continue
         handoff_signal = autoroute.Signal(client=original, repo=repo_root, task_type=task_type,
                                          is_review=is_review, author_route=author_route)
-        if not autoroute.handoff_peer_allowed(handoff_signal, policy):
+        if held.get("owner_route") not in autoroute.eligible_handoff_peers(handoff_signal, policy):
             continue
         prior = (previous if previous and previous.get("item_id") == item_id
                  and previous.get("stage") == candidate
                  and previous.get("code") == "routed_peer_client_over_ceiling" else {})
+        if isinstance(prior.get("owner_route"), str) and prior["owner_route"] != held["owner_route"]:
+            continue
         reason = (prior.get("reason") or
                   f"{original} has no fresh capacity on its own route; {held['owner_route']} is allowed and has fresh capacity")
         decision = autoroute.Decision(held["owner_route"], "routed_peer_client_over_ceiling",
@@ -697,9 +699,12 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
         except (OSError, ValueError) as exc:
             raise AutoDecisionError(f"receipt_write_failed:{type(exc).__name__}") from None
         return Outcome(decision=decision, receipt=receipt, intent=read_intent(state_root, repo_root))
-    peer = autoroute.PEER_FOR_CLIENT[client]
-    peer_allowed = autoroute.handoff_peer_allowed(signal, policy)
-    peer_state = "not_allowed" if not peer_allowed else ("not_fresh" if peer not in available else "other")
+    eligible_peers = autoroute.eligible_handoff_peers(signal, policy)
+    ranked_peers = autoroute.rank_peers(policy, autoroute.PEERS_FOR_CLIENT[client])
+    fresh_eligible = [p for p in eligible_peers if p in available]
+    peer = fresh_eligible[0] if fresh_eligible else (eligible_peers[0] if eligible_peers else (ranked_peers[0] if ranked_peers else ""))
+    peer_allowed = bool(eligible_peers)
+    peer_state = "not_allowed" if not peer_allowed else ("not_fresh" if not fresh_eligible else "other")
     def refused(target: str, report: dict[str, Any]) -> OwnRouteRefused:
         rows = report.get("capacity", {})
         peer_row = rows.get(peer, {})

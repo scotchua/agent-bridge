@@ -595,7 +595,7 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 0)
         summary = json.loads(out)
         self.assertEqual((summary["dry_run"], summary["ceiling_percent"]), (True, 90.0))
-        self.assertEqual({r["route"] for r in summary["routes"]}, {"codex", "claude"})
+        self.assertEqual({r["route"] for r in summary["routes"]}, {"codex", "claude", "gemini"})
 
     def test_unreadable_config_fails_closed(self):
         with mock.patch.object(capacity_feed, "load", side_effect=OSError("nope")):

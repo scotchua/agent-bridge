@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
 
-ROUTES = frozenset({"claude", "codex", "local"})
+ROUTES = frozenset({"claude", "codex", "gemini", "local"})
 TERMINAL_STATES = frozenset({"complete", "blocked"})
 
 #: The longest window one capacity observation may claim.  Matched to the
@@ -381,7 +381,7 @@ class StageRouter:
         if self._harness_probe is None:
             return failures
         for route in dict.fromkeys(routes):
-            if route not in {"claude", "codex"}:
+            if route not in {"claude", "codex", "gemini"}:
                 continue
             now = self.clock()
             with self._db() as db:
