@@ -85,7 +85,7 @@ def _state(cfg):
     return root, audit, switches
 
 
-def build_broker(cfg):
+def build_broker(cfg, local_first_min_bytes):
     from .broker import IdentityBroker, ProcessTable
     from .registry import Registry
     root, audit, switches = _state(cfg)
@@ -111,17 +111,17 @@ def build_broker(cfg):
     broker = IdentityBroker(registry, providers, verified, process_table=processes)
     broker.switches = switches
     broker.provider_routes = routes
-    broker.messages = MessageStore(root / 'messages.db', registry, audit, local_first_min_bytes=config.load().local_first_min_bytes())
+    broker.messages = MessageStore(root / 'messages.db', registry, audit, local_first_min_bytes=local_first_min_bytes)
     os.chmod(root / 'messages.db', 0o600)
     return broker
 
 
-def build_coordinator(cfg):
+def build_coordinator(cfg, local_first_min_bytes):
     from .messages import MessageStore
     from .caps import Caps
     from .lifecycle import Lifecycle
     from .wake import WakeCoordinator
-    broker = build_broker(cfg)
+    broker = build_broker(cfg, local_first_min_bytes)
     root, audit, switches = _state(cfg)
     # No verified process/branch implementation is configured by default.
     # Recovery and wake acquisition fail closed until one is supplied.
@@ -167,16 +167,25 @@ def main(argv=None):
     if args.command == 'session-hook':
         return start_hook()
     if args.command == 'session-broker' or args.action == 'deliver-once':
-        cfg = settings()
+        effective_config = config.load()
+        cfg = effective_config.raw.get('session_messaging', {})
+        if not isinstance(cfg, dict):
+            cfg = {}
         if not _allowed(cfg):
             print('session messaging is disabled', file=sys.stderr)
             return 2
         if args.command == 'session-broker':
-            broker = build_broker(cfg)
-            with broker.bind(cfg['socket']) as sock:
+            broker = build_broker(cfg, effective_config.local_first_min_bytes())
+            with broker.bind(cfg['socket'], cfg.get('socket_group')) as sock:
                 broker.serve_forever(sock, threading.Event())
         else:
-            coordinator = build_coordinator(cfg)
+            try:
+                coordinator = build_coordinator(cfg, effective_config.local_first_min_bytes())
+            except RuntimeError as exc:
+                if str(exc) != 'Lifecycle database already owned':
+                    raise
+                print('session delivery is already owned by the room or another worker', file=sys.stderr)
+                return 2
             try:
                 deliver_once(coordinator)
             finally:

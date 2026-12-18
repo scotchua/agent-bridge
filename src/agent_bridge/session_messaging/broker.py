@@ -11,6 +11,7 @@ import ctypes
 import sys
 import threading
 import inspect
+import grp
 
 MODES = frozenset(('desktop', 'tui', 'headless', 'resume', 'nested'))
 
@@ -95,13 +96,25 @@ class Provider:
     classifier: object  # callable(process, ancestor processes) -> iterable of modes
 
 
+def bind_permissions_plan(path, socket_group):
+    if socket_group is None or isinstance(socket_group, bool):
+        raise ValueError('session_messaging.socket_group is required')
+    gid = socket_group if type(socket_group) is int else grp.getgrnam(socket_group).gr_gid
+    if gid < 0:
+        raise ValueError('Invalid socket group')
+    path = Path(path)
+    return ((path.parent, 0o750, gid), (path, 0o660, gid))
+
+
 class IdentityBroker:
-    def __init__(self, registry, providers, verified_launch_paths=(), process_table=None, peer_credentials=None):
+    def __init__(self, registry, providers, verified_launch_paths=(), process_table=None, peer_credentials=None, wake_lease=None):
         self.registry, self.providers = registry, dict(providers)
         self.registry.verified_modes = dict(verified_launch_paths)
         self.processes = process_table or ProcessTable()
         self.peers = peer_credentials or PeerCredentials()
         self.lock = threading.RLock()
+        self.wake_lease = wake_lease or (lambda session_id: False)
+        self._cancel_requested = set()
 
     @property
     def verified(self):
@@ -162,7 +175,14 @@ class IdentityBroker:
             if old:
                 self.registry.remove_stale_pid(process.pid, old.provider_start)
             record = SessionRecord(name, session_id, process.pid, hook_pid, process.executable, process.cwd, process.start)
-            return self.registry.register(record, verified_mode=(name, mode))
+            registered = self.registry.register(record, verified_mode=(name, mode))
+            if registered and self.wake_lease(session_id):
+                self._cancel_requested.add(session_id)
+            return registered
+
+    def cancel_requested(self, session_id):
+        with self.lock:
+            return session_id in self._cancel_requested
 
     def identity(self, caller_pid):
         for process in self._chain(caller_pid):
@@ -179,7 +199,13 @@ class IdentityBroker:
             return {'ok': False}
         action = request.get('action')
         if action == 'start_hook':
-            return {'ok': self.start_hook(pid, request.get('session_id'))}
+            session_id = request.get('session_id')
+            with self.lock:
+                ok = self.start_hook(pid, session_id)
+                response = {'ok': ok}
+                if ok and self.cancel_requested(session_id):
+                    response['wake_running'] = True
+                return response
         record = self.identity(pid)
         if not record:
             return {'ok': False}
@@ -196,6 +222,11 @@ class IdentityBroker:
                 shape = spec['inputSchema']
                 if set(args) - shape['properties'].keys() or not set(shape['required']) <= args.keys():
                     return {'ok': False}
+                for key, value in args.items():
+                    definition = shape['properties'][key]
+                    typ = definition.get('type')
+                    if typ == 'integer' and type(value) is not int or typ == 'string' and not isinstance(value, str) or typ == 'object' and (not isinstance(value, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in value.items())):
+                        return {'ok': False}
                 if action == 'send_session_message' and args.get('kind') not in ('question', 'request', 'notice'):
                     return {'ok': False}
                 return spec['handler'](args)
@@ -230,10 +261,14 @@ class IdentityBroker:
         except (OSError, ValueError, TypeError):
             return
 
-    def bind(self, path):
-        path = Path(path)
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(path.parent, 0o700)
+    def bind(self, path, socket_group=None):
+        (directory, directory_mode, gid), (path, socket_mode, _) = bind_permissions_plan(path, socket_group)
+        state_dir = Path(self.registry.path).parent.resolve()
+        if directory.resolve() == state_dir or directory.resolve() in state_dir.parents:
+            raise ValueError('Socket directory must be separate from private state')
+        directory.mkdir(mode=directory_mode, parents=True, exist_ok=True)
+        os.chown(directory, -1, gid)
+        os.chmod(directory, directory_mode)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             old_umask = os.umask(0o177)
@@ -241,7 +276,8 @@ class IdentityBroker:
                 sock.bind(str(path))
             finally:
                 os.umask(old_umask)
-            os.chmod(path, 0o600)
+            os.chown(path, -1, gid)
+            os.chmod(path, socket_mode)
             sock.listen()
             return sock
         except BaseException:

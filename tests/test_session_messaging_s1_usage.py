@@ -30,6 +30,14 @@ class UsageTests(unittest.TestCase):
                 self.assertIsNone(parser(json.dumps({'usage': {'input_tokens': value, 'output_tokens': 3}})))
             self.assertIsNone(parser(b'bad'))
 
+    def test_reviewer_invalid_sequences(self):
+        bad = {'type': 'message_start', 'message': {'usage': None}}
+        start = {'type': 'message_start', 'message': {'usage': {'input_tokens': 1}}}
+        delta = {'type': 'message_delta', 'usage': {'output_tokens': 2}}
+        self.assertIsNone(anthropic(stream(bad, start, delta, {'type': 'message_stop'}), True))
+        done = {'type': 'response.completed', 'response': {'usage': {'input_tokens': 1, 'output_tokens': 2}}}
+        self.assertIsNone(openai(stream(done, {'type': 'response.created'}), True))
+
     def test_bounds(self):
         self.assertEqual(bound_input(['é', 'a'], 2, True), 7)
         for parts, allowance, flag in [([None], 0, True), (['a'], None, True), (['a'], 0, False)]:

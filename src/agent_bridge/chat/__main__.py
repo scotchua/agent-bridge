@@ -78,14 +78,25 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
     messaging = cfg.raw.get('session_messaging', {})
     messaging = messaging if isinstance(messaging, dict) else {}
     enabled = messaging.get('enabled') is True
-    from ..session_messaging.launcher import build_coordinator
+    from ..session_messaging.launcher import build_coordinator, deliver_once
     server = create_server(room_store, dispatcher, token, policy=policy, rounds=rounds, rounds_token=rounds_token,
                            session_messaging_enabled=enabled,
-                           session_coordinator_factory=lambda: build_coordinator(messaging))
+                           session_coordinator_factory=lambda: build_coordinator(messaging, cfg.local_first_min_bytes()))
     coordinator = getattr(server, 'session_coordinator', None)
     if coordinator is not None:
+        session_closed = threading.Event()
+        def session_loop():
+            while not session_closed.wait(1):
+                try:
+                    deliver_once(coordinator)
+                except Exception:
+                    continue
+        session_thread = threading.Thread(target=session_loop, daemon=True)
+        session_thread.start()
         original_close = server.server_close
         def close():
+            session_closed.set()
+            session_thread.join()
             try:
                 original_close()
             finally:

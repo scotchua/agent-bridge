@@ -53,6 +53,8 @@ def anthropic(body, streamed=False):
                 if start is not None:
                     return None
                 start = event['message']['usage']
+                if not isinstance(start, dict) or not _number(start.get('input_tokens')) or any(not _number(start.get(k, 0)) for k in ('cache_creation_input_tokens', 'cache_read_input_tokens')):
+                    return None
             elif kind == 'message_delta':
                 if start is None:
                     return None
@@ -81,7 +83,14 @@ def openai(body, streamed=False):
             obj = json.loads(body) if isinstance(body, (str, bytes)) else body
             return _usage(obj.get('usage'))
         completed = []
+        started = False
         for event in _events(body):
+            if completed:
+                return None
+            if event['type'] in ('response.created', 'response.in_progress'):
+                if started:
+                    return None
+                started = True
             if event['type'] == 'response.completed':
                 completed.append(_usage(event['response']['usage']))
             elif completed and ('usage' in event or (isinstance(event.get('response'), dict) and 'usage' in event['response'])):

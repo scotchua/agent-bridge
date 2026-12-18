@@ -31,7 +31,7 @@ class WiringTests(unittest.TestCase):
     def test_broker_and_resolver(self):
         with tempfile.TemporaryDirectory() as home:
             provider = Provider(lambda path: True, lambda sid: True, lambda p, a: {'tui'})
-            broker = launcher.build_broker({'state_dir': home, 'providers': {'example': provider}})
+            broker = launcher.build_broker({'state_dir': home, 'providers': {'example': provider}}, 8000)
             self.assertIs(broker.providers['example'], provider)
             self.assertEqual(broker.verified, {})
             resolver = broker_resolver(str(Path(home) / 'missing'), broker.registry)
@@ -52,7 +52,7 @@ class WiringTests(unittest.TestCase):
 
     def test_config_names_map_to_fail_closed_providers(self):
         with tempfile.TemporaryDirectory() as home:
-            broker = launcher.build_broker({'state_dir': home, 'providers': {'claude': {}, 'codex': {}, 'unknown': {}}})
+            broker = launcher.build_broker({'state_dir': home, 'providers': {'claude': {}, 'codex': {}, 'unknown': {}}}, 8000)
             self.assertEqual(set(broker.providers), {'claude', 'codex'})
             self.assertFalse(broker.providers['claude'].store('any-session'))
 
