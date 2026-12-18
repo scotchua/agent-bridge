@@ -706,6 +706,27 @@ class CoherentDeadlineHarnessTests(unittest.TestCase):
             "        child.kill(); child.communicate()\n"
             "        print(json.dumps({'ok': False, 'status': 'failed', 'error': 'TaskError', 'error_detail': 'verification command timed out'})); raise SystemExit(1)\n"
             "for _ in a.verify_json: time.sleep(min(a.verify_timeout * 0.25, 0.25))\n"
+            "mode = Path(a.brief).read_text(encoding='utf-8')\n"
+            "if mode.startswith('patch'):\n"
+            "    import hashlib, os\n"
+            "    body = b'diff --git a/x b/x\\n'\n"
+            "    outside = a.tasks_dir.parent.parent.parent / 'outside.patch'\n"
+            "    target = outside if mode == 'patch-outside' else a.tasks_dir / 'changes.patch'\n"
+            "    if mode == 'patch-symlink':\n"
+            "        outside.write_bytes(body); os.symlink(outside, target)\n"
+            "    elif mode == 'patch-fifo':\n"
+            "        os.mkfifo(target)\n"
+            "    elif mode != 'patch-missing':\n"
+            "        target.write_bytes(body)\n"
+            "    if mode.endswith('unreadable'):\n"
+            "        os.chmod(target, 0)\n"
+            "    good = hashlib.sha256(body).hexdigest()\n"
+            "    sha = {'badhash': '0' * 64, 'nohash': None, 'shorthash': good[:40], 'upperhash': good.upper(), 'numhash': 7}.get(mode.rsplit('-', 1)[-1], good)\n"
+            "    failed = mode.startswith('patch-vfail')\n"
+            "    line = {'ok': not failed, 'status': 'verification_failed' if failed else 'complete', 'patch': str(target)}\n"
+            "    if sha is not None: line['patch_sha256'] = sha\n"
+            "    print(json.dumps(line))\n"
+            "    raise SystemExit(0)\n"
             "print(json.dumps({'ok': True, 'status': 'complete'}))\n",
             encoding="utf-8")
         executor = SubprocessHarnessExecutor(Harnesses(
@@ -752,6 +773,75 @@ class CoherentDeadlineHarnessTests(unittest.TestCase):
         result = self.queue.result(queued["job_id"])
         self.assertEqual(result["state"], "complete", result)
         self.assertEqual(result["harness"]["verification"], [{"argv": checks[0], "returncode": 0}])
+
+    def test_result_reports_the_patch_the_worker_checked(self):
+        """D2: a coordinator reading execution_result sees the patch."""
+        self.brief.write_text("patch", encoding="utf-8")
+        queued = self._submit()
+        self.queue.run_once("worker-1")
+        result = self.queue.result(queued["job_id"])
+        self.assertEqual(result["state"], "complete", result)
+        harness_dir = (self.queue.root / queued["job_id"] / "harness").resolve()
+        body = b"diff --git a/x b/x\n"
+        self.assertEqual(result["patch"], {
+            "path": str(harness_dir / "changes.patch"), "bytes": len(body),
+            "sha256": hashlib.sha256(body).hexdigest()})
+        for permission in ("permission_to_apply", "permission_to_commit",
+                           "permission_to_merge", "permission_to_push"):
+            self.assertIs(result[permission], False)
+
+    def test_a_job_without_a_patch_reports_none(self):
+        queued = self._submit()
+        self.queue.run_once("worker-1")
+        result = self.queue.result(queued["job_id"])
+        self.assertEqual(result["state"], "complete")
+        self.assertNotIn("patch", result)
+        self.assertNotIn("patch_path", result["harness"])
+
+    def test_a_patch_the_worker_cannot_vouch_for_fails_the_job(self):
+        for mode, error in (("patch-outside", "patch_outside_job"),
+                            ("patch-symlink", "patch_outside_job"),
+                            ("patch-missing", "patch_outside_job"),
+                            ("patch-fifo", "patch_outside_job"),
+                            ("patch-badhash", "patch_hash_mismatch"),
+                            ("patch-nohash", "patch_hash_mismatch"),
+                            ("patch-shorthash", "patch_hash_mismatch"),
+                            ("patch-upperhash", "patch_hash_mismatch"),
+                            ("patch-numhash", "patch_hash_mismatch"),
+                            ("patch-unreadable", "patch_unreadable")):
+            with self.subTest(mode=mode):
+                self.brief.write_text(mode, encoding="utf-8")
+                outside = self.root / "outside.patch"
+                if outside.exists():
+                    outside.unlink()
+                queued = self._submit()
+                self.queue.run_once("worker-1")
+                result = self.queue.result(queued["job_id"])
+                self.assertEqual(result["state"], "failed", result)
+                self.assertEqual(result["error_detail"], error)
+                self.assertNotIn("patch", result)
+
+    def test_a_patch_over_the_cap_fails_the_job(self):
+        self.brief.write_text("patch", encoding="utf-8")
+        with mock.patch("agent_bridge.orchestration.execution_queue.MAX_PATCH_BYTES", 8):
+            queued = self._submit()
+            self.queue.run_once("worker-1")
+        result = self.queue.result(queued["job_id"])
+        self.assertEqual(result["state"], "failed", result)
+        self.assertEqual(result["error_detail"], "patch_too_large")
+        self.assertNotIn("patch", result)
+
+    def test_a_failed_job_keeps_its_own_error_and_still_shows_a_checked_patch(self):
+        for mode, reported in (("patch-vfail", True), ("patch-vfail-badhash", False),
+                               ("patch-vfail-unreadable", False)):
+            with self.subTest(mode=mode):
+                self.brief.write_text(mode, encoding="utf-8")
+                queued = self._submit()
+                self.queue.run_once("worker-1")
+                result = self.queue.result(queued["job_id"])
+                self.assertEqual(result["state"], "failed", result)
+                self.assertEqual(result["harness"]["harness_status"], "verification_failed")
+                self.assertEqual("patch" in result, reported)
 
     def test_malformed_or_review_exception_id_is_refused_at_submit(self):
         for extra in ({"exception_id": "../x"}, {"exception_id": ""},
