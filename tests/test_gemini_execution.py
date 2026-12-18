@@ -1036,5 +1036,74 @@ class Round2RegressionTests(unittest.TestCase):
             self.assertEqual(verified["account_domain"], "firm.test")
 
 
+class CompletedWorktreeConflictTests(unittest.TestCase):
+    """Completed, clean Gemini branches must not block unrelated assignments."""
+
+    def _branch_ahead(self, repo: Path, tpath: Path, base_sha: str, name: str) -> Path:
+        wt = tpath / ("wt-" + name.replace("/", "-"))
+        _git(repo, "worktree", "add", "-b", name, str(wt), base_sha)
+        (wt / (name.replace("/", "_") + ".txt")).write_text("done\n", encoding="utf-8")
+        _git(wt, "add", "-A")
+        _git(wt, "commit", "-qm", "completed work on " + name)
+        return wt
+
+    def _check(self, state_root: Path, repo: Path, base_sha: str, tpath: Path, target: str | None):
+        return gemini_sessions.check_active_conflict(
+            state_root, str(repo), base=base_sha, target_branch=target,
+            brain_root=tpath / "no-brain", environ={},
+        )
+
+    def test_completed_branches_do_not_block_but_active_writers_do(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            state_root = tpath / "state"
+            repo, base_sha = _init_repo(tpath)
+
+            # Two independent, completed, clean editor branches ahead of the base.
+            self._branch_ahead(repo, tpath, base_sha, "gemini/editor-annotations")
+            self._branch_ahead(repo, tpath, base_sha, "gemini/editor-signatures")
+            self.assertIsNone(self._check(state_root, repo, base_sha, tpath, "gemini/forms-acroforms"))
+            # No target branch (a fresh job branch) is not blocked either.
+            self.assertIsNone(self._check(state_root, repo, base_sha, tpath, None))
+
+            # The same target branch as a completed branch still competes.
+            same = self._check(state_root, repo, base_sha, tpath, "gemini/editor-signatures")
+            self.assertIsNotNone(same)
+            self.assertEqual(same["reason"], "active_worktree_progress")
+            self.assertEqual(same["branch"], "gemini/editor-signatures")
+            self.assertEqual(same["commits_ahead"], 1)
+
+            # An active branch with uncommitted edits blocks an unrelated assignment.
+            active = self._branch_ahead(repo, tpath, base_sha, "gemini/forms-in-progress")
+            (active / "app.py").write_text("half-edited\n", encoding="utf-8")
+            conflict = self._check(state_root, repo, base_sha, tpath, "gemini/forms-acroforms")
+            self.assertIsNotNone(conflict)
+            self.assertEqual(conflict["reason"], "active_worktree_progress")
+            self.assertEqual(conflict["branch"], "gemini/forms-in-progress")
+            self.assertEqual(conflict["dirty_count"], 1)
+
+            # Once that writer commits and is clean, the unrelated assignment proceeds.
+            _git(active, "add", "-A")
+            _git(active, "commit", "-qm", "finish")
+            self.assertIsNone(self._check(state_root, repo, base_sha, tpath, "gemini/forms-acroforms"))
+
+    def test_detached_job_worktree_with_commits_still_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            state_root = tpath / "state"
+            repo, base_sha = _init_repo(tpath)
+            job_wt = state_root / "execution-queue" / "job-running" / "gen"
+            job_wt.parent.mkdir(parents=True)
+            _git(repo, "worktree", "add", "--detach", str(job_wt), base_sha)
+            (job_wt / "app.py").write_text("committed by job\n", encoding="utf-8")
+            _git(job_wt, "add", "-A")
+            _git(job_wt, "commit", "-qm", "job commit")
+            conflict = self._check(state_root, repo, base_sha, tpath, "gemini/forms-acroforms")
+            self.assertIsNotNone(conflict)
+            self.assertEqual(conflict["reason"], "active_worktree_progress")
+            self.assertIsNone(conflict["branch"])
+            self.assertEqual(conflict["commits_ahead"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

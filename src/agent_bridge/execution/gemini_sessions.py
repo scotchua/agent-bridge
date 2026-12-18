@@ -570,12 +570,22 @@ def check_active_conflict(
             }
 
     for wt in report["repo_worktrees"]:
-        has_progress = (
-            wt["dirty_unknown"]
-            or wt["dirty_count"] > 0
-            or (wt["commits_ahead"] is not None and wt["commits_ahead"] > 0)
+        if wt["is_primary"]:
+            continue
+        # Uncommitted (or unreadable) work anywhere in a Gemini worktree means a
+        # writer may be mid-edit, so it always blocks.
+        in_progress = wt["dirty_unknown"] or wt["dirty_count"] > 0
+        # Committed work blocks only where the new job would compete with it:
+        # the same target branch, or a detached bridge job worktree (whose
+        # job may still be running). A clean, named branch that is ahead of
+        # the base but is not the target is completed, independent work and
+        # must not block an unrelated assignment.
+        ahead = wt["commits_ahead"] is not None and wt["commits_ahead"] > 0
+        competes = (
+            wt.get("detached_gemini_worktree")
+            or (target_branch is not None and wt["branch"] == target_branch)
         )
-        if not wt["is_primary"] and has_progress:
+        if in_progress or (ahead and competes):
             return {
                 "reason": "active_worktree_progress",
                 "worktree": wt["path"],
