@@ -41,6 +41,9 @@ BANNED_GEMINI_ENV_KEYS = (
     "AGY_ADC_AUTH",
 )
 
+#: The only top-level stream-json events agy 1.6.0 emits for a plain answer.
+KNOWN_EVENTS = frozenset({"init", "step_update", "result"})
+
 SAFE_STEP_TYPES = frozenset({
     "user_input",
     "system_message",
@@ -111,6 +114,14 @@ def detect_tool_call_line(raw_line: bytes) -> dict[str, str] | None:
         return None
 
     ev_type = event.get("event")
+    if ev_type not in KNOWN_EVENTS:
+        # Fail closed: an event shape this backend was not verified against
+        # (a newer agy, a subagent or timer update) is treated as tool use.
+        return {
+            "reason": "unknown_event",
+            "event": str(ev_type)[:64],
+            "tool_name": "unknown",
+        }
     if isinstance(ev_type, str) and "tool" in ev_type.lower():
         raw_name = event.get("tool_name") or event.get("name")
         return {

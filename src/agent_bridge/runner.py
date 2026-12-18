@@ -118,6 +118,10 @@ def run(
     """
     if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
         raise TypeError("argv must be a list of strings")
+    if abort_on_stdout_line is not None and not hasattr(platform, "read_streams_with_line_abort"):
+        # No silent fallback: a caller that asked for a live line check must
+        # get one, so refuse before anything is spawned.
+        raise RuntimeError("platform cannot enforce abort_on_stdout_line")
     if not math.isfinite(timeout) or not math.isfinite(grace):
         raise ValueError("timeout and grace must be finite")
     started = time.monotonic()
@@ -216,7 +220,7 @@ def run(
     read_timeout = max(0.0, read_deadline - time.monotonic())
     aborted = False
     abort_detail: Any = None
-    if abort_on_stdout_line is not None and hasattr(platform, "read_streams_with_line_abort"):
+    if abort_on_stdout_line is not None:
         read, aborted, abort_detail = platform.read_streams_with_line_abort(
             proc, stdin_data, read_timeout,
             stdout_cap, stderr_cap, POST_EXIT_DRAIN_SECONDS,

@@ -191,6 +191,38 @@ class GeminiPeerLifecycleTests(unittest.TestCase):
         }])
         return out[0]["result"]["structuredContent"]
 
+    def test_default_peer_survives_enabling_gemini(self) -> None:
+        # Review GP2-D1: callers that never name a peer (Agent Room adapters)
+        # must keep their original peer once gemini is enabled.
+        self.assertTrue(self.sb.cfg.peer_enabled("gemini"))
+        self.assertEqual(broker.resolve_peer("claude", cfg=self.sb.cfg), "codex")
+        self.assertEqual(broker.resolve_peer("codex", cfg=self.sb.cfg), "claude")
+        with self.assertRaises(BrokerError):
+            broker.resolve_peer("gemini", cfg=self.sb.cfg)
+        self.assertEqual(broker.resolve_peer("claude", "gemini", cfg=self.sb.cfg), "gemini")
+
+    def test_unknown_stream_event_is_treated_as_tool_use(self) -> None:
+        # Review GP2-N1: an unverified top-level event fails closed.
+        for line in (b'{"event":"subagent_update","conversation_id":"x"}',
+                     b'{"event":"timer","conversation_id":"x"}',
+                     b'{"conversation_id":"x"}'):
+            self.assertIsNotNone(gemini_backend.detect_tool_call_line(line), line)
+        for line in (b'{"event":"init","conversation_id":"x"}',
+                     b'{"event":"result","result":{"status":"SUCCESS"}}',
+                     b'AGY_ERROR: {"short_error":"x"}', b"", b"not json"):
+            self.assertIsNone(gemini_backend.detect_tool_call_line(line), line)
+
+    def test_line_abort_never_silently_falls_back(self) -> None:
+        # Review GP2-N2: a platform without the live line check refuses to spawn.
+        from agent_bridge import runner
+        stub = mock.Mock(spec=["read_streams_with_caps"])
+        with mock.patch.object(runner, "platform", stub):
+            with self.assertRaises(RuntimeError):
+                runner.run([sys.executable, "-c", "print(1)"], cwd=self.sb.root, env={},
+                           stdin_data="", timeout=5, grace=1, stdout_cap=1000,
+                           stderr_cap=1000, abort_on_stdout_line=lambda _l: None)
+        stub.assert_not_called()
+
     def test_mcp_exposes_gemini_to_claude_and_codex_and_end_to_end_works(self) -> None:
         self.assertEqual(
             set(mcp_server.build_tools("claude", self.sb.cfg)),

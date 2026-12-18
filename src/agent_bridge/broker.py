@@ -34,13 +34,15 @@ def resolve_peer(caller: str, peer: str | None = None, *, cfg: Config | None = N
     if not allowed:
         raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
     if peer is None:
+        # claude and codex keep their original default peer, so callers that
+        # never name a peer (Agent Room, legacy records) keep working once
+        # gemini is enabled. Only a caller with no default must name one.
+        if caller in PEER_OF:
+            return PEER_OF[caller]
         if cfg is not None:
             enabled = tuple(p for p in allowed if cfg.peer_enabled(p))
             if len(enabled) == 1:
                 return enabled[0]
-            raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
-        if caller in PEER_OF:
-            return PEER_OF[caller]
         raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
     if peer not in allowed:
         raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
