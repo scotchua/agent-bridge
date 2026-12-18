@@ -995,11 +995,11 @@ class Round2RegressionTests(unittest.TestCase):
                     fake_consumer, gemini_task._env(),
                     classification="client_derived", allowed_account_domains=(),
                 )
-            # Refused for non-firm domain against allowed_account_domains=('1953.tax',)
+            # Refused for non-firm domain against allowed_account_domains=('firm.test',)
             with self.assertRaises(gemini_task.TaskError):
                 gemini_task._auth(
                     fake_consumer, gemini_task._env(),
-                    classification="client_derived", allowed_account_domains=("1953.tax",),
+                    classification="client_derived", allowed_account_domains=("firm.test",),
                 )
             # Accepted for matching firm Google OAuth domain
             fake_firm = tpath / "agy_firm.py"
@@ -1007,16 +1007,16 @@ class Round2RegressionTests(unittest.TestCase):
                 "#!/usr/bin/env python3\nimport sys\n"
                 "if '--version' in sys.argv: print('1.6.0'); sys.exit(0)\n"
                 "if sys.argv[1:3] == ['login', '--status']:\n"
-                "    print('Signed in as opt@1953.tax (Google OAuth).'); sys.exit(0)\n",
+                "    print('Signed in as opt@firm.test (Google OAuth).'); sys.exit(0)\n",
                 encoding="utf-8",
             )
             fake_firm.chmod(0o755)
             verified = gemini_task._auth(
                 fake_firm, gemini_task._env(),
-                classification="client_derived", allowed_account_domains=("1953.tax",),
+                classification="client_derived", allowed_account_domains=("firm.test",),
             )
             self.assertEqual(verified["account_binding"], "firm_domain_verified")
-            self.assertEqual(verified["account_domain"], "1953.tax")
+            self.assertEqual(verified["account_domain"], "firm.test")
 
 
 if __name__ == "__main__":
