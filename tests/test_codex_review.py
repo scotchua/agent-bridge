@@ -361,6 +361,32 @@ class SchemaStrictnessTests(unittest.TestCase):
         out = codex_review.validate_findings({"verdict": "approve", "findings": [finding]}, {"one.txt"})
         self.assertEqual(out["findings"][0]["context"], False)
 
+    def test_every_enum_property_declares_type(self) -> None:
+        schema = json.loads(codex_review.SCHEMA_PATH.read_text(encoding="utf-8"))
+        enum_nodes: list[tuple[str, dict]] = []
+
+        def walk(node: object, path: str = "$") -> None:
+            if not isinstance(node, dict):
+                return
+            if "enum" in node:
+                enum_nodes.append((path, node))
+            props = node.get("properties")
+            if isinstance(props, dict):
+                for name, sub in props.items():
+                    walk(sub, f"{path}.properties.{name}")
+            items = node.get("items")
+            if isinstance(items, dict):
+                walk(items, f"{path}.items")
+            elif isinstance(items, list):
+                for idx, sub in enumerate(items):
+                    walk(sub, f"{path}.items[{idx}]")
+
+        walk(schema)
+        self.assertGreaterEqual(len(enum_nodes), 2)
+        for path, node in enum_nodes:
+            self.assertIsInstance(node.get("type"), str, f"{path} has enum without type: {node}")
+            self.assertTrue(node["type"], f"{path} has empty type: {node}")
+
 
 if __name__ == "__main__":
     unittest.main()
