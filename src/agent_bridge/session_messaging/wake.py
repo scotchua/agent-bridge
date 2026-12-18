@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import hashlib
 import uuid
+import threading
 from typing import Protocol
 
 from .messages import WITHHELD
@@ -38,7 +39,7 @@ class WakeResult:
 
 
 class WakeCoordinator:
-    def __init__(self, registry, messages, lifecycle, caps, switches, adapter, audit, *, timeout=1200, provenance=None, ledger=None, input_config=None):
+    def __init__(self, registry, messages, lifecycle, caps, switches, adapter, audit, *, timeout=1200, provenance=None, ledger=None, input_config=None, ownership=None):
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float('inf'):
             raise ValueError('Invalid wake timeout')
         self.registry, self.messages, self.lifecycle = registry, messages, lifecycle
@@ -47,6 +48,14 @@ class WakeCoordinator:
         self.provenance = provenance
         self.ledger = ledger or UsageLedger(str(lifecycle.path) + '.usage', switches=switches, audit=audit)
         self.input_config = input_config or {}
+        self.ownership = ownership or (lambda target: 'unknown')
+        self._launch_lock = threading.RLock()
+        self.lifecycle.accounting_recover = self._recover_accounting
+        self.lifecycle.recover()
+
+    def _recover_accounting(self, wake, session, provider):
+        self.ledger.record_call(wake, provider, None)
+        self.ledger.finish_wake(wake, session)
 
     def deliver(self, message_id, target_session_id):
         if not self.switches.is_enabled(target_session_id):
@@ -72,6 +81,16 @@ class WakeCoordinator:
         wake_id = uuid.uuid4().hex
         if not self.lifecycle.acquire(target_session_id, wake_id):
             return WakeResult('refused', False, wake_id)
+        try:
+            owned = self.ownership(target)
+        except Exception:
+            owned = 'unknown'
+        if owned != 'closed':
+            try:
+                self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'session_busy')
+            except ValueError:
+                self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'invalid')
+            return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
         outcome, reply_id = 'reply_failed', None
         run_started = False
         try:
@@ -103,8 +122,12 @@ class WakeCoordinator:
                 self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'input_bound')
                 outcome = 'cancelled'
                 return WakeResult('refused', self.lifecycle.finish(wake_id, outcome), wake_id)
-            run_started = True
-            adapter_outcome, reply, usages = self.adapter.run(wake_id, target, prompt, ceiling, self.timeout)
+            with self._launch_lock:
+                if not self.switches.is_enabled(target_session_id) or not self.lifecycle.launching(wake_id, target.provider):
+                    outcome = 'cancelled'
+                    return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
+                run_started = True
+                adapter_outcome, reply, usages = self.adapter.run(wake_id, target, prompt, ceiling, self.timeout)
             # U5-2: a wake that ran but reports no calls has missing usage.
             if not isinstance(usages, (list, tuple)) or not usages:
                 usages = [None]
@@ -128,11 +151,13 @@ class WakeCoordinator:
                 # U5-1: the run did not return, so its usage is unknown.
                 self.ledger.record_call(wake_id, target.provider, None)
             self.ledger.finish_wake(wake_id, target_session_id)
+            self.lifecycle.accounting_done(wake_id)
             released = self.lifecycle.finish(wake_id, outcome)
         return WakeResult(outcome, released, wake_id, reply_id)
 
     def stop(self, wake_id):
-        return self.lifecycle.finish(wake_id, 'cancelled')
+        with self._launch_lock:
+            return self.lifecycle.finish(wake_id, 'cancelled')
 
     def stop_session(self, session):
         self.switches.set_session(session, False)

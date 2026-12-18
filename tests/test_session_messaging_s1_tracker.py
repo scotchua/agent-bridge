@@ -109,9 +109,18 @@ class TrackerTests(unittest.TestCase):
         self.add(11, 10, 11, marked=False)
         self.add(12, 10, 9, marked=False)
         matches = self.tree.find('wake')
-        self.assertIn((11, 'bound'), [(m.pid, m.reason) for m in matches])
-        self.assertNotIn(12, [m.pid for m in matches])
+        self.assertIn((11, 'unconfirmed'), [(m.pid, m.reason) for m in matches])
+        self.assertIn((12, 'unconfirmed'), [(m.pid, m.reason) for m in matches])
         self.assertNotIn((12, '9'), self.tree.bound['wake'])
+
+    def test_marker_only_persists_after_root_exit(self):
+        self.add(11, 1, 11)
+        self.assertIn((11, 'marker_only'), [(p.pid, p.reason) for p in self.tree.find('wake')])
+        del self.procs[10]
+        self.envs[11] = {}
+        tree = self.make_tree()
+        self.assertFalse(tree.confirm_none_survive('wake'))
+        self.assertIn((11, 'marker_only'), [(p.pid, p.reason) for p in tree.find('wake')])
 
     def test_restart(self):
         self.add(11, 10)

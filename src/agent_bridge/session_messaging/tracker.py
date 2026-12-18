@@ -146,6 +146,7 @@ class WakeProcessTree:
         self.bound, self.markers = {}, {}
         with closing(sqlite3.connect(self.store)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS tracker_bound (wake TEXT NOT NULL, pid INTEGER NOT NULL, start TEXT NOT NULL, PRIMARY KEY(wake,pid,start))')
+            db.execute('CREATE TABLE IF NOT EXISTS tracker_unconfirmed (wake TEXT NOT NULL, pid INTEGER NOT NULL, start TEXT NOT NULL, PRIMARY KEY(wake,pid,start))')
             db.execute('CREATE TABLE IF NOT EXISTS tracker_markers (wake TEXT PRIMARY KEY, marker TEXT NOT NULL)')
 
     def load(self, wake):
@@ -195,14 +196,13 @@ class WakeProcessTree:
             elif p.pid == pid:
                 processes[pid] = p
         bound = self.bound[wake]
+        with closing(sqlite3.connect(self.store)) as db, db:
+            remembered = set(db.execute('SELECT pid,start FROM tracker_unconfirmed WHERE wake=?', (wake,)))
         added = set()
         while True:
             new = {(p.pid, str(p.start)) for p in processes.values()
-                   if (p.pid, str(p.start)) not in bound and (
-                       (p.ppid in processes and (p.ppid, str(processes[p.ppid].start)) in bound)
-                       or (p.ppid in unreadable and any(
-                           parent_pid == p.ppid and _started_after(p.start, parent_start)
-                           for parent_pid, parent_start in bound)))}
+                   if (p.pid, str(p.start)) not in bound and (p.pid, str(p.start)) not in remembered and (
+                       (p.ppid in processes and (p.ppid, str(processes[p.ppid].start)) in bound))}
             if not new:
                 break
             bound.update(new)
@@ -212,13 +212,21 @@ class WakeProcessTree:
                 db.executemany('INSERT OR IGNORE INTO tracker_bound VALUES (?,?,?)', [(wake, pid, start) for pid, start in added])
         result = [ProcessMatch(pid, start, '', 'unreadable_bound')
                   for pid, start in bound if pid in unreadable]
+        result.extend(ProcessMatch(pid, start, '', 'marker_only')
+                      for pid, start in remembered if pid in unreadable)
         for p in processes.values():
             pair = (p.pid, str(p.start))
             if pair in bound:
                 result.append(ProcessMatch(p.pid, str(p.start), os.path.basename(p.executable), 'bound'))
             else:
-                if self.marker_source.matches(p.pid, marker):
-                    result.append(ProcessMatch(p.pid, str(p.start), os.path.basename(p.executable), 'marker_only'))
+                uncertain_parent = p.ppid in unreadable and any(pid == p.ppid for pid, _ in bound)
+                if pair in remembered or uncertain_parent or self.marker_source.matches(p.pid, marker):
+                    reason = 'unconfirmed' if uncertain_parent else 'marker_only'
+                    result.append(ProcessMatch(p.pid, str(p.start), os.path.basename(p.executable), reason))
+                    with closing(sqlite3.connect(self.store)) as db, db:
+                        db.execute('INSERT OR IGNORE INTO tracker_unconfirmed VALUES (?,?,?)', (wake, *pair))
+        if isinstance(self.marker_source, ResponsibleMarkerSource) and self.marker_source.responsible is None:
+            result.append(ProcessMatch(0, '', '', 'responsibility_unknown'))
         return result
 
     def find(self, wake):

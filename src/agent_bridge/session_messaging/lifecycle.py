@@ -4,6 +4,7 @@ ProcessTree exposes find(wake), terminate(wake, found), confirm_none_survive(wak
 BranchStore exposes create(wake), delete(wake), verify_gone(wake).
 Only trusted operator paths may supply the approval verifier.
 """
+from enum import Enum
 import hashlib
 import json
 import sqlite3
@@ -17,6 +18,16 @@ except ImportError:  # Windows
     import msvcrt
 
 
+class WakeState(str, Enum):
+    REGISTERED = 'registered'
+    LAUNCHING = 'launching'
+    RUNNING = 'running'
+    ENDED = 'ended'
+    CLEANED = 'cleaned'
+    RELEASED = 'released'
+    RELEASED_POSSIBLE = 'released with possible child'
+
+
 class Lifecycle:
     def __init__(self, path, audit, processes, branches, *, clock=time.time,
                  approval_verifier=lambda wake, reference: False):
@@ -24,6 +35,7 @@ class Lifecycle:
         self.processes, self.branches = processes, branches
         self.clock, self.approval_verifier = clock, approval_verifier
         self.ready = False
+        self.accounting_recover = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = open(str(self.path.resolve()) + '.lock', 'a+b')
         try:
@@ -40,6 +52,7 @@ class Lifecycle:
             db.execute("DROP INDEX IF EXISTS active_wake")
             db.execute("CREATE UNIQUE INDEX active_wake ON wakes(session) WHERE state NOT IN ('released', 'released with possible child')")
             db.execute("CREATE TABLE IF NOT EXISTS held_releases (wake TEXT PRIMARY KEY, receipt TEXT NOT NULL, processes TEXT NOT NULL, released REAL NOT NULL)")
+            db.execute('CREATE TABLE IF NOT EXISTS accounting_pending (wake TEXT PRIMARY KEY, provider TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS disabled (session TEXT PRIMARY KEY, reason TEXT NOT NULL)')
         self.recover()
 
@@ -82,6 +95,19 @@ class Lifecycle:
             if cur.rowcount != 1:
                 raise ValueError('Wake is not registered')
 
+    def launching(self, wake, provider):
+        with sqlite3.connect(self.path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            cur = db.execute("UPDATE wakes SET state='launching' WHERE wake=? AND state='running'", (wake,))
+            if cur.rowcount != 1:
+                return False
+            db.execute('INSERT INTO accounting_pending VALUES (?,?)', (wake, provider))
+        return True
+
+    def accounting_done(self, wake):
+        with sqlite3.connect(self.path) as db:
+            db.execute('DELETE FROM accounting_pending WHERE wake=?', (wake,))
+
     def _fail(self, wake, session, reason):
         with sqlite3.connect(self.path) as db:
             db.execute('INSERT OR REPLACE INTO disabled VALUES (?, ?)', (session, reason))
@@ -98,9 +124,23 @@ class Lifecycle:
         if not row:
             raise ValueError('Unknown wake')
         session, state = row
+        try:
+            WakeState(state)
+        except ValueError:
+            return self._fail(wake, session, 'invalid')
         if state in ('released', 'released with possible child'):
             return True
-        if state in ('registered', 'running'):
+        with sqlite3.connect(self.path) as db:
+            pending = db.execute('SELECT provider FROM accounting_pending WHERE wake=?', (wake,)).fetchone()
+        if pending:
+            if self.accounting_recover is None:
+                return False
+            try:
+                self.accounting_recover(wake, session, pending[0])
+                self.accounting_done(wake)
+            except Exception:
+                return self._fail(wake, session, 'usage_missing')
+        if state in ('registered', 'running', 'launching'):
             try:
                 found = self.processes.find(wake)
                 self.processes.terminate(wake, found)
@@ -129,15 +169,18 @@ class Lifecycle:
         with sqlite3.connect(self.path) as db:
             wakes = [r[0] for r in db.execute("SELECT wake FROM wakes WHERE state NOT IN ('released', 'released with possible child')")]
         for wake in wakes:
-            # Recheck even previously ended trees after a crash.
+            # Recheck known previously ended trees after a crash.
             with sqlite3.connect(self.path) as db:
-                db.execute("UPDATE wakes SET state='registered' WHERE wake=?", (wake,))
+                db.execute("UPDATE wakes SET state='registered' WHERE wake=? AND state IN ('ended', 'cleaned')", (wake,))
             self.finish(wake)
         self.ready = True
 
     def release_held(self, wake, receipt_reference):
         if self._lock.closed:
             raise RuntimeError('Lifecycle is closed')
+        with sqlite3.connect(self.path) as db:
+            if db.execute('SELECT 1 FROM accounting_pending WHERE wake=?', (wake,)).fetchone():
+                raise ValueError('Wake accounting is pending')
         if not receipt_reference or not self.approval_verifier(wake, receipt_reference):
             raise ValueError('Verified approval required')
         with sqlite3.connect(self.path) as db:

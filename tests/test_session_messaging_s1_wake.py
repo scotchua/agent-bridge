@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import unittest
 import sqlite3
 from pathlib import Path
@@ -34,10 +35,56 @@ class WakeTests(unittest.TestCase):
         gate = ProvenanceGate(p/'provenance', self.adapter, {'codex_resume': 'test', 'claude_resume': 'test'}, provider_routes={'codex': 'codex_resume', 'claude': 'claude_resume', 'third': 'codex_resume'})
         for route in ('codex_resume', 'claude_resume'):
             gate.record_negative_test(route, gate.fingerprint(route), 'a' * 64)
-        self.coordinator = WakeCoordinator(self.registry, self.messages, self.lifecycle, self.caps, self.switches, self.adapter, self.audit, provenance=gate, input_config={name: {'framing_allowance': 0, 'tokenizer_byte_level': True} for name in ('codex', 'claude', 'third')})
+        self.coordinator = WakeCoordinator(self.registry, self.messages, self.lifecycle, self.caps, self.switches, self.adapter, self.audit, provenance=gate, ownership=lambda target: 'closed', input_config={name: {'framing_allowance': 0, 'tokenizer_byte_level': True} for name in ('codex', 'claude', 'third')})
         self.mid = self.messages.submit(self.sender, 'target', 'hello', 'internal', {'kind': 'message'}, thread='thread', kind='request')
 
     def deliver(self): return self.coordinator.deliver(self.mid, 'target')
+
+    def test_unknown_ownership_defers_without_delivery(self):
+        self.coordinator.ownership = lambda target: 'unknown'
+        result = self.deliver()
+        self.assertEqual(result.outcome, 'deferred')
+        self.assertIsNone(self.adapter.prompt)
+        with sqlite3.connect(self.messages.path) as db:
+            self.assertIsNone(db.execute('SELECT delivered FROM messages WHERE id=?', (self.mid,)).fetchone()[0])
+        self.assertIn(self.audit.records()[-2]['reason'], ('session_busy', 'invalid'))
+
+    def test_pending_accounting_recovered_before_release(self):
+        self.assertTrue(self.lifecycle.acquire('target', 'crashed'))
+        self.lifecycle.running('crashed')
+        self.assertTrue(self.lifecycle.launching('crashed', 'codex'))
+        self.lifecycle.recover()
+        self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
+        self.assertEqual(self.lifecycle.active_wakes('target'), [])
+
+    def test_bad_state_remains_held(self):
+        self.assertTrue(self.lifecycle.acquire('target', 'bad'))
+        with sqlite3.connect(self.lifecycle.path) as db:
+            db.execute("UPDATE wakes SET state='bogus' WHERE wake='bad'")
+        self.assertFalse(self.lifecycle.finish('bad'))
+        self.lifecycle.recover()
+        self.assertIn('bad', self.lifecycle.active_wakes())
+
+    def test_stop_wins_before_launch(self):
+        entered, resume = threading.Event(), threading.Event()
+        read = self.messages.read
+        def paused(*args):
+            value = read(*args)
+            entered.set()
+            resume.wait(5)
+            return value
+        self.messages.read = paused
+        results = []
+        worker = threading.Thread(target=lambda: results.append(self.deliver()))
+        worker.start()
+        self.assertTrue(entered.wait(5))
+        wake = self.lifecycle.active_wakes('target')[0]
+        self.assertTrue(self.coordinator.stop(wake))
+        resume.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(results[0].outcome, 'cancelled')
+        self.assertIsNone(self.adapter.prompt)
 
     def test_full_cycle(self):
         """Live routes remain disabled until their host-level negative test passes."""
