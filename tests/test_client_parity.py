@@ -168,7 +168,7 @@ class ClientDerivedParityTests(unittest.TestCase):
             autoroute.Signal(client="claude", repo="/repo", task_type="implementation"), policy,
             fresh_routes=frozenset({"codex"}), load=autoroute.Load(0.1, True))
         self.assertNotEqual(decision.route, "codex")
-        self.assertEqual(decision.considered["client_derived_peer_routes"], ["claude"])
+        self.assertEqual(decision.considered["client_derived_peer_routes"], ["claude", "gemini"])
         self.assertFalse(audit._eligible({"considered": decision.considered}))
 
     def test_shared_instructions_follow_the_peer_route_and_keep_identifier_rule(self):

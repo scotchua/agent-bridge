@@ -191,7 +191,7 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
                reasoning_effort: str | None = None, codex_bin: Path, task_root: Path = DEFAULT_TASK_ROOT,
                codex_home: Path = DEFAULT_CODEX_HOME, dispatch_record: Path | Mapping[str, Any] | None = None,
                timeout: int = 900, promotion_dir: Path | None = None) -> dict[str, Any]:
-    if reviewer_provider not in {"codex", "claude"} or author_provider not in {"codex", "claude", "local"}:
+    if reviewer_provider not in {"codex", "claude", "gemini"} or author_provider not in {"codex", "claude", "gemini", "local"}:
         raise TaskError("review provider is invalid")
     if author_provider == reviewer_provider:
         raise TaskError("review refused: author and reviewer providers are the same")

@@ -40,14 +40,20 @@ because this package must not depend on the operator's private tooling.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import math
+import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from .. import runner
 from ..capacity_router import (CapacityObservation, MAX_FRESHNESS_SECONDS,
                                RoutingError, StageRouter)
 from .config import OrchestrationConfigError, load
@@ -68,7 +74,7 @@ MAX_EPOCH = 253402300799
 #: Snapshot files are a few hundred bytes; refuse anything absurd.
 MAX_SNAPSHOT_BYTES = 64 * 1024
 #: Snapshot source -> routing ledger route.  ``local`` has no usage window.
-SOURCES = {"codex": "codex", "claude": "claude"}
+SOURCES = {"codex": "codex", "claude": "claude", "gemini": "gemini"}
 _CODEX_LIMIT = re.compile(r"codex|legacy|bucket_[a-f0-9]{16}|bucket_[0-9]+")
 #: The only bucket states other than ``available`` the snapshot writer emits.
 _UNKNOWN_STATES = {"unknown (absent)", "unknown (partial)"}
@@ -117,7 +123,8 @@ def usable_buckets(snapshot: dict | None, source: str, now: float, *,
     schema = snapshot.get("schema") if snapshot else None
     if type(schema) is not int or schema != SNAPSHOT_SCHEMA or snapshot.get("source") != source:
         return "snapshot_unknown", []
-    if snapshot.get("status") != "available" or snapshot.get("account_binding") != "unverified":
+    allowed_bindings = {"google_oauth_verified"} if source == "gemini" else {"unverified"}
+    if snapshot.get("status") != "available" or snapshot.get("account_binding") not in allowed_bindings:
         return "snapshot_unknown", []
     received = _number(snapshot.get("received_at"), low=0)
     if received is None or received > now + CLOCK_SKEW_SECONDS:
@@ -161,6 +168,11 @@ def usable_buckets(snapshot: dict | None, source: str, now: float, *,
             # JSON 300 and 300.0 describe the same bounded numeric window.
             window_text = str(int(window)) if float(window).is_integer() else str(window)
             key = f"codex|{bucket['scope']}|{bucket['limit']}|{window_text}"
+        elif source == "gemini":
+            scope = str(bucket.get("scope") or "default")
+            label = str(bucket.get("window") or bucket.get("limit") or "quota")
+            bname = str(bucket.get("name") or "")
+            key = f"gemini|{scope}|{label}" + (f"|{bname}" if bname and bname != label else "")
         else:
             key = f"claude|{bucket['window']}"
         usable.append({"key": key, "used_percent": used, "resets_at": float(reset)})
@@ -257,20 +269,151 @@ def _hold_until(existing: dict | None, record: dict | None,
     return max(holds) if holds else None
 
 
+def _parse_reset_epoch(raw_reset: Any) -> float | None:
+    num = _number(raw_reset, low=0, high=MAX_EPOCH)
+    if num is not None:
+        return float(num)
+    if isinstance(raw_reset, str) and raw_reset.strip():
+        iso = raw_reset.strip()
+        if iso.endswith("Z"):
+            iso = iso[:-1] + "+00:00"
+        try:
+            parsed = dt.datetime.fromisoformat(iso)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        epoch = parsed.timestamp()
+        return _number(epoch, low=0, high=MAX_EPOCH)
+    return None
+
+
+def collect_gemini_snapshot(agy_bin: str | Path, snapshot_dir: Path, *, now: float | None = None) -> Path | None:
+    """Poll `agy usage --json` with allowlisted env and write `gemini.json`."""
+    exe = os.path.expanduser(str(agy_bin))
+    if not os.path.isfile(exe) or not os.access(exe, os.X_OK):
+        return None
+    # Imported here, not at module load: the gate hook imports this module, and
+    # gemini_task pulls in claude_task, whose DEFAULT_TASK_ROOT calls Path.home(),
+    # which raises on Windows when the hook runs with a scrubbed environment.
+    from ..execution import gemini_task
+    env = runner.env_with_script_runtime(exe, gemini_task._env())
+    account_binding = "unverified"
+    account_domain: str | None = None
+    try:
+        auth_proc = subprocess.run(  # noqa: S603 - fixed argv, shell=False
+            [exe, "login", "--status"],
+            capture_output=True, text=True, env=env, timeout=15, check=False, shell=False,
+        )
+        if auth_proc.returncode == 0:
+            auth_txt = auth_proc.stdout + "\n" + auth_proc.stderr
+            low = auth_txt.lower()
+            m = gemini_task._SIGNED_IN_RE.search(auth_txt)
+            if m and "(google oauth)" in low and not any(
+                bad in low for bad in ("not signed in", "not logged in", "not authenticated", "api key", "vertex")
+            ):
+                account_binding = "google_oauth_verified"
+                account_domain = m.group(1).lower()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv, shell=False
+            [exe, "usage", "--json"],
+            capture_output=True, text=True, env=env, timeout=15, check=False, shell=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        raw = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    ts = time.time() if now is None else float(now)
+    buckets: list[dict[str, Any]] = []
+    groups = raw.get("command", {}).get("data", {}).get("groups") if isinstance(raw, dict) else None
+    if isinstance(groups, list):
+        for grp in groups:
+            if not isinstance(grp, dict):
+                continue
+            grp_name = str(grp.get("name") or "default")
+            for item in (grp.get("buckets") or []):
+                if not isinstance(item, dict):
+                    continue
+                used = _number(item.get("used_percent"), low=0, high=100)
+                reset = _parse_reset_epoch(item.get("resets_at"))
+                if used is not None and reset is not None:
+                    bucket_doc: dict[str, Any] = {
+                        "scope": grp_name,
+                        "window": str(item.get("window") or item.get("name") or grp_name or "quota"),
+                        "status": "available",
+                        "used_percent": used,
+                        "freshness_at": ts,
+                        "resets_at": reset,
+                    }
+                    if item.get("name"):
+                        bucket_doc["name"] = str(item["name"])
+                    buckets.append(bucket_doc)
+    snapshot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out_path = snapshot_dir / "gemini.json"
+    doc: dict[str, Any] = {
+        "schema": SNAPSHOT_SCHEMA,
+        "source": "gemini",
+        "status": "available" if buckets else "unavailable",
+        "account_binding": account_binding,
+        "received_at": ts,
+        "buckets": buckets,
+    }
+    if account_domain:
+        doc["account_domain"] = account_domain
+    payload = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".gemini.", dir=str(snapshot_dir))
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, out_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return out_path
+
+
 def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
-         now: float | None = None, dry_run: bool = False) -> list[dict]:
+         now: float | None = None, dry_run: bool = False,
+         route_ceilings: Mapping[str, float] | None = None) -> list[dict]:
     """One pass over every source.  Returns what was decided for each route."""
     if _number(ceiling_percent, low=0, high=100) is None or ceiling_percent <= 0:
         raise ValueError("ceiling_percent must be a number above 0 and at most 100")
+    validated_ceilings: dict[str, float] = {}
+    for route_name, limit in (route_ceilings or {}).items():
+        if route_name not in SOURCES.values():
+            raise ValueError(f"unknown route ceiling {route_name!r}")
+        if isinstance(limit, bool):
+            raise ValueError(f"ceiling for {route_name!r} must be above 0 and at most 100")
+        parsed_limit = _number(limit, low=0, high=100)
+        if parsed_limit is None or parsed_limit <= 0:
+            raise ValueError(f"ceiling for {route_name!r} must be above 0 and at most 100")
+        validated_ceilings[route_name] = float(parsed_limit)
     now = router.clock() if now is None else now
     results = []
     for source, route in sorted(SOURCES.items()):
+        effective_ceiling = validated_ceilings.get(route, float(ceiling_percent))
         snapshot_data = load_snapshot(snapshot_dir, source)
         reason, usable = usable_buckets(
             snapshot_data, source, now,
             max_age_seconds=MAX_AGE_SECONDS_BY_ROUTE.get(route, MAX_AGE_SECONDS))
-        over = [b for b in usable if b["used_percent"] >= ceiling_percent]
+        over = [b for b in usable if b["used_percent"] >= effective_ceiling]
         result: dict[str, Any] = {"route": route, "action": "none", "reason": reason,
+                                  "ceiling_percent": effective_ceiling,
                                   "usable_windows": len(usable), "over_ceiling": len(over)}
         if not over:
             if reason == "ok":
@@ -289,7 +432,7 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
                     elif snapshot_data["received_at"] <= existing["observed_at"]:
                         result["action"] = "kept_existing_refusal"
                         result["reason"] = "evidence_not_newer"
-                    elif not _has_reset_evidence(causes, usable, ceiling_percent, now):
+                    elif not _has_reset_evidence(causes, usable, effective_ceiling, now):
                         result["action"] = "kept_existing_refusal"
                         result["reason"] = "no_reset_evidence"
                     elif dry_run:
@@ -356,6 +499,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ceiling-percent", required=True, type=_ceiling,
                         help="Refuse a route when any fresh usage window is at or over this "
                              "percent. No default: the operator sets it.")
+    parser.add_argument("--route-ceiling", action="append", default=[],
+                        help="Per-route ceiling override as ROUTE=PERCENT (repeatable, e.g. gemini=80).")
+    parser.add_argument("--collect-gemini", action="store_true",
+                        help="Refresh gemini.json from configured gemini_executable usage before feeding.")
     parser.add_argument("--dry-run", action="store_true",
                         help="Report what would be refused without writing.")
     args = parser.parse_args(argv)
@@ -365,8 +512,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"capacity feed: config unreadable: {type(exc).__name__}", file=sys.stderr)
         return 2
     try:
+        route_ceilings: dict[str, float] = {}
+        for spec in args.route_ceiling:
+            name, sep, raw_val = spec.partition("=")
+            if not sep or name not in SOURCES.values():
+                raise argparse.ArgumentTypeError(f"invalid --route-ceiling {spec!r}")
+            route_ceilings[name] = _ceiling(raw_val)
+        if args.collect_gemini and getattr(config, "gemini_executable", None) is not None and not args.dry_run:
+            collected = collect_gemini_snapshot(config.gemini_executable, args.snapshot_dir)
+            if collected is None:
+                print("capacity feed: Gemini usage collection unavailable", file=sys.stderr)
+    except (OSError, argparse.ArgumentTypeError, ValueError) as exc:
+        print(f"capacity feed failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    try:
         results = feed(StageRouter(config.capacity_db), args.snapshot_dir,
-                       args.ceiling_percent, now=time.time(), dry_run=args.dry_run)
+                       args.ceiling_percent, now=time.time(), dry_run=args.dry_run,
+                       route_ceilings=route_ceilings or None)
     except (OSError, RoutingError, ValueError) as exc:
         print(f"capacity feed failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

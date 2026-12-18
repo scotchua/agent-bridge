@@ -32,7 +32,7 @@ def _provenance(queue_root: str, job_id: str) -> tuple[str, str, str]:
         row = connection.execute("SELECT classification,caller,purpose FROM jobs WHERE job_id=?", (job_id,)).fetchone()
     finally:
         connection.close()
-    if row is None or tuple(row) not in {(c, a, p) for c in ("synthetic", "public", "internal_nonclient") for a in ("codex", "claude") for p in ("work", "test")}:
+    if row is None or tuple(row) not in {(c, a, p) for c in ("synthetic", "public", "internal_nonclient") for a in ("codex", "claude", "gemini") for p in ("work", "test")}:
         raise ValueError("queue provenance unavailable")
     return row[0], row[1], row[2]
 

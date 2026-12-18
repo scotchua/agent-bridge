@@ -313,7 +313,7 @@ class AutomaticIntake:
             raise AdmissionError("task_id_invalid")
         if not isinstance(task_type, str) or not task_type:
             raise AdmissionError("task_type_invalid")
-        if caller not in {"codex", "claude"}:
+        if caller not in {"codex", "claude", "gemini"}:
             raise AdmissionError("provenance_invalid")
         if (not isinstance(input_bytes, int) or isinstance(input_bytes, bool)
                 or input_bytes < 0 or input_bytes > MAX_DECLARED_BYTES):
@@ -415,7 +415,7 @@ class AutomaticIntake:
             row = db.execute("SELECT * FROM checkpoints WHERE checkpoint_id=?", (checkpoint_id,)).fetchone()
             if row is None:
                 raise AdmissionError("checkpoint_not_found")
-            if caller not in {"claude", "codex"} or row["caller"] != caller:
+            if caller not in {"claude", "codex", "gemini"} or row["caller"] != caller:
                 raise AdmissionError("checkpoint_binding_mismatch")
             if row["task_type"] not in COORDINATOR_CHORES or row["status"] == "no_eligible_unit":
                 raise AdmissionError("checkpoint_not_a_chore")
@@ -532,7 +532,7 @@ class AutomaticIntake:
               checkpoint_id: str | None = None) -> dict[str, Any]:
         if not isinstance(input, str):
             raise AdmissionError("input_invalid")
-        if caller not in {"codex", "claude"} or purpose not in {"work", "test"}:
+        if caller not in {"codex", "claude", "gemini"} or purpose not in {"work", "test"}:
             raise AdmissionError("provenance_invalid")
         if priority not in {"interactive", "bulk"}:
             raise AdmissionError("priority_invalid")

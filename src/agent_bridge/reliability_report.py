@@ -40,7 +40,8 @@ _QUEUE_PRIVACY_REASONS = (
 )
 _HARNESS_NAMES = ("codex", "claude", "python")
 _CLEAN_TEXT_LABELS = ("base", "effort", "head", "idempotency_key", "item_id",
-                      "model", "owner_id", "stage", "worker_id")
+                      "model", "owner_id", "parent_job_id", "resume_session_id",
+                      "stage", "target_branch", "worker_id")
 _SAFE_EXECUTION_CODES = frozenset({
     # Written by the queue or the report itself, not raised.
     "interrupted_requires_reconciliation", "command_timeout",
@@ -50,6 +51,7 @@ _SAFE_EXECUTION_CODES = frozenset({
     # The pinned job source in PR #70 (D5): job_source_refused:<reason>,
     # job_source_integrity:<reason> and a missing manifest.
     "job_source_integrity", "job_source_manifest_missing", "job_source_refused",
+    "active_session_conflict", "active_session_guard_unavailable",
     "brief_changed_after_admission", "brief_invalid", "brief_not_utf8",
     "brief_size_invalid", "classification_not_eligible",
     "claude_config_dir_unavailable", "claude_verification_required",
@@ -62,12 +64,14 @@ _SAFE_EXECUTION_CODES = frozenset({
     "execution_outcome_inconsistent", "execution_outcome_not_a_mapping",
     "execution_outcome_returncode_invalid", "execution_receipt_invalid",
     "execution_receipt_unreadable", "execution_worker_not_configured",
-    "execution_worker_platform_unsupported", "idempotency_conflict", "idempotency_incomplete_requires_reconciliation",
+    "execution_worker_platform_unsupported", "gemini_harness_unavailable",
+    "idempotency_conflict", "idempotency_incomplete_requires_reconciliation",
     "interval_invalid", "job_id_invalid", "job_kind_invalid", "model_invalid",
     "model_reserved_to_operator", "model_unavailable", "paid_fallback_forbidden",
     "provider_not_eligible_for_caller", "provider_executable_unavailable", "python_harness_not_executable",
     "repo_and_brief_must_be_absolute", "repo_invalid",
-    "reservation_policy_check_failed", "review_direction_invalid",
+    "reservation_policy_check_failed", "resume_session_mismatch",
+    "review_direction_invalid",
     "review_harness_unavailable", "review_provider_unsupported",
     "review_receipt_outside_job", "review_request_invalid",
     "review_verify_argv_forbidden", "stage_revision_invalid", "timeout_invalid",

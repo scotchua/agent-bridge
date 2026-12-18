@@ -32,7 +32,8 @@ def completed_jobs(state_root: str, repo: str, route: dict[str, Any],
     No command or patch content can declare completion. Symlinks escaping
     the private queue/harness are never a source of landing authority.
     """
-    if client != "claude" or route.get("owner_route") != "codex":
+    owner = route.get("owner_route")
+    if owner not in {"claude", "codex", "gemini"} or client == owner:
         return []
     root = Path(state_root).resolve() / "execution-queue"
     found = []
@@ -46,7 +47,7 @@ def completed_jobs(state_root: str, repo: str, route: dict[str, Any],
             request = _json(directory / "request.json")
             receipt = _json(directory / "receipt.json")
             if (request.get("job_id") != directory.name or receipt.get("job_id") != directory.name
-                    or request.get("caller") != client or request.get("provider") != "codex"
+                    or request.get("caller") != client or request.get("provider") != owner
                     or any(request.get(key) != route.get(key) for key in
                            ("item_id", "stage"))
                     or os.path.realpath(request["repo"]) != os.path.realpath(repo)

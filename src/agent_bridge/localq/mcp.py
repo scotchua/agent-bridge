@@ -19,7 +19,7 @@ def build_tools(queue: LocalQueue) -> dict[str, dict[str, Any]]:
         "input": {"type": "string", "maxLength": 24000}, "params": {"type": "object"},
         "priority": {"type": "string", "enum": ["interactive", "bulk"]},
         "classification": {"type": "string", "enum": ["synthetic", "public", "internal_nonclient"]},
-        "caller": {"type": "string", "enum": ["codex", "claude"]},
+        "caller": {"type": "string", "enum": ["codex", "claude", "gemini"]},
         "purpose": {"type": "string", "enum": ["work", "test"]},
         "idempotency_key": {"type": "string"},
     }, ["task_type", "input", "priority", "classification", "caller", "purpose"])
@@ -59,7 +59,7 @@ def build_intake_tools(intake: AutomaticIntake) -> dict[str, dict[str, Any]]:
         "params": {"type": "object"},
         "priority": {"type": "string", "enum": ["interactive", "bulk"]},
         "classification": {"type": "string"},
-        "caller": {"type": "string", "enum": ["codex", "claude"]},
+        "caller": {"type": "string", "enum": ["codex", "claude", "gemini"]},
         "purpose": {"type": "string", "enum": ["work", "test"]},
         "risk_flags": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
         "idempotency_key": {"type": "string"},

@@ -62,7 +62,10 @@ class ObserveDeclaredRoutes(unittest.TestCase):
         router = Router()
         policy = SimpleNamespace(declared_routes=frozenset({"codex"}))
         autodecide._observe_declared_routes(router, policy, client="claude")
-        self.assertEqual(router.retracted, [("local", autodecide.DECLARED_SOURCE)])
+        self.assertEqual(router.retracted, [
+            ("gemini", autodecide.DECLARED_SOURCE),
+            ("local", autodecide.DECLARED_SOURCE),
+        ])
         self.assertEqual(router.observed, [("codex", True)])
 
 

@@ -580,7 +580,7 @@ class LocalQueue:
             reason = self._client_data_health_refusal()
             if reason is not None:
                 raise AdmissionError(reason)
-        if caller not in {"codex", "claude"} or purpose not in {"work", "test"}:
+        if caller not in {"codex", "claude", "gemini"} or purpose not in {"work", "test"}:
             raise AdmissionError("provenance_invalid")
         if priority not in {"interactive", "bulk"}:
             raise AdmissionError("priority_invalid")

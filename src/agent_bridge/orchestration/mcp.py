@@ -27,7 +27,7 @@ from ..localq.spool import (ALLOWED_CLASSIFICATIONS, FEEDBACK_REASONS, MECHANICA
                             LocalQueue, QueueCaps, UNSUPPORTED_KIND_REASON)
 from . import autodecide, autoroute, gate, localfirst
 from .execution_queue import ExecutionAdmissionError, ExecutionQueue
-from ..execution import codex_review
+from ..execution import codex_review, gemini_sessions
 from .. import revision
 
 
@@ -88,7 +88,7 @@ def _trailer_author(repo: str, base: str, head: str) -> str | None:
             # provider provenance, so ignore them rather than making an
             # otherwise unambiguous provider look unknown.
             candidate = value.strip().split(maxsplit=1)[0].casefold() if value.strip() else ""
-            if candidate in {"claude", "codex"}:
+            if candidate in {"claude", "codex", "gemini"}:
                 providers.add(candidate)
     return next(iter(providers)) if len(providers) == 1 else None
 
@@ -140,7 +140,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
     hook installation files. ``work_digest_file`` refuses a target under any
     of them by the same reasoning the hook already refuses a write there.
     """
-    if caller not in {"claude", "codex"}:
+    if caller not in {"claude", "codex", "gemini"}:
         raise ValueError("caller_invalid")
 
     def reserved_owner(args: dict[str, Any]) -> bool:
@@ -169,6 +169,12 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             result = {"ok": False, "error": str(exc) or type(exc).__name__}
             if isinstance(exc, ExecutionAdmissionError) and exc.suggested_model:
                 result["suggested_model"] = exc.suggested_model
+            if isinstance(exc, ExecutionAdmissionError) and exc.details:
+                result["conflict"] = {
+                    k: exc.details[k]
+                    for k in ("reason", "session_id", "worktree", "branch", "run_state", "job_id", "state")
+                    if k in exc.details
+                }
             return result
 
     # Fixed vocabularies, so a caller sees the accepted values before it
@@ -240,11 +246,11 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
     }
     register = _schema({
         **identity,
-        "allowed_routes": {"type": "array", "items": {"type": "string", "enum": ["claude", "codex", "local"]}, "uniqueItems": True},
-        "preferred_routes": {"type": "array", "items": {"type": "string", "enum": ["claude", "codex", "local"]}, "uniqueItems": True},
+        "allowed_routes": {"type": "array", "items": {"type": "string", "enum": ["claude", "codex", "gemini", "local"]}, "uniqueItems": True},
+        "preferred_routes": {"type": "array", "items": {"type": "string", "enum": ["claude", "codex", "gemini", "local"]}, "uniqueItems": True},
         "is_review": {"type": "boolean"},
         "author_owner": {"type": "string"},
-        "author_route": {"type": "string", "enum": ["claude", "codex", "local"]},
+        "author_route": {"type": "string", "enum": ["claude", "codex", "gemini", "local"]},
     }, ["item_id", "stage", "allowed_routes"])
     claim = _schema({
         **identity, "owner_id": {"type": "string"},
@@ -787,12 +793,18 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         }
     if execution is not None:
         dispatch = _schema({
-            "provider": {"type": "string", "enum": ["claude", "codex"]},
+            "provider": {"type": "string", "enum": ["claude", "codex", "gemini"]},
             "repo": {"type": "string"}, "brief": {"type": "string"},
             "base": {"type": "string"},
             "model": {"type": "string"}, "effort": {"type": "string"},
+            "resume_session_id": {"type": "string", "maxLength": 256,
+                                  "description": "Existing Gemini session ID to resume via --conversation."},
+            "parent_job_id": {"type": "string", "maxLength": 64,
+                              "description": "Prior execution job_id whose Gemini session context should be resumed."},
+            "target_branch": {"type": "string", "maxLength": 256,
+                              "description": "Target branch for active-session/worktree conflict detection."},
             "verify_argv": {"type": "array", "items": {"type": "array", "items": {"type": "string"}},
-                            "description": "Explicit commands win. Omitted/empty Codex build checks use .agent-bridge-verification.json; missing defaults are visible as verification_default: none in the receipt."},
+                            "description": "Explicit commands win. Omitted/empty Codex or Gemini build checks use .agent-bridge-verification.json; missing defaults are visible as verification_default: none in the receipt."},
             "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200},
             "verify_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
             "cleanup_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300},
@@ -893,7 +905,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     "total_timeout_seconds": None,
                     "paid_fallback": False, "idempotency_key": None,
                     "stage_assignment": current.get("assignment"),
-                    **args, "classification": repo_policy.classification, "caller": caller,
+                    **args, "check_active_sessions": True,
+                    "classification": repo_policy.classification, "caller": caller,
                     "client_derived_admitted": repo_policy.classification == "client_derived"})
             except (RoutingError, TypeError, ValueError) as exc:
                 return {"ok": False, "error": str(exc) or type(exc).__name__}
@@ -925,7 +938,56 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     pass
             return result
 
+        gemini_sessions_schema = _schema({
+            "repo": {"type": "string"},
+            "branch": {"type": "string"},
+            "base": {"type": "string"},
+            "item_id": {"type": "string"},
+        }, ["repo"])
+
+        def discover_gemini(args: dict[str, Any]) -> dict[str, Any]:
+            if set(args) - set(gemini_sessions_schema["properties"]):
+                return {"ok": False, "error": "unknown_argument"}
+            repo_arg = args.get("repo")
+            if not isinstance(repo_arg, str) or not repo_arg.strip():
+                return {"ok": False, "error": "repo_invalid"}
+            agy_bin = None
+            try:
+                from .. import config as bridge_config, preflight as bridge_preflight
+                agy_bin = bridge_preflight.resolve_executable(bridge_config.load(), "gemini")
+            except (OSError, ValueError):
+                agy_bin = None
+            report = gemini_sessions.discover_antigravity_sessions(
+                repo=repo_arg,
+                branch=args.get("branch"),
+                base=args.get("base"),
+                item_id=args.get("item_id"),
+                agy_bin=agy_bin,
+                state_root=state_root,
+            )
+            report["antigravity_gui_sessions"] = [
+                s for s in report["antigravity_gui_sessions"] if s.get("matches_repo")
+            ]
+            reg_ids = {s.get("session_id") for s in report["registered_sessions"] if s.get("session_id")}
+            report["agy_cli_sessions"] = [
+                s for s in report["agy_cli_sessions"] if s.get("id") in reg_ids
+            ]
+            conflict = gemini_sessions.check_active_conflict(
+                state_root,
+                repo_arg,
+                base=args.get("base"),
+                target_branch=args.get("branch"),
+                item_id=args.get("item_id"),
+                agy_bin=agy_bin,
+            )
+            return {"ok": True, **report, "active_conflict": conflict}
+
         tools.update({
+            "gemini_sessions": {
+                "description": "Discover active Antigravity GUI sessions, resumable agy CLI sessions, and Gemini worktree progress/conflicts before dispatching.",
+                "inputSchema": gemini_sessions_schema,
+                "handler": discover_gemini,
+            },
             "execution_dispatch": {
                 "description": "Queue implementation on the opposite provider's bounded subscription harness. "
                                "No paid fallback, apply, commit, push or merge. The classification dispatched "
@@ -947,7 +1009,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             },
         })
         review_dispatch_schema = _schema({
-            "provider": {"type": "string", "enum": ["codex"]},
+            "provider": {"type": "string", "enum": ["codex", "gemini"]},
             "repo": {"type": "string"}, "brief": {"type": "string"},
             "base": {"type": "string"}, "head": {"type": "string"},
             "model": {"type": "string"}, "effort": {"type": "string"},
@@ -1041,7 +1103,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
 
         tools.update({
             "review_dispatch": {
-                "description": "Queue a read-only Codex review of an explicit commit range. The author provider must differ from the reviewer and is taken from the stage or commit trailers.",
+                "description": "Queue a read-only Codex or Gemini review of an explicit commit range. The author provider must differ from the reviewer and is taken from the stage or commit trailers.",
                 "inputSchema": review_dispatch_schema, "handler": dispatch_review,
             },
             "review_result": {

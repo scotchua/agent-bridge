@@ -861,7 +861,7 @@ def record_decision(state_root: str, *, caller: str, stage_record: dict[str, Any
             or not MIN_TTL_SECONDS <= ttl_seconds <= MAX_TTL_SECONDS:
         raise RoutingError("ttl_invalid")
     if stage_record.get("state") != "owned" or not stage_record.get("owner_id") \
-            or stage_record.get("owner_route") not in ("claude", "codex", "local"):
+            or stage_record.get("owner_route") not in ("claude", "codex", "gemini", "local"):
         raise RoutingError("execution_stage_binding_invalid")
     now = float(clock())
     if not math.isfinite(now):
@@ -965,7 +965,7 @@ def read_receipt(state_root: str, repo: str,
     if not isinstance(loaded, dict) or loaded.get("version") != RECEIPT_VERSION \
             or not isinstance(valid_until, (int, float)) or isinstance(valid_until, bool) \
             or not math.isfinite(float(valid_until)) \
-            or loaded.get("owner_route") not in ("claude", "codex", "local") \
+            or loaded.get("owner_route") not in ("claude", "codex", "gemini", "local") \
             or loaded.get("repo") != os.path.realpath(repo) \
             or not isinstance(loaded.get("item_id"), str) or not isinstance(loaded.get("stage"), str) \
             or not isinstance(loaded.get("owner_id"), str) \
@@ -3030,7 +3030,7 @@ def _attended_ceiling_override(client: str, repo: str, task_type: str, state_roo
                                 load=autoroute.probe_load(),
                                 cpu_idle_ratio=autodecide._measured_cpu_idle_ratio(local_queue_root or None))
     if (selected.route != autoroute.RETAIN
-            and not (_returned_job_worktree(repo) and selected.route == autoroute.PEER_FOR_CLIENT[client])):
+            and not (_returned_job_worktree(repo) and selected.route in autoroute.PEERS_FOR_CLIENT[client])):
         return None
     item = autodecide.item_id_for(repo)
     # Never step over a live assignment, including an existing handoff.
@@ -3855,7 +3855,7 @@ def _write_presence(client: str, capacity_db: str, now: float) -> None:
     """
     from .autodecide import CLIENT_PRESENCE_SECONDS
 
-    if client not in autoroute.PEER_FOR_CLIENT:
+    if client not in autoroute.PEERS_FOR_CLIENT:
         raise RoutingError("client_invalid")
     observation = CapacityObservation(
         route=client, observed_at=now, fresh_until=now + CLIENT_PRESENCE_SECONDS,

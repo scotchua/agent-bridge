@@ -116,6 +116,20 @@ def _codex_ready() -> bool:
     return report.get("state") == "signed_in" and report.get("authMethod") == "chatgpt"
 
 
+def _gemini_ready() -> bool:
+    """Read the Gemini CLI's subscription login status without changing it."""
+    executable = _provider_executable("gemini")
+    if executable is None:
+        return False
+    try:
+        from ..execution import gemini_task
+        child_env = runner.env_with_script_runtime(executable, gemini_task._env())
+        report = health.auth_status("gemini", executable, child_env)
+    except Exception:
+        return False
+    return report.get("state") == "signed_in"
+
+
 def readiness_holds(cfg: object, providers: set[str]) -> dict[str, str]:
     """Return fixed holds for queued providers whose login cannot be proved.
 
@@ -133,6 +147,8 @@ def readiness_holds(cfg: object, providers: set[str]) -> dict[str, str]:
         holds["claude"] = READINESS_UNAVAILABLE
     if "codex" in providers and not _codex_ready():
         holds["codex"] = READINESS_UNAVAILABLE
+    if "gemini" in providers and not _gemini_ready():
+        holds["gemini"] = READINESS_UNAVAILABLE
     return holds
 
 
@@ -347,11 +363,17 @@ def select_executor(cfg, *, os_name: str | None = None):
                 cfg.python_executable)
     if any(value is None for value in required):
         raise ExecutionAdmissionError("execution_configuration_missing")
+    exec_dir = Path(__file__).resolve().parents[1] / "execution"
+    gemini_task = getattr(cfg, "gemini_task_executable", None) or (exec_dir / "gemini_task.py")
+    gemini_review = getattr(cfg, "gemini_review_executable", None) or (exec_dir / "gemini_review.py")
     return SubprocessHarnessExecutor(Harnesses(
         codex=cfg.codex_task_executable, claude=cfg.claude_task_executable,
         python=cfg.python_executable,
         claude_config_dir=cfg.claude_config_dir,
-        codex_review=Path(__file__).resolve().parents[1] / "execution" / "codex_review.py",
+        codex_review=exec_dir / "codex_review.py",
+        gemini=gemini_task,
+        gemini_review=gemini_review,
+        gemini_allowed_account_domains=getattr(cfg, "gemini_allowed_account_domains", ()),
         provider_executable=_provider_executable),
         client_derived_routes=cfg.client_derived_routes,
         state_root=str(cfg.state_root) if getattr(cfg, "state_root", None) is not None else None)
@@ -444,6 +466,8 @@ def run(config_path: str, *, once: bool, interval: float,
                     holds["codex"] = "codex"
                 if "claude" in changed:
                     holds["claude"] = "claude"
+                if "gemini" in changed:
+                    holds["gemini"] = "gemini"
                 providers = queue.queued_providers()
                 readiness = readiness_holds(cfg, providers)
                 proven_ready = providers - set(readiness)
@@ -478,7 +502,7 @@ def run(config_path: str, *, once: bool, interval: float,
                     drift.requalify_on_detect(config_path, status)
                 except Exception:
                     pass
-                holds = {name: name for name in ("codex", "claude") if name in changed}
+                holds = {name: name for name in ("codex", "claude", "gemini") if name in changed}
                 # hold_dependencies replaces every queued job's hold, so a
                 # refresh rechecks readiness too; otherwise it would release a
                 # login hold while the login is still unproved.
