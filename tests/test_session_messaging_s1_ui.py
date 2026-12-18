@@ -108,3 +108,30 @@ class UI(unittest.TestCase):
         self.assertEqual(sum(a['event'] == 'switch_change' and a['reason'] == 'off' for a in self.audit.records()), 2)
         for action in ('enable', 'approve', 'release'):
             self.assertEqual(self.request('POST', '/api/sessions/one/' + action)[0], 404)
+
+class EntryPointUI(UI):
+    def test_entry_point_opt_in(self):
+        from agent_bridge.chat.__main__ import build_app
+        from agent_bridge import config
+        import copy
+        original = config.load()
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                root = Path(self.tmp.name) / ('on' if enabled else 'off')
+                raw = copy.deepcopy(original.raw)
+                raw['session_messaging'] = {'enabled': enabled}
+                cfg = config.Config(raw, str(root / 'config.json'))
+                class FakeServer:
+                    server_port = 12345
+                    def __init__(self, address, handler): self.handler = handler
+                    def server_close(self): pass
+                with patch('agent_bridge.chat.__main__.config.load', return_value=cfg), patch('agent_bridge.session_messaging.launcher.build_coordinator', return_value=self.coordinator) as factory, patch('agent_bridge.chat.server.ThreadingHTTPServer', FakeServer):
+                    server, _, _, token = build_app(root)
+                self.server = server
+                self.origin = 'http://127.0.0.1:12345'
+                headers = {'Authorization': 'Bearer ' + token}
+                self.assertEqual(self.request('GET', '/sessions', headers)[0], 200 if enabled else 404)
+                self.assertEqual(self.request('POST', '/api/sessions/one/stop', headers)[0], 200 if enabled else 404)
+                self.assertEqual(self.request('POST', '/api/sessions/stop', headers)[0], 200 if enabled else 404)
+                self.assertEqual(factory.called, enabled)
+                server.server_close()

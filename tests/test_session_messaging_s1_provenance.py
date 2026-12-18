@@ -79,3 +79,21 @@ class LaunchHygieneTests(unittest.TestCase):
                     self.assertIn('-p', launch.argv)
                     self.assertNotIn('--input-format', launch.argv)
                     self.assertFalse(any('remote' in arg or 'composer' in arg for arg in launch.argv))
+
+class FingerprintBindingTests(unittest.TestCase):
+    def test_transport_identity_and_route_are_bound(self):
+        from agent_bridge.session_messaging.provenance import adapter_fingerprint, Route
+        route = Route('channel', None)
+        codex = CodexAdapter('/tmp/home', 'model')
+        claude = ClaudeAdapter('/tmp/wake', real_config_verified=True)
+        def fp(adapter=codex, version='v1', route=route, path='/verified/codex', provider='codex'):
+            return adapter_fingerprint(adapter, version, route, path, provider)
+        original = fp()
+        self.assertNotEqual(original, fp(claude, provider='claude'))
+        self.assertNotEqual(original, fp(version='v2'))
+        self.assertNotEqual(original, fp(path='/verified/other'))
+        self.assertNotEqual(original, fp(route=Route('other', None)))
+        self.assertNotEqual(original, fp(route=Route('channel', 'bridge')))
+        self.assertNotEqual(original, fp(route=Route('channel', None, False)))
+        self.assertNotEqual(original, fp(adapter=CodexAdapter('/tmp/home', 'other-model')))
+        with self.assertRaises(ValueError): fp(path='codex')

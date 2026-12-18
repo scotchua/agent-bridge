@@ -56,12 +56,16 @@ def anthropic(body, streamed=False):
             elif kind == 'message_delta':
                 if start is None:
                     return None
-                delta = event['usage']
+                next_delta = event['usage']
+                output = next_delta['output_tokens']
+                if not _number(output) or (delta is not None and output < delta['output_tokens']):
+                    return None
+                delta = next_delta
             elif kind == 'message_stop':
                 if start is None or delta is None:
                     return None
                 stopped = True
-            elif start is None:
+            elif start is None or not (kind == 'ping' or kind in ('content_block_start', 'content_block_delta', 'content_block_stop')):
                 return None
         if (not stopped or not isinstance(start, dict) or not isinstance(delta, dict)
                 or ('output_tokens' in start and not _number(start['output_tokens']))):
@@ -80,6 +84,8 @@ def openai(body, streamed=False):
         for event in _events(body):
             if event['type'] == 'response.completed':
                 completed.append(_usage(event['response']['usage']))
+            elif completed and ('usage' in event or (isinstance(event.get('response'), dict) and 'usage' in event['response'])):
+                return None
         return completed[0] if len(completed) == 1 else None
     except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
         return None

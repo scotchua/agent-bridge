@@ -75,7 +75,22 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
     round_adapters = {p: adapters[p] for p in peer_participants}
     rounds = PeerRounds(room_store, round_adapters, policy)
     rounds_token = {caller: secrets.token_urlsafe(32) for caller in peer_participants}
-    server = create_server(room_store, dispatcher, token, policy=policy, rounds=rounds, rounds_token=rounds_token)
+    messaging = cfg.raw.get('session_messaging', {})
+    messaging = messaging if isinstance(messaging, dict) else {}
+    enabled = messaging.get('enabled') is True
+    from ..session_messaging.launcher import build_coordinator
+    server = create_server(room_store, dispatcher, token, policy=policy, rounds=rounds, rounds_token=rounds_token,
+                           session_messaging_enabled=enabled,
+                           session_coordinator_factory=lambda: build_coordinator(messaging))
+    coordinator = getattr(server, 'session_coordinator', None)
+    if coordinator is not None:
+        original_close = server.server_close
+        def close():
+            try:
+                original_close()
+            finally:
+                coordinator.lifecycle.close()
+        server.server_close = close
     server.peer_rounds, server.rounds_token = rounds, rounds_token
     return server, room_store, dispatcher, token
 

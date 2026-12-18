@@ -62,3 +62,23 @@ class MessageTests(unittest.TestCase):
             self.assertEqual(m.inbox(two), [])
             r.opt_out(one)
             with self.assertRaises(ValueError): m.submit(two, 'one', 'hi', 'internal', {}, thread='t', kind='notice')
+
+    def test_audit_failure_rolls_back_message(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            a = Audit(Path(d)/'audit')
+            r = Registry(Path(d)/'registry', a, ['/v'], process_info=lambda pid: 'start')
+            r.verified_modes = {(name, 'tui'): ['/v'] for name in ('claude', 'codex')}
+            sender = SessionRecord('codex', 'one', 1, 2, '/v', '/w', 'start')
+            target = SessionRecord('claude', 'two', 3, 4, '/v', '/w', 'start')
+            for record in (sender, target):
+                r.register(record, verified_mode=(record.provider, 'tui')); r.opt_in(record)
+            m = MessageStore(Path(d)/'messages', r, a)
+            with patch.object(a, 'append', side_effect=RuntimeError('audit failed')):
+                with self.assertRaises(RuntimeError):
+                    m.submit(sender, 'two', 'hello', 'internal', {}, thread='t', kind='request')
+            with sqlite3.connect(m.path) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM messages').fetchone()[0], 0)
+            self.assertEqual(m.inbox(target), [])
+            self.assertIsNone(m.read(1, 'two'))
+            self.assertFalse(m.wake_eligible(1, 'two'))

@@ -15,7 +15,9 @@ ASSETS = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascri
 ASSETS.update({'/peer-rounds': ('peer-rounds.html', 'text/html'), '/peer-rounds.js': ('peer-rounds.js', 'text/javascript')})
 
 
-def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rounds=None, rounds_token=None, *, session_messaging_enabled=False, session_coordinator=None) -> ThreadingHTTPServer:
+def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rounds=None, rounds_token=None, *, session_messaging_enabled=False, session_coordinator=None, session_coordinator_factory=None) -> ThreadingHTTPServer:
+    if session_messaging_enabled is True and session_coordinator is None and session_coordinator_factory is not None:
+        session_coordinator = session_coordinator_factory()
     session_ui = session_messaging_enabled is True and session_coordinator is not None
     policy = policy or RoomPolicy(False)
     participant_ids = tuple(getattr(rounds, 'participants', None) or getattr(store, 'participants', PARTICIPANTS))
@@ -192,5 +194,6 @@ def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rou
         do_POST = handle_request
 
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    server.session_coordinator = session_coordinator
     server.daemon_threads = True
     return server

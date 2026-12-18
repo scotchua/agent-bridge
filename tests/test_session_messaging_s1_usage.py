@@ -81,3 +81,25 @@ class CoordinatorUsageTests(WakeTests):
         self.coordinator.ledger.input_cap = 1
         self.assertEqual(self.deliver().outcome, 'refused')
         self.assertIsNone(self.adapter.prompt)
+
+class StreamFramingTests(unittest.TestCase):
+    def test_rejects_anthropic_sequence_and_usage_violations(self):
+        start = {'type': 'message_start', 'message': {'usage': {'input_tokens': 1}}}
+        delta = lambda n: {'type': 'message_delta', 'usage': {'output_tokens': n}}
+        stop = {'type': 'message_stop'}
+        for events in (({'type': 'ping'}, start, delta(1), stop),
+                       (start, {'type': 'unknown'}, delta(1), stop),
+                       (start, delta(2), delta(1), stop),
+                       (start, delta(True), stop), (start, delta(1), stop, {'type': 'ping'}),
+                       (start, start, delta(1), stop), (start, delta(1))):
+            with self.subTest(events=events): self.assertIsNone(anthropic(stream(*events), True))
+        for bad in (None, [], {}, {'type': 1}):
+            self.assertIsNone(anthropic(stream(start, delta(1), stop, bad), True))
+
+    def test_rejects_openai_bad_records_and_late_usage(self):
+        done = {'type': 'response.completed', 'response': {'usage': {'input_tokens': 1, 'output_tokens': 2}}}
+        for events in ((done, done), (done, {'type': 'response.other', 'usage': {}}),
+                       (done, {'type': 'response.other', 'response': {'usage': {}}}),
+                       (done, {}), (done, []), (done, {'type': 1})):
+            with self.subTest(events=events): self.assertIsNone(openai(stream(*events), True))
+        self.assertIsNone(openai(stream(done) + b'data: {bad}\n\n', True))
