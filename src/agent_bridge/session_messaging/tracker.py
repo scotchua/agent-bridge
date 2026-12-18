@@ -3,6 +3,7 @@ import ctypes
 import json
 from contextlib import closing
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
 import secrets
@@ -127,6 +128,14 @@ class ProcessMatch:
     reason: str
 
 
+def _started_after(child, parent):
+    try:
+        child, parent = Decimal(str(child)), Decimal(str(parent))
+        return child.is_finite() and parent.is_finite() and child > parent
+    except InvalidOperation:
+        return False
+
+
 class WakeProcessTree:
     def __init__(self, table, enumerate_pids, read_env, signal_fn, *, store, clock, sleep, grace=5.0, interval=0.5, marker_source=None):
         if grace < 0 or interval <= 0:
@@ -178,16 +187,22 @@ class WakeProcessTree:
                 db.execute('INSERT INTO tracker_markers VALUES (?,?)', (wake, marker))
             self.markers[wake] = marker
         processes = {}
+        unreadable = set()
         for pid in self.enumerate_pids():
             p = self.table.get(pid)
-            if p is not None and p.pid == pid:
+            if p is None:
+                unreadable.add(pid)
+            elif p.pid == pid:
                 processes[pid] = p
         bound = self.bound[wake]
         added = set()
         while True:
             new = {(p.pid, str(p.start)) for p in processes.values()
-                   if (p.pid, str(p.start)) not in bound and p.ppid in processes
-                   and (p.ppid, str(processes[p.ppid].start)) in bound}
+                   if (p.pid, str(p.start)) not in bound and (
+                       (p.ppid in processes and (p.ppid, str(processes[p.ppid].start)) in bound)
+                       or (p.ppid in unreadable and any(
+                           parent_pid == p.ppid and _started_after(p.start, parent_start)
+                           for parent_pid, parent_start in bound)))}
             if not new:
                 break
             bound.update(new)
@@ -195,7 +210,8 @@ class WakeProcessTree:
         if added:
             with closing(sqlite3.connect(self.store)) as db, db:
                 db.executemany('INSERT OR IGNORE INTO tracker_bound VALUES (?,?,?)', [(wake, pid, start) for pid, start in added])
-        result = []
+        result = [ProcessMatch(pid, start, '', 'unreadable_bound')
+                  for pid, start in bound if pid in unreadable]
         for p in processes.values():
             pair = (p.pid, str(p.start))
             if pair in bound:
@@ -232,9 +248,18 @@ class WakeProcessTree:
             if remaining <= 0:
                 break
             self.sleep(min(self.interval, remaining))
-        for match in self.find(wake):
-            if match.reason == 'bound':
-                self._signal(match, signal.SIGKILL)
+        deadline = self.clock() + self.grace
+        while True:
+            for match in self.find(wake):
+                if match.reason == 'bound':
+                    self._signal(match, signal.SIGKILL)
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                break
+            self.sleep(min(self.interval, remaining))
 
     def confirm_none_survive(self, wake):
+        if self.find(wake):
+            return False
+        self.sleep(self.interval)
         return not self.find(wake)

@@ -17,6 +17,7 @@ class TrackerTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / 'lifecycle.sqlite'
         self.procs = {}
+        self.unreadable = set()
         self.envs = {}
         self.signals = []
         self.now = 0
@@ -31,7 +32,7 @@ class TrackerTests(unittest.TestCase):
         self.envs[pid] = {MARKER_VAR: self.marker} if marked else {}
 
     def get(self, pid):
-        return self.procs.get(pid)
+        return None if pid in self.unreadable else self.procs.get(pid)
 
     def sleep(self, seconds):
         self.now += seconds
@@ -75,6 +76,43 @@ class TrackerTests(unittest.TestCase):
         self.assertIn((11, signal.SIGTERM), self.signals)
         self.assertIn((11, signal.SIGKILL), self.signals)
 
+    def test_unreadable_bound_survives(self):
+        self.unreadable.add(10)
+        match = self.tree.find('wake')[0]
+        self.assertEqual((match.pid, match.start, match.executable, match.reason),
+                         (10, '10', '', 'unreadable_bound'))
+        self.assertFalse(self.tree.confirm_none_survive('wake'))
+        self.assertEqual(self.signals, [])
+
+    def test_confirmation_requires_two_clean_scans(self):
+        del self.procs[10]
+        self.on_sleep = lambda: self.add(10, 1)
+        self.assertFalse(self.tree.confirm_none_survive('wake'))
+        del self.procs[10]
+        self.on_sleep = lambda: None
+        before = self.now
+        self.assertTrue(self.tree.confirm_none_survive('wake'))
+        self.assertEqual(self.now - before, self.tree.interval)
+
+    def test_kill_when_readable_after_kill_pass(self):
+        self.unreadable.add(10)
+        def update():
+            if self.now > 1:
+                self.unreadable.clear()
+        self.on_sleep = update
+        self.tree.terminate('wake', [])
+        self.assertNotIn((10, signal.SIGTERM), self.signals)
+        self.assertIn((10, signal.SIGKILL), self.signals)
+
+    def test_children_of_unreadable_parent_require_later_start(self):
+        self.unreadable.add(10)
+        self.add(11, 10, 11, marked=False)
+        self.add(12, 10, 9, marked=False)
+        matches = self.tree.find('wake')
+        self.assertIn((11, 'bound'), [(m.pid, m.reason) for m in matches])
+        self.assertNotIn(12, [m.pid for m in matches])
+        self.assertNotIn((12, '9'), self.tree.bound['wake'])
+
     def test_restart(self):
         self.add(11, 10)
         self.tree.find('wake')
@@ -109,7 +147,7 @@ class TrackerTests(unittest.TestCase):
                 children = {p.pid for p in processes.values() if p and p.ppid in known}
                 changed = not children <= known
                 known.update(children)
-            return list(known)
+            return list(known.intersection(processes))
         tree = WakeProcessTree(table, scoped_pids, read_env, os.kill, store=self.path,
                                clock=time.monotonic, sleep=time.sleep, grace=.5, interval=.1)
         tree.bind_launch('real', proc.pid)
