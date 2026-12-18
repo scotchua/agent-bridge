@@ -19,16 +19,18 @@ class SessionRecord:
 
 
 class Registry:
-    def __init__(self, path, audit, verified_paths=(), *, process_info=lambda pid: None, approval_verifier=lambda reference: False):
+    def __init__(self, path, audit, verified_paths=(), *, process_info=lambda pid: None, approval_verifier=lambda reference: False, providers=None):
         self.path, self.audit = Path(path), audit
         self.process_info, self.approval_verifier = process_info, approval_verifier
+        self.providers = providers if providers is not None else {'claude': ('read', {'read', 'write'}), 'codex': ('read-only', {'read-only', 'workspace-write'})}
         self.verified_paths = frozenset(verified_paths)
+        self.verified_modes = {}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS sessions (provider TEXT, session_id TEXT UNIQUE, provider_pid INTEGER UNIQUE, hook_pid INTEGER, launch_path TEXT, cwd TEXT, provider_start TEXT, ceiling TEXT, act INTEGER, wake_tools TEXT)')
 
             columns = {row[1] for row in db.execute('PRAGMA table_info(sessions)')}
-            for name, definition in (('opted_in', 'INTEGER NOT NULL DEFAULT 0'), ('label', 'TEXT'), ('task_record', 'TEXT')):
+            for name, definition in (('opted_in', 'INTEGER NOT NULL DEFAULT 0'), ('label', 'TEXT'), ('task_record', 'TEXT'), ('ceiling_request', 'TEXT')):
                 if name not in columns:
                     db.execute(f'ALTER TABLE sessions ADD COLUMN {name} {definition}')
 
@@ -57,22 +59,37 @@ class Registry:
             row = db.execute('SELECT opted_in FROM sessions WHERE session_id=?', (session_id,)).fetchone()
         return bool(row and row[0])
 
-    def register(self, record):
+    def register(self, record, *, verified_mode=None):
         digest = hashlib.sha256(str(getattr(record, 'session_id', '')).encode()).hexdigest()
-        if not isinstance(record, SessionRecord) or record.provider not in ('claude', 'codex') or not isinstance(record.session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', record.session_id) or type(record.provider_pid) is not int or record.provider_pid <= 0 or type(record.hook_pid) is not int or record.hook_pid <= 0 or not isinstance(record.launch_path, str) or not isinstance(record.cwd, str) or not record.cwd or not isinstance(record.provider_start, str) or not record.provider_start:
+        if not isinstance(record, SessionRecord) or record.provider not in self.providers or not isinstance(record.session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', record.session_id) or type(record.provider_pid) is not int or record.provider_pid <= 0 or type(record.hook_pid) is not int or record.hook_pid <= 0 or not isinstance(record.launch_path, str) or not isinstance(record.cwd, str) or not record.cwd or not isinstance(record.provider_start, str) or not record.provider_start:
             self.audit.append('registration_refuse', digest, 'invalid')
             return False
-        if record.launch_path not in self.verified_paths:
+        if (verified_mode is None and record.launch_path not in self.verified_paths) or (verified_mode is not None and (verified_mode[0] != record.provider or not any(m(record.launch_path) if callable(m) else m == record.launch_path for m in self.verified_modes.get(verified_mode, ())))):
             self.audit.append('registration_refuse', digest, 'unverified_path')
             return False
         try:
             with sqlite3.connect(self.path) as db:
-                db.execute('INSERT INTO sessions(provider,session_id,provider_pid,hook_pid,launch_path,cwd,provider_start,ceiling,act,wake_tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)', (record.provider, record.session_id, record.provider_pid, record.hook_pid, record.launch_path, record.cwd, record.provider_start, 'read' if record.provider == 'claude' else 'read-only', '[]'))
+                db.execute('INSERT INTO sessions(provider,session_id,provider_pid,hook_pid,launch_path,cwd,provider_start,ceiling,act,wake_tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)', (record.provider, record.session_id, record.provider_pid, record.hook_pid, record.launch_path, record.cwd, record.provider_start, self.providers[record.provider][0], '[]'))
         except sqlite3.IntegrityError:
             self.audit.append('registration_refuse', digest, 'duplicate')
             return False
         self.audit.append('registration_accept', digest)
         return True
+
+    def lookup_session_by_pid(self, pid):
+        with sqlite3.connect(self.path) as db:
+            row = db.execute('SELECT provider, session_id, provider_pid, hook_pid, launch_path, cwd, provider_start FROM sessions WHERE provider_pid=?', (pid,)).fetchone()
+        return SessionRecord(*row) if row else None
+
+    def remove_stale_pid(self, pid, start):
+        with sqlite3.connect(self.path) as db:
+            db.execute('DELETE FROM sessions WHERE provider_pid=? AND provider_start=?', (pid, start))
+
+    def request_ceiling(self, record, ceiling):
+        if not self._caller(record) or (ceiling is not None and (not isinstance(ceiling, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', ceiling))):
+            raise ValueError('Invalid ceiling request')
+        with sqlite3.connect(self.path) as db:
+            db.execute('UPDATE sessions SET ceiling_request=? WHERE provider_pid=? AND provider_start=?', (ceiling, record.provider_pid, record.provider_start))
 
     def lookup_caller(self, provider_pid):
         with sqlite3.connect(self.path) as db:
@@ -104,6 +121,6 @@ class Registry:
             raise ValueError('Approval reference required')
         with sqlite3.connect(self.path) as db:
             row = db.execute('SELECT provider FROM sessions WHERE session_id=?', (session_id,)).fetchone()
-            if not row or ceiling not in ({'read', 'write'} if row[0] == 'claude' else {'read-only', 'workspace-write'}) or type(act) is not bool or not isinstance(wake_tools, (list, tuple)) or any(not isinstance(t, str) or not t for t in wake_tools):
+            if not row or ceiling not in self.providers[row[0]][1] or type(act) is not bool or not isinstance(wake_tools, (list, tuple)) or any(not isinstance(t, str) or not t for t in wake_tools):
                 raise ValueError('Invalid settings')
             db.execute('UPDATE sessions SET ceiling=?, act=?, wake_tools=? WHERE session_id=?', (ceiling, int(act), json.dumps(wake_tools), session_id))
