@@ -10,6 +10,7 @@ import struct
 import ctypes
 import sys
 import threading
+import inspect
 
 MODES = frozenset(('desktop', 'tui', 'headless', 'resume', 'nested'))
 
@@ -43,6 +44,12 @@ class ProcessTable:
                         ('name', ctypes.c_char * 32), ('tail', ctypes.c_uint32 * 6),
                         ('sec', ctypes.c_uint64), ('usec', ctypes.c_uint64)]
         lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_pidpath.restype = ctypes.c_int
+        lib.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+        lib.sysctl.restype = ctypes.c_int
         info = BSD()
         if lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info) or info.prefix[3] != pid:
             return None
@@ -136,7 +143,12 @@ class IdentityBroker:
             if old and old.provider_start == process.start:
                 return self._refuse('suspected_forgery', session_id)
             try:
-                modes = set(self.providers[name].classifier(process, tuple(chain[index + 1:])))
+                classifier = self.providers[name].classifier
+                ancestors = tuple(chain[index + 1:])
+                if 'is_provider' in inspect.signature(classifier).parameters:
+                    modes = set(classifier(process, ancestors, is_provider=lambda p: any(config.matches(p.executable) for config in self.providers.values())))
+                else:
+                    modes = set(classifier(process, ancestors))
                 if len(modes) != 1 or not modes <= MODES:
                     return self._refuse('unverified_launch_mode', session_id)
                 mode = next(iter(modes))

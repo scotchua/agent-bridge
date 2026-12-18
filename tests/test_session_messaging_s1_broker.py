@@ -117,11 +117,23 @@ class PlatformAndClassifierTests(unittest.TestCase):
                 p = Process(1, 2, 's', '/bin/' + name, (name, *args), '/work')
                 self.assertEqual(classifier(p, (shell,)), expected)
             p = Process(1, 2, 's', '/bin/' + name, (name,), '/work')
-            self.assertEqual(classifier(p, (other,)), {'nested'})
+            self.assertEqual(classifier(p, (other,), is_provider=lambda p: p.executable == '/bin/codex'), {'nested'})
             desktop = Process(4, 0, 's', '/Applications/' + name.title() + '.app/Contents/MacOS/app', (), '/work')
             self.assertEqual(classifier(p, (desktop,)), {'desktop'})
         self.assertFalse(VERIFIED_LAUNCH_PATHS)
         self.assertEqual(set(default_providers({'claude': lambda s: True, 'codex': lambda s: True})), {'claude', 'codex'})
+
+    def test_broker_detects_configured_third_provider_ancestor(self):
+        from agent_bridge.session_messaging.providers import claude_modes
+        with tempfile.TemporaryDirectory() as d:
+            table = FakeTable()
+            table.rows[1] = Process(1, 4, 'a', '/claude', ('claude',), '/work')
+            table.rows[4] = Process(4, 0, 'd', '/third', ('third',), '/work')
+            registry = Registry(Path(d) / 'db', Audit(Path(d) / 'audit'))
+            providers = {'claude': Provider(lambda p: p == '/claude', lambda s: True, claude_modes),
+                         'third': Provider(lambda p: p == '/third', lambda s: True, lambda p, a: {'tui'})}
+            broker = IdentityBroker(registry, providers, {('claude', 'nested'): ['/claude']}, table)
+            self.assertTrue(broker.start_hook(2, 'one'))
 
 class ServerUnitTests(unittest.TestCase):
     def test_bind_uses_restrictive_umask(self):

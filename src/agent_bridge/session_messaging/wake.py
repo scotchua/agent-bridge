@@ -53,9 +53,10 @@ class WakeCoordinator:
         sender, classification, metadata, thread_id = routing
         if not self.caps.check_and_consume(thread_id, target_session_id):
             return WakeResult('refused', False)
-        ceiling = {'codex': 'read-only', 'claude': 'read'}.get(target.provider)
-        if ceiling is None:
+        provider_config = self.registry.providers.get(target.provider)
+        if provider_config is None:
             return WakeResult('refused', False)
+        ceiling = provider_config[0]
         if not screen.screen('', classification, {'thread': thread_id}).accepted:
             return WakeResult('refused', False)
         wake_id = uuid.uuid4().hex

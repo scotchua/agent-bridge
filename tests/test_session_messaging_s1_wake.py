@@ -83,6 +83,13 @@ class WakeTests(unittest.TestCase):
         self.registry.operator_settings('target', approval_reference='yes', ceiling='workspace-write', act=True)
         self.deliver(); self.assertEqual(self.adapter.ceiling, 'read-only')
 
+    def test_third_provider_default_ceiling(self):
+        self.registry.providers['third'] = ('inspect', {'inspect'})
+        with sqlite3.connect(self.registry.path) as db:
+            db.execute("UPDATE sessions SET provider='third' WHERE session_id='target'")
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+        self.assertEqual(self.adapter.ceiling, 'inspect')
+
     def test_secret_reply_withheld(self):
         self.adapter.reply = 'sk-proj-' + 'a' * 48
         result = self.deliver()
