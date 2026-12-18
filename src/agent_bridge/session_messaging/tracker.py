@@ -1,5 +1,6 @@
 """Persistent, ancestry-bound process tracking for a wake (internal_nonclient)."""
 import ctypes
+import json
 from contextlib import closing
 from dataclasses import dataclass
 import os
@@ -73,6 +74,51 @@ def read_env(pid):
         return None
 
 
+class MarkerSource:
+    def marker_for(self, process):
+        raise NotImplementedError
+
+    def matches(self, pid, marker):
+        raise NotImplementedError
+
+
+class EnvMarkerSource(MarkerSource):
+    def __init__(self, reader=read_env):
+        self.reader = reader
+
+    def marker_for(self, process):
+        env = self.reader(process.pid)
+        return env.get(MARKER_VAR) if env else None
+
+    def matches(self, pid, marker):
+        env = self.reader(pid)
+        return bool(env and env.get(MARKER_VAR) == marker)
+
+
+class ResponsibleMarkerSource(MarkerSource):
+    def __init__(self, table, library=None):
+        self.table = table
+        try:
+            lib = library if library is not None else ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+            self.responsible = lib.responsibility_get_pid_responsible_for_pid
+            self.responsible.argtypes = [ctypes.c_int]
+            self.responsible.restype = ctypes.c_int
+        except (OSError, AttributeError):
+            self.responsible = None
+
+    def marker_for(self, process):
+        return json.dumps([process.pid, str(process.start)], separators=(',', ':'))
+
+    def matches(self, pid, marker):
+        try:
+            root, start = json.loads(marker)
+            current = self.table.get(root)
+            return bool(self.responsible and current is not None and current.pid == root
+                        and str(current.start) == start and self.responsible(pid) == root)
+        except Exception:
+            return False
+
+
 @dataclass(frozen=True)
 class ProcessMatch:
     pid: int
@@ -82,11 +128,12 @@ class ProcessMatch:
 
 
 class WakeProcessTree:
-    def __init__(self, table, enumerate_pids, read_env, signal_fn, *, store, clock, sleep, grace=5.0, interval=0.5):
+    def __init__(self, table, enumerate_pids, read_env, signal_fn, *, store, clock, sleep, grace=5.0, interval=0.5, marker_source=None):
         if grace < 0 or interval <= 0:
             raise ValueError('invalid timing')
         self.table, self.enumerate_pids, self.read_env, self.signal_fn = table, enumerate_pids, read_env, signal_fn
         self.store, self.clock, self.sleep, self.grace, self.interval = store, clock, sleep, grace, interval
+        self.marker_source = marker_source or (ResponsibleMarkerSource(table) if sys.platform == 'darwin' else EnvMarkerSource(read_env))
         self.bound, self.markers = {}, {}
         with closing(sqlite3.connect(self.store)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS tracker_bound (wake TEXT NOT NULL, pid INTEGER NOT NULL, start TEXT NOT NULL, PRIMARY KEY(wake,pid,start))')
@@ -111,8 +158,7 @@ class WakeProcessTree:
         process = self.table.get(pid)
         if process is None or process.pid != pid:
             raise ValueError('launch process unavailable')
-        env = self.read_env(pid)
-        marker = env.get(MARKER_VAR) if env else None
+        marker = self.marker_source.marker_for(process)
         if not marker:
             raise ValueError('launch marker unavailable')
         if wake in self.markers and self.markers[wake] != marker:
@@ -155,8 +201,7 @@ class WakeProcessTree:
             if pair in bound:
                 result.append(ProcessMatch(p.pid, str(p.start), os.path.basename(p.executable), 'bound'))
             else:
-                env = self.read_env(p.pid)
-                if env and env.get(MARKER_VAR) == marker:
+                if self.marker_source.matches(p.pid, marker):
                     result.append(ProcessMatch(p.pid, str(p.start), os.path.basename(p.executable), 'marker_only'))
         return result
 

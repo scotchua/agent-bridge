@@ -22,7 +22,7 @@ class LifecycleTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name); self.log = []
         self.audit = Audit(self.path/'audit'); self.p = Processes(self.log); self.b = Branches(self.log)
-        self.l = Lifecycle(self.path/'db', self.audit, self.p, self.b, approval_verifier=lambda x: x == 'valid')
+        self.l = Lifecycle(self.path/'db', self.audit, self.p, self.b, approval_verifier=lambda wake, x: x == 'valid')
         self.addCleanup(self.l.close)
 
     def test_second_instance_refused(self):

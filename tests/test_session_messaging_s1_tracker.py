@@ -8,7 +8,7 @@ import time
 import unittest
 
 from agent_bridge.session_messaging.broker import Process, ProcessTable
-from agent_bridge.session_messaging.tracker import (MARKER_VAR, WakeProcessTree, enumerate_pids, launch_env, new_marker, read_env)
+from agent_bridge.session_messaging.tracker import (MARKER_VAR, EnvMarkerSource, WakeProcessTree, enumerate_pids, launch_env, new_marker, read_env)
 
 
 class TrackerTests(unittest.TestCase):
@@ -42,7 +42,7 @@ class TrackerTests(unittest.TestCase):
 
     def make_tree(self):
         return WakeProcessTree(self, lambda: list(self.procs), self.envs.get, self.send, store=self.path,
-                               clock=lambda: self.now, sleep=self.sleep, grace=1, interval=.5)
+                               clock=lambda: self.now, sleep=self.sleep, grace=1, interval=.5, marker_source=EnvMarkerSource(self.envs.get))
 
     def test_reparented_child(self):
         self.add(11, 10)

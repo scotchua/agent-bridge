@@ -5,6 +5,7 @@ BranchStore exposes create(wake), delete(wake), verify_gone(wake).
 Only trusted operator paths may supply the approval verifier.
 """
 import hashlib
+import json
 import sqlite3
 import time
 from pathlib import Path
@@ -18,7 +19,7 @@ except ImportError:  # Windows
 
 class Lifecycle:
     def __init__(self, path, audit, processes, branches, *, clock=time.time,
-                 approval_verifier=lambda reference: False):
+                 approval_verifier=lambda wake, reference: False):
         self.path, self.audit = Path(path), audit
         self.processes, self.branches = processes, branches
         self.clock, self.approval_verifier = clock, approval_verifier
@@ -36,7 +37,9 @@ class Lifecycle:
             raise RuntimeError('Lifecycle database already owned') from None
         with sqlite3.connect(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS wakes (wake TEXT PRIMARY KEY, session TEXT NOT NULL, state TEXT NOT NULL, created REAL NOT NULL)')
-            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS active_wake ON wakes(session) WHERE state != 'released'")
+            db.execute("DROP INDEX IF EXISTS active_wake")
+            db.execute("CREATE UNIQUE INDEX active_wake ON wakes(session) WHERE state NOT IN ('released', 'released with possible child')")
+            db.execute("CREATE TABLE IF NOT EXISTS held_releases (wake TEXT PRIMARY KEY, receipt TEXT NOT NULL, processes TEXT NOT NULL, released REAL NOT NULL)")
             db.execute('CREATE TABLE IF NOT EXISTS disabled (session TEXT PRIMARY KEY, reason TEXT NOT NULL)')
         self.recover()
 
@@ -66,9 +69,9 @@ class Lifecycle:
     def active_wakes(self, session=None):
         with sqlite3.connect(self.path) as db:
             if session is None:
-                rows = db.execute("SELECT wake FROM wakes WHERE state != 'released'").fetchall()
+                rows = db.execute("SELECT wake FROM wakes WHERE state NOT IN ('released', 'released with possible child')").fetchall()
             else:
-                rows = db.execute("SELECT wake FROM wakes WHERE session=? AND state != 'released'", (session,)).fetchall()
+                rows = db.execute("SELECT wake FROM wakes WHERE session=? AND state NOT IN ('released', 'released with possible child')", (session,)).fetchall()
         return [row[0] for row in rows]
 
     def running(self, wake):
@@ -95,7 +98,7 @@ class Lifecycle:
         if not row:
             raise ValueError('Unknown wake')
         session, state = row
-        if state == 'released':
+        if state in ('released', 'released with possible child'):
             return True
         if state in ('registered', 'running'):
             try:
@@ -124,7 +127,7 @@ class Lifecycle:
             raise RuntimeError('Lifecycle is closed')
         self.ready = False
         with sqlite3.connect(self.path) as db:
-            wakes = [r[0] for r in db.execute("SELECT wake FROM wakes WHERE state != 'released'")]
+            wakes = [r[0] for r in db.execute("SELECT wake FROM wakes WHERE state NOT IN ('released', 'released with possible child')")]
         for wake in wakes:
             # Recheck even previously ended trees after a crash.
             with sqlite3.connect(self.path) as db:
@@ -132,14 +135,41 @@ class Lifecycle:
             self.finish(wake)
         self.ready = True
 
+    def release_held(self, wake, receipt_reference):
+        if self._lock.closed:
+            raise RuntimeError('Lifecycle is closed')
+        if not receipt_reference or not self.approval_verifier(wake, receipt_reference):
+            raise ValueError('Verified approval required')
+        with sqlite3.connect(self.path) as db:
+            row = db.execute("SELECT session,state FROM wakes WHERE wake=?", (wake,)).fetchone()
+        if not row or row[1] not in ('registered', 'running'):
+            raise ValueError('Wake lease is not held')
+        with sqlite3.connect(self.path) as db:
+            held = db.execute("SELECT 1 FROM disabled WHERE session=? AND reason='termination_unconfirmed'", (row[0],)).fetchone()
+        if not held:
+            raise ValueError('Wake lease is not held for unconfirmed termination')
+        found = self.processes.find(wake)
+        if any(p.reason != 'marker_only' for p in found):
+            raise ValueError('Bound processes remain')
+        remaining = [{'pid': p.pid, 'start': p.start, 'executable': p.executable} for p in found]
+        self.branches.delete(wake)
+        if not self.branches.verify_gone(wake):
+            raise ValueError('Branch deletion unconfirmed')
+        with sqlite3.connect(self.path) as db:
+            db.execute('INSERT INTO held_releases VALUES (?,?,?,?)',
+                       (wake, receipt_reference, json.dumps(remaining), self.clock()))
+            db.execute("UPDATE wakes SET state='released with possible child' WHERE wake=?", (wake,))
+        self.audit.append('wake_release', hashlib.sha256(wake.encode()).hexdigest())
+        return True
+
     def release_disabled(self, session, approval_reference):
         if self._lock.closed:
             raise RuntimeError('Lifecycle is closed')
-        if not approval_reference or not self.approval_verifier(approval_reference):
+        if not approval_reference or not self.approval_verifier(session, approval_reference):
             raise ValueError('Verified approval required')
         with sqlite3.connect(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
-            if db.execute("SELECT 1 FROM wakes WHERE session=? AND state != 'released'", (session,)).fetchone():
+            if db.execute("SELECT 1 FROM wakes WHERE session=? AND state NOT IN ('released', 'released with possible child')", (session,)).fetchone():
                 raise ValueError('Wake lease remains held')
             db.execute('DELETE FROM disabled WHERE session=?', (session,))
         self.audit.append('wake_enable', hashlib.sha256(session.encode()).hexdigest())
