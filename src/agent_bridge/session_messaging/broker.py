@@ -7,7 +7,7 @@ from pathlib import Path
 import socket
 import sqlite3
 import struct
-import subprocess
+import ctypes
 import sys
 import threading
 
@@ -21,6 +21,7 @@ class Process:
     start: str
     executable: str
     argv: tuple[str, ...]
+    cwd: str = ''
 
 
 class ProcessTable:
@@ -29,17 +30,46 @@ class ProcessTable:
             if sys.platform.startswith('linux'):
                 root = Path('/proc') / str(pid)
                 stat = (root / 'stat').read_text().rsplit(')', 1)[1].split()
-                return Process(pid, int(stat[1]), stat[19], os.readlink(root / 'exe'), tuple(x.decode(errors='surrogateescape') for x in (root / 'cmdline').read_bytes().split(b'\0') if x))
-            # ps exposes the kernel's process data; lstart is stable for the process lifetime.
-            output = subprocess.check_output(['ps', '-p', str(pid), '-o', 'ppid=', '-o', 'lstart=', '-o', 'command='], text=True, stderr=subprocess.DEVNULL).strip().split(None, 6)
-            if len(output) != 7:
+                return Process(pid, int(stat[1]), stat[19], os.readlink(root / 'exe'), tuple(os.fsdecode(x) for x in (root / 'cmdline').read_bytes().split(b'\0') if x), os.readlink(root / 'cwd'))
+            if sys.platform != 'darwin':
                 return None
-            import shlex
-            argv = tuple(shlex.split(output[6]))
-            # macOS ps command is not a trustworthy executable path. Fail closed.
+            return self._darwin(pid)
+        except (OSError, ValueError, IndexError, OverflowError):
             return None
-        except (OSError, ValueError, subprocess.SubprocessError, IndexError):
+
+    def _darwin(self, pid):
+        class BSD(ctypes.Structure):
+            _fields_ = [('prefix', ctypes.c_uint32 * 12), ('comm', ctypes.c_char * 16),
+                        ('name', ctypes.c_char * 32), ('tail', ctypes.c_uint32 * 6),
+                        ('sec', ctypes.c_uint64), ('usec', ctypes.c_uint64)]
+        lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+        info = BSD()
+        if lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info) or info.prefix[3] != pid:
             return None
+        path = ctypes.create_string_buffer(4096)
+        if lib.proc_pidpath(pid, path, len(path)) <= 0:
+            return None
+        # vnode_info is 152 bytes; each vnode_info_path has a 1024-byte path.
+        vnode = ctypes.create_string_buffer(2352)
+        if lib.proc_pidinfo(pid, 9, 0, vnode, len(vnode)) != len(vnode):
+            return None
+        cwd = os.fsdecode(vnode.raw[152:1176].split(b'\0', 1)[0])
+        mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+        size = ctypes.c_size_t()
+        if lib.sysctl(mib, 3, None, ctypes.byref(size), None, 0) or size.value < 4 or size.value > 16 * 1024 * 1024:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if lib.sysctl(mib, 3, buf, ctypes.byref(size), None, 0):
+            return None
+        data = buf.raw[:size.value]
+        argc = struct.unpack_from('i', data)[0]
+        end = data.index(b'\0', 4) + 1
+        while end < len(data) and data[end] == 0:
+            end += 1
+        parts = data[end:].split(b'\0')
+        if argc <= 0 or len(parts) <= argc or any(not x for x in parts[:argc]):
+            return None
+        return Process(pid, info.prefix[4], f'{info.sec}.{info.usec:06d}', os.fsdecode(path.value), tuple(os.fsdecode(x) for x in parts[:argc]), cwd)
 
 
 class PeerCredentials:
@@ -61,11 +91,18 @@ class Provider:
 class IdentityBroker:
     def __init__(self, registry, providers, verified_launch_paths=(), process_table=None, peer_credentials=None):
         self.registry, self.providers = registry, dict(providers)
-        self.verified = dict(verified_launch_paths) if not isinstance(verified_launch_paths, dict) else verified_launch_paths
-        self.registry.verified_modes = self.verified
+        self.registry.verified_modes = dict(verified_launch_paths)
         self.processes = process_table or ProcessTable()
         self.peers = peer_credentials or PeerCredentials()
         self.lock = threading.RLock()
+
+    @property
+    def verified(self):
+        return self.registry.verified_modes
+
+    @verified.setter
+    def verified(self, value):
+        self.registry.verified_modes = value
 
     def _chain(self, pid):
         seen = set()
@@ -90,11 +127,10 @@ class IdentityBroker:
         from .registry import SessionRecord
         with self.lock:
             chain = list(self._chain(hook_pid))
-            for index, process in enumerate(chain[1:], 1):
-                name = self._provider(process)
-                if name:
-                    break
-            else:
+            if len(chain) < 2 or not (name := self._provider(chain[1])):
+                return self._refuse('invalid', session_id)
+            index, process = 1, chain[1]
+            if not process.cwd or not os.path.isabs(process.cwd) or os.path.normpath(process.cwd) == '/':
                 return self._refuse('invalid', session_id)
             old = self.registry.lookup_session_by_pid(process.pid)
             if old and old.provider_start == process.start:
@@ -113,7 +149,7 @@ class IdentityBroker:
                 return self._refuse('invalid', session_id)
             if old:
                 self.registry.remove_stale_pid(process.pid, old.provider_start)
-            record = SessionRecord(name, session_id, process.pid, hook_pid, process.executable, '/', process.start)
+            record = SessionRecord(name, session_id, process.pid, hook_pid, process.executable, process.cwd, process.start)
             return self.registry.register(record, verified_mode=(name, mode))
 
     def identity(self, caller_pid):
@@ -171,10 +207,48 @@ class IdentityBroker:
         os.chmod(path.parent, 0o700)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            sock.bind(str(path))
+            old_umask = os.umask(0o177)
+            try:
+                sock.bind(str(path))
+            finally:
+                os.umask(old_umask)
             os.chmod(path, 0o600)
             sock.listen()
             return sock
         except BaseException:
             sock.close()
             raise
+
+    def serve_forever(self, sock, stop_event, *, connection_timeout=2.0, max_connections=32):
+        if connection_timeout <= 0 or max_connections < 1:
+            raise ValueError('Invalid server limits')
+        slots = threading.BoundedSemaphore(max_connections)
+        threads = set()
+        sock.settimeout(0.2)
+        def handle(conn):
+            try:
+                with conn:
+                    conn.settimeout(connection_timeout)
+                    self.serve_connection(conn)
+            finally:
+                slots.release()
+        try:
+            while not stop_event.is_set():
+                try:
+                    conn, _ = sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    if stop_event.is_set():
+                        break
+                    raise
+                if not slots.acquire(blocking=False):
+                    conn.close()
+                    continue
+                threads = {t for t in threads if t.is_alive()}
+                thread = threading.Thread(target=handle, args=(conn,), daemon=True)
+                threads.add(thread)
+                thread.start()
+        finally:
+            for thread in threads:
+                thread.join()

@@ -18,9 +18,10 @@ class WakeTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
         p = Path(tmp.name); self.audit = Audit(p/'audit')
         self.registry = Registry(p/'registry', self.audit, ['/verified'], process_info=lambda pid: 'start', approval_verifier=lambda ref: True)
+        self.registry.verified_modes = {(name, 'tui'): ['/verified', '/v', 'test'] for name in ('claude', 'codex')}
         self.sender = SessionRecord('claude', 'sender', 10, 11, '/verified', '/work', 'start')
         self.target = SessionRecord('codex', 'target', 20, 21, '/verified', '/work', 'start')
-        self.registry.register(self.sender); self.registry.register(self.target)
+        self.registry.register(self.sender, verified_mode=(self.sender.provider, 'tui')); self.registry.register(self.target, verified_mode=(self.target.provider, 'tui'))
         self.registry.opt_in(self.sender); self.registry.opt_in(self.target)
         self.messages = MessageStore(p/'messages', self.registry, self.audit)
         self.processes = Processes([]); self.branches = Branches([])

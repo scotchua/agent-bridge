@@ -32,8 +32,9 @@ class UI(unittest.TestCase):
         p = Path(self.tmp.name)
         self.audit = Audit(p / 'audit')
         registry = Registry(p / 'registry', self.audit, ['test'], process_info=lambda pid: 'start')
+        registry.verified_modes = {(name, 'tui'): ['/verified', '/v', 'test'] for name in ('claude', 'codex')}
         record = SessionRecord('codex', 'one', 1, 2, 'test', str(p), 'start')
-        self.assertTrue(registry.register(record))
+        self.assertTrue(registry.register(record, verified_mode=(record.provider, 'tui')))
         messages = MessageStore(p / 'messages', registry, self.audit)
         with sqlite3.connect(registry.path) as db:
             db.execute('UPDATE sessions SET label=?, opted_in=1', ('<script>bad</script>',))

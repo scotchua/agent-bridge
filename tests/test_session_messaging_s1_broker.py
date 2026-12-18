@@ -8,7 +8,7 @@ from agent_bridge.session_messaging.broker import IdentityBroker, Process, Provi
 
 class FakeTable:
     def __init__(self):
-        self.rows = {1: Process(1, 0, 'a', '/provider', ('provider',)), 2: Process(2, 1, 'b', '/hook', ('hook',)), 3: Process(3, 1, 'c', '/tool', ('tool',))}
+        self.rows = {1: Process(1, 0, 'a', '/provider', ('provider',), '/work'), 2: Process(2, 1, 'b', '/hook', ('hook',), '/work'), 3: Process(3, 1, 'c', '/tool', ('tool',), '/work')}
     def get(self, pid):
         return self.rows.get(pid)
 
@@ -33,14 +33,14 @@ class BrokerTests(unittest.TestCase):
 
     def test_reuse_and_no_ancestor(self):
         self.assertTrue(self.broker.start_hook(2, 'one'))
-        self.table.rows[1] = Process(1, 0, 'new', '/provider', ('provider',))
+        self.table.rows[1] = Process(1, 0, 'new', '/provider', ('provider',), '/work')
         self.assertIsNone(self.broker.identity(3))
         self.assertIsNone(self.broker.identity(999))
 
     def test_nested(self):
         self.assertTrue(self.broker.start_hook(2, 'one'))
-        self.table.rows[4] = Process(4, 3, 'd', '/provider', ('provider',))
-        self.table.rows[5] = Process(5, 4, 'e', '/hook', ('hook',))
+        self.table.rows[4] = Process(4, 3, 'd', '/provider', ('provider',), '/work')
+        self.table.rows[5] = Process(5, 4, 'e', '/hook', ('hook',), '/work')
         self.assertTrue(self.broker.start_hook(5, 'two'))
         self.assertEqual(self.broker.identity(5).session_id, 'two')
 
@@ -54,3 +54,107 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(self.audit.records()[-1]['reason'], 'unverified_launch_mode')
         self.broker.providers['third'] = Provider(self.provider.matches, self.provider.store, lambda p, a: ('resume',))
         self.assertFalse(self.broker.start_hook(2, 'one'))
+
+class AdditionalBrokerTests(BrokerTests):
+    def test_direct_parent_required(self):
+        self.table.rows[4] = Process(4, 3, 'd', '/hook', ('hook',), '/work')
+        self.assertFalse(self.broker.start_hook(4, 'one'))
+        self.assertEqual(self.audit.records()[-1]['reason'], 'invalid')
+
+    def test_cwd_validation(self):
+        for cwd in ('', '/', '/tmp/..', 'relative'):
+            with self.subTest(cwd=cwd):
+                self.table.rows[1] = Process(1, 0, 'a', '/provider', ('provider',), cwd)
+                self.assertFalse(self.broker.start_hook(2, 'one'))
+        self.table.rows[1] = Process(1, 0, 'a', '/provider', ('provider',), '/work')
+        self.assertTrue(self.broker.start_hook(2, 'one'))
+        self.assertEqual(self.broker.identity(2).cwd, '/work')
+
+    def test_verified_reference(self):
+        self.broker.verified = {('third', 'tui'): ['/provider']}
+        self.assertIs(self.broker.verified, self.registry.verified_modes)
+        self.assertTrue(self.broker.start_hook(2, 'one'))
+
+    def test_socket_server(self):
+        import socket, threading, json, os, stat
+        path = Path(self.tmp.name) / 'sockdir' / 'broker.sock'
+        try:
+            sock = self.broker.bind(path)
+        except PermissionError:
+            self.skipTest('Unix sockets prohibited by sandbox')
+        self.addCleanup(sock.close)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        stop = threading.Event()
+        thread = threading.Thread(target=self.broker.serve_forever, args=(sock, stop), kwargs={'connection_timeout': .1, 'max_connections': 1})
+        thread.start()
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(path))
+            client.sendall(b'{"action":"identity"}\n')
+            self.assertEqual(json.loads(client.recv(1024)), {'ok': False})
+        stop.set()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+
+
+class PlatformAndClassifierTests(unittest.TestCase):
+    def test_current_process(self):
+        import sys, os
+        from agent_bridge.session_messaging.broker import ProcessTable
+        if sys.platform != 'darwin' and not sys.platform.startswith('linux'):
+            self.skipTest('unsupported platform')
+        proc = ProcessTable().get(os.getpid())
+        self.assertIsNotNone(proc)
+        self.assertEqual(proc.ppid, os.getppid())
+        self.assertEqual(proc.cwd, os.getcwd())
+        self.assertTrue(proc.executable and proc.argv and proc.start)
+
+    def test_classifiers(self):
+        from agent_bridge.session_messaging.providers import claude_modes, codex_modes, default_providers, VERIFIED_LAUNCH_PATHS
+        shell = Process(2, 0, 's', '/bin/zsh', ('zsh',), '/work')
+        other = Process(3, 0, 's', '/bin/codex', ('codex',), '/work')
+        for classifier, name, cases in ((claude_modes, 'claude', [(('-p',), {'headless'}), (('--resume',), {'resume'}), (('-p', '-r'), {'headless', 'resume'})]), (codex_modes, 'codex', [(('exec',), {'headless'}), (('resume',), {'resume'}), (('exec', 'resume'), {'resume'})])):
+            for args, expected in cases + [((), {'tui'})]:
+                p = Process(1, 2, 's', '/bin/' + name, (name, *args), '/work')
+                self.assertEqual(classifier(p, (shell,)), expected)
+            p = Process(1, 2, 's', '/bin/' + name, (name,), '/work')
+            self.assertEqual(classifier(p, (other,)), {'nested'})
+            desktop = Process(4, 0, 's', '/Applications/' + name.title() + '.app/Contents/MacOS/app', (), '/work')
+            self.assertEqual(classifier(p, (desktop,)), {'desktop'})
+        self.assertFalse(VERIFIED_LAUNCH_PATHS)
+        self.assertEqual(set(default_providers({'claude': lambda s: True, 'codex': lambda s: True})), {'claude', 'codex'})
+
+class ServerUnitTests(unittest.TestCase):
+    def test_bind_uses_restrictive_umask(self):
+        import os
+        from unittest.mock import patch, MagicMock
+        with tempfile.TemporaryDirectory() as d:
+            broker = IdentityBroker(MagicMock(), {})
+            sock = MagicMock()
+            observed = []
+            def bind(path):
+                current = os.umask(0o177)
+                os.umask(current)
+                observed.append(current)
+            sock.bind.side_effect = bind
+            with patch('agent_bridge.session_messaging.broker.socket.socket', return_value=sock), patch('agent_bridge.session_messaging.broker.os.chmod') as chmod:
+                broker.bind(Path(d) / 'dir' / 'socket')
+            self.assertEqual(observed, [0o177])
+            self.assertEqual(chmod.call_args.args[1], 0o600)
+
+    def test_serve_loop_stops_and_dispatches(self):
+        import threading, socket
+        from unittest.mock import MagicMock
+        stop = threading.Event()
+        conn = MagicMock()
+        sock = MagicMock()
+        def accept():
+            if not sock.accept.call_count > 1:
+                return conn, None
+            stop.set()
+            raise socket.timeout()
+        sock.accept.side_effect = accept
+        broker = IdentityBroker(MagicMock(), {})
+        broker.serve_connection = MagicMock()
+        broker.serve_forever(sock, stop, connection_timeout=.1, max_connections=1)
+        broker.serve_connection.assert_called_once_with(conn)
+        conn.settimeout.assert_called_once_with(.1)

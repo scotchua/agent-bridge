@@ -13,10 +13,11 @@ class MessageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             a = Audit(Path(d)/'audit')
             r = Registry(Path(d)/'registry', a, ['/verified'], process_info=lambda pid: 'start', approval_verifier=lambda ref: ref == 'approval')
+            r.verified_modes = {(name, 'tui'): ['/verified', '/v', 'test'] for name in ('claude', 'codex')}
             s = SessionRecord('codex', 'one', 10, 11, '/verified', '/work', 'start')
-            r.register(s)
+            r.register(s, verified_mode=(s.provider, 'tui'))
             t = SessionRecord('claude', 'two', 20, 21, '/verified', '/work', 'start')
-            r.register(t)
+            r.register(t, verified_mode=(t.provider, 'tui'))
             r.opt_in(s); r.opt_in(t)
             now = [100000.0]
             m = MessageStore(Path(d)/'messages', r, a, clock=lambda: now[0])
@@ -41,10 +42,11 @@ class MessageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             a = Audit(Path(d)/'audit')
             r = Registry(Path(d)/'registry', a, ['/v'], process_info=lambda pid: 'start')
+            r.verified_modes = {(name, 'tui'): ['/verified', '/v', 'test'] for name in ('claude', 'codex')}
             one = SessionRecord('codex', 'one', 1, 2, '/v', '/w', 'start')
             two = SessionRecord('claude', 'two', 3, 4, '/v', '/w', 'start')
             three = SessionRecord('claude', 'three', 5, 6, '/v', '/w', 'start')
-            for record in (one, two, three): r.register(record)
+            for record in (one, two, three): r.register(record, verified_mode=(record.provider, 'tui'))
             m = MessageStore(Path(d)/'messages', r, a)
             with self.assertRaises(ValueError): m.submit(one, 'two', 'hi', 'internal', {}, thread='t', kind='request')
             for record in (one, two, three): r.opt_in(record)

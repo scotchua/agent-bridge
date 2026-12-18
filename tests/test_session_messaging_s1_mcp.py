@@ -27,12 +27,13 @@ class SessionMCPTests(unittest.TestCase):
         root = Path(self.tmp.name)
         audit = Audit(root / 'audit.db')
         self.registry = Registry(root / 'registry.db', audit, ['test'], process_info=lambda pid: 'start')
+        self.registry.verified_modes = {(name, 'tui'): ['/verified', '/v', 'test'] for name in ('claude', 'codex')}
         self.messages = MessageStore(root / 'messages.db', self.registry, audit)
         self.records = [SessionRecord('claude', 'one', 1, 11, 'test', '/tmp', 'start'),
                         SessionRecord('codex', 'two', 2, 12, 'test', '/tmp', 'start'),
                         SessionRecord('codex', 'three', 3, 13, 'test', '/tmp', 'start')]
         for record in self.records:
-            self.assertTrue(self.registry.register(record))
+            self.assertTrue(self.registry.register(record, verified_mode=(record.provider, 'tui')))
         self.current = self.records[0]
 
     def server(self, **kwargs):

@@ -64,8 +64,8 @@ class Registry:
         if not isinstance(record, SessionRecord) or record.provider not in self.providers or not isinstance(record.session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', record.session_id) or type(record.provider_pid) is not int or record.provider_pid <= 0 or type(record.hook_pid) is not int or record.hook_pid <= 0 or not isinstance(record.launch_path, str) or not isinstance(record.cwd, str) or not record.cwd or not isinstance(record.provider_start, str) or not record.provider_start:
             self.audit.append('registration_refuse', digest, 'invalid')
             return False
-        if (verified_mode is None and record.launch_path not in self.verified_paths) or (verified_mode is not None and (verified_mode[0] != record.provider or not any(m(record.launch_path) if callable(m) else m == record.launch_path for m in self.verified_modes.get(verified_mode, ())))):
-            self.audit.append('registration_refuse', digest, 'unverified_path')
+        if verified_mode is None or verified_mode[0] != record.provider or not any(m(record.launch_path) if callable(m) else m == record.launch_path for m in self.verified_modes.get(verified_mode, ())):
+            self.audit.append('registration_refuse', digest, 'unverified_launch_mode')
             return False
         try:
             with sqlite3.connect(self.path) as db:
