@@ -1,0 +1,72 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from agent_bridge.session_messaging.audit import Audit
+from agent_bridge.session_messaging.switches import Switches
+from agent_bridge.session_messaging.usage import UsageLedger, anthropic, openai, bound_input
+from test_session_messaging_s1_wake import WakeTests
+
+
+def stream(*events):
+    return ''.join('data: ' + json.dumps(event) + '\n\n' for event in events).encode()
+
+
+class UsageTests(unittest.TestCase):
+    def test_parsers(self):
+        self.assertEqual(anthropic('{"usage":{"input_tokens":2,"output_tokens":3,"cache_read_input_tokens":4}}'), (6, 3))
+        self.assertEqual(openai('{"usage":{"input_tokens":2,"output_tokens":3}}'), (2, 3))
+        start = {'type': 'message_start', 'message': {'usage': {'input_tokens': 2}}}
+        delta = {'type': 'message_delta', 'usage': {'output_tokens': 3}}
+        stop = {'type': 'message_stop'}
+        self.assertEqual(anthropic(stream(start, delta, stop), True), (2, 3))
+        self.assertIsNone(anthropic(stream(start, delta), True))
+        completed = {'type': 'response.completed', 'response': {'usage': {'input_tokens': 2, 'output_tokens': 3}}}
+        self.assertEqual(openai(stream(completed), True), (2, 3))
+        self.assertIsNone(openai(stream({'type': 'response.created'}), True))
+        for parser in (anthropic, openai):
+            for value in (-1, True, '2', None):
+                self.assertIsNone(parser(json.dumps({'usage': {'input_tokens': value, 'output_tokens': 3}})))
+            self.assertIsNone(parser(b'bad'))
+
+    def test_bounds(self):
+        self.assertEqual(bound_input(['é', 'a'], 2, True), 7)
+        for parts, allowance, flag in [([None], 0, True), (['a'], None, True), (['a'], 0, False)]:
+            self.assertIsNone(bound_input(parts, allowance, flag))
+
+    def test_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp); audit = Audit(p/'audit')
+            switches = Switches(p/'switch', audit, approval_verifier=lambda ref: ref == 'verified')
+            switches.set_global(True, 'verified'); switches.set_session('s', True, 'verified')
+            ledger = UsageLedger(p/'usage', cap_tokens=10, switches=switches, audit=audit)
+            ledger.record_call('a', 'codex', (1, 1), cost=1000000)
+            self.assertIsNone(ledger.finish_wake('a', 's'))
+            ledger.record_call('b', 'codex', (6, 5))
+            self.assertEqual(ledger.finish_wake('b', 's'), 'usage_cap')
+            self.assertFalse(switches.is_enabled('s'))
+            with self.assertRaises(ValueError): switches.set_session('s', True, 'bad')
+            switches.set_session('s', True, 'verified')
+            ledger.record_call('c', 'codex', None)
+            self.assertEqual(ledger.finish_wake('c', 's'), 'usage_missing')
+            self.assertEqual(ledger.shutoff_reason('s'), 'usage_missing')
+
+
+class CoordinatorUsageTests(WakeTests):
+    def test_usage_shutoff(self):
+        self.adapter.usages = [(300001, 0)]
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+        self.assertFalse(self.switches.is_enabled('target'))
+        self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_cap')
+
+    def test_failure_shutoff(self):
+        self.adapter.usages = [None]
+        self.adapter.exception = RuntimeError()
+        self.assertEqual(self.deliver().outcome, 'reply_failed')
+        self.assertFalse(self.switches.is_enabled('target'))
+
+    def test_bound_refusals(self):
+        self.coordinator.ledger.input_cap = 1
+        self.assertEqual(self.deliver().outcome, 'refused')
+        self.assertIsNone(self.adapter.prompt)

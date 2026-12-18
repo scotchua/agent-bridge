@@ -6,24 +6,27 @@ from typing import Protocol
 
 from .messages import WITHHELD
 from . import screen
+from .usage import UsageLedger, bound_input
 
 
 class Adapter(Protocol):
-    def run(self, wake_id, session_record, prompt, ceiling, timeout) -> tuple[str, str]: ...
+    def run(self, wake_id, session_record, prompt, ceiling, timeout) -> tuple[str, str, list[tuple[int, int] | None]]: ...
 
 
 class FakeAdapter:
     """Configurable adapter for offline tests only."""
-    def __init__(self, reply='reply', outcome='reply_posted', exception=None):
+    def __init__(self, reply='reply', outcome='reply_posted', exception=None, usages=None, input_parts=None):
         self.reply, self.outcome, self.exception = reply, outcome, exception
         self.prompt = self.ceiling = None
+        self.usages = [] if usages is None else usages
+        self.input_parts = input_parts if input_parts is not None else ['', '', '', '']
 
     def run(self, wake_id, session_record, prompt, ceiling, timeout):
         self.prompt, self.ceiling = prompt, ceiling
         self.timeout = timeout
         if self.exception is not None:
             raise self.exception
-        return self.outcome, self.reply
+        return self.outcome, self.reply, self.usages
 
 
 @dataclass(frozen=True)
@@ -35,13 +38,15 @@ class WakeResult:
 
 
 class WakeCoordinator:
-    def __init__(self, registry, messages, lifecycle, caps, switches, adapter, audit, *, timeout=1200, provenance=None):
+    def __init__(self, registry, messages, lifecycle, caps, switches, adapter, audit, *, timeout=1200, provenance=None, ledger=None, input_config=None):
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float('inf'):
             raise ValueError('Invalid wake timeout')
         self.registry, self.messages, self.lifecycle = registry, messages, lifecycle
         self.caps, self.switches, self.adapter, self.audit = caps, switches, adapter, audit
         self.timeout = timeout
         self.provenance = provenance
+        self.ledger = ledger or UsageLedger(str(lifecycle.path) + '.usage', switches=switches, audit=audit)
+        self.input_config = input_config or {}
 
     def deliver(self, message_id, target_session_id):
         if not self.switches.is_enabled(target_session_id):
@@ -68,6 +73,7 @@ class WakeCoordinator:
         if not self.lifecycle.acquire(target_session_id, wake_id):
             return WakeResult('refused', False, wake_id)
         outcome, reply_id = 'reply_failed', None
+        run_started = False
         try:
             if not self.switches.is_enabled(target_session_id):
                 outcome = 'cancelled'
@@ -90,7 +96,18 @@ class WakeCoordinator:
                 self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'provenance_unverified')
                 outcome = 'cancelled'
                 return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
-            adapter_outcome, reply = self.adapter.run(wake_id, target, prompt, ceiling, self.timeout)
+            config = self.input_config.get(target.provider, {})
+            parts = getattr(self.adapter, 'input_parts', None)
+            size = bound_input([*parts, prompt] if isinstance(parts, (list, tuple)) and len(parts) == 4 else [None], config.get('framing_allowance'), config.get('tokenizer_byte_level'))
+            if size is None or size > self.ledger.input_cap:
+                self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'input_bound')
+                outcome = 'cancelled'
+                return WakeResult('refused', self.lifecycle.finish(wake_id, outcome), wake_id)
+            run_started = True
+            adapter_outcome, reply, usages = self.adapter.run(wake_id, target, prompt, ceiling, self.timeout)
+            for usage in usages:
+                self.ledger.record_call(wake_id, target.provider, usage)
+            run_started = False
             if adapter_outcome == 'reply_posted':
                 result = self.messages.submit(target, sender, reply, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
                 if result == WITHHELD:
@@ -104,6 +121,10 @@ class WakeCoordinator:
         except Exception:
             outcome = 'reply_failed'
         finally:
+            if run_started:
+                for usage in getattr(self.adapter, 'usages', [None]):
+                    self.ledger.record_call(wake_id, target.provider, usage)
+            self.ledger.finish_wake(wake_id, target_session_id)
             released = self.lifecycle.finish(wake_id, outcome)
         return WakeResult(outcome, released, wake_id, reply_id)
 

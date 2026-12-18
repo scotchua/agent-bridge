@@ -34,7 +34,7 @@ class WakeTests(unittest.TestCase):
         gate = ProvenanceGate(p/'provenance', self.adapter, {'codex_resume': 'test', 'claude_resume': 'test'}, provider_routes={'codex': 'codex_resume', 'claude': 'claude_resume', 'third': 'codex_resume'})
         for route in ('codex_resume', 'claude_resume'):
             gate.record_negative_test(route, gate.fingerprint(route), 'a' * 64)
-        self.coordinator = WakeCoordinator(self.registry, self.messages, self.lifecycle, self.caps, self.switches, self.adapter, self.audit, provenance=gate)
+        self.coordinator = WakeCoordinator(self.registry, self.messages, self.lifecycle, self.caps, self.switches, self.adapter, self.audit, provenance=gate, input_config={name: {'framing_allowance': 0, 'tokenizer_byte_level': True} for name in ('codex', 'claude', 'third')})
         self.mid = self.messages.submit(self.sender, 'target', 'hello', 'internal', {'kind': 'message'}, thread='thread', kind='request')
 
     def deliver(self): return self.coordinator.deliver(self.mid, 'target')
