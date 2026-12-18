@@ -231,7 +231,8 @@ def invoke(payload: dict[str, Any], *, delegate: str, python: str,
         if task == "summarize":
             deadline = time.monotonic() + timeout
             for attempt in range(2):
-                remaining = deadline - time.monotonic()
+                # min(): float rounding of (now + timeout) - now can exceed timeout.
+                remaining = min(timeout, deadline - time.monotonic())
                 if remaining <= 0:
                     raise GemmaRefusal("gemma_delegate_timeout")
                 call = _invoke_validated(
@@ -582,7 +583,8 @@ def _extract(text: str, documents: Any, job_id: str, delegate: Path, python: Pat
     batch_model_digest: str | None = None
     for position, document in enumerate(valid_documents):
         for attempt in range(2):
-            remaining = deadline - time.monotonic()
+            # min(): float rounding of (now + timeout) - now can exceed timeout.
+            remaining = min(timeout, deadline - time.monotonic())
             if remaining <= 0:
                 raise GemmaRefusal(f"extract_document_{position}_deadline_exceeded")
             try:
