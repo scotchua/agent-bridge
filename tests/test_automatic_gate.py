@@ -3426,7 +3426,19 @@ class ARetainIsNotAClaimOnTheRepository(AutoCase):
         self.assertIsNone(self.own_receipt("codex"))
 
     def test_a_decision_made_while_waiting_is_taken_not_repeated(self):
-        """The double check under the lock: another process decided first."""
+        """The double check under the lock: another process decided first.
+
+        The gate's lock wait and judgment budget are raised for this test.
+        What it checks is what the gate does once the lock is free; how long
+        it may wait is covered by the timeout tests. With the production 3 s
+        wait, a slow runner whose competing decision outlasted it got the
+        gate's correct fail-closed deny and failed this test (Windows CI).
+        """
+        with mock.patch.object(gate, "DECISION_LOCK_TIMEOUT_SECONDS", 60.0), \
+                mock.patch.object(gate, "JUDGMENT_BUDGET_SECONDS", 120.0):
+            self._decision_made_while_waiting()
+
+    def _decision_made_while_waiting(self):
         import threading
 
         self.arrange({})
@@ -3454,11 +3466,11 @@ class ARetainIsNotAClaimOnTheRepository(AutoCase):
 
         thread = threading.Thread(target=other_process)
         thread.start()
-        self.assertTrue(held.wait(10))
+        self.assertTrue(held.wait(30))
         decision = self.judge_in_process("codex", counting)
-        thread.join(10)
+        thread.join(60)
         self.assertNotIn("error", other)
-        self.assertEqual(decision.permission, "allow")
+        self.assertEqual(decision.permission, "allow", decision.code)
         self.assertEqual(gate_calls, [], "the gate decided a second time")
         self.assertEqual(decision.receipt, other["outcome"].receipt)
 
