@@ -6,6 +6,17 @@ from agent_bridge.session_messaging.registry import Registry
 from agent_bridge.session_messaging.broker import IdentityBroker, Process, Provider
 
 
+def unix_bind_works():
+    import socket
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.bind(str(Path(d) / 'probe'))
+        except OSError:
+            return False
+    return True
+
+
 class FakeTable:
     def __init__(self):
         self.rows = {1: Process(1, 0, 'a', '/provider', ('provider',), '/work'), 2: Process(2, 1, 'b', '/hook', ('hook',), '/work'), 3: Process(3, 1, 'c', '/tool', ('tool',), '/work')}
@@ -22,6 +33,29 @@ class BrokerTests(unittest.TestCase):
         self.registry = Registry(Path(self.tmp.name) / 'registry', self.audit, process_info=lambda pid: self.table.get(pid).start if self.table.get(pid) else None, providers={'third': ('read', {'read'})})
         self.provider = Provider(lambda p: p == '/provider', lambda s: s in ('one', 'two'), lambda p, ancestors: ('tui',))
         self.broker = IdentityBroker(self.registry, {'third': self.provider}, {('third', 'tui'): ['/provider']}, self.table)
+
+    def test_start_hook_wake_lease(self):
+        self.broker.wake_lease = lambda session: session == 'one'
+        response = self.broker.dispatch(2, {'action': 'start_hook', 'session_id': 'one'})
+        self.assertEqual(response, {'ok': True, 'wake_running': True})
+        self.assertEqual(self.broker.identity(2).session_id, 'one')
+        self.assertTrue(self.broker.cancel_requested('one'))
+
+    def test_start_hook_without_wake_lease(self):
+        self.broker.wake_lease = lambda session: False
+        response = self.broker.dispatch(2, {'action': 'start_hook', 'session_id': 'one'})
+        self.assertTrue(response['ok'])
+        self.assertFalse(response.get('wake_running', False))
+        self.assertEqual(self.broker.identity(2).session_id, 'one')
+        self.assertFalse(self.broker.cancel_requested('one'))
+
+    def test_boolean_message_id_refused_at_boundary(self):
+        from unittest.mock import MagicMock
+        self.assertTrue(self.broker.start_hook(2, 'one'))
+        self.broker.messages = MagicMock()
+        self.assertEqual(self.broker.dispatch(3, {'action': 'read_session_thread',
+                         'arguments': {'thread': 'thread1', 'message_id': True}}), {'ok': False})
+        self.broker.messages.thread.assert_not_called()
 
     def test_first_wins_and_body_identity(self):
         self.assertTrue(self.broker.start_hook(2, 'one'))
@@ -75,15 +109,17 @@ class AdditionalBrokerTests(BrokerTests):
         self.assertIs(self.broker.verified, self.registry.verified_modes)
         self.assertTrue(self.broker.start_hook(2, 'one'))
 
+    @unittest.skipUnless(unix_bind_works(), "Unix socket binding unavailable")
     def test_socket_server(self):
         import socket, threading, json, os, stat
         path = Path(self.tmp.name) / 'sockdir' / 'broker.sock'
         try:
-            sock = self.broker.bind(path)
+            sock = self.broker.bind(path, socket_group=os.getgid())
         except PermissionError:
             self.skipTest('Unix sockets prohibited by sandbox')
         self.addCleanup(sock.close)
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o660)
+        self.assertEqual(stat.S_IMODE(os.stat(path.parent).st_mode), 0o750)
         stop = threading.Event()
         thread = threading.Thread(target=self.broker.serve_forever, args=(sock, stop), kwargs={'connection_timeout': .1, 'max_connections': 1})
         thread.start()
@@ -148,10 +184,11 @@ class ServerUnitTests(unittest.TestCase):
                 os.umask(current)
                 observed.append(current)
             sock.bind.side_effect = bind
-            with patch('agent_bridge.session_messaging.broker.socket.socket', return_value=sock), patch('agent_bridge.session_messaging.broker.os.chmod') as chmod:
-                broker.bind(Path(d) / 'dir' / 'socket')
+            with patch('agent_bridge.session_messaging.broker.socket.socket', return_value=sock), patch('agent_bridge.session_messaging.broker.os.chmod') as chmod, patch('agent_bridge.session_messaging.broker.os.chown'):
+                broker.bind(Path(d) / 'dir' / 'socket', socket_group=os.getgid())
             self.assertEqual(observed, [0o177])
-            self.assertEqual(chmod.call_args.args[1], 0o600)
+            self.assertEqual(chmod.call_args.args[1], 0o660)
+            self.assertEqual(chmod.call_args_list[0].args[1], 0o750)
 
     def test_serve_loop_stops_and_dispatches(self):
         import threading, socket
@@ -170,3 +207,29 @@ class ServerUnitTests(unittest.TestCase):
         broker.serve_forever(sock, stop, connection_timeout=.1, max_connections=1)
         broker.serve_connection.assert_called_once_with(conn)
         conn.settimeout.assert_called_once_with(.1)
+
+class PermissionPlanTests(unittest.TestCase):
+    def test_plan_and_private_state(self):
+        import os, stat
+        from agent_bridge.session_messaging.broker import bind_permissions_plan
+        from agent_bridge.session_messaging.launcher import build_broker
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'socket-dir' / 'broker.sock'
+            self.assertEqual(bind_permissions_plan(path, os.getgid()),
+                             ((path.parent, 0o750, os.getgid()), (path, 0o660, os.getgid())))
+            root = Path(d) / 'state'
+            build_broker({'state_dir': str(root)}, local_first_min_bytes=2048)
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+            for name in ('audit.db', 'switches.db', 'registry.db', 'messages.db'):
+                self.assertEqual(stat.S_IMODE((root / name).stat().st_mode), 0o600)
+
+    def test_serve_refuses_without_group(self):
+        from unittest.mock import patch, MagicMock
+        from agent_bridge.session_messaging import launcher
+        with tempfile.TemporaryDirectory() as d:
+            config = MagicMock()
+            config.raw = {'session_messaging': {'enabled': True, 'socket': str(Path(d) / 'sock' / 'broker')}}
+            config.local_first_min_bytes.return_value = 2048
+            with patch.object(launcher.config, 'load', return_value=config), patch.object(launcher, '_allowed', return_value=True), patch.object(launcher, 'build_broker', return_value=IdentityBroker(MagicMock(), {})):
+                with self.assertRaisesRegex(ValueError, 'socket_group is required'):
+                    launcher.main(['session-broker', 'serve'])

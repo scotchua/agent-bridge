@@ -135,3 +135,74 @@ class EntryPointUI(UI):
                 self.assertEqual(self.request('POST', '/api/sessions/stop', headers)[0], 200 if enabled else 404)
                 self.assertEqual(factory.called, enabled)
                 server.server_close()
+
+class RoomLimitTests(unittest.TestCase):
+    def test_room_limit_reaches_message_store(self):
+        from agent_bridge import config
+        from agent_bridge.chat.__main__ import build_app
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'broker.json').write_text('{}')
+            raw = json.loads(Path(config.DEFAULT_CONFIG_PATH).read_text())
+            raw['state_root'] = str(root / 'bridge')
+            raw.pop('local_first', None)
+            self.assertEqual(config.Config(raw, 'default').local_first_min_bytes(), 8000)
+            raw['local_first'] = {'read_gate_min_bytes': 2048}
+            raw['session_messaging'] = {'enabled': True, 'state_dir': str(root / 'messaging')}
+            cfg = config.Config(raw, str(root / 'broker.json'))
+            server = MagicMock()
+            def create(*args, **kwargs):
+                server.session_coordinator = kwargs['session_coordinator_factory']()
+                return server
+            with patch('agent_bridge.chat.__main__.config.load', return_value=cfg) as load, patch('agent_bridge.chat.__main__.create_server', side_effect=create):
+                actual, _, _, _ = build_app(root)
+                try:
+                    self.assertFalse(actual.session_coordinator.messages._screen('x' * 3000, 'internal', {}).accepted)
+                    load.assert_called_once_with(str(root.resolve() / 'broker.json'))
+                finally:
+                    actual.server_close()
+
+    def test_delivery_loop_starts_and_stops(self):
+        from agent_bridge import config
+        from agent_bridge.chat.__main__ import build_app
+        from unittest.mock import MagicMock
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            raw = json.loads(Path(config.DEFAULT_CONFIG_PATH).read_text())
+            raw['session_messaging'] = {'enabled': True}
+            cfg = config.Config(raw, 'default')
+            coordinator = MagicMock()
+            server = MagicMock()
+            server.session_coordinator = coordinator
+            delivered = threading.Event()
+            with patch('agent_bridge.chat.__main__.config.load', return_value=cfg), \
+                 patch('agent_bridge.chat.__main__.create_server', return_value=server), \
+                 patch('agent_bridge.session_messaging.launcher.deliver_once', side_effect=lambda _: delivered.set()) as deliver:
+                actual, _, _, _ = build_app(root)
+                self.assertTrue(delivered.wait(3))
+                actual.server_close()
+                count = deliver.call_count
+                self.assertFalse(delivered.clear() or delivered.wait(1.2))
+                self.assertEqual(deliver.call_count, count)
+                coordinator.lifecycle.close.assert_called_once()
+
+    def test_cli_refuses_locked_lifecycle(self):
+        from agent_bridge.session_messaging import launcher
+        from unittest.mock import MagicMock
+        from contextlib import redirect_stderr
+        from io import StringIO
+        with tempfile.TemporaryDirectory() as d:
+            cfg = MagicMock()
+            cfg.raw = {'session_messaging': {'enabled': True, 'state_dir': d}}
+            cfg.local_first_min_bytes.return_value = 8000
+            owner = launcher.build_coordinator(cfg.raw['session_messaging'], 8000)
+            self.addCleanup(owner.lifecycle.close)
+            error = StringIO()
+            with patch.object(launcher.config, 'load', return_value=cfg), \
+                 patch.object(launcher, '_allowed', return_value=True), \
+                 redirect_stderr(error):
+                self.assertNotEqual(launcher.main(['session-messaging', 'deliver-once']), 0)
+            self.assertIn('already owned', error.getvalue())
+            self.assertNotIn('Traceback', error.getvalue())

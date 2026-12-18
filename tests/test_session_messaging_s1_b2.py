@@ -41,7 +41,7 @@ class BoundaryTests(unittest.TestCase):
                 'verified_launch_paths': {'gemini': {'headless': ['/bin/gemini']}}}
             with patch.object(launcher.config, 'load') as load:
                 load.return_value.local_first_min_bytes.return_value = 100
-                broker = launcher.build_broker(cfg)
+                broker = launcher.build_broker(cfg, local_first_min_bytes=100)
             broker.processes.get = lambda pid: {1: Process(1, 2, 'hook', '/hook', ('hook',)), 2: Process(2, 3, 'start', '/bin/gemini', ('gemini', '--print'), '/tmp'), 3: Process(3, 0, 'shell', '/bin/sh', ('sh',))}.get(pid)
             self.assertTrue(broker.start_hook(1, 'abc'))
             self.assertEqual(broker.registry.settings('abc')['ceiling'], 'read')
