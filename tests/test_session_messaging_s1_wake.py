@@ -86,6 +86,64 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(results[0].outcome, 'cancelled')
         self.assertIsNone(self.adapter.prompt)
 
+    def test_stop_during_wait_and_other_session(self):
+        entered, resume = threading.Event(), threading.Event()
+        bound, killed = [], []
+        self.adapter.start = lambda *args: 4321
+        def wait(handle, timeout):
+            entered.set()
+            resume.wait(5)
+            return 'reply_posted', 'late', [(1, 1)]
+        self.adapter.wait = wait
+        self.coordinator.bind = lambda wake, pid: bound.append((wake, pid))
+        worker = threading.Thread(target=self.deliver)
+        worker.start()
+        self.addCleanup(lambda: (resume.set(), worker.join(5)))
+        self.assertTrue(entered.wait(5))
+        wake = self.lifecycle.active_wakes('target')[0]
+        self.assertEqual(bound, [(wake, 4321)])
+        self.assertTrue(self.lifecycle.acquire('other', 'other-wake'))
+        done = threading.Event()
+        stopper = threading.Thread(target=lambda: (self.coordinator.stop('other-wake'), done.set()))
+        stopper.start()
+        self.assertTrue(done.wait(1))
+        stopper.join()
+        done.clear()
+        stopper = threading.Thread(target=lambda: (self.coordinator.stop(wake), done.set()))
+        stopper.start()
+        self.assertTrue(done.wait(1))
+        stopper.join()
+        self.assertIn('terminate', self.processes.log)
+        resume.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+
+    def test_failed_bind_kills_and_holds(self):
+        killed = []
+        self.adapter.start = lambda *args: 4321
+        def fail(*args):
+            raise ValueError('bind failed')
+        self.coordinator.bind = fail
+        self.coordinator.kill = killed.append
+        result = self.deliver()
+        self.assertEqual(killed, [4321])
+        self.assertFalse(result.released)
+        self.assertIn(result.wake_id, self.lifecycle.active_wakes())
+        self.assertFalse(self.lifecycle.finish(result.wake_id))
+        self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
+
+    def test_start_exception_with_pid_kills_and_holds(self):
+        class SpawnError(Exception):
+            pid = 4322
+        def fail(*args):
+            raise SpawnError()
+        self.adapter.start = fail
+        killed = []
+        self.coordinator.kill = killed.append
+        result = self.deliver()
+        self.assertEqual(killed, [4322])
+        self.assertFalse(result.released)
+
     def test_full_cycle(self):
         """Live routes remain disabled until their host-level negative test passes."""
         result = self.deliver()

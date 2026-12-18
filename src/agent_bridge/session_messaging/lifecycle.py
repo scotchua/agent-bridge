@@ -54,6 +54,7 @@ class Lifecycle:
             db.execute("CREATE TABLE IF NOT EXISTS held_releases (wake TEXT PRIMARY KEY, receipt TEXT NOT NULL, processes TEXT NOT NULL, released REAL NOT NULL)")
             db.execute('CREATE TABLE IF NOT EXISTS accounting_pending (wake TEXT PRIMARY KEY, provider TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS disabled (session TEXT PRIMARY KEY, reason TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS unbound_launches (wake TEXT PRIMARY KEY)')
         self.recover()
 
     def close(self):
@@ -104,6 +105,18 @@ class Lifecycle:
             db.execute('INSERT INTO accounting_pending VALUES (?,?)', (wake, provider))
         return True
 
+    def launched(self, wake):
+        with sqlite3.connect(self.path) as db:
+            cur = db.execute("UPDATE wakes SET state='running' WHERE wake=? AND state='launching'", (wake,))
+            if cur.rowcount != 1:
+                raise ValueError('Wake is not launching')
+
+    def hold_unconfirmed(self, wake):
+        with sqlite3.connect(self.path) as db:
+            row = db.execute('SELECT session FROM wakes WHERE wake=?', (wake,)).fetchone()
+            db.execute('INSERT OR IGNORE INTO unbound_launches VALUES (?)', (wake,))
+        return self._fail(wake, row[0], 'termination_unconfirmed')
+
     def accounting_done(self, wake):
         with sqlite3.connect(self.path) as db:
             db.execute('DELETE FROM accounting_pending WHERE wake=?', (wake,))
@@ -130,6 +143,9 @@ class Lifecycle:
             return self._fail(wake, session, 'invalid')
         if state in ('released', 'released with possible child'):
             return True
+        with sqlite3.connect(self.path) as db:
+            if db.execute('SELECT 1 FROM unbound_launches WHERE wake=?', (wake,)).fetchone():
+                return False
         with sqlite3.connect(self.path) as db:
             pending = db.execute('SELECT provider FROM accounting_pending WHERE wake=?', (wake,)).fetchone()
         if pending:

@@ -39,6 +39,16 @@ class CodexAdapter:
                        '-c', 'approval_policy="never"', '--json', '-'),
                       launch_env({'CODEX_HOME': self.home}, allowed_overrides=('CODEX_HOME',)), session_record.cwd, prompt)
 
+    def start(self, wake_id, session_record, prompt, ceiling):
+        launch = self.build(session_record, prompt, ceiling)
+        if self.runner is None or not hasattr(self.runner, 'start'):
+            raise RuntimeError('wakes unavailable: launch not verified')
+        return self.runner.start(launch)
+
+    def wait(self, handle, timeout):
+        outcome, reply = self.runner.wait(handle, timeout)
+        return outcome, reply, [None]
+
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         # Launch verification, hook checks, R16 accounting and lifecycle tracking
         # are not implemented. A runner here is an offline test double only.
@@ -75,6 +85,16 @@ class ClaudeAdapter:
                        '--disallowedTools', 'Bash,Edit,Write,NotebookEdit,Agent,Task',
                        '--output-format', 'stream-json', '--', prompt),
                       launch_env(allowed_overrides=()), self.wake_dir, '')
+
+    def start(self, wake_id, session_record, prompt, ceiling):
+        launch = self.build(session_record, prompt, ceiling)
+        if self.runner is None or not hasattr(self.runner, 'start'):
+            raise RuntimeError('wakes unavailable: launch not verified')
+        return self.runner.start(launch)
+
+    def wait(self, handle, timeout):
+        outcome, reply = self.runner.wait(handle, timeout)
+        return outcome, reply, [None]
 
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         launch = self.build(session_record, prompt, ceiling)

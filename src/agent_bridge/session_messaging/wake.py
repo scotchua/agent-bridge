@@ -3,6 +3,8 @@ from dataclasses import dataclass
 import hashlib
 import uuid
 import threading
+import os
+import signal
 from typing import Protocol
 
 from .messages import WITHHELD
@@ -11,7 +13,8 @@ from .usage import UsageLedger, bound_input
 
 
 class Adapter(Protocol):
-    def run(self, wake_id, session_record, prompt, ceiling, timeout) -> tuple[str, str, list[tuple[int, int] | None]]: ...
+    def start(self, wake_id, session_record, prompt, ceiling): ...
+    def wait(self, handle, timeout) -> tuple[str, str, list[tuple[int, int] | None]]: ...
 
 
 class FakeAdapter:
@@ -22,8 +25,11 @@ class FakeAdapter:
         self.usages = [(1, 1)] if usages is None else usages
         self.input_parts = input_parts if input_parts is not None else ['', '', '', '']
 
-    def run(self, wake_id, session_record, prompt, ceiling, timeout):
+    def start(self, wake_id, session_record, prompt, ceiling):
         self.prompt, self.ceiling = prompt, ceiling
+        return None  # No process exists in the offline fake.
+
+    def wait(self, handle, timeout):
         self.timeout = timeout
         if self.exception is not None:
             raise self.exception
@@ -39,7 +45,7 @@ class WakeResult:
 
 
 class WakeCoordinator:
-    def __init__(self, registry, messages, lifecycle, caps, switches, adapter, audit, *, timeout=1200, provenance=None, ledger=None, input_config=None, ownership=None):
+    def __init__(self, registry, messages, lifecycle, caps, switches, adapter, audit, *, timeout=1200, provenance=None, ledger=None, input_config=None, ownership=None, bind=None, kill=None):
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float('inf'):
             raise ValueError('Invalid wake timeout')
         self.registry, self.messages, self.lifecycle = registry, messages, lifecycle
@@ -49,9 +55,17 @@ class WakeCoordinator:
         self.ledger = ledger or UsageLedger(str(lifecycle.path) + '.usage', switches=switches, audit=audit)
         self.input_config = input_config or {}
         self.ownership = ownership or (lambda target: 'unknown')
-        self._launch_lock = threading.RLock()
+        self._locks_guard = threading.Lock()
+        self._launch_locks = {}
+        self._cancelled = set()
+        self.bind = bind or getattr(lifecycle.processes, "bind_launch", None)
+        self.kill = kill or (lambda pid: os.kill(pid, signal.SIGKILL))
         self.lifecycle.accounting_recover = self._recover_accounting
         self.lifecycle.recover()
+
+    def _wake_lock(self, wake):
+        with self._locks_guard:
+            return self._launch_locks.setdefault(wake, threading.RLock())
 
     def _recover_accounting(self, wake, session, provider):
         self.ledger.record_call(wake, provider, None)
@@ -93,11 +107,16 @@ class WakeCoordinator:
             return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
         outcome, reply_id = 'reply_failed', None
         run_started = False
+        unbound = False
         try:
             if not self.switches.is_enabled(target_session_id):
                 outcome = 'cancelled'
                 return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
-            self.lifecycle.running(wake_id)
+            with self._wake_lock(wake_id):
+                if wake_id in self._cancelled:
+                    outcome = 'cancelled'
+                    return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
+                self.lifecycle.running(wake_id)
             wrapped = self.messages.read(message_id, target_session_id)
             if not wrapped or wrapped == WITHHELD:
                 raise ValueError('Message unavailable')
@@ -122,26 +141,47 @@ class WakeCoordinator:
                 self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'input_bound')
                 outcome = 'cancelled'
                 return WakeResult('refused', self.lifecycle.finish(wake_id, outcome), wake_id)
-            with self._launch_lock:
-                if not self.switches.is_enabled(target_session_id) or not self.lifecycle.launching(wake_id, target.provider):
+            with self._wake_lock(wake_id):
+                if wake_id in self._cancelled or not self.switches.is_enabled(target_session_id) or not self.lifecycle.launching(wake_id, target.provider):
                     outcome = 'cancelled'
                     return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
                 run_started = True
-                adapter_outcome, reply, usages = self.adapter.run(wake_id, target, prompt, ceiling, self.timeout)
+                handle = None
+                try:
+                    handle = self.adapter.start(wake_id, target, prompt, ceiling)
+                    if handle is not None:
+                        if self.bind is None:
+                            raise RuntimeError('Process binding unavailable')
+                        self.bind(wake_id, handle)
+                    self.lifecycle.launched(wake_id)
+                except Exception as exc:
+                    pid = handle if handle is not None else getattr(exc, 'pid', None)
+                    if pid is not None:
+                        try:
+                            self.kill(pid)
+                        except Exception:
+                            pass
+                        unbound = True
+                        self.lifecycle.hold_unconfirmed(wake_id)
+                    raise
+            adapter_outcome, reply, usages = self.adapter.wait(handle, self.timeout)
             # U5-2: a wake that ran but reports no calls has missing usage.
             if not isinstance(usages, (list, tuple)) or not usages:
                 usages = [None]
             for usage in usages:
                 self.ledger.record_call(wake_id, target.provider, usage)
             run_started = False
-            if adapter_outcome == 'reply_posted':
-                result = self.messages.submit(target, sender, reply, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
-                if result == WITHHELD:
-                    result = self.messages.submit(target, sender, WITHHELD, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
-                if isinstance(result, int):
-                    reply_id, outcome = result, 'reply_posted'
-            elif adapter_outcome in ('reply_failed', 'cancelled', 'timed_out'):
-                outcome = adapter_outcome
+            with self._wake_lock(wake_id):
+                if wake_id in self._cancelled:
+                    adapter_outcome = 'cancelled'
+                if adapter_outcome == 'reply_posted':
+                    result = self.messages.submit(target, sender, reply, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
+                    if result == WITHHELD:
+                        result = self.messages.submit(target, sender, WITHHELD, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
+                    if isinstance(result, int):
+                        reply_id, outcome = result, 'reply_posted'
+                elif adapter_outcome in ('reply_failed', 'cancelled', 'timed_out'):
+                    outcome = adapter_outcome
         except TimeoutError:
             outcome = 'timed_out'
         except Exception:
@@ -152,11 +192,13 @@ class WakeCoordinator:
                 self.ledger.record_call(wake_id, target.provider, None)
             self.ledger.finish_wake(wake_id, target_session_id)
             self.lifecycle.accounting_done(wake_id)
-            released = self.lifecycle.finish(wake_id, outcome)
+            with self._wake_lock(wake_id):
+                released = False if unbound else self.lifecycle.finish(wake_id, outcome)
         return WakeResult(outcome, released, wake_id, reply_id)
 
     def stop(self, wake_id):
-        with self._launch_lock:
+        with self._wake_lock(wake_id):
+            self._cancelled.add(wake_id)
             return self.lifecycle.finish(wake_id, 'cancelled')
 
     def stop_session(self, session):
