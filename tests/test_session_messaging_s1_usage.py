@@ -66,6 +66,17 @@ class CoordinatorUsageTests(WakeTests):
         self.assertEqual(self.deliver().outcome, 'reply_failed')
         self.assertFalse(self.switches.is_enabled('target'))
 
+    def test_no_reported_calls_is_missing(self):
+        self.adapter.usages = []
+        self.deliver()
+        self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
+
+    def test_failure_ignores_adapter_attribute(self):
+        self.adapter.usages = [(1, 1)]
+        self.adapter.exception = RuntimeError()
+        self.assertEqual(self.deliver().outcome, 'reply_failed')
+        self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
+
     def test_bound_refusals(self):
         self.coordinator.ledger.input_cap = 1
         self.assertEqual(self.deliver().outcome, 'refused')

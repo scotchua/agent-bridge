@@ -18,7 +18,7 @@ class FakeAdapter:
     def __init__(self, reply='reply', outcome='reply_posted', exception=None, usages=None, input_parts=None):
         self.reply, self.outcome, self.exception = reply, outcome, exception
         self.prompt = self.ceiling = None
-        self.usages = [] if usages is None else usages
+        self.usages = [(1, 1)] if usages is None else usages
         self.input_parts = input_parts if input_parts is not None else ['', '', '', '']
 
     def run(self, wake_id, session_record, prompt, ceiling, timeout):
@@ -105,6 +105,9 @@ class WakeCoordinator:
                 return WakeResult('refused', self.lifecycle.finish(wake_id, outcome), wake_id)
             run_started = True
             adapter_outcome, reply, usages = self.adapter.run(wake_id, target, prompt, ceiling, self.timeout)
+            # U5-2: a wake that ran but reports no calls has missing usage.
+            if not isinstance(usages, (list, tuple)) or not usages:
+                usages = [None]
             for usage in usages:
                 self.ledger.record_call(wake_id, target.provider, usage)
             run_started = False
@@ -122,8 +125,8 @@ class WakeCoordinator:
             outcome = 'reply_failed'
         finally:
             if run_started:
-                for usage in getattr(self.adapter, 'usages', [None]):
-                    self.ledger.record_call(wake_id, target.provider, usage)
+                # U5-1: the run did not return, so its usage is unknown.
+                self.ledger.record_call(wake_id, target.provider, None)
             self.ledger.finish_wake(wake_id, target_session_id)
             released = self.lifecycle.finish(wake_id, outcome)
         return WakeResult(outcome, released, wake_id, reply_id)
