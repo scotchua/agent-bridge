@@ -300,7 +300,7 @@ def collect_gemini_snapshot(agy_bin: str | Path, snapshot_dir: Path, *, now: flo
     try:
         auth_proc = subprocess.run(  # noqa: S603 - fixed argv, shell=False
             [exe, "login", "--status"],
-            capture_output=True, text=True, env=env, timeout=15, check=False,
+            capture_output=True, text=True, env=env, timeout=15, check=False, shell=False,
         )
         if auth_proc.returncode == 0:
             auth_txt = auth_proc.stdout + "\n" + auth_proc.stderr
@@ -316,7 +316,7 @@ def collect_gemini_snapshot(agy_bin: str | Path, snapshot_dir: Path, *, now: flo
     try:
         proc = subprocess.run(  # noqa: S603 - fixed argv, shell=False
             [exe, "usage", "--json"],
-            capture_output=True, text=True, env=env, timeout=15, check=False,
+            capture_output=True, text=True, env=env, timeout=15, check=False, shell=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None

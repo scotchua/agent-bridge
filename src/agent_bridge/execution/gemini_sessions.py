@@ -264,7 +264,7 @@ def _git_output(repo: Path, *args: str) -> tuple[int, str]:
     try:
         proc = subprocess.run(  # noqa: S603 - fixed git args, shell=False
             ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args],
-            capture_output=True, text=True, env=env, timeout=5, check=False,
+            capture_output=True, text=True, env=env, timeout=5, check=False, shell=False,
         )
     except (OSError, subprocess.SubprocessError):
         return 1, ""
@@ -377,7 +377,7 @@ def _list_agy_conversations(agy_bin: str | Path | None) -> list[dict[str, Any]]:
     try:
         proc = subprocess.run(  # noqa: S603 - fixed argv, shell=False
             [exe, "conversations", "list", "--limit", "50", "--sort", "age"],
-            capture_output=True, text=True, env=env, timeout=5, check=False,
+            capture_output=True, text=True, env=env, timeout=5, check=False, shell=False,
         )
     except (OSError, subprocess.SubprocessError):
         return []

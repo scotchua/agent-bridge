@@ -1222,7 +1222,7 @@ class ExecutionQueue:
             try:
                 ref_chk = subprocess.run(
                     ["git", "check-ref-format", "--branch", target_branch],
-                    capture_output=True, text=True, check=False, timeout=5,
+                    capture_output=True, text=True, check=False, timeout=5, shell=False,
                 )
             except (OSError, subprocess.SubprocessError):
                 raise ExecutionAdmissionError("target_branch_invalid") from None
