@@ -170,6 +170,135 @@ def _read_steps(job_dir: Path) -> list[dict[str, Any]] | None:
     return records
 
 
+HARNESS_PROCESS_FILENAME = "harness.process.json"
+ORPHAN_REAP_GRACE_SECONDS = 2.0
+
+
+def _record_harness_process(job_dir: Path, pid: int) -> None:
+    """Record the harness's process group so a restarted worker can reap it.
+
+    The harness runs in its own session, so killing the worker leaves it
+    running with nothing reading its output: it keeps generating (and can
+    keep talking to the provider) until its first write to the dead pipe.
+    The record names the group, its leader's start time (so a recycled pid
+    is never signalled) and the worker that owns it. Best effort: a record
+    that cannot be written only means recovery has nothing to reap.
+    """
+    try:
+        pgid = host_platform.isolated_process_group(pid)
+        worker = os.getpid()
+        record = {"leader_pid": pid, "pgid": pgid,
+                  "leader_start": host_platform.process_identity(pid),
+                  "worker_pid": worker,
+                  "worker_start": host_platform.process_identity(worker)}
+        _atomic_json(job_dir / HARNESS_PROCESS_FILENAME, record)
+    except (OSError, subprocess.SubprocessError, ExecutionAdmissionError) as exc:
+        # Never fatal: the harness is already running and must be captured.
+        _LOG.warning("harness process record not written for %s (pid %s): %s",
+                     job_dir.name, pid, type(exc).__name__)
+
+
+def _forget_harness_process(job_dir: Path) -> None:
+    try:
+        (job_dir / HARNESS_PROCESS_FILENAME).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _positive_int(value: object, floor: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > floor
+
+
+GROUP_GONE = "group is gone"
+
+
+def _orphan_identity(record: Mapping[str, Any]) -> tuple[bool, str]:
+    """Whether a recorded harness group is still the one this job started."""
+    pgid, leader, worker = (record.get("pgid"), record.get("leader_pid"),
+                            record.get("worker_pid"))
+    if not _positive_int(pgid, 1) or not _positive_int(leader, 1):
+        return False, "no usable process group recorded"
+    if not _positive_int(worker, 0):
+        return False, "no worker recorded"
+    if host_platform.is_own_process_group(pgid):
+        return False, "refuses to signal the worker's own group"
+    # A live process with the recorded worker's pid is that worker only if it
+    # also has its start time; a recycled pid (after a reboot, or this very
+    # restarted worker reusing the pid) is not, and does not block the reap.
+    # A failed probe proves nothing, so it blocks.
+    worker_identity = host_platform.process_group_identity(worker)
+    if worker_identity is None:
+        return False, "worker identity could not be verified"
+    observed_worker = worker_identity[0]
+    recorded_worker = str(record.get("worker_start") or "").strip()
+    if observed_worker and (not recorded_worker or observed_worker == recorded_worker):
+        return False, "the worker that started it is still running"
+    identity = host_platform.process_group_identity(leader)
+    if identity is None:
+        return False, "process identity could not be verified"
+    observed_start, observed_pgid = identity
+    if not observed_start and not observed_pgid:
+        # The harness itself exited, but its provider child may still be
+        # running in the group. Members cannot be tied to this job without
+        # their leader, so they are left alone and reported.
+        if host_platform.process_tree_alive(pgid):
+            return False, "group leader is gone but the group still has live members"
+        return False, GROUP_GONE
+    if observed_pgid != str(pgid):
+        return False, "leader pid no longer belongs to the recorded group"
+    recorded_start = str(record.get("leader_start") or "").strip()
+    if not recorded_start:
+        return False, "no spawn identity recorded"
+    if observed_start != recorded_start:
+        return False, "pid was recycled: start time differs"
+    return True, "identity verified"
+
+
+def _reap_orphaned_harness(job_dir: Path) -> dict[str, Any] | None:
+    """Stop a harness group a dead worker left running, if it is provably ours.
+
+    Only a record that outlived its run is a candidate: the worker deletes
+    it when it sees the harness finish. Returns what was done, for the
+    receipt, or None when there was no record. The record itself is kept:
+    the caller deletes it (``_forget_harness_process``) only after the
+    receipt holding this outcome is durable and only when the outcome says
+    nothing is left to clean up, so a crash during the reap is retried.
+    Never raises for an operating-system failure: recovery of other jobs
+    must go on.
+    """
+    path = job_dir / HARNESS_PROCESS_FILENAME
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        record = None
+    if not isinstance(record, dict):
+        return {"identity": "process record unreadable", "signalled": False,
+                "manual_cleanup_may_be_needed": True}
+    try:
+        safe, reason = _orphan_identity(record)
+    except (OSError, subprocess.SubprocessError) as exc:
+        safe, reason = False, f"process identity check failed: {type(exc).__name__}"
+    outcome: dict[str, Any] = {"pgid": record.get("pgid"), "identity": reason,
+                               "signalled": False}
+    if safe:
+        try:
+            report = host_platform.terminate_process_tree(int(record["pgid"]),
+                                                          ORPHAN_REAP_GRACE_SECONDS)
+        except OSError as exc:
+            report = {"error": type(exc).__name__}
+        outcome.update({key: value for key, value in report.items() if key != "pgid"})
+        outcome["signalled"] = bool(report.get("sigterm") or report.get("sigkill"))
+        cleared = bool(report.get("group_gone_after_sigterm")
+                       or report.get("group_gone_after_sigkill"))
+        if not cleared:
+            outcome["manual_cleanup_may_be_needed"] = True
+    elif reason != GROUP_GONE:
+        outcome["manual_cleanup_may_be_needed"] = True
+    return outcome
+
+
 def _append_step(job_dir: Path, step: str, phase: str, at: float,
                  attempt: int = 0) -> None:
     """Append one step record, once per (step_id, phase), and fsync it.
@@ -395,6 +524,7 @@ class SubprocessHarnessExecutor:
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, start_new_session=True,
                                    shell=False)
+        _record_harness_process(job_dir, process.pid)
         _append_step(job_dir, STEP_PROVIDER_SPAWNED, "commit", time.time(), _attempt_of(job_dir))
         # ``total_timeout_seconds`` is admitted from the complete phase
         # budget, not guessed from generation.  The harness still owns each
@@ -406,6 +536,9 @@ class SubprocessHarnessExecutor:
             process, stdout_path=job_dir / "harness.stdout",
             stderr_path=job_dir / "harness.stderr", limit=self.capture_limit_bytes,
             timeout=total_timeout)
+        # The worker saw the harness to its end (capture kills the whole
+        # group on timeout), so nothing is left for recovery to reap.
+        _forget_harness_process(job_dir)
         _atomic_json(job_dir / "harness.capture.json", {
             "stdout_sha256": capture.stdout.sha256, "stderr_sha256": capture.stderr.sha256,
             "stdout_bytes": capture.stdout.bytes, "stderr_bytes": capture.stderr.bytes,
@@ -918,6 +1051,17 @@ class ExecutionQueue:
                 receipt["last_step"] = last_step
             if spawn_began:
                 receipt["provider_send_may_have_happened"] = True
+                # Stop the orphan while the job still reads "running", then
+                # hold it with the outcome in one write. A crash during the
+                # reap leaves the job running and the process record in
+                # place, so the next start does all of this again.
+                reaped = _reap_orphaned_harness(directory)
+                if reaped is not None:
+                    receipt["orphaned_harness"] = reaped
+                self._block_for_reconciliation(receipt_path, receipt)
+                if reaped is not None and not reaped.get("manual_cleanup_may_be_needed"):
+                    _forget_harness_process(directory)
+                return
             self._block_for_reconciliation(receipt_path, receipt)
             return
         # Drop the claim first. A death before the receipt write leaves a

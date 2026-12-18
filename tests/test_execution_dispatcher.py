@@ -757,6 +757,12 @@ class CoherentDeadlineHarnessTests(unittest.TestCase):
         self.queue.run_once("worker-1")
         self.assertIsNone(self._observed_exception(queued))
 
+    def test_a_finished_harness_leaves_no_process_record_to_reap(self):
+        queued = self._submit()
+        self.queue.run_once("worker-1")
+        self.assertEqual(self.queue.result(queued["job_id"])["state"], "complete")
+        self.assertFalse((self.queue.root / queued["job_id"] / "harness.process.json").exists())
+
     def test_defaulted_build_requires_matching_evidence_from_the_harness(self):
         checks = [["git", "diff", "--check"]]
         (self.repo / ".agent-bridge-verification.json").write_text(json.dumps({"verify_argv": checks}))
