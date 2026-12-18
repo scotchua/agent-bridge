@@ -134,7 +134,8 @@ def main(argv=None):
     parser.add_argument('--round-id')
     args = parser.parse_args(argv)
     from . import config
-    enabled = config.load().raw.get('session_messaging_enabled', False) is True
+    messaging = config.load().raw.get('session_messaging', {})
+    enabled = isinstance(messaging, dict) and messaging.get('enabled') is True
     server = PeerServer(args.caller, RoomClient(args.caller, args.state_dir),
                         session_messaging_enabled=enabled)
     if args.action == 'mcp': return server.serve()
