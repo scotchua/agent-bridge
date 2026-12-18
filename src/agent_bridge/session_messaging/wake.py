@@ -56,6 +56,7 @@ class WakeCoordinator:
         self._locks_guard = threading.Lock()
         self._launch_locks = {}
         self._cancelled = set()
+        self._inflight = set()
         self.bind = bind or getattr(lifecycle.processes, "bind_launch", None)
         self.lifecycle.accounting_recover = self._recover_accounting
         self.lifecycle.recover()
@@ -95,6 +96,8 @@ class WakeCoordinator:
         wake_id = uuid.uuid4().hex
         if not self.lifecycle.acquire(target_session_id, wake_id):
             return WakeResult('refused', False, wake_id)
+        with self._locks_guard:
+            self._inflight.add(wake_id)
         try:
             owned = self.ownership(target)
         except Exception:
@@ -104,7 +107,10 @@ class WakeCoordinator:
                 self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'session_busy')
             except ValueError:
                 self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'invalid')
-            return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
+            try:
+                return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
+            finally:
+                self._retire(wake_id, delivering=True)
         outcome, reply_id = 'reply_failed', None
         run_started = False
         unbound = False
@@ -199,12 +205,28 @@ class WakeCoordinator:
             self.lifecycle.accounting_done(wake_id)
             with self._wake_lock(wake_id):
                 released = False if unbound else self.lifecycle.finish(wake_id, outcome)
+            self._retire(wake_id, delivering=True)
         return WakeResult(outcome, released, wake_id, reply_id)
+
+    def _retire(self, wake_id, delivering=False):
+        # S1R-30: drop per-wake state once nothing can consult it. A stop
+        # never evicts while a delivery is in flight, since that delivery
+        # still reads the cancellation flag before posting a reply.
+        with self._locks_guard:
+            if delivering:
+                self._inflight.discard(wake_id)
+            elif wake_id in self._inflight:
+                return
+            self._launch_locks.pop(wake_id, None)
+            self._cancelled.discard(wake_id)
 
     def stop(self, wake_id):
         with self._wake_lock(wake_id):
             self._cancelled.add(wake_id)
-            return self.lifecycle.finish(wake_id, 'cancelled')
+            result = self.lifecycle.finish(wake_id, 'cancelled')
+        if result:
+            self._retire(wake_id)
+        return result
 
     def stop_session(self, session):
         self.switches.set_session(session, False)

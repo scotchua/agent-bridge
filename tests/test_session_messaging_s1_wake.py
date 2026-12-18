@@ -225,6 +225,35 @@ class WakeTests(unittest.TestCase):
             self.assertIsNone(db.execute('SELECT 1 FROM accounting_pending WHERE wake=?', (result.wake_id,)).fetchone())
         self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
 
+    def test_per_wake_state_retired(self):
+        """S1R-30: no lock or cancel entry outlives a finished wake."""
+        for _ in range(3):
+            self.deliver()
+        self.assertEqual(self.coordinator._launch_locks, {})
+        self.assertEqual(self.coordinator._cancelled, set())
+        self.assertEqual(self.coordinator._inflight, set())
+
+    def test_stop_mid_wait_keeps_cancel_until_delivery_ends(self):
+        """S1R-30: a stop during wait must not evict the cancel flag early."""
+        entered, resume = threading.Event(), threading.Event()
+        self.adapter.start = lambda *args: None
+        def wait(handle, timeout):
+            entered.set(); resume.wait(5)
+            return 'reply_posted', 'late', [(1, 1)]
+        self.adapter.wait = wait
+        results = []
+        worker = threading.Thread(target=lambda: results.append(self.deliver()))
+        worker.start()
+        self.addCleanup(lambda: (resume.set(), worker.join(5)))
+        self.assertTrue(entered.wait(5))
+        wake = self.lifecycle.active_wakes('target')[0]
+        self.coordinator.stop(wake)
+        self.assertIn(wake, self.coordinator._cancelled)
+        resume.set(); worker.join(5)
+        self.assertEqual(results[0].outcome, 'cancelled')
+        self.assertIsNone(results[0].reply_id)
+        self.assertNotIn(wake, self.coordinator._cancelled)
+
     def test_full_cycle(self):
         """Live routes remain disabled until their host-level negative test passes."""
         result = self.deliver()
