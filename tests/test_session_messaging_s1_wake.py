@@ -3,6 +3,7 @@ import threading
 import unittest
 import sqlite3
 from pathlib import Path
+from unittest.mock import patch
 
 from agent_bridge.session_messaging.audit import Audit, is_approval_evidence
 from agent_bridge.session_messaging.caps import Caps
@@ -51,6 +52,27 @@ class WakeTests(unittest.TestCase):
             self.assertIsNone(db.execute('SELECT delivered FROM messages WHERE id=?', (self.mid,)).fetchone()[0])
         self.assertIn(self.audit.records()[-2]['reason'], ('session_busy', 'invalid'))
 
+    def test_ownership_changes_before_launch_leaves_message_queued(self):
+        ownership = iter(('closed', 'open'))
+        self.coordinator.ownership = lambda target: next(ownership)
+        result = self.deliver()
+        self.assertEqual(result.outcome, 'deferred')
+        self.assertIsNone(self.adapter.prompt)
+        with sqlite3.connect(self.messages.path) as db:
+            self.assertIsNone(db.execute('SELECT delivered FROM messages WHERE id=?', (self.mid,)).fetchone()[0])
+        self.assertTrue(self.messages.wake_eligible(self.mid, 'target'))
+
+    def test_repeated_busy_deferrals_consume_no_cap(self):
+        self.coordinator.caps = Caps(Path(self.lifecycle.path).parent/'one', self.audit, {'thread': 1})
+        for _ in range(3):
+            ownership = iter(('closed', 'open'))
+            self.coordinator.ownership = lambda target: next(ownership)
+            self.assertEqual(self.deliver().outcome, 'deferred')
+        with sqlite3.connect(self.coordinator.caps.path) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM reservations').fetchone()[0], 0)
+        self.coordinator.ownership = lambda target: 'closed'
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+
     def test_pending_accounting_recovered_before_release(self):
         self.assertTrue(self.lifecycle.acquire('target', 'crashed'))
         self.lifecycle.running('crashed')
@@ -58,6 +80,20 @@ class WakeTests(unittest.TestCase):
         self.lifecycle.recover()
         self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
         self.assertEqual(self.lifecycle.active_wakes('target'), [])
+
+    def test_preupgrade_running_wake_recovers_missing_usage(self):
+        self.assertTrue(self.lifecycle.acquire('target', 'preupgrade'))
+        self.lifecycle.running('preupgrade')
+        with sqlite3.connect(self.lifecycle.path) as db:
+            self.assertIsNone(db.execute("SELECT provider FROM accounting_pending WHERE wake='preupgrade'").fetchone())
+        self.lifecycle.close()
+        replacement = Lifecycle(self.lifecycle.path, self.audit, self.processes, self.branches)
+        self.addCleanup(replacement.close)
+        replacement.accounting_recover = self.coordinator._recover_accounting
+        replacement.recover()
+        self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
+        self.assertFalse(self.switches.is_enabled('target'))
+        self.assertEqual(replacement.active_wakes('target'), [])
 
     def test_bad_state_remains_held(self):
         self.assertTrue(self.lifecycle.acquire('target', 'bad'))
@@ -69,13 +105,11 @@ class WakeTests(unittest.TestCase):
 
     def test_stop_wins_before_launch(self):
         entered, resume = threading.Event(), threading.Event()
-        read = self.messages.read
-        def paused(*args):
-            value = read(*args)
+        def paused(target):
             entered.set()
             resume.wait(5)
-            return value
-        self.messages.read = paused
+            return 'closed'
+        self.coordinator.ownership = paused
         results = []
         worker = threading.Thread(target=lambda: results.append(self.deliver()))
         worker.start()
@@ -127,7 +161,13 @@ class WakeTests(unittest.TestCase):
             raise ValueError('bind failed')
         self.coordinator.bind = fail
         self.coordinator.kill = killed.append
-        result = self.deliver()
+        with patch('os.kill') as os_kill:
+            result = self.deliver()
+        os_kill.assert_not_called()
+        self.assertNotIn('terminate', self.processes.log)
+        with sqlite3.connect(self.lifecycle.path) as db:
+            self.assertEqual(db.execute("SELECT reason FROM disabled WHERE session='target'").fetchone()[0], 'termination_unconfirmed')
+        self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
         self.assertEqual(killed, [])
         self.assertFalse(result.released)
         self.assertIn(result.wake_id, self.lifecycle.active_wakes())
@@ -142,9 +182,48 @@ class WakeTests(unittest.TestCase):
         self.adapter.start = fail
         killed = []
         self.coordinator.kill = killed.append
-        result = self.deliver()
+        with patch('os.kill') as os_kill:
+            result = self.deliver()
+        os_kill.assert_not_called()
+        self.assertNotIn('terminate', self.processes.log)
+        with sqlite3.connect(self.lifecycle.path) as db:
+            self.assertEqual(db.execute("SELECT reason FROM disabled WHERE session='target'").fetchone()[0], 'termination_unconfirmed')
+        self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
         self.assertEqual(killed, [])
         self.assertFalse(result.released)
+
+    def test_failed_bind_crash_and_verified_release(self):
+        from types import SimpleNamespace
+        from agent_bridge.session_messaging.tracker import WakeProcessTree, EnvMarkerSource, MARKER_VAR
+        procs = {4321: SimpleNamespace(pid=4321, ppid=1, start='1', executable='fake')}
+        envs = {4321: {MARKER_VAR: 'marker'}}
+        table = SimpleNamespace(get=procs.get)
+        tree = WakeProcessTree(table, lambda: list(procs), envs.get, lambda *args: self.fail('unexpected signal'),
+                               store=Path(self.lifecycle.path).parent/'tracker', clock=lambda: 0,
+                               sleep=lambda _: None, marker_source=EnvMarkerSource(envs.get))
+        self.lifecycle.processes = tree
+        self.adapter.start = lambda *args: 4321
+        def partial_bind(wake, pid):
+            tree.bind_launch(wake, pid)
+            raise RuntimeError('bind interrupted')
+        self.coordinator.bind = partial_bind
+        result = self.deliver()
+        self.assertFalse(result.released)
+        self.lifecycle.close()
+        replacement = Lifecycle(self.lifecycle.path, self.audit, tree, self.branches,
+                                approval_verifier=lambda wake, ref: ref == 'valid')
+        self.addCleanup(replacement.close)
+        replacement.accounting_recover = self.coordinator._recover_accounting
+        replacement.recover()
+        with self.assertRaises(ValueError):
+            replacement.release_held(result.wake_id, 'valid')
+        procs.clear()
+        self.assertTrue(replacement.release_held(result.wake_id, 'valid'))
+        with sqlite3.connect(replacement.path) as db:
+            self.assertEqual(db.execute('SELECT state FROM wakes WHERE wake=?', (result.wake_id,)).fetchone()[0], 'released with possible child')
+            self.assertIsNone(db.execute('SELECT 1 FROM unbound_launches WHERE wake=?', (result.wake_id,)).fetchone())
+            self.assertIsNone(db.execute('SELECT 1 FROM accounting_pending WHERE wake=?', (result.wake_id,)).fetchone())
+        self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
 
     def test_full_cycle(self):
         """Live routes remain disabled until their host-level negative test passes."""

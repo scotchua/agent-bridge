@@ -208,16 +208,16 @@ class Lifecycle:
             pending = db.execute('SELECT provider FROM accounting_pending WHERE wake=?', (wake,)).fetchone()
         if not held and not unbound:
             raise ValueError('Wake lease is not held for unconfirmed termination')
+        if not unbound and pending:
+            raise ValueError('Wake accounting is pending')
+        found = self.processes.find(wake)
+        if (unbound and found) or any(p.reason != 'marker_only' for p in found):
+            raise ValueError('Bound processes remain')
         if unbound:
             if self.accounting_recover is None:
                 raise ValueError('Wake accounting is pending')
             self.accounting_recover(wake, row[0], pending[0] if pending else 'unknown')
             self.accounting_done(wake)
-        elif pending:
-            raise ValueError('Wake accounting is pending')
-        found = [] if unbound else self.processes.find(wake)
-        if any(p.reason != 'marker_only' for p in found):
-            raise ValueError('Bound processes remain')
         remaining = [{'pid': p.pid, 'start': p.start, 'executable': p.executable} for p in found]
         self.branches.delete(wake)
         if not self.branches.verify_gone(wake):

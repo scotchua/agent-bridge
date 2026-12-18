@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -8,7 +9,7 @@ import time
 import unittest
 
 from agent_bridge.session_messaging.broker import Process, ProcessTable
-from agent_bridge.session_messaging.tracker import (MARKER_VAR, EnvMarkerSource, WakeProcessTree, enumerate_pids, launch_env, new_marker, read_env)
+from agent_bridge.session_messaging.tracker import (MARKER_VAR, EnvMarkerSource, ResponsibleMarkerSource, WakeProcessTree, enumerate_pids, launch_env, new_marker, read_env)
 
 
 class TrackerTests(unittest.TestCase):
@@ -44,6 +45,20 @@ class TrackerTests(unittest.TestCase):
     def make_tree(self):
         return WakeProcessTree(self, lambda: list(self.procs), self.envs.get, self.send, store=self.path,
                                clock=lambda: self.now, sleep=self.sleep, grace=1, interval=.5, marker_source=EnvMarkerSource(self.envs.get))
+
+    def test_responsibility_error_remains_unconfirmed_after_root_exits(self):
+        class Responsibility:
+            def __call__(self, pid):
+                raise OSError('unavailable')
+        from types import SimpleNamespace
+        self.tree.marker_source = ResponsibleMarkerSource(self, SimpleNamespace(responsibility_get_pid_responsible_for_pid=Responsibility()))
+        self.tree.markers.clear()
+        # Use a separate wake to bind a responsibility marker.
+        self.tree.bind_launch('responsible', 10)
+        self.add(11, 1, marked=False)
+        self.assertIn((11, 'responsibility_unknown'), [(p.pid, p.reason) for p in self.tree.find('responsible')])
+        del self.procs[10]
+        self.assertFalse(self.tree.confirm_none_survive('responsible'))
 
     def test_reparented_child(self):
         self.add(11, 10)
@@ -112,6 +127,15 @@ class TrackerTests(unittest.TestCase):
         self.assertIn((11, 'unconfirmed'), [(m.pid, m.reason) for m in matches])
         self.assertIn((12, 'unconfirmed'), [(m.pid, m.reason) for m in matches])
         self.assertNotIn((12, '9'), self.tree.bound['wake'])
+
+    def test_unconfirmed_child_promoted_when_parent_readable(self):
+        self.unreadable.add(10)
+        self.add(11, 10, marked=False)
+        self.assertIn((11, 'unconfirmed'), [(p.pid, p.reason) for p in self.tree.find('wake')])
+        self.unreadable.clear()
+        self.assertIn((11, 'bound'), [(p.pid, p.reason) for p in self.tree.find('wake')])
+        with sqlite3.connect(self.path) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM tracker_unconfirmed WHERE wake='wake' AND pid=11").fetchone())
 
     def test_marker_only_persists_after_root_exit(self):
         self.add(11, 1, 11)

@@ -3,6 +3,8 @@ import unittest
 from pathlib import Path
 from agent_bridge.session_messaging.audit import Audit
 from agent_bridge.session_messaging.lifecycle import Lifecycle
+from agent_bridge.session_messaging.switches import Switches
+from agent_bridge.session_messaging.usage import UsageLedger
 
 
 class Processes:
@@ -53,7 +55,30 @@ class LifecycleTests(unittest.TestCase):
         self.l.close()
         replacement = Lifecycle(self.path/'db', self.audit, self.p, self.b)
         self.addCleanup(replacement.close)
-        self.assertEqual(self.log, ['find', 'terminate', 'confirm', 'delete', 'verify'])
+        switches = Switches(self.path/'switches', self.audit, approval_verifier=lambda ref: True)
+        switches.set_global(True, 'valid'); switches.set_session('s', True, 'valid')
+        ledger = UsageLedger(self.path/'usage', switches=switches, audit=self.audit)
+        def recover_accounting(wake, session, provider):
+            ledger.record_call(wake, provider, None)
+            ledger.finish_wake(wake, session)
+            self.assertEqual(ledger.shutoff_reason(session), 'usage_missing')
+            self.assertFalse(switches.is_enabled(session))
+        replacement.accounting_recover = recover_accounting
+        replacement.recover()
+        self.assertEqual(self.log, ['find', 'terminate', 'confirm', 'find', 'terminate', 'confirm', 'delete', 'verify'])
+
+    def test_stop_terminates_even_if_accounting_fails(self):
+        self.assertTrue(self.l.acquire('s', 'w'))
+        self.l.running('w')
+        self.assertTrue(self.l.launching('w', 'codex'))
+        def fail(*args):
+            raise RuntimeError('ledger unavailable')
+        self.l.accounting_recover = fail
+        self.log.clear()
+        self.assertFalse(self.l.finish('w', 'cancelled'))
+        self.assertIn('terminate', self.log)
+        self.assertNotIn('delete', self.log)
+        self.assertEqual(self.l.active_wakes('s'), ['w'])
 
     def test_recovery_failure(self):
         self.l.acquire('s', 'w'); self.p.survives = True
