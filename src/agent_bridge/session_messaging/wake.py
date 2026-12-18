@@ -84,7 +84,7 @@ class WakeCoordinator:
         configured = getattr(self, 'provider_routes', None)
         if configured is not None and configured.get(target.provider) != route:
             route = None
-        if not self.provenance or self.provenance.adapter is not self.adapter or not self.provenance.route_enabled(route):
+        if not self.provenance or self.provenance.adapter is not self.adapter or not self.provenance.route_enabled(route, target.provider):
             self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'provenance_unverified')
             return WakeResult('refused', False)
         provider_config = self.registry.providers.get(target.provider)
@@ -143,7 +143,7 @@ class WakeCoordinator:
                 if not self.switches.is_enabled(target_session_id):
                     outcome = 'cancelled'
                     return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
-                if self.provenance.adapter is not self.adapter or not self.provenance.route_enabled(route):
+                if self.provenance.adapter is not self.adapter or not self.provenance.route_enabled(route, target.provider):
                     self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'provenance_unverified')
                     outcome = 'cancelled'
                     return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)

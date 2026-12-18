@@ -227,6 +227,8 @@ class IdentityBroker:
                     typ = definition.get('type')
                     if typ == 'integer' and type(value) is not int or typ == 'string' and not isinstance(value, str) or typ == 'object' and (not isinstance(value, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in value.items())):
                         return {'ok': False}
+                if 'limit' in args and not 1 <= args['limit'] <= 50:
+                    return {'ok': False}
                 if action == 'send_session_message' and args.get('kind') not in ('question', 'request', 'notice'):
                     return {'ok': False}
                 return spec['handler'](args)

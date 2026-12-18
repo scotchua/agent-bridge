@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import hashlib
 import inspect
 import json
+import os
+import shutil
 from .registry import SessionRecord
 import re
 import sqlite3
@@ -42,13 +44,27 @@ def adapter_fingerprint(adapter, provider_version, route, executable, provider, 
     if not isinstance(ceiling, str) or not ceiling:
         raise ValueError('A default ceiling is required')
     launch = adapter.build(record, prompt, ceiling)
+    runner = adapter.runner
+    identity = runner.provenance_identity()
+    if not isinstance(identity, str) or not identity.strip():
+        raise ValueError('A runner identity is required')
+    resolved = shutil.which(launch.argv[0], path=launch.env.get('PATH', ''))
+    if not resolved:
+        raise ValueError('Launch executable cannot be resolved')
+    resolved = os.path.realpath(resolved)
+    with open(resolved, 'rb') as binary:
+        executable_digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+    runner_cls = type(runner)
     cls = type(adapter)
     payload = {'class': cls.__module__ + '.' + cls.__qualname__,
                'source': inspect.getsource(inspect.getmodule(cls)),
                'route': [route.channel, route.origin_kind, route.eligible],
                'executable': executable, 'version': provider_version,
                'argv': [arg.replace(prompt, '<prompt>') for arg in launch.argv],
-               'stdin': bool(launch.stdin), 'env_keys': sorted(launch.env)}
+               'stdin': bool(launch.stdin), 'provider': provider, 'ceiling': ceiling,
+               'runner': [runner_cls.__module__ + '.' + runner_cls.__qualname__, identity],
+               'resolved': [resolved, executable_digest],
+               'env': sorted((k, hashlib.sha256(v.encode()).hexdigest()) for k, v in launch.env.items())}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -66,32 +82,29 @@ class ProvenanceGate:
         self.provider_routes = dict(provider_routes or {'codex': 'codex_resume', 'claude': 'claude_resume'})
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(self.path) as db:
-            db.execute('CREATE TABLE IF NOT EXISTS negative_tests (route TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, evidence_digest TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS negative_tests_by_provider (route TEXT NOT NULL, provider TEXT NOT NULL, fingerprint TEXT NOT NULL, evidence_digest TEXT NOT NULL, PRIMARY KEY (route, provider))')
 
-    def fingerprint(self, route):
-        # Provider-neutral: the provider is whichever one routes here; the
-        # synthetic launch uses that provider's configured default ceiling.
-        provider = next((p for p, r in sorted(self.provider_routes.items()) if r == route), None)
-        if provider is None:
-            raise KeyError(route)
+    def fingerprint(self, route, provider):
+        if self.provider_routes.get(provider) != route:
+            raise KeyError((route, provider))
         return adapter_fingerprint(self.adapter, self.versions[route], self.routes[route], self.executable_paths[route], provider,
                                    ceiling=self.default_ceilings.get(provider))
 
-    def route_enabled(self, route):
+    def route_enabled(self, route, provider):
         entry = self.routes.get(route)
         if route == 'codex_queue' or not entry or not entry.eligible or entry.origin_kind is not None:
             return False
         try:
-            fingerprint = self.fingerprint(route)
+            fingerprint = self.fingerprint(route, provider)
             with sqlite3.connect(self.path) as db:
-                row = db.execute('SELECT fingerprint, evidence_digest FROM negative_tests WHERE route=?', (route,)).fetchone()
+                row = db.execute('SELECT fingerprint, evidence_digest FROM negative_tests_by_provider WHERE route=? AND provider=?', (route, provider)).fetchone()
             return bool(row and row[0] == fingerprint and re.fullmatch(r'[0-9a-f]{64}', row[1]))
-        except (KeyError, OSError, TypeError, ValueError, RuntimeError, AttributeError, sqlite3.Error):
+        except Exception:
             return False
 
-    def record_negative_test(self, route, fingerprint, evidence_digest):
+    def record_negative_test(self, route, provider, fingerprint, evidence_digest):
         """Trusted test runner only; evidence is a SHA-256 digest, never text."""
-        if route not in self.routes or any(not isinstance(x, str) or not re.fullmatch(r'[0-9a-f]{64}', x) for x in (fingerprint, evidence_digest)):
+        if self.provider_routes.get(provider) != route or route not in self.routes or any(not isinstance(x, str) or not re.fullmatch(r'[0-9a-f]{64}', x) for x in (fingerprint, evidence_digest)):
             raise ValueError('Invalid negative-test record')
         with sqlite3.connect(self.path) as db:
-            db.execute('INSERT OR REPLACE INTO negative_tests VALUES (?, ?, ?)', (route, fingerprint, evidence_digest))
+            db.execute('INSERT OR REPLACE INTO negative_tests_by_provider VALUES (?, ?, ?, ?)', (route, provider, fingerprint, evidence_digest))

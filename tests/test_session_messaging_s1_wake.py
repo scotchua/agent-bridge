@@ -34,10 +34,13 @@ class WakeTests(unittest.TestCase):
         self.switches.set_global(True, 'yes'); self.switches.set_session('target', True, 'yes')
         self.adapter = FakeAdapter(reply='hello back')
         from agent_bridge.session_messaging.adapters import Launch
-        self.adapter.build = lambda record, prompt, ceiling: Launch(('fake',), {}, '/tmp', prompt)
-        gate = ProvenanceGate(p/'provenance', self.adapter, {'codex_resume': 'test', 'claude_resume': 'test'}, provider_routes={'codex': 'codex_resume', 'claude': 'claude_resume', 'third': 'codex_resume'}, executable_paths={name: '/verified' for name in ('codex_resume', 'claude_resume', 'codex_queue', 'peer_rounds')})
-        for route in ('codex_resume', 'claude_resume'):
-            gate.record_negative_test(route, gate.fingerprint(route), 'a' * 64)
+        fake = p/'fake'; fake.write_text('fake')
+        fake.chmod(0o700)
+        self.adapter.runner = type('Runner', (), {'provenance_identity': lambda self: 'fake-runner'})()
+        self.adapter.build = lambda record, prompt, ceiling: Launch((str(fake),), {'PATH': str(p)}, '/tmp', prompt)
+        gate = ProvenanceGate(p/'provenance', self.adapter, {'codex_resume': 'test', 'claude_resume': 'test'}, provider_routes={'codex': 'codex_resume', 'claude': 'claude_resume', 'third': 'codex_resume'}, default_ceilings={'third': 'inspect'}, executable_paths={name: '/verified' for name in ('codex_resume', 'claude_resume', 'codex_queue', 'peer_rounds')})
+        for provider, route in gate.provider_routes.items():
+            gate.record_negative_test(route, provider, gate.fingerprint(route, provider), 'a' * 64)
         self.coordinator = WakeCoordinator(self.registry, self.messages, self.lifecycle, self.caps, self.switches, self.adapter, self.audit, provenance=gate, ownership=lambda target: 'closed', input_config={name: {'framing_allowance': 0, 'tokenizer_byte_level': True} for name in ('codex', 'claude', 'third')})
         self.mid = self.messages.submit(self.sender, 'target', 'hello', 'internal', {'kind': 'message'}, thread='thread', kind='request')
 
