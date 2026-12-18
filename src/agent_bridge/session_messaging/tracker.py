@@ -114,10 +114,14 @@ class ResponsibleMarkerSource(MarkerSource):
         try:
             root, start = json.loads(marker)
             current = self.table.get(root)
-            return bool(self.responsible and current is not None and current.pid == root
-                        and str(current.start) == start and self.responsible(pid) == root)
+            if self.responsible is None:
+                return None
+            if current is None or current.pid != root or str(current.start) != start:
+                return False
+            result = self.responsible(pid)
+            return None if result <= 0 else result == root
         except Exception:
-            return False
+            return None
 
 
 @dataclass(frozen=True)
@@ -201,7 +205,7 @@ class WakeProcessTree:
         added = set()
         while True:
             new = {(p.pid, str(p.start)) for p in processes.values()
-                   if (p.pid, str(p.start)) not in bound and (p.pid, str(p.start)) not in remembered and (
+                   if (p.pid, str(p.start)) not in bound and (
                        (p.ppid in processes and (p.ppid, str(processes[p.ppid].start)) in bound))}
             if not new:
                 break
@@ -210,6 +214,8 @@ class WakeProcessTree:
         if added:
             with closing(sqlite3.connect(self.store)) as db, db:
                 db.executemany('INSERT OR IGNORE INTO tracker_bound VALUES (?,?,?)', [(wake, pid, start) for pid, start in added])
+                db.executemany('DELETE FROM tracker_unconfirmed WHERE wake=? AND pid=? AND start=?', [(wake, pid, start) for pid, start in added])
+            remembered.difference_update(added)
         result = [ProcessMatch(pid, start, '', 'unreadable_bound')
                   for pid, start in bound if pid in unreadable]
         result.extend(ProcessMatch(pid, start, '', 'marker_only')
@@ -220,8 +226,12 @@ class WakeProcessTree:
                 result.append(ProcessMatch(p.pid, str(p.start), os.path.basename(p.executable), 'bound'))
             else:
                 uncertain_parent = p.ppid in unreadable and any(pid == p.ppid for pid, _ in bound)
-                if pair in remembered or uncertain_parent or self.marker_source.matches(p.pid, marker):
-                    reason = 'unconfirmed' if uncertain_parent else 'marker_only'
+                try:
+                    matches = self.marker_source.matches(p.pid, marker)
+                except Exception:
+                    matches = None
+                if pair in remembered or uncertain_parent or matches is not False:
+                    reason = 'responsibility_unknown' if matches is None else ('unconfirmed' if uncertain_parent else 'marker_only')
                     result.append(ProcessMatch(p.pid, str(p.start), os.path.basename(p.executable), reason))
                     with closing(sqlite3.connect(self.store)) as db, db:
                         db.execute('INSERT OR IGNORE INTO tracker_unconfirmed VALUES (?,?,?)', (wake, *pair))

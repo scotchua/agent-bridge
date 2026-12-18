@@ -120,7 +120,7 @@ class WakeTests(unittest.TestCase):
         worker.join(5)
         self.assertFalse(worker.is_alive())
 
-    def test_failed_bind_kills_and_holds(self):
+    def test_failed_bind_does_not_kill_and_holds(self):
         killed = []
         self.adapter.start = lambda *args: 4321
         def fail(*args):
@@ -128,13 +128,13 @@ class WakeTests(unittest.TestCase):
         self.coordinator.bind = fail
         self.coordinator.kill = killed.append
         result = self.deliver()
-        self.assertEqual(killed, [4321])
+        self.assertEqual(killed, [])
         self.assertFalse(result.released)
         self.assertIn(result.wake_id, self.lifecycle.active_wakes())
         self.assertFalse(self.lifecycle.finish(result.wake_id))
         self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
 
-    def test_start_exception_with_pid_kills_and_holds(self):
+    def test_start_exception_with_pid_does_not_kill_and_holds(self):
         class SpawnError(Exception):
             pid = 4322
         def fail(*args):
@@ -143,7 +143,7 @@ class WakeTests(unittest.TestCase):
         killed = []
         self.coordinator.kill = killed.append
         result = self.deliver()
-        self.assertEqual(killed, [4322])
+        self.assertEqual(killed, [])
         self.assertFalse(result.released)
 
     def test_full_cycle(self):

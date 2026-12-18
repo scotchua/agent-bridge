@@ -3,8 +3,6 @@ from dataclasses import dataclass
 import hashlib
 import uuid
 import threading
-import os
-import signal
 from typing import Protocol
 
 from .messages import WITHHELD
@@ -59,7 +57,6 @@ class WakeCoordinator:
         self._launch_locks = {}
         self._cancelled = set()
         self.bind = bind or getattr(lifecycle.processes, "bind_launch", None)
-        self.kill = kill or (lambda pid: os.kill(pid, signal.SIGKILL))
         self.lifecycle.accounting_recover = self._recover_accounting
         self.lifecycle.recover()
 
@@ -88,8 +85,6 @@ class WakeCoordinator:
             route = None
         if not self.provenance or self.provenance.adapter is not self.adapter or not self.provenance.route_enabled(route):
             self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'provenance_unverified')
-            return WakeResult('refused', False)
-        if not self.caps.check_and_consume(thread_id, target_session_id):
             return WakeResult('refused', False)
         provider_config = self.registry.providers.get(target.provider)
         if provider_config is None:
@@ -147,25 +142,30 @@ class WakeCoordinator:
                 outcome = 'cancelled'
                 return WakeResult('refused', self.lifecycle.finish(wake_id, outcome), wake_id)
             with self._wake_lock(wake_id):
+                try:
+                    owned = self.ownership(target)
+                except Exception:
+                    owned = 'unknown'
+                if owned != 'closed':
+                    return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
+                if not self.caps.check_and_consume(thread_id, target_session_id):
+                    return WakeResult('refused', self.lifecycle.finish(wake_id), wake_id)
                 if wake_id in self._cancelled or not self.switches.is_enabled(target_session_id) or not self.lifecycle.launching(wake_id, target.provider):
                     outcome = 'cancelled'
                     return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
                 run_started = True
                 handle = None
+                bound = False
                 try:
                     handle = self.adapter.start(wake_id, target, prompt, ceiling)
                     if handle is not None:
                         if self.bind is None:
                             raise RuntimeError('Process binding unavailable')
                         self.bind(wake_id, handle)
+                        bound = True
                     self.lifecycle.launched(wake_id)
-                except Exception as exc:
-                    pid = handle if handle is not None else getattr(exc, 'pid', None)
-                    if pid is not None:
-                        try:
-                            self.kill(pid)
-                        except Exception:
-                            pass
+                except Exception:
+                    if not bound:
                         unbound = True
                         self.lifecycle.hold_unconfirmed(wake_id)
                     raise

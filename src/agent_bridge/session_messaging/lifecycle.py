@@ -55,6 +55,7 @@ class Lifecycle:
             db.execute('CREATE TABLE IF NOT EXISTS accounting_pending (wake TEXT PRIMARY KEY, provider TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS disabled (session TEXT PRIMARY KEY, reason TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS unbound_launches (wake TEXT PRIMARY KEY)')
+            db.execute("INSERT OR IGNORE INTO accounting_pending SELECT wake, 'unknown' FROM wakes WHERE state IN ('running', 'launching')")
         self.recover()
 
     def close(self):
@@ -146,16 +147,6 @@ class Lifecycle:
         with sqlite3.connect(self.path) as db:
             if db.execute('SELECT 1 FROM unbound_launches WHERE wake=?', (wake,)).fetchone():
                 return False
-        with sqlite3.connect(self.path) as db:
-            pending = db.execute('SELECT provider FROM accounting_pending WHERE wake=?', (wake,)).fetchone()
-        if pending:
-            if self.accounting_recover is None:
-                return False
-            try:
-                self.accounting_recover(wake, session, pending[0])
-                self.accounting_done(wake)
-            except Exception:
-                return self._fail(wake, session, 'usage_missing')
         if state in ('registered', 'running', 'launching'):
             try:
                 found = self.processes.find(wake)
@@ -166,6 +157,16 @@ class Lifecycle:
                 return self._fail(wake, session, 'termination_unconfirmed')
             with sqlite3.connect(self.path) as db:
                 db.execute("UPDATE wakes SET state='ended' WHERE wake=?", (wake,))
+        with sqlite3.connect(self.path) as db:
+            pending = db.execute('SELECT provider FROM accounting_pending WHERE wake=?', (wake,)).fetchone()
+        if pending:
+            if self.accounting_recover is None:
+                return False
+            try:
+                self.accounting_recover(wake, session, pending[0])
+                self.accounting_done(wake)
+            except Exception:
+                return self._fail(wake, session, 'usage_missing')
         try:
             self.branches.delete(wake)
             if not self.branches.verify_gone(wake):
@@ -194,20 +195,27 @@ class Lifecycle:
     def release_held(self, wake, receipt_reference):
         if self._lock.closed:
             raise RuntimeError('Lifecycle is closed')
-        with sqlite3.connect(self.path) as db:
-            if db.execute('SELECT 1 FROM accounting_pending WHERE wake=?', (wake,)).fetchone():
-                raise ValueError('Wake accounting is pending')
         if not receipt_reference or not self.approval_verifier(wake, receipt_reference):
             raise ValueError('Verified approval required')
         with sqlite3.connect(self.path) as db:
             row = db.execute("SELECT session,state FROM wakes WHERE wake=?", (wake,)).fetchone()
-        if not row or row[1] not in ('registered', 'running'):
+        if not row or row[1] not in ('registered', 'running', 'launching'):
             raise ValueError('Wake lease is not held')
         with sqlite3.connect(self.path) as db:
             held = db.execute("SELECT 1 FROM disabled WHERE session=? AND reason='termination_unconfirmed'", (row[0],)).fetchone()
-        if not held:
+        with sqlite3.connect(self.path) as db:
+            unbound = bool(db.execute('SELECT 1 FROM unbound_launches WHERE wake=?', (wake,)).fetchone()) or row[1] == 'launching'
+            pending = db.execute('SELECT provider FROM accounting_pending WHERE wake=?', (wake,)).fetchone()
+        if not held and not unbound:
             raise ValueError('Wake lease is not held for unconfirmed termination')
-        found = self.processes.find(wake)
+        if unbound:
+            if self.accounting_recover is None:
+                raise ValueError('Wake accounting is pending')
+            self.accounting_recover(wake, row[0], pending[0] if pending else 'unknown')
+            self.accounting_done(wake)
+        elif pending:
+            raise ValueError('Wake accounting is pending')
+        found = [] if unbound else self.processes.find(wake)
         if any(p.reason != 'marker_only' for p in found):
             raise ValueError('Bound processes remain')
         remaining = [{'pid': p.pid, 'start': p.start, 'executable': p.executable} for p in found]
@@ -215,6 +223,7 @@ class Lifecycle:
         if not self.branches.verify_gone(wake):
             raise ValueError('Branch deletion unconfirmed')
         with sqlite3.connect(self.path) as db:
+            db.execute('DELETE FROM unbound_launches WHERE wake=?', (wake,))
             db.execute('INSERT INTO held_releases VALUES (?,?,?,?)',
                        (wake, receipt_reference, json.dumps(remaining), self.clock()))
             db.execute("UPDATE wakes SET state='released with possible child' WHERE wake=?", (wake,))
