@@ -330,6 +330,13 @@ class PosixPlatform:
                         continue
                     except (OSError, ValueError):
                         unregister(stream)
+                        if abort_on_stdout_line is not None and not aborted:
+                            # Review GP2-C12: in a guarded run a read fault is
+                            # not EOF. Output after it was never checked, so
+                            # the run is aborted and cannot count as success.
+                            aborted = True
+                            abort_detail = {"reason": "stream_read_error", "stream": name}
+                            break
                         continue
                     if not chunk:
                         unregister(stream)

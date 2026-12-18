@@ -298,6 +298,76 @@ class PreflightGeminiTests(unittest.TestCase):
             preflight.assert_peer_mcp_disabled("gemini", bad_fmt, env)
 
 
+class GuardedStreamReadTests(unittest.TestCase):
+    """Review GP2-C11 / GP2-C12, through the current platform's reader."""
+
+    def _spawn(self, code: str):
+        import subprocess
+        kwargs: dict = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        return subprocess.Popen([sys.executable, "-I", "-c", code], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+
+    def _reap(self, proc) -> None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait(timeout=10)
+
+    def test_short_flushed_record_aborts_before_eof(self) -> None:
+        # GP2-C11: a short record flushed while stdout stays open must reach the
+        # line check promptly, not after a full buffer or EOF.
+        import time
+        proc = self._spawn(
+            "import sys,time; sys.stdout.write('{\"event\":\"tool\"}\\n'); sys.stdout.flush(); time.sleep(30)")
+        started = time.monotonic()
+        try:
+            _, aborted, detail = platform.read_streams_with_line_abort(
+                proc, "", 20.0, 1 << 20, 1 << 20, 0.5,
+                lambda line: {"reason": "seen"} if b"tool" in line else None)
+        finally:
+            self._reap(proc)
+        self.assertTrue(aborted)
+        self.assertEqual(detail, {"reason": "seen"})
+        self.assertLess(time.monotonic() - started, 10.0)
+
+    def test_read_fault_in_guarded_run_is_not_eof(self) -> None:
+        # GP2-C12: a read error after valid output aborts the guarded run.
+        proc = self._spawn(
+            "import sys,time; sys.stdout.write('{\"ok\":1}\\n'); sys.stdout.flush(); time.sleep(1)")
+        real = proc.stdout
+        calls = {"n": 0}
+
+        class Faulty:
+            def fileno(self):
+                return real.fileno()
+
+            def read(self, n=-1):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return os.read(real.fileno(), n if n and n > 0 else 65536)
+                raise OSError("simulated read fault")
+
+            read1 = read
+
+            def close(self):
+                real.close()
+
+        proc.stdout = Faulty()
+        try:
+            _, aborted, detail = platform.read_streams_with_line_abort(
+                proc, "", 20.0, 1 << 20, 1 << 20, 0.5, lambda line: None)
+        finally:
+            self._reap(proc)
+        self.assertTrue(aborted)
+        self.assertEqual(detail["reason"], "stream_read_error")
+        self.assertEqual(detail["stream"], "stdout")
+
+
 class GeminiPeerLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
         self._orig_reader = claude_token._reader

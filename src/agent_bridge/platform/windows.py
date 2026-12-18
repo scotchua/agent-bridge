@@ -26,6 +26,10 @@ from typing import Any, Iterator
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+#: Reader-thread event meaning "this stream's read failed", distinct from EOF
+#: (None) so a guarded run can fail closed (review GP2-C12).
+READ_ERROR = object()
+
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_SET_QUOTA = 0x0100
 PROCESS_TERMINATE = 0x0001
@@ -777,8 +781,13 @@ class WindowsPlatform:
         aborted = False
         abort_detail: Any = None
         stdout_line_buf = bytearray()
+        read_error = READ_ERROR
 
         def reader(name: str, stream: Any) -> None:
+            # Review GP2-C11: read1 returns as soon as the pipe has any data
+            # (one underlying ReadFile), so a short flushed record reaches the
+            # line check at once instead of waiting for 64 KiB or EOF.
+            read = getattr(stream, "read1", None) or stream.read
             try:
                 while not stop.is_set():
                     room = caps[name] - len(buffers[name])
@@ -786,7 +795,7 @@ class WindowsPlatform:
                         cap_exceeded.set()
                         events.put((name, b""))
                         break
-                    chunk = stream.read(min(65536, room + 1))
+                    chunk = read(min(65536, room + 1))
                     if chunk:
                         buffers[name].extend(chunk[:room])
                         if len(chunk) > room or len(buffers[name]) >= caps[name]:
@@ -795,7 +804,8 @@ class WindowsPlatform:
                     if not chunk or cap_exceeded.is_set():
                         break
             except (OSError, ValueError):
-                events.put((name, None))
+                # Review GP2-C12: a read fault is reported as such, not as EOF.
+                events.put((name, read_error))
             finally:
                 # This thread owns the stream.  Closing it here is safe only
                 # after its read returned; closing it from the coordinating
@@ -850,6 +860,15 @@ class WindowsPlatform:
                     name, chunk = events.get(
                         timeout=min(0.05, max(0.0, deadline - time.monotonic())))
                 except queue.Empty:
+                    continue
+                if chunk is read_error:
+                    open_streams.discard(name)
+                    if abort_on_stdout_line is not None and not aborted:
+                        # Output after the fault was never checked: abort so
+                        # the run cannot count as success (review GP2-C12).
+                        aborted = True
+                        abort_detail = {"reason": "stream_read_error", "stream": name}
+                        break
                     continue
                 if chunk is None:
                     open_streams.discard(name)
