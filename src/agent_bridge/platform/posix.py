@@ -205,10 +205,44 @@ class PosixPlatform:
         stdout_cap: int,
         stderr_cap: int,
         post_exit_drain_seconds: float,
-    ) -> tuple[bytes, bytes, bool, bool, bool]:
+    ) -> base.StreamReadResult:
+        result, _, _ = self._read_streams_impl(
+            proc, stdin_data, timeout, stdout_cap, stderr_cap, post_exit_drain_seconds,
+            abort_on_stdout_line=None,
+        )
+        return result
+
+    def read_streams_with_line_abort(
+        self,
+        proc: subprocess.Popen[bytes],
+        stdin_data: str,
+        timeout: float,
+        stdout_cap: int,
+        stderr_cap: int,
+        post_exit_drain_seconds: float,
+        abort_on_stdout_line: Any,
+    ) -> tuple[base.StreamReadResult, bool, Any]:
+        return self._read_streams_impl(
+            proc, stdin_data, timeout, stdout_cap, stderr_cap, post_exit_drain_seconds,
+            abort_on_stdout_line=abort_on_stdout_line,
+        )
+
+    def _read_streams_impl(
+        self,
+        proc: subprocess.Popen[bytes],
+        stdin_data: str,
+        timeout: float,
+        stdout_cap: int,
+        stderr_cap: int,
+        post_exit_drain_seconds: float,
+        abort_on_stdout_line: Any = None,
+    ) -> tuple[base.StreamReadResult, bool, Any]:
         timed_out = False
         cap_exceeded = False
         descendant_held_pipes = False
+        aborted = False
+        abort_detail: Any = None
+        stdout_line_buf = bytearray()
 
         # Non-blocking selector loop, no reader threads.
         buffers: dict[str, bytearray] = {
@@ -296,6 +330,13 @@ class PosixPlatform:
                         continue
                     except (OSError, ValueError):
                         unregister(stream)
+                        if abort_on_stdout_line is not None and not aborted:
+                            # Review GP2-C12: in a guarded run a read fault is
+                            # not EOF. Output after it was never checked, so
+                            # the run is aborted and cannot count as success.
+                            aborted = True
+                            abort_detail = {"reason": "stream_read_error", "stream": name}
+                            break
                         continue
                     if not chunk:
                         unregister(stream)
@@ -303,14 +344,33 @@ class PosixPlatform:
                     buffer = buffers[name]
                     room = caps[name] - len(buffer)
                     if room > 0:
-                        buffer.extend(chunk[:room])
+                        added = chunk[:room]
+                        buffer.extend(added)
+                        if name == "stdout" and abort_on_stdout_line is not None and not aborted:
+                            stdout_line_buf.extend(added)
+                            while b"\n" in stdout_line_buf:
+                                line_bytes, _, rest = stdout_line_buf.partition(b"\n")
+                                stdout_line_buf = bytearray(rest)
+                                detail = abort_on_stdout_line(bytes(line_bytes))
+                                if detail:
+                                    aborted = True
+                                    abort_detail = detail
+                                    break
+                    if aborted:
+                        break
                     if len(buffer) >= caps[name]:
                         cap_exceeded = True
                         break
-                if cap_exceeded:
+                if cap_exceeded or aborted:
                     break
                 if not selector.get_map() and proc.poll() is not None:
                     break
+            if (not aborted and not timed_out and not cap_exceeded
+                    and abort_on_stdout_line is not None and stdout_line_buf):
+                detail = abort_on_stdout_line(bytes(stdout_line_buf))
+                if detail:
+                    aborted = True
+                    abort_detail = detail
         finally:
             for stream in list(registered):
                 unregister(stream)
@@ -322,10 +382,14 @@ class PosixPlatform:
                         pass
             selector.close()
 
-        return base.StreamReadResult(
-            stdout=bytes(buffers["stdout"]),
-            stderr=bytes(buffers["stderr"]),
-            timed_out=timed_out,
-            cap_exceeded=cap_exceeded,
-            descendant_held_pipes=descendant_held_pipes,
+        return (
+            base.StreamReadResult(
+                stdout=bytes(buffers["stdout"]),
+                stderr=bytes(buffers["stderr"]),
+                timed_out=timed_out,
+                cap_exceeded=cap_exceeded,
+                descendant_held_pipes=descendant_held_pipes,
+            ),
+            aborted,
+            abort_detail,
         )

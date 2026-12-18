@@ -276,16 +276,6 @@ def resolve(home: str | os.PathLike[str] | None = None,
     return RouteSetting(merged, SOURCE_LEGACY, fallback_reason, path)
 
 
-def gemini_client_derived_enabled() -> bool:
-    """Only a valid, descriptor-verified operator document can opt in."""
-    document, _ = _read_document(settings_path(), owner_only=True)
-    if document is None or not _supported_version(document.get("version")):
-        return False
-    if "client_derived_routes" in document and parse_routes(document["client_derived_routes"]) is None:
-        return False
-    return document.get("gemini_client_derived_enabled") is True
-
-
 def client_derived_routes(home: str | os.PathLike[str] | None = None,
                           environ: Mapping[str, str] | None = None, *,
                           legacy: Iterable[Iterable[str]] | None = None) -> frozenset[str]:

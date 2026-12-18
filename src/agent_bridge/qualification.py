@@ -37,7 +37,7 @@ def _canonical(value: Any) -> str:
 
 def identity(component: str, inventory: dict[str, Any]) -> dict[str, Any]:
     """Return the complete stable identity for one qualifying component."""
-    if component in {"claude", "codex", "codex_model"}:
+    if component in {"claude", "codex", "gemini", "codex_model"}:
         executable = "codex" if component == "codex_model" else component
         entry = dict(inventory.get("executables", {}).get(executable, {}))
         path = entry.get("path")
@@ -79,7 +79,7 @@ def key(component: str, inventory: dict[str, Any]) -> str:
 
 
 def provider(component: str) -> str:
-    return "codex" if component == "codex_model" else component if component in {"claude", "codex"} else "local"
+    return "codex" if component == "codex_model" else component if component in {"claude", "codex", "gemini"} else "local"
 
 
 def _settings(home: str) -> dict[str, Any]:

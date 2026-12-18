@@ -40,7 +40,9 @@ def auth_status(peer: str, executable: str, env: dict[str, str]) -> dict[str, An
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
         env.update(claude_token.child_auth_env())
     argv = [executable, *(["--safe-mode", "--setting-sources", "", "auth", "status"]
-                         if peer == "claude" else ["login", "status"])]
+                         if peer == "claude"
+                         else ["login", "--status"] if peer == "gemini"
+                         else ["login", "status"])]
     # No caller cwd, stdin, raw output, or credentials enter the report.
     with tempfile.TemporaryDirectory(prefix="agent-bridge-health-") as cwd:
         result = runner.run(argv, cwd=cwd, env=runner.env_with_script_runtime(executable, env), stdin_data="", timeout=20,
@@ -72,6 +74,14 @@ def auth_status(peer: str, executable: str, env: dict[str, str]) -> dict[str, An
         }.items():
             if value.get(key) in allowed:
                 report[key] = value[key]
+    elif peer == "gemini":
+        text = (result.stdout + result.stderr).decode("utf-8", "replace").lower()
+        if "not authenticated" in text or "not logged in" in text or "not signed in" in text:
+            report["state"] = "not_signed_in"
+        elif result.returncode == 0:
+            report.update(state="signed_in", authMethod="agy_login")
+        elif result.returncode == 1:
+            report["state"] = "not_signed_in"
     else:
         text = (result.stdout + result.stderr).decode("utf-8", "replace").lower()
         if "not logged in" in text or "no credentials" in text:
@@ -146,6 +156,12 @@ def inspect_peer(cfg: Config, peer: str) -> dict[str, Any]:
         if report["credential_source"] == "setup_token" and report["auth"]["state"] == "not_signed_in":
             # A rejected/revoked token is distinct from the calendar warning.
             report["recovery"] = "The Claude bridge token was rejected or expired. Run `claude setup-token` and store the new token (see docs/bridge-health.md)."
+    elif peer == "gemini":
+        report["recovery"] = (
+            "Gemini peer runs use the configured agy executable with --sandbox --no-server "
+            "--disable-slash-commands and paid API/Vertex/ADC variables stripped. Run `agy login` "
+            "if signed out."
+        )
     else:
         report["auth_file_present"] = os.path.isfile(os.path.join(env["CODEX_HOME"], "auth.json"))
         report["recovery"] = (
@@ -158,7 +174,12 @@ def inspect_peer(cfg: Config, peer: str) -> dict[str, Any]:
 
 
 def cmd_health(cfg: Config, args: Any) -> int:
-    peers = (args.peer,) if args.peer else ("claude", "codex")
+    default_peers = (
+        ("claude", "codex", "gemini")
+        if (hasattr(cfg, "peer_enabled") and cfg.peer_enabled("gemini"))
+        else ("claude", "codex")
+    )
+    peers = (args.peer,) if args.peer else default_peers
     reports = [inspect_peer(cfg, peer) for peer in peers]
     report = {"checked_at": store.utc_now(),
               "effective_config_sha256": effective_config_sha256(cfg.raw),

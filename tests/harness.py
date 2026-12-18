@@ -40,7 +40,7 @@ def check(name: str, condition: bool, detail: str = "") -> bool:
 class Sandbox:
     """A throwaway state root plus a config pointed at the fake executables."""
 
-    def __init__(self, **overrides: Any):
+    def __init__(self, *, enable_gemini: bool = False, **overrides: Any):
         self.root = tempfile.mkdtemp(prefix="agent-bridge-test-")
         self._previous_home = os.environ.get("HOME")
         if self._previous_home == _INITIAL_HOME:
@@ -67,6 +67,14 @@ class Sandbox:
             "codex_home": os.path.join(self.state, "codex-home"),
             "timeout_seconds": 20, "grace_seconds": 1,
         })
+        has_gemini_overrides = enable_gemini or any(k.startswith("gemini.") for k in overrides)
+        if has_gemini_overrides:
+            fake_gemini = self._executable_for(os.path.join(FAKES, "fake_gemini.py"))
+            base["peers"]["gemini"].update({
+                "executable": fake_gemini,
+                "allowed_versions": ["1.6.0"],
+                "timeout_seconds": 20, "grace_seconds": 1,
+            })
         for key, value in overrides.items():
             if key == "limits":
                 base["limits"].update(value)
@@ -78,6 +86,8 @@ class Sandbox:
                 base["peers"]["claude"][key.split(".", 1)[1]] = value
             elif key.startswith("codex."):
                 base["peers"]["codex"][key.split(".", 1)[1]] = value
+            elif key.startswith("gemini."):
+                base["peers"]["gemini"][key.split(".", 1)[1]] = value
             else:
                 base[key] = value
         self.config_path = os.path.join(self.root, "broker.json")
@@ -106,7 +116,12 @@ class Sandbox:
         """
         base = json.load(open(self.config_path))
         for key, value in extra.items():
-            peer = "claude" if key.startswith("FAKE_CLAUDE") else "codex"
+            if key.startswith("FAKE_CLAUDE"):
+                peer = "claude"
+            elif key.startswith("FAKE_GEMINI"):
+                peer = "gemini"
+            else:
+                peer = "codex"
             base["peers"][peer].setdefault("extra_env", {})[key] = value
         with open(self.config_path, "w", encoding="utf-8") as handle:
             json.dump(base, handle, indent=2)
@@ -114,7 +129,7 @@ class Sandbox:
 
     def clear_env(self) -> None:
         for key in list(os.environ):
-            if key.startswith(("FAKE_CLAUDE", "FAKE_CODEX")):
+            if key.startswith(("FAKE_CLAUDE", "FAKE_CODEX", "FAKE_GEMINI")):
                 del os.environ[key]
 
     def marker(self, name: str) -> str:
@@ -147,14 +162,16 @@ class Sandbox:
             f"  traceback: {trace or '(none)'}")
 
     def consult(self, caller: str, prompt: str = "Is this design sound?",
-                classification: str = "internal", **extra: Any) -> dict[str, Any]:
+                classification: str = "internal", peer: str | None = None,
+                **extra: Any) -> dict[str, Any]:
         args = {"prompt": prompt, "source_classification": classification, **extra}
-        return broker.start(self.cfg, caller, args)
+        return broker.start(self.cfg, caller, args, peer=peer)
 
-    def run_to_completion(self, caller: str, **kwargs: Any) -> tuple[dict, dict, dict]:
-        started = self.consult(caller, **kwargs)
+    def run_to_completion(self, caller: str, *, peer: str | None = None,
+                          **kwargs: Any) -> tuple[dict, dict, dict]:
+        started = self.consult(caller, peer=peer, **kwargs)
         status = self.wait(started["job_id"])
-        result = broker.read(self.cfg, caller, {"job_id": started["job_id"]})
+        result = broker.read(self.cfg, caller, {"job_id": started["job_id"]}, peer=peer)
         return started, status, result
 
     def provenance(self, job_id: str) -> dict[str, Any]:

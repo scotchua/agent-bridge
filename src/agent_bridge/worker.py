@@ -27,7 +27,7 @@ import traceback
 from typing import Any
 
 from . import broker, envelope, preflight, provenance, receipts, registry, runner, schema_validate, send_binding, store
-from .backends import claude_backend, codex_backend
+from .backends import claude_backend, codex_backend, gemini_backend
 from .backends.base import PeerOutcome, argv_shape
 from .config import Config, load as load_config
 from .errors import CORRECTIVE, DETERMINISTIC, TRANSIENT, ErrorCategory, BrokerError
@@ -79,6 +79,13 @@ def _run_peer(
             cfg, prompt=prompt, schema=schema, session_id=session_id,
             resume=resume, workspace=workspace, attempt_dir=attempt_dir,
             deadline=deadline, research=research, caller=caller,
+        )
+    if peer == "gemini":
+        return gemini_backend.run_consultation(
+            cfg, prompt=prompt, schema_file=schema_file,
+            conversation_id=peer_session_id, resume=resume,
+            workspace=workspace, attempt_dir=attempt_dir,
+            deadline=deadline, research=research,
         )
     return codex_backend.run_consultation(
         cfg, prompt=prompt, schema_file=schema_file,

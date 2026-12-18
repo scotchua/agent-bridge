@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tomllib
@@ -117,7 +118,7 @@ def observed_version(
 
 
 #: What each peer's CLI is called on PATH, when the config does not pin a path.
-DEFAULT_EXECUTABLE_NAMES = {"claude": "claude", "codex": "codex"}
+DEFAULT_EXECUTABLE_NAMES = {"claude": "claude", "codex": "codex", "gemini": "agy"}
 
 
 def discover_executable(peer: str) -> str | None:
@@ -133,6 +134,15 @@ def discover_executable(peer: str) -> str | None:
 
 def resolve_executable(cfg: Config | None, peer: str) -> str | None:
     """Prefer a usable configured executable, otherwise discover it on PATH."""
+    if cfg is not None and peer == "gemini":
+        if not cfg.peer_enabled("gemini"):
+            return None
+        pinned = cfg.peer("gemini").get("executable")
+        if isinstance(pinned, str) and pinned.strip():
+            pinned = os.path.expanduser(pinned.strip())
+            if os.path.isfile(pinned) and os.access(pinned, os.X_OK):
+                return pinned
+        return None
     pinned = cfg.peer(peer).get("executable") if cfg is not None else None
     if isinstance(pinned, str) and pinned:
         pinned = os.path.expanduser(pinned)
@@ -404,6 +414,40 @@ def assert_peer_mcp_disabled(
             if env.get("CODEX_HOME") != codex_home:
                 raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
             assert_peer_home_has_no_config(codex_home)
+        return
+
+    if peer == "gemini":
+        if any(flag not in argv for flag in ("--sandbox", "--no-server", "--disable-slash-commands")):
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        if any(
+            token == "--dangerously-skip-permissions"
+            or token.startswith("--dangerously-skip-permissions=")
+            for token in argv
+        ):
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        if _argv_flag_values(argv, "--output-format") != ["stream-json"]:
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        # Review GP2-C4: the prompt goes on stdin, so argv must carry no prompt
+        # flag, and no flag that resumes another session or reaches outside.
+        if _argv_flag_values(argv, "--input-format") != ["stream-json"]:
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        # Review GP2-C1: the no-tools consultation agent must be selected.
+        agents = _argv_flag_values(argv, "--agent")
+        if len(agents) != 1 or not re.match(r"^agent-bridge-consult-[0-9a-f]{16}$", agents[0]):
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        forbidden = ("-p", "--print", "--prompt", "-i", "--prompt-interactive", "-c", "--continue",
+                     "--remote-agent", "--remote-control", "--hub", "--server", "--add-dir")
+        if any(token in forbidden or token.split("=", 1)[0] in forbidden for token in argv[1:]):
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        schemas = _argv_flag_values(argv, "--json-schema")
+        if len(schemas) != 1 or not schemas[0]:
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        timeouts = _argv_flag_values(argv, "--print-timeout")
+        if len(timeouts) != 1 or not timeouts[0]:
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        for banned in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"):
+            if banned in env:
+                raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
         return
 
     raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)

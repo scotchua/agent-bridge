@@ -807,6 +807,15 @@ On macOS, repeat a negative restricted-shell check in normal Terminal with
 Keychain access before replacing login. See the [health runbook](docs/bridge-health.md)
 and [September 6 investigation](docs/audits/connectivity-investigation-2026-09-06.md).
 
-The `gemini` caller can consult the existing Claude and Codex peers. It is
-internal-only by default: client-derived input also requires the explicit
-`gemini_client_derived_enabled` broker setting and the normal peer route opt-in.
+## Gemini peer & caller support
+
+Gemini (via Google Antigravity `agy`) participates in three-way consultation alongside Claude and Codex under the same operator privacy controls:
+
+- **Client-derived parity:** `client_derived` routing uses the single `client_derived_routes` operator setting (`~/.codex-job-runner/operator-settings.json` or `~/.codex-bridge/operator-settings.json`, opt-in `"peer"`) identically for all three services (`claude`, `codex`, `gemini`) as both caller and peer. Repo defaults keep `client_derived` disabled everywhere.
+- **Disabled by default as peer:** `config/broker.json` ships `peers.gemini.executable: null`. Only when `peers.gemini.executable` points to a configured executable do `claude` and `codex` callers receive `gemini_start`/`continue`/`poll`/`cancel`/`read`/`close` tools; `agy` is never auto-discovered from `PATH` when loading a broker config.
+- **Headless isolation:** Gemini peer runs invoke `agy --sandbox --no-server --disable-slash-commands --input-format stream-json --output-format stream-json --json-schema <schema> --print-timeout <N>s --agent <name>` in an empty per-attempt workspace with `AGENT_BRIDGE_DEPTH=1` and paid API/Vertex/ADC variables (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `AGY_ADC_AUTH`) stripped. The prompt goes over stdin, never argv. The configured executable is required; `agy` is never looked up on `PATH`.
+- **No tools, three layers:** each attempt writes a no-tools agent (`tools: [finish]`) under a random per-attempt name, and `init.agent` must echo that exact name before any other record. A workspace `PreToolUse` hook (`.agents/hooks.json`, running `backends/gemini_tool_gate.py`) denies every tool except `finish` before it runs. Stdout is also checked line by line while the peer runs: a tool step, an unknown or malformed record, a record before the agent confirmation, or a stdout read error terminates the peer's process tree at once and fails closed with `PEER_TOOL_USE_REFUSED` (deterministic, never retried). Separately, a run that ends without a verified agent confirmation is never accepted as an answer; timeout and output-cap limits still apply first.
+- **Upgrade note:** the former Gemini-only `gemini_client_derived_enabled` setting is gone. An operator who already opted `client_derived_routes` into `"peer"` gets client-derived routing for Gemini too as soon as the Gemini peer is enabled; review that setting before enabling it.
+- **Known limit (agy 1.6.0):** agy keeps `manage_task` (this conversation's own background tasks) declared even under a no-tools agent, and it fails open on a workspace hook that cannot start, times out or prints unparseable output. If the gate fails that way, `manage_task` could run before the stdout check stops the peer. This residual is accepted by the operator; it closes when agy offers fail-closed workspace hooks or a way to remove the tool. Research mode is not available for the Gemini peer.
+- **Canaries:** `canaries/run_canaries.py` supports `--direction claude-to-gemini` and `--direction codex-to-gemini` in addition to `gemini-to-claude`, `gemini-to-codex`, `claude-to-codex`, and `codex-to-claude`.
+

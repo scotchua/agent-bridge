@@ -26,6 +26,10 @@ from typing import Any, Iterator
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+#: Reader-thread event meaning "this stream's read failed", distinct from EOF
+#: (None) so a guarded run can fail closed (review GP2-C12).
+READ_ERROR = object()
+
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_SET_QUOTA = 0x0100
 PROCESS_TERMINATE = 0x0001
@@ -742,6 +746,200 @@ class WindowsPlatform:
             timed_out=timed_out,
             cap_exceeded=cap_exceeded.is_set(),
             descendant_held_pipes=descendant_held_pipes,
+        )
+
+    def read_streams_with_line_abort(
+        self,
+        proc: subprocess.Popen[bytes],
+        stdin_data: str,
+        timeout: float,
+        stdout_cap: int,
+        stderr_cap: int,
+        post_exit_drain_seconds: float,
+        abort_on_stdout_line: Any,
+    ) -> tuple[base.StreamReadResult, bool, Any]:
+        return self._read_streams_impl(
+            proc, stdin_data, timeout, stdout_cap, stderr_cap, post_exit_drain_seconds,
+            abort_on_stdout_line=abort_on_stdout_line,
+        )
+
+    def _read_streams_impl(
+        self,
+        proc: subprocess.Popen[bytes],
+        stdin_data: str,
+        timeout: float,
+        stdout_cap: int,
+        stderr_cap: int,
+        post_exit_drain_seconds: float,
+        abort_on_stdout_line: Any = None,
+    ) -> tuple[base.StreamReadResult, bool, Any]:
+        events: queue.Queue[tuple[str, bytes | None]] = queue.Queue()
+        stop = threading.Event()
+        cap_exceeded = threading.Event()
+        buffers = {"stdout": bytearray(), "stderr": bytearray()}
+        caps = {"stdout": max(0, stdout_cap), "stderr": max(0, stderr_cap)}
+        aborted = False
+        abort_detail: Any = None
+        stdout_line_buf = bytearray()
+        read_error = READ_ERROR
+
+        def reader(name: str, stream: Any) -> None:
+            # Review GP2-C11: read1 returns as soon as the pipe has any data
+            # (one underlying ReadFile), so a short flushed record reaches the
+            # line check at once instead of waiting for 64 KiB or EOF.
+            read = getattr(stream, "read1", None) or stream.read
+            try:
+                while not stop.is_set():
+                    room = caps[name] - len(buffers[name])
+                    if room <= 0:
+                        cap_exceeded.set()
+                        events.put((name, b""))
+                        break
+                    chunk = read(min(65536, room + 1))
+                    if chunk:
+                        buffers[name].extend(chunk[:room])
+                        if len(chunk) > room or len(buffers[name]) >= caps[name]:
+                            cap_exceeded.set()
+                    events.put((name, chunk or None))
+                    if not chunk or cap_exceeded.is_set():
+                        break
+            except (OSError, ValueError):
+                # Review GP2-C12: a read fault is reported as such, not as EOF.
+                events.put((name, read_error))
+            finally:
+                # This thread owns the stream.  Closing it here is safe only
+                # after its read returned; closing it from the coordinating
+                # thread while ReadFile is pending can block forever.
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
+
+        def writer() -> None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(stdin_data.encode("utf-8"))
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            finally:
+                # As with the readers, this thread owns stdin while write()
+                # may be pending.  It closes stdin itself once it is done.
+                if proc.stdin is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        proc.stdin.close()
+
+        open_streams = {"stdout", "stderr"}
+        threads = []
+        for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+            if stream is not None:
+                thread = threading.Thread(target=reader, args=(name, stream), daemon=True)
+                thread.start()
+                threads.append(thread)
+            else:
+                open_streams.discard(name)
+        input_thread = threading.Thread(target=writer, daemon=True)
+        input_thread.start()
+
+        timed_out = False
+        descendant_held_pipes = False
+        deadline = time.monotonic() + timeout
+        exited_at: float | None = None
+        try:
+            while open_streams:
+                if cap_exceeded.is_set():
+                    break
+                now = time.monotonic()
+                if now >= deadline:
+                    timed_out = True
+                    break
+                if proc.poll() is not None:
+                    if exited_at is None:
+                        exited_at = now
+                    if now - exited_at > post_exit_drain_seconds:
+                        descendant_held_pipes = True
+                        break
+                try:
+                    name, chunk = events.get(
+                        timeout=min(0.05, max(0.0, deadline - time.monotonic())))
+                except queue.Empty:
+                    continue
+                if chunk is read_error:
+                    open_streams.discard(name)
+                    if abort_on_stdout_line is not None and not aborted:
+                        # Output after the fault was never checked: abort so
+                        # the run cannot count as success (review GP2-C12).
+                        aborted = True
+                        abort_detail = {"reason": "stream_read_error", "stream": name}
+                        break
+                    continue
+                if chunk is None:
+                    open_streams.discard(name)
+                    continue
+                if name == "stdout" and abort_on_stdout_line is not None and not aborted:
+                    stdout_line_buf.extend(chunk)
+                    while b"\n" in stdout_line_buf:
+                        line_bytes, _, rest = stdout_line_buf.partition(b"\n")
+                        stdout_line_buf = bytearray(rest)
+                        detail = abort_on_stdout_line(bytes(line_bytes))
+                        if detail:
+                            aborted = True
+                            abort_detail = detail
+                            break
+                    if aborted:
+                        break
+            if (not aborted and not timed_out and not cap_exceeded.is_set()
+                    and abort_on_stdout_line is not None and stdout_line_buf):
+                detail = abort_on_stdout_line(bytes(stdout_line_buf))
+                if detail:
+                    aborted = True
+                    abort_detail = detail
+        finally:
+            stop.set()
+            io_threads = [*threads, input_thread]
+            must_terminate_tree = (
+                timed_out or cap_exceeded.is_set() or descendant_held_pipes or aborted
+            )
+            if not must_terminate_tree:
+                # An EOF event is sent just before a reader returns.  Give that
+                # normal path a bounded chance to finish before treating a
+                # still-live IO owner as a reason to terminate the tree.
+                for thread in io_threads:
+                    thread.join(timeout=STREAM_THREAD_JOIN_SECONDS)
+                must_terminate_tree = any(thread.is_alive() for thread in io_threads)
+            if must_terminate_tree:
+                # The whole TREE, not only the leader.  A leader can exit while
+                # a descendant still owns stdout or stderr, so poll() cannot
+                # decide whether the Job Object must be terminated.  Failure
+                # to terminate is intentionally not treated as containment:
+                # the daemon reader remains detached and the incomplete-output
+                # flag keeps any captured prefix from becoming a response.
+                with contextlib.suppress(Exception):
+                    self.terminate_process_tree(proc.pid, 0.0)
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError, ValueError):
+                        proc.kill()
+                    with contextlib.suppress(
+                            OSError, ValueError, subprocess.TimeoutExpired):
+                        proc.wait(timeout=min(
+                            PROCESS_CLEANUP_WAIT_SECONDS,
+                            max(0.0, deadline - time.monotonic())))
+
+            # Do not synchronously close proc.stdin/stdout/stderr here.  Each
+            # stream is owned and closed by its writer or reader thread.  A
+            # bounded join lets ordinary Job Object cleanup release those
+            # threads while a descendant outside the job cannot make this
+            # method, and therefore the worker's deadline, hang forever.
+            for thread in io_threads:
+                thread.join(timeout=STREAM_THREAD_JOIN_SECONDS)
+
+        return (
+            base.StreamReadResult(
+                stdout=bytes(buffers["stdout"]),
+                stderr=bytes(buffers["stderr"]),
+                timed_out=timed_out,
+                cap_exceeded=cap_exceeded.is_set(),
+                descendant_held_pipes=descendant_held_pipes,
+            ),
+            aborted,
+            abort_detail,
         )
 
     def _create_job(self, name: str) -> int:

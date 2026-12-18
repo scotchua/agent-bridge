@@ -56,6 +56,7 @@ class ErrorCategory(str, enum.Enum):
     PEER_SESSION_ID_MISSING = "peer_session_id_missing"
     PEER_SESSION_MIGRATED = "peer_session_migrated"
     PEER_CONTRACT_VERSION_MISMATCH = "peer_contract_version_mismatch"
+    PEER_TOOL_USE_REFUSED = "peer_tool_use_refused"
     PEER_TIMEOUT = "peer_timeout"
 
     # Transient.  At most one retry.
@@ -105,6 +106,7 @@ DETERMINISTIC: frozenset[ErrorCategory] = frozenset({
     ErrorCategory.MODEL_ACTIVATION_REFUSED,
     ErrorCategory.MODEL_RETIRED_START_NEW,
     ErrorCategory.PEER_SESSION_ID_MISSING,
+    ErrorCategory.PEER_TOOL_USE_REFUSED,
     ErrorCategory.GATE_TIMEOUT,
     ErrorCategory.CANCELLED,
 })
@@ -235,6 +237,10 @@ _HINTS: dict[ErrorCategory, str] = {
         "Peer time budget exhausted. External process-tree termination was "
         "requested if the peer started. Shorten or decompose the question "
         "before submitting another consultation."
+    ),
+    ErrorCategory.PEER_TOOL_USE_REFUSED: (
+        "The peer attempted to invoke a tool during a consultation-only turn; "
+        "its process group was terminated immediately."
     ),
     ErrorCategory.WORKER_DIED: "Worker process died without recording a terminal state.",
     ErrorCategory.RETRY_EXHAUSTED: "Retry budget exhausted.",
