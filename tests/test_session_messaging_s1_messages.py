@@ -63,6 +63,41 @@ class MessageTests(unittest.TestCase):
             r.opt_out(one)
             with self.assertRaises(ValueError): m.submit(two, 'one', 'hi', 'internal', {}, thread='t', kind='notice')
 
+    def test_commit_failure_after_audit_is_compensated(self):
+        """S1R-28: a failed commit leaves submit followed by refuse/invalid."""
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            a = Audit(Path(d)/'audit')
+            r = Registry(Path(d)/'registry', a, ['/v'], process_info=lambda pid: 'start')
+            r.verified_modes = {(name, 'tui'): ['/v'] for name in ('claude', 'codex')}
+            sender = SessionRecord('codex', 'one', 1, 2, '/v', '/w', 'start')
+            target = SessionRecord('claude', 'two', 3, 4, '/v', '/w', 'start')
+            for record in (sender, target):
+                r.register(record, verified_mode=(record.provider, 'tui')); r.opt_in(record)
+            m = MessageStore(Path(d)/'messages', r, a)
+            real_connect = sqlite3.connect
+            class FailingCommit:
+                def __init__(self, *args, **kwargs): self.db = real_connect(*args, **kwargs)
+                def __enter__(self): return self.db
+                def __exit__(self, *exc):
+                    self.db.rollback(); self.db.close()
+                    if exc[0] is None:
+                        raise sqlite3.OperationalError('commit failed')
+                    return False
+            target_path, opened = str(m.path), []
+            def connect(path, *args, **kwargs):
+                if str(path) != target_path:
+                    return real_connect(path, *args, **kwargs)
+                opened.append(path)
+                # The first open is the reply check; the second is the insert.
+                return FailingCommit(path, *args, **kwargs) if len(opened) == 2 else real_connect(path, *args, **kwargs)
+            with patch('agent_bridge.session_messaging.messages.sqlite3.connect', side_effect=connect):
+                with self.assertRaises(sqlite3.OperationalError):
+                    m.submit(sender, 'two', 'hello', 'internal', {}, thread='t', kind='request')
+            events = [(x['event'], x['reason']) for x in a.records()][-2:]
+            self.assertEqual(events, [('message_submit', ''), ('message_refuse', 'invalid')])
+            self.assertEqual(m.inbox(target), [])
+
     def test_audit_failure_rolls_back_message(self):
         import sqlite3
         with tempfile.TemporaryDirectory() as d:

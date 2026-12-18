@@ -67,13 +67,23 @@ class MessageStore:
         if isinstance(body, str) and MARKER_PREFIX in body:
             result = screen.ScreenResult(False, result.digest, reason="marker")
         now = self.clock()
-        with sqlite3.connect(self.path) as db:
-            if result.accepted:
-                cur = db.execute('INSERT INTO messages(sender,target,body,classification,metadata,digest,reason,created,automatic,thread,kind,in_reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', (sender_record.session_id, target_session, body, classification, json.dumps(metadata), result.digest, '', now, int(automatic), thread, kind, in_reply_to))
-            else:
-                cur = db.execute('INSERT INTO messages(digest,reason,created,automatic) VALUES(?,?,?,?)', (result.digest, result.reason, now, int(automatic)))
-            msg_id = cur.lastrowid
-            self.audit.append('message_submit' if result.accepted else 'message_refuse', result.digest, result.reason)
+        audited = False
+        try:
+            with sqlite3.connect(self.path) as db:
+                if result.accepted:
+                    cur = db.execute('INSERT INTO messages(sender,target,body,classification,metadata,digest,reason,created,automatic,thread,kind,in_reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', (sender_record.session_id, target_session, body, classification, json.dumps(metadata), result.digest, '', now, int(automatic), thread, kind, in_reply_to))
+                else:
+                    cur = db.execute('INSERT INTO messages(digest,reason,created,automatic) VALUES(?,?,?,?)', (result.digest, result.reason, now, int(automatic)))
+                msg_id = cur.lastrowid
+                # S1R-14: an audit failure here rolls the message back.
+                self.audit.append('message_submit' if result.accepted else 'message_refuse', result.digest, result.reason)
+                audited = True
+        except sqlite3.Error:
+            # S1R-28: the audit is a separate store, so a commit failure after
+            # it is recorded gets a compensating refusal for the same digest.
+            if audited and result.accepted:
+                self.audit.append('message_refuse', result.digest, 'invalid')
+            raise
         return msg_id if result.accepted else (WITHHELD if automatic else None)
 
     def expire(self):
