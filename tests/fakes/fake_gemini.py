@@ -41,7 +41,7 @@ def _emit(obj: dict) -> None:
 
 
 def _emit_turn_events(cid: str, response_text: str, *, resume: bool = False) -> None:
-    _emit({"event": "init", "conversation_id": cid})
+    _emit({"event": "init", "conversation_id": cid, "init": {"agent": _AGENT[0], "tools": [], "permission_mode": "request-review"}})
     _emit({
         "event": "step_update",
         "step_update": {
@@ -84,8 +84,13 @@ def _emit_turn_events(cid: str, response_text: str, *, resume: bool = False) -> 
     })
 
 
+_AGENT = [None]
+
+
 def main() -> int:
     argv = sys.argv[1:]
+    # Like agy: the init event names the agent selected with --agent.
+    _AGENT[0] = _flag_value(argv, "--agent")
     if "--version" in argv:
         time.sleep(float(os.environ.get("FAKE_GEMINI_VERSION_DELAY", "0")))
         print(os.environ.get("FAKE_GEMINI_VERSION", "1.6.0"))
@@ -101,7 +106,18 @@ def main() -> int:
     mode = os.environ.get("FAKE_GEMINI_MODE", "ok")
     requested_cid = _flag_value(argv, "--conversation")
     resume = requested_cid is not None
-    prompt = _flag_value(argv, "-p")
+    # Like agy 1.6.0 with --input-format stream-json: one user turn on stdin.
+    prompt = None
+    if _flag_value(argv, "--input-format") == "stream-json":
+        for raw in sys.stdin.read().splitlines():
+            if raw.strip():
+                message = json.loads(raw)
+                if message.get("event") != "user":
+                    sys.stdout.write("AGY_ERROR: stream input message is missing the \"event\" field\n")
+                    return 1
+                prompt = message["message"]["content"]
+    else:
+        prompt = _flag_value(argv, "-p")
 
     log_path = os.environ.get("FAKE_GEMINI_LOG")
     if log_path:
@@ -166,7 +182,7 @@ def main() -> int:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-        _emit({"event": "init", "conversation_id": cid})
+        _emit({"event": "init", "conversation_id": cid, "init": {"agent": _AGENT[0], "tools": [], "permission_mode": "request-review"}})
         _emit({
             "event": "step_update",
             "step_update": {
@@ -202,7 +218,7 @@ def main() -> int:
         return 0
 
     if mode == "agy_error":
-        _emit({"event": "init", "conversation_id": cid})
+        _emit({"event": "init", "conversation_id": cid, "init": {"agent": _AGENT[0], "tools": [], "permission_mode": "request-review"}})
         sys.stdout.write("AGY_ERROR: failed to execute model stream\n")
         sys.stdout.flush()
         return 1
@@ -294,7 +310,7 @@ def main() -> int:
 
     if mode == "missing_session":
         payload = {**VALID}
-        _emit({"event": "init"})
+        _emit({"event": "init", "init": {"agent": _AGENT[0]}})
         _emit({
             "event": "result",
             "result": {

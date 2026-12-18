@@ -426,6 +426,17 @@ def assert_peer_mcp_disabled(
             raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
         if _argv_flag_values(argv, "--output-format") != ["stream-json"]:
             raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        # Review GP2-C4: the prompt goes on stdin, so argv must carry no prompt
+        # flag, and no flag that resumes another session or reaches outside.
+        if _argv_flag_values(argv, "--input-format") != ["stream-json"]:
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        # Review GP2-C1: the no-tools consultation agent must be selected.
+        if _argv_flag_values(argv, "--agent") != ["agent-bridge-consult"]:
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+        forbidden = ("-p", "--print", "--prompt", "-i", "--prompt-interactive", "-c", "--continue",
+                     "--remote-agent", "--remote-control", "--hub", "--server", "--add-dir")
+        if any(token in forbidden or token.split("=", 1)[0] in forbidden for token in argv[1:]):
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
         schemas = _argv_flag_values(argv, "--json-schema")
         if len(schemas) != 1 or not schemas[0]:
             raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)

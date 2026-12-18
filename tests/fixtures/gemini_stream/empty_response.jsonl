@@ -1,4 +1,4 @@
-{"event":"init","conversation_id":"9d123456-0000-4000-8000-000000000001","init":{"cwd":"/tmp/agy-fixture-ws","tools":[],"permission_mode":"request-review"}}
+{"event":"init","conversation_id":"9d123456-0000-4000-8000-000000000001","init":{"agent":"agent-bridge-consult","cwd":"/tmp/agy-fixture-ws","tools":[],"permission_mode":"request-review"}}
 {"event":"step_update","step_update":{"conversation_id":"9d123456-0000-4000-8000-000000000001","step_index":0,"state":"DONE","step_type":"user_input"}}
 {"event":"step_update","step_update":{"conversation_id":"9d123456-0000-4000-8000-000000000001","step_index":1,"state":"DONE","step_type":"finish","duration_seconds":0.05}}
 {"event":"result","result":{"conversation_id":"9d123456-0000-4000-8000-000000000001","status":"SUCCESS","response":"","duration_seconds":0.5,"num_turns":1}}

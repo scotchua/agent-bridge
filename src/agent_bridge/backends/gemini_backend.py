@@ -25,11 +25,12 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from typing import Any
 
 from .. import preflight, runner, store
 from ..config import Config
-from ..errors import ErrorCategory
+from ..errors import BrokerError, ErrorCategory
 from .base import PeerOutcome, auth_failure_reason
 
 PEER = "gemini"
@@ -41,8 +42,34 @@ BANNED_GEMINI_ENV_KEYS = (
     "AGY_ADC_AUTH",
 )
 
+#: Seconds left between agy's own --print-timeout and the runner's read deadline,
+#: so agy's timeout result can be emitted and drained.
+CLI_TIMEOUT_MARGIN_SECONDS = 3.0
+
 #: The only top-level stream-json events agy 1.6.0 emits for a plain answer.
 KNOWN_EVENTS = frozenset({"init", "step_update", "result"})
+
+#: Review GP2-C1: the first layer of the safeguard. agy 1.6.0 reads custom
+#: agents from <workspace>/.agents/agents/<name>.md, and the frontmatter tool
+#: list removes every other tool declaration from the model before the turn
+#: starts (measured 2026-12-18: with `tools: []`, search_web, invoke_subagent,
+#: schedule, send_message and read_url_content were all unavailable, while the
+#: same agent without the line ran search_web). `finish` is kept because agy
+#: delivers --json-schema structured output through it; it streams as
+#: step_type "finish", never as a tool step. Live check through this backend:
+#: plain, search and schedule requests all returned structured answers with no
+#: tool step.
+#: The live stdout kill below remains as the second layer, and an init event
+#: naming any other agent fails closed.
+AGENT_NAME = "agent-bridge-consult"
+AGENT_DEFINITION = (
+    "---\n"
+    f"name: {AGENT_NAME}\n"
+    "description: Consultation only. Answers from its own knowledge with no tools.\n"
+    "tools: [finish]\n"
+    "---\n"
+    "Answer the question directly from your own knowledge. Do not use tools.\n"
+)
 
 SAFE_STEP_TYPES = frozenset({
     "user_input",
@@ -55,7 +82,12 @@ SAFE_STEP_TYPES = frozenset({
 
 
 def _executable(cfg: Config) -> str:
-    return preflight.resolve_executable(cfg, PEER) or "agy"
+    # Review GP2-C3: never fall back to a bare name on PATH. Only the operator's
+    # explicit, existing executable may be launched.
+    resolved = preflight.resolve_executable(cfg, PEER)
+    if not resolved:
+        raise BrokerError(ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING)
+    return resolved
 
 
 def _scrub_gemini_env(cfg: Config) -> dict[str, str]:
@@ -66,10 +98,26 @@ def _scrub_gemini_env(cfg: Config) -> dict[str, str]:
     return env
 
 
+def write_agent_definition(peer_workspace: str) -> str:
+    """Write the no-tools agent into the attempt workspace and verify it."""
+    agents_dir = store.secure_mkdir(os.path.join(peer_workspace, ".agents", "agents"))
+    path = os.path.join(agents_dir, f"{AGENT_NAME}.md")
+    data = AGENT_DEFINITION.encode("utf-8")
+    store.atomic_write_bytes(path, data)
+    with open(path, "rb") as handle:
+        if handle.read() != data:
+            raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+    return path
+
+
+def stdin_message(prompt: str) -> str:
+    """The one stream-json user turn agy reads from stdin (verified on agy 1.6.0)."""
+    return json.dumps({"event": "user", "message": {"role": "user", "content": prompt}}) + "\n"
+
+
 def build_argv(
     cfg: Config,
     *,
-    prompt: str,
     schema_file: str,
     conversation_id: str | None,
     resume: bool,
@@ -83,8 +131,11 @@ def build_argv(
         "--no-server",
         "--disable-slash-commands",
         "--output-format", "stream-json",
+        # Review GP2-C4: the prompt travels on stdin, never in argv.
+        "--input-format", "stream-json",
         "--json-schema", schema_file,
         "--print-timeout", f"{timeout_s}s",
+        "--agent", AGENT_NAME,
     ]
     if spec.get("model"):
         argv += ["--model", str(spec["model"])]
@@ -93,7 +144,6 @@ def build_argv(
         argv += ["--effort", effort]
     if resume and conversation_id:
         argv += ["--conversation", conversation_id]
-    argv += ["-p", prompt]
     return argv
 
 
@@ -104,14 +154,17 @@ def detect_tool_call_line(raw_line: bytes) -> dict[str, str] | None:
     any tool (triggering immediate process-group termination), or None when safe.
     """
     text = raw_line.decode("utf-8", "replace").strip()
-    if not text or not text.startswith("{"):
+    if not text or text.startswith("AGY_ERROR"):
+        # Blank lines and agy's documented plain-text diagnostics are the only
+        # non-JSON records allowed through; failure is classified later.
         return None
     try:
-        event = json.loads(text)
+        event = json.loads(text) if text.startswith("{") else None
     except ValueError:
-        return None
+        event = None
     if not isinstance(event, dict):
-        return None
+        # Review GP2-C2: any other record is unverified and fails closed.
+        return {"reason": "unparseable_record", "event": "unknown", "tool_name": "unknown"}
 
     ev_type = event.get("event")
     if ev_type not in KNOWN_EVENTS:
@@ -122,6 +175,11 @@ def detect_tool_call_line(raw_line: bytes) -> dict[str, str] | None:
             "event": str(ev_type)[:64],
             "tool_name": "unknown",
         }
+    if ev_type == "init":
+        init = event.get("init")
+        if not isinstance(init, dict) or init.get("agent") != AGENT_NAME:
+            # The no-tools agent was not applied, so tools are declared.
+            return {"reason": "agent_not_applied", "event": "init", "tool_name": "unknown"}
     if isinstance(ev_type, str) and "tool" in ev_type.lower():
         raw_name = event.get("tool_name") or event.get("name")
         return {
@@ -131,9 +189,12 @@ def detect_tool_call_line(raw_line: bytes) -> dict[str, str] | None:
         }
 
     su = event.get("step_update")
+    if ev_type == "step_update" and not isinstance(su, dict):
+        return {"reason": "malformed_step", "step_type": "unknown", "tool_name": "unknown"}
     if isinstance(su, dict):
         step_type = str(su.get("step_type") or "")
-        if "tool_name" in su or "tool_info" in su or (step_type and step_type not in SAFE_STEP_TYPES):
+        # A step with no recognised type fails closed as well (review GP2-C2).
+        if "tool_name" in su or "tool_info" in su or step_type not in SAFE_STEP_TYPES:
             info = su.get("tool_info")
             raw_name = su.get("tool_name") or (info.get("name") if isinstance(info, dict) else None)
             return {
@@ -217,15 +278,23 @@ def run_consultation(
         peer_workspace, record_to=cfg.state("last-contamination.json"), peer=PEER,
     )
     preflight.assert_workspace_empty(peer_workspace)
+    write_agent_definition(peer_workspace)
 
     configured_timeout = float(spec.get("timeout_seconds", 300))
+    grace = float(spec.get("grace_seconds", 5))
+    # Review GP2-C6: give agy its own --print-timeout inside the runner's read
+    # window (budget less kill grace, reap and a drain margin), so agy times
+    # out and reports first instead of being cut off mid-answer.
+    budget = configured_timeout
+    if deadline is not None:
+        budget = min(budget, max(0.0, deadline - time.monotonic()))
+    cli_timeout = budget - min(grace, budget / 2) - runner.REAP_SECONDS - CLI_TIMEOUT_MARGIN_SECONDS
     argv = build_argv(
         cfg,
-        prompt=prompt,
         schema_file=schema_file,
         conversation_id=conversation_id if resume else None,
         resume=resume,
-        timeout_seconds=configured_timeout,
+        timeout_seconds=max(1.0, cli_timeout),
     )
     env = _scrub_gemini_env(cfg)
     env = runner.env_with_script_runtime(argv[0], env)
@@ -235,10 +304,10 @@ def run_consultation(
         argv,
         cwd=peer_workspace,
         env=env,
-        stdin_data="",
+        stdin_data=stdin_message(prompt),
         timeout=configured_timeout,
         deadline=deadline,
-        grace=float(spec.get("grace_seconds", 5)),
+        grace=grace,
         stdout_cap=cfg.limit("peer_stdout_max_bytes"),
         stderr_cap=cfg.limit("peer_stderr_capture_max_bytes"),
         pgid_file=os.path.join(attempt_dir, "peer.pgid"),
@@ -260,6 +329,9 @@ def run_consultation(
             "mcp_disabled_verified": True,
             "peer_workspace": peer_workspace,
             "research_requested": bool(research),
+            # Review GP2-C7: Gemini cannot research. Web search is a tool, and any
+            # tool use ends the consultation, so research has no effect here.
+            "research_effective": False,
         },
     )
 

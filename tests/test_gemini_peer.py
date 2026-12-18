@@ -138,10 +138,49 @@ class PreflightGeminiTests(unittest.TestCase):
             "--no-server",
             "--disable-slash-commands",
             "--output-format", "stream-json",
+            "--input-format", "stream-json",
             "--json-schema", "/tmp/schema.json",
             "--print-timeout", "300s",
-            "-p", "hello",
+            "--agent", "agent-bridge-consult",
         ]
+
+    def test_no_tools_agent_is_required(self) -> None:
+        # Review GP2-C1: the no-tools agent must be selected, written, and reported.
+        env = {"AGENT_BRIDGE_DEPTH": "1", "HOME": "/tmp/x"}
+        argv = self._valid_argv()
+        for bad in ("other-agent", ""):
+            mutated = [*argv]
+            mutated[mutated.index("agent-bridge-consult")] = bad
+            with self.subTest(agent=bad), self.assertRaises(BrokerError):
+                preflight.assert_peer_mcp_disabled("gemini", mutated, env)
+        no_agent = [t for t in argv if t not in ("--agent", "agent-bridge-consult")]
+        with self.assertRaises(BrokerError):
+            preflight.assert_peer_mcp_disabled("gemini", no_agent, env)
+        with tempfile.TemporaryDirectory() as ws:
+            path = gemini_backend.write_agent_definition(ws)
+            text = Path(path).read_text()
+            self.assertIn("tools: [finish]\n", text)
+            self.assertTrue(path.endswith(".agents/agents/agent-bridge-consult.md"))
+        good = b'{"event":"init","init":{"agent":"agent-bridge-consult"}}'
+        self.assertIsNone(gemini_backend.detect_tool_call_line(good))
+        for bad_init in (b'{"event":"init","init":{}}', b'{"event":"init","init":{"agent":"x"}}',
+                         b'{"event":"init"}'):
+            self.assertIsNotNone(gemini_backend.detect_tool_call_line(bad_init), bad_init)
+
+    def test_prompt_never_in_argv(self) -> None:
+        # Review GP2-C4: prompt flags and session-escaping flags are refused.
+        env = {"AGENT_BRIDGE_DEPTH": "1", "HOME": "/tmp/x"}
+        for extra in (["-p", "hello"], ["--print", "x"], ["--prompt=x"], ["-c"], ["--add-dir", "/"],
+                      ["--server"], ["--remote-agent"]):
+            with self.subTest(extra=extra), self.assertRaises(BrokerError):
+                preflight.assert_peer_mcp_disabled("gemini", [*self._valid_argv(), *extra], env)
+        no_input = [t for t in self._valid_argv()]
+        idx = no_input.index("--input-format")
+        del no_input[idx:idx + 2]
+        with self.assertRaises(BrokerError):
+            preflight.assert_peer_mcp_disabled("gemini", no_input, env)
+        line = gemini_backend.stdin_message("secret question")
+        self.assertEqual(json.loads(line)["message"]["content"], "secret question")
 
     def test_valid_passes_and_mutations_fail_closed(self) -> None:
         env = {"AGENT_BRIDGE_DEPTH": "1", "HOME": "/tmp/x"}
@@ -207,10 +246,21 @@ class GeminiPeerLifecycleTests(unittest.TestCase):
                      b'{"event":"timer","conversation_id":"x"}',
                      b'{"conversation_id":"x"}'):
             self.assertIsNotNone(gemini_backend.detect_tool_call_line(line), line)
-        for line in (b'{"event":"init","conversation_id":"x"}',
+        for line in (b'{"event":"init","conversation_id":"x","init":{"agent":"agent-bridge-consult"}}',
                      b'{"event":"result","result":{"status":"SUCCESS"}}',
-                     b'AGY_ERROR: {"short_error":"x"}', b"", b"not json"):
+                     b'AGY_ERROR: {"short_error":"x"}', b""):
             self.assertIsNone(gemini_backend.detect_tool_call_line(line), line)
+        # Review GP2-C2: unparseable or structurally unknown records fail closed.
+        for line in (b"not json", b"[1,2]", b"{broken", b'{"event":"step_update","step_update":"x"}',
+                     b'{"event":"step_update","step_update":{"conversation_id":"x"}}'):
+            self.assertIsNotNone(gemini_backend.detect_tool_call_line(line), line)
+
+    def test_executable_never_falls_back_to_path(self) -> None:
+        # Review GP2-C3: no configured executable means refusal, not a PATH lookup.
+        with mock.patch.object(gemini_backend.preflight, "resolve_executable", return_value=None):
+            with self.assertRaises(BrokerError) as ctx:
+                gemini_backend._executable(self.sb.cfg)
+        self.assertEqual(ctx.exception.category, ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING)
 
     def test_line_abort_never_silently_falls_back(self) -> None:
         # Review GP2-N2: a platform without the live line check refuses to spawn.
