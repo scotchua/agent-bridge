@@ -217,6 +217,12 @@ class PreflightGeminiTests(unittest.TestCase):
             self.assertEqual(json.loads(lines[0])["decision"], decision)
         with self.assertRaises(BrokerError):
             gemini_backend.tool_gate_config("python3")  # never a bare name on PATH
+        with tempfile.TemporaryDirectory() as tmp:
+            not_exec = os.path.join(tmp, "python")
+            Path(not_exec).write_text("")
+            for bad in (os.path.join(tmp, "missing-python"), not_exec, tmp):
+                with self.subTest(interpreter=bad), self.assertRaises(BrokerError):
+                    gemini_backend.tool_gate_config(bad)  # review GP2-C10
         with tempfile.TemporaryDirectory() as ws:
             path = gemini_backend.write_tool_gate(ws)
             self.assertTrue(path.endswith(".agents/hooks.json"))

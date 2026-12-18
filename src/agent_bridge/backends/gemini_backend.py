@@ -148,7 +148,10 @@ TOOL_GATE_TIMEOUT_SECONDS = 10
 
 def tool_gate_config(python: str | None = None) -> dict[str, Any]:
     interpreter = python or sys.executable
-    if not interpreter or not os.path.isabs(interpreter):
+    # Review GP2-C10: the interpreter must exist and be executable, so a gate
+    # that could never start (and would fail open in agy) is refused up front.
+    if (not interpreter or not os.path.isabs(interpreter)
+            or not os.path.isfile(interpreter) or not os.access(interpreter, os.X_OK)):
         raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
     if not os.path.isfile(TOOL_GATE_SCRIPT):
         raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
