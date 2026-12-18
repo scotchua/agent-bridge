@@ -55,6 +55,15 @@ class ProvenanceTests(WakeTests):
 
 
 class LaunchHygieneTests(unittest.TestCase):
+    def test_launch_env_is_allow_list(self):
+        from agent_bridge.session_messaging.adapters import launch_env
+        parent = {'PATH': '/usr/bin', 'HOME': '/Users/x', 'GH_TOKEN': 'ghp_secret', 'OPENAI_API_KEY': 'sk-x',
+                  'ANTHROPIC_API_KEY': 'sk-ant', 'CLAUDE_CONFIG_DIR': '/tmp/scratch', 'CLAUDE_CODE_ENTRYPOINT': 'composer',
+                  'AWS_SECRET_ACCESS_KEY': 'y'}
+        env = launch_env({'CODEX_HOME': '/tmp/ch'}, parent=parent)
+        self.assertEqual(env, {'PATH': '/usr/bin', 'HOME': '/Users/x', 'CODEX_HOME': '/tmp/ch'})
+        self.assertNotIn('CLAUDE_CONFIG_DIR', launch_env({'CLAUDE_CONFIG_DIR': '/x'}, parent=parent))
+
     def test_launches_strip_origin_environment_and_use_headless_arguments(self):
         with patch.dict(os.environ, {'CLAUDE_CODE_ENTRYPOINT': 'composer', 'CLAUDE_CODE_SESSION_ID': 'bridge'}):
             for provider, adapter, ceiling in [('codex', CodexAdapter('/tmp/test', 'model'), 'read-only'), ('claude', ClaudeAdapter('/tmp/test', real_config_verified=True), 'read')]:

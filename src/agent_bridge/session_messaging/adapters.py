@@ -3,10 +3,18 @@ from dataclasses import dataclass
 import os
 
 
-def launch_env(overrides=None):
-    env = os.environ.copy()
+# Launch.env is the COMPLETE wake environment. Only these names pass through
+# from the parent; everything else (tokens, API keys, CLAUDE_CONFIG_DIR, host
+# origin/entrypoint stamps) is dropped. U4-1, Claude review of u4.
+INHERITED_ENV = ('PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'TMPDIR')
+ORIGIN_ENV = ('CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CONFIG_DIR')
+
+
+def launch_env(overrides=None, parent=None):
+    parent = os.environ if parent is None else parent
+    env = {key: parent[key] for key in INHERITED_ENV if key in parent}
     env.update(overrides or {})
-    for key in ('CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID'):
+    for key in ORIGIN_ENV:
         env.pop(key, None)
     return env
 
