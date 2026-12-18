@@ -25,6 +25,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
+import secrets
 import time
 from typing import Any
 
@@ -61,15 +63,34 @@ KNOWN_EVENTS = frozenset({"init", "step_update", "result"})
 #: tool step.
 #: The live stdout kill below remains as the second layer, and an init event
 #: naming any other agent fails closed.
-AGENT_NAME = "agent-bridge-consult"
-AGENT_DEFINITION = (
-    "---\n"
-    f"name: {AGENT_NAME}\n"
-    "description: Consultation only. Answers from its own knowledge with no tools.\n"
-    "tools: [finish]\n"
-    "---\n"
-    "Answer the question directly from your own knowledge. Do not use tools.\n"
-)
+#:
+#: Review GP2-C1 (round 2): the agent name is random per attempt, so no agent
+#: definition anywhere else (user-level, plugin, an older workspace) can share
+#: it and be loaded in its place. init.agent must echo this exact name.
+AGENT_PREFIX = "agent-bridge-consult-"
+AGENT_NAME_RE = re.compile(r"^agent-bridge-consult-[0-9a-f]{16}$")
+
+
+def new_agent_name() -> str:
+    return AGENT_PREFIX + secrets.token_hex(8)
+
+
+def agent_definition(name: str) -> str:
+    if not AGENT_NAME_RE.match(name):
+        raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
+    return (
+        "---\n"
+        f"name: {name}\n"
+        "description: Consultation only. Answers from its own knowledge with no tools.\n"
+        "tools: [finish]\n"
+        "---\n"
+        "Answer the question directly from your own knowledge. Do not use tools.\n"
+    )
+
+
+#: agy's documented plain-text diagnostic prefix; the only non-JSON record
+#: allowed on stdout (review GP2-C2, round 2).
+AGY_ERROR_PREFIX = "AGY_ERROR:"
 
 SAFE_STEP_TYPES = frozenset({
     "user_input",
@@ -98,11 +119,11 @@ def _scrub_gemini_env(cfg: Config) -> dict[str, str]:
     return env
 
 
-def write_agent_definition(peer_workspace: str) -> str:
+def write_agent_definition(peer_workspace: str, agent_name: str) -> str:
     """Write the no-tools agent into the attempt workspace and verify it."""
     agents_dir = store.secure_mkdir(os.path.join(peer_workspace, ".agents", "agents"))
-    path = os.path.join(agents_dir, f"{AGENT_NAME}.md")
-    data = AGENT_DEFINITION.encode("utf-8")
+    path = os.path.join(agents_dir, f"{agent_name}.md")
+    data = agent_definition(agent_name).encode("utf-8")
     store.atomic_write_bytes(path, data)
     with open(path, "rb") as handle:
         if handle.read() != data:
@@ -122,6 +143,7 @@ def build_argv(
     conversation_id: str | None,
     resume: bool,
     timeout_seconds: float,
+    agent_name: str,
 ) -> list[str]:
     spec = cfg.peer(PEER)
     timeout_s = max(1, int(math.ceil(max(1.0, float(timeout_seconds)))))
@@ -135,7 +157,7 @@ def build_argv(
         "--input-format", "stream-json",
         "--json-schema", schema_file,
         "--print-timeout", f"{timeout_s}s",
-        "--agent", AGENT_NAME,
+        "--agent", agent_name,
     ]
     if spec.get("model"):
         argv += ["--model", str(spec["model"])]
@@ -147,14 +169,15 @@ def build_argv(
     return argv
 
 
-def detect_tool_call_line(raw_line: bytes) -> dict[str, str] | None:
+def detect_tool_call_line(raw_line: bytes, agent_name: str | None = None) -> dict[str, str] | None:
     """Inspect a single stdout line from `agy --output-format stream-json`.
 
     Returns a short closed-shape descriptor dict when the event attempts to use
     any tool (triggering immediate process-group termination), or None when safe.
+    Record order (init first) is enforced by StreamGuard, not here.
     """
     text = raw_line.decode("utf-8", "replace").strip()
-    if not text or text.startswith("AGY_ERROR"):
+    if not text or text.startswith(AGY_ERROR_PREFIX):
         # Blank lines and agy's documented plain-text diagnostics are the only
         # non-JSON records allowed through; failure is classified later.
         return None
@@ -167,7 +190,9 @@ def detect_tool_call_line(raw_line: bytes) -> dict[str, str] | None:
         return {"reason": "unparseable_record", "event": "unknown", "tool_name": "unknown"}
 
     ev_type = event.get("event")
-    if ev_type not in KNOWN_EVENTS:
+    # Review GP2-C9: check the type before the set lookup, so a list or object
+    # discriminator fails closed instead of raising.
+    if not isinstance(ev_type, str) or ev_type not in KNOWN_EVENTS:
         # Fail closed: an event shape this backend was not verified against
         # (a newer agy, a subagent or timer update) is treated as tool use.
         return {
@@ -177,7 +202,10 @@ def detect_tool_call_line(raw_line: bytes) -> dict[str, str] | None:
         }
     if ev_type == "init":
         init = event.get("init")
-        if not isinstance(init, dict) or init.get("agent") != AGENT_NAME:
+        reported = init.get("agent") if isinstance(init, dict) else None
+        expected_ok = (reported == agent_name) if agent_name is not None else (
+            isinstance(reported, str) and bool(AGENT_NAME_RE.match(reported)))
+        if not expected_ok:
             # The no-tools agent was not applied, so tools are declared.
             return {"reason": "agent_not_applied", "event": "init", "tool_name": "unknown"}
     if isinstance(ev_type, str) and "tool" in ev_type.lower():
@@ -205,22 +233,57 @@ def detect_tool_call_line(raw_line: bytes) -> dict[str, str] | None:
     return None
 
 
-def _parse_stream_json(stdout: bytes) -> dict[str, Any]:
+class StreamGuard:
+    """Per-run live check (review GP2-C8, GP2-C9).
+
+    Every line goes through detect_tool_call_line. In addition the first JSON
+    record must be exactly one init naming this run's agent; a step or result
+    before it, or a second init, fails closed. Any exception while checking
+    is itself a refusal, never a pass.
+    """
+
+    def __init__(self, agent_name: str | None) -> None:
+        self.agent_name = agent_name
+        self.init_verified = False
+
+    def __call__(self, raw_line: bytes) -> dict[str, str] | None:
+        try:
+            detail = detect_tool_call_line(raw_line, self.agent_name)
+            if detail:
+                return detail
+            text = raw_line.decode("utf-8", "replace").strip()
+            if not text or text.startswith(AGY_ERROR_PREFIX):
+                return None
+            ev_type = json.loads(text).get("event")
+            if ev_type == "init":
+                if self.init_verified:
+                    return {"reason": "duplicate_init", "event": "init", "tool_name": "unknown"}
+                self.init_verified = True
+                return None
+            if not self.init_verified:
+                return {"reason": "record_before_init", "event": str(ev_type)[:64], "tool_name": "unknown"}
+            return None
+        except Exception:  # noqa: BLE001 - any checker failure must refuse
+            return {"reason": "detector_error", "event": "unknown", "tool_name": "unknown"}
+
+
+def _parse_stream_json(stdout: bytes, agent_name: str | None = None) -> dict[str, Any]:
     events: list[dict[str, Any]] = []
     agy_errors: list[str] = []
     observed_ids: list[str] = []
     init_event: dict[str, Any] | None = None
     result_event: dict[str, Any] | None = None
     tool_events: list[dict[str, str]] = []
+    guard = StreamGuard(agent_name)
 
     for raw_line in stdout.splitlines():
-        tool = detect_tool_call_line(raw_line)
+        tool = guard(raw_line)
         if tool:
             tool_events.append(tool)
         text = raw_line.decode("utf-8", "replace").strip()
         if not text:
             continue
-        if text.startswith("AGY_ERROR"):
+        if text.startswith(AGY_ERROR_PREFIX):
             agy_errors.append(text[:400])
             continue
         if not text.startswith("{"):
@@ -255,6 +318,7 @@ def _parse_stream_json(stdout: bytes) -> dict[str, Any]:
         "agy_errors": agy_errors,
         "observed_ids": observed_ids,
         "init": init_event,
+        "init_verified": guard.init_verified,
         "result": result_event,
         "tool_events": tool_events,
     }
@@ -278,7 +342,8 @@ def run_consultation(
         peer_workspace, record_to=cfg.state("last-contamination.json"), peer=PEER,
     )
     preflight.assert_workspace_empty(peer_workspace)
-    write_agent_definition(peer_workspace)
+    agent_name = new_agent_name()
+    write_agent_definition(peer_workspace, agent_name)
 
     configured_timeout = float(spec.get("timeout_seconds", 300))
     grace = float(spec.get("grace_seconds", 5))
@@ -295,6 +360,7 @@ def run_consultation(
         conversation_id=conversation_id if resume else None,
         resume=resume,
         timeout_seconds=max(1.0, cli_timeout),
+        agent_name=agent_name,
     )
     env = _scrub_gemini_env(cfg)
     env = runner.env_with_script_runtime(argv[0], env)
@@ -311,7 +377,7 @@ def run_consultation(
         stdout_cap=cfg.limit("peer_stdout_max_bytes"),
         stderr_cap=cfg.limit("peer_stderr_capture_max_bytes"),
         pgid_file=os.path.join(attempt_dir, "peer.pgid"),
-        abort_on_stdout_line=detect_tool_call_line,
+        abort_on_stdout_line=StreamGuard(agent_name),
     )
 
     outcome = PeerOutcome(
@@ -353,7 +419,7 @@ def run_consultation(
         outcome.category = ErrorCategory.PEER_OUTPUT_INCOMPLETE
         return outcome
 
-    parsed = _parse_stream_json(result.stdout)
+    parsed = _parse_stream_json(result.stdout, agent_name)
     if parsed["tool_events"]:
         outcome.category = ErrorCategory.PEER_TOOL_USE_REFUSED
         outcome.notes["tool_use_refused"] = parsed["tool_events"][0]
@@ -439,6 +505,11 @@ def run_consultation(
         return outcome
     if not isinstance(structured, dict) or not structured:
         outcome.category = ErrorCategory.PEER_OUTPUT_MALFORMED
+        return outcome
+    # Review GP2-C8: success needs proof that this run's no-tools agent loaded.
+    if not parsed["init_verified"]:
+        outcome.category = ErrorCategory.PEER_TOOL_USE_REFUSED
+        outcome.notes["tool_use_refused"] = {"reason": "agent_not_verified", "event": "init", "tool_name": "unknown"}
         return outcome
 
     outcome.payload = structured

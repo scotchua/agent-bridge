@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tomllib
@@ -431,7 +432,8 @@ def assert_peer_mcp_disabled(
         if _argv_flag_values(argv, "--input-format") != ["stream-json"]:
             raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
         # Review GP2-C1: the no-tools consultation agent must be selected.
-        if _argv_flag_values(argv, "--agent") != ["agent-bridge-consult"]:
+        agents = _argv_flag_values(argv, "--agent")
+        if len(agents) != 1 or not re.match(r"^agent-bridge-consult-[0-9a-f]{16}$", agents[0]):
             raise BrokerError(ErrorCategory.PEER_SPAWN_FAILURE)
         forbidden = ("-p", "--print", "--prompt", "-i", "--prompt-interactive", "-c", "--continue",
                      "--remote-agent", "--remote-control", "--hub", "--server", "--add-dir")

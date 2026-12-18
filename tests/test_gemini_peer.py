@@ -36,6 +36,7 @@ from agent_bridge.errors import BrokerError, ErrorCategory  # noqa: E402
 from agent_bridge.platform import platform  # noqa: E402
 
 FIXTURE_DIR = Path(TESTS_DIR) / "fixtures" / "gemini_stream"
+FIXED_AGENT = "agent-bridge-consult-0123456789abcdef"
 EXPECTED_SUFFIXES = ("start", "continue", "poll", "cancel", "read", "close")
 
 
@@ -141,31 +142,67 @@ class PreflightGeminiTests(unittest.TestCase):
             "--input-format", "stream-json",
             "--json-schema", "/tmp/schema.json",
             "--print-timeout", "300s",
-            "--agent", "agent-bridge-consult",
+            "--agent", FIXED_AGENT,
         ]
 
     def test_no_tools_agent_is_required(self) -> None:
         # Review GP2-C1: the no-tools agent must be selected, written, and reported.
         env = {"AGENT_BRIDGE_DEPTH": "1", "HOME": "/tmp/x"}
         argv = self._valid_argv()
-        for bad in ("other-agent", ""):
+        for bad in ("other-agent", "", "agent-bridge-consult", "agent-bridge-consult-XYZ"):
             mutated = [*argv]
-            mutated[mutated.index("agent-bridge-consult")] = bad
+            mutated[mutated.index(FIXED_AGENT)] = bad
             with self.subTest(agent=bad), self.assertRaises(BrokerError):
                 preflight.assert_peer_mcp_disabled("gemini", mutated, env)
-        no_agent = [t for t in argv if t not in ("--agent", "agent-bridge-consult")]
+        no_agent = [t for t in argv if t not in ("--agent", FIXED_AGENT)]
         with self.assertRaises(BrokerError):
             preflight.assert_peer_mcp_disabled("gemini", no_agent, env)
+        # Review GP2-C1 round 2: a fresh random name per attempt, so nothing can shadow it.
+        names = {gemini_backend.new_agent_name() for _ in range(50)}
+        self.assertEqual(len(names), 50)
+        self.assertTrue(all(gemini_backend.AGENT_NAME_RE.match(n) for n in names))
+        name = gemini_backend.new_agent_name()
         with tempfile.TemporaryDirectory() as ws:
-            path = gemini_backend.write_agent_definition(ws)
+            path = gemini_backend.write_agent_definition(ws, name)
             text = Path(path).read_text()
             self.assertIn("tools: [finish]\n", text)
-            self.assertTrue(path.endswith(".agents/agents/agent-bridge-consult.md"))
-        good = b'{"event":"init","init":{"agent":"agent-bridge-consult"}}'
-        self.assertIsNone(gemini_backend.detect_tool_call_line(good))
+            self.assertIn(f"name: {name}\n", text)
+            self.assertTrue(path.endswith(f".agents/agents/{name}.md"))
+        with self.assertRaises(BrokerError):
+            gemini_backend.agent_definition("agent-bridge-consult")
+        good = ('{"event":"init","init":{"agent":"%s"}}' % name).encode()
+        self.assertIsNone(gemini_backend.detect_tool_call_line(good, name))
+        other = gemini_backend.new_agent_name()
+        self.assertIsNotNone(gemini_backend.detect_tool_call_line(good, other))
         for bad_init in (b'{"event":"init","init":{}}', b'{"event":"init","init":{"agent":"x"}}',
-                         b'{"event":"init"}'):
+                         b'{"event":"init"}', b'{"event":"init","init":{"agent":"agent-bridge-consult"}}'):
             self.assertIsNotNone(gemini_backend.detect_tool_call_line(bad_init), bad_init)
+
+    def test_stream_guard_requires_init_first_and_never_raises(self) -> None:
+        # Review GP2-C8 / GP2-C9.
+        name = gemini_backend.new_agent_name()
+        init = ('{"event":"init","init":{"agent":"%s"}}' % name).encode()
+        step = b'{"event":"step_update","step_update":{"step_type":"agent_response"}}'
+        result = b'{"event":"result","result":{"status":"SUCCESS"}}'
+        g = gemini_backend.StreamGuard(name)
+        self.assertIsNotNone(g(step))  # step before init
+        g = gemini_backend.StreamGuard(name)
+        self.assertIsNotNone(g(result))  # result before init
+        g = gemini_backend.StreamGuard(name)
+        self.assertIsNone(g(b"AGY_ERROR: early diagnostic"))
+        self.assertIsNone(g(init))
+        self.assertTrue(g.init_verified)
+        self.assertIsNone(g(step))
+        self.assertIsNone(g(result))
+        self.assertIsNotNone(g(init))  # duplicate init
+        for weird in (b'{"event":["init"]}', b'{"event":{"x":1}}', b'{"event":null}', b"\xff\xfe{",
+                      b"AGY_ERRORx no colon"):
+            with self.subTest(weird=weird):
+                self.assertIsNotNone(gemini_backend.StreamGuard(name)(weird))
+        # A stream with a valid result but no init never counts as verified.
+        parsed = gemini_backend._parse_stream_json(step + b"\n" + result + b"\n", name)
+        self.assertFalse(parsed["init_verified"])
+        self.assertTrue(parsed["tool_events"])
 
     def test_prompt_never_in_argv(self) -> None:
         # Review GP2-C4: prompt flags and session-escaping flags are refused.
@@ -246,7 +283,7 @@ class GeminiPeerLifecycleTests(unittest.TestCase):
                      b'{"event":"timer","conversation_id":"x"}',
                      b'{"conversation_id":"x"}'):
             self.assertIsNotNone(gemini_backend.detect_tool_call_line(line), line)
-        for line in (b'{"event":"init","conversation_id":"x","init":{"agent":"agent-bridge-consult"}}',
+        for line in (b'{"event":"init","conversation_id":"x","init":{"agent":"agent-bridge-consult-0123456789abcdef"}}',
                      b'{"event":"result","result":{"status":"SUCCESS"}}',
                      b'AGY_ERROR: {"short_error":"x"}', b""):
             self.assertIsNone(gemini_backend.detect_tool_call_line(line), line)

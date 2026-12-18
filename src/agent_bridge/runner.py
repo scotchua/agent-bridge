@@ -221,11 +221,37 @@ def run(
     aborted = False
     abort_detail: Any = None
     if abort_on_stdout_line is not None:
-        read, aborted, abort_detail = platform.read_streams_with_line_abort(
-            proc, stdin_data, read_timeout,
-            stdout_cap, stderr_cap, POST_EXIT_DRAIN_SECONDS,
-            abort_on_stdout_line,
-        )
+        check = abort_on_stdout_line
+
+        def guarded_check(line: bytes) -> Any:
+            # Review GP2-C9: a checker that raises refuses the line; it never
+            # lets the peer run on unchecked.
+            try:
+                return check(line)
+            except Exception:  # noqa: BLE001
+                return {"reason": "detector_error"}
+
+        try:
+            read, aborted, abort_detail = platform.read_streams_with_line_abort(
+                proc, stdin_data, read_timeout,
+                stdout_cap, stderr_cap, POST_EXIT_DRAIN_SECONDS,
+                guarded_check,
+            )
+        except BaseException:
+            # The reader itself failed: kill and reap the peer before raising,
+            # so no consultation peer outlives an unchecked stream.
+            if pgid is not None:
+                platform.terminate_process_tree(pgid, 0.0)
+            else:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=max(REAP_SECONDS, 1.0))
+            except Exception:  # noqa: BLE001
+                pass
+            raise
     else:
         read = platform.read_streams_with_caps(
             proc, stdin_data, read_timeout,
