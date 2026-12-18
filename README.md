@@ -807,6 +807,12 @@ On macOS, repeat a negative restricted-shell check in normal Terminal with
 Keychain access before replacing login. See the [health runbook](docs/bridge-health.md)
 and [September 6 investigation](docs/audits/connectivity-investigation-2026-09-06.md).
 
-The `gemini` caller can consult the existing Claude and Codex peers. It is
-internal-only by default: client-derived input also requires the explicit
-`gemini_client_derived_enabled` broker setting and the normal peer route opt-in.
+## Gemini peer & caller support
+
+Gemini (via Google Antigravity `agy`) participates in three-way consultation alongside Claude and Codex under the same operator privacy controls:
+
+- **Client-derived parity:** `client_derived` routing uses the single `client_derived_routes` operator setting (`~/.codex-job-runner/operator-settings.json` or `~/.codex-bridge/operator-settings.json`, opt-in `"peer"`) identically for all three services (`claude`, `codex`, `gemini`) as both caller and peer. Repo defaults keep `client_derived` disabled everywhere.
+- **Disabled by default as peer:** `config/broker.json` ships `peers.gemini.executable: null`. Only when `peers.gemini.executable` points to a configured executable do `claude` and `codex` callers receive `gemini_start`/`continue`/`poll`/`cancel`/`read`/`close` tools; `agy` is never auto-discovered from `PATH` when loading a broker config.
+- **Headless isolation & real-time tool-call kill:** Gemini peer runs invoke `agy --sandbox --no-server --disable-slash-commands --output-format stream-json --json-schema <schema> --print-timeout <N>s` in an empty per-attempt workspace with `AGENT_BRIDGE_DEPTH=1` and paid API/Vertex/ADC variables (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `AGY_ADC_AUTH`) stripped. Stdout is monitored line-by-line during execution; any tool-call event terminates the peer process group immediately and fails closed with `PEER_TOOL_USE_REFUSED` (deterministic, never retried).
+- **Canaries:** `canaries/run_canaries.py` supports `--direction claude-to-gemini` and `--direction codex-to-gemini` in addition to `gemini-to-claude`, `gemini-to-codex`, `claude-to-codex`, and `codex-to-claude`.
+

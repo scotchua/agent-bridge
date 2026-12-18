@@ -55,6 +55,17 @@
       "timeout_seconds": 420,
       "grace_seconds": 5,
       "reasoning_effort": null
+    },
+    "gemini": {
+      "executable": null,
+      "allowed_versions": [],
+      "version_argv": [
+        "--version"
+      ],
+      "model": null,
+      "timeout_seconds": 300,
+      "grace_seconds": 5,
+      "reasoning_effort": null
     }
   },
   "worker": {

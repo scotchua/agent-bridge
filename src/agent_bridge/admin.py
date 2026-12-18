@@ -797,7 +797,7 @@ def main(argv: list[str] | None = None) -> int:
     mark.add_argument("--minted-on", default=None, help="YYYY-MM-DD; defaults to today.")
     token_sub.add_parser("clear-date", help="Remove only the local mint-date record.")
     health = sub.add_parser("health", help="Check pinned CLI and local login visibility; no login changes.")
-    health.add_argument("--peer", choices=("claude", "codex"))
+    health.add_argument("--peer", choices=("claude", "codex", "gemini"))
     health.add_argument("--json", action="store_true")
     cleanup = sub.add_parser("cleanup", help="Apply retention. Dry run unless --apply.")
     cleanup.add_argument("--apply", action="store_true", help="Actually delete.")
@@ -806,13 +806,13 @@ def main(argv: list[str] | None = None) -> int:
     ledger.add_argument("--full", action="store_true")
     reporting = sub.add_parser(
         "reporting", help="How often a peer's CLI reported its model and cost.")
-    reporting.add_argument("--peer", default="claude", choices=("claude", "codex"))
+    reporting.add_argument("--peer", default="claude", choices=("claude", "codex", "gemini"))
     reporting.add_argument("--caller", default=None, choices=("claude", "codex", "gemini"))
     reporting.add_argument("--min-sample", type=int, default=30,
                            help="Below this, print counts rather than a rate.")
     local_first = sub.add_parser(
         "local-first", help="Consultation accountability: local_first declarations by peer and reason.")
-    local_first.add_argument("--peer", default="claude", choices=("claude", "codex"))
+    local_first.add_argument("--peer", default="claude", choices=("claude", "codex", "gemini"))
     local_first.add_argument("--caller", choices=("claude", "codex", "gemini"))
     sub.add_parser("indeterminate", help="List conversations held as indeterminate.")
     resolve = sub.add_parser("resolve", help="Clear an indeterminate conversation.")

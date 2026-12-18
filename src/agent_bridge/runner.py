@@ -61,6 +61,8 @@ class RunResult:
     cap_exceeded: bool = False
     descendant_held_pipes: bool = False
     elapsed_stages: list[dict[str, Any]] = field(default_factory=list)
+    aborted: bool = False
+    abort_detail: Any = None
 
     def sanitized_argv(self) -> list[str]:
         """argv shape for provenance. Paths kept, no secrets are ever in argv."""
@@ -101,6 +103,7 @@ def run(
     stderr_cap: int,
     pgid_file: str | None = None,
     deadline: float | None = None,
+    abort_on_stdout_line: Any = None,
 ) -> RunResult:
     """Run a peer CLI with a fixed argv. Never a shell string.
 
@@ -210,19 +213,29 @@ def run(
     group_kill: dict[str, Any] = {}
     execution_started = time.monotonic()
     # Named fields, not positional unpacking: see StreamReadResult for why.
-    read = platform.read_streams_with_caps(
-        proc, stdin_data, max(0.0, read_deadline - time.monotonic()),
-        stdout_cap, stderr_cap,
-        POST_EXIT_DRAIN_SECONDS)
+    read_timeout = max(0.0, read_deadline - time.monotonic())
+    aborted = False
+    abort_detail: Any = None
+    if abort_on_stdout_line is not None and hasattr(platform, "read_streams_with_line_abort"):
+        read, aborted, abort_detail = platform.read_streams_with_line_abort(
+            proc, stdin_data, read_timeout,
+            stdout_cap, stderr_cap, POST_EXIT_DRAIN_SECONDS,
+            abort_on_stdout_line,
+        )
+    else:
+        read = platform.read_streams_with_caps(
+            proc, stdin_data, read_timeout,
+            stdout_cap, stderr_cap,
+            POST_EXIT_DRAIN_SECONDS)
     stdout, stderr = read.stdout, read.stderr
     timed_out = read.timed_out
     cap_exceeded = read.cap_exceeded
     descendant_held_pipes = read.descendant_held_pipes
     termination_started = time.monotonic()
-    if timed_out or cap_exceeded:
+    if timed_out or cap_exceeded or aborted:
+        kill_grace = 0.0 if (cap_exceeded or aborted) else min(grace, max(0.0, deadline - time.monotonic() - reap_seconds))
         if pgid is not None:
-            group_kill = platform.terminate_process_tree(
-                pgid, min(grace, max(0.0, deadline - time.monotonic() - reap_seconds)))
+            group_kill = platform.terminate_process_tree(pgid, kill_grace)
         else:
             try:
                 proc.kill()
@@ -286,6 +299,8 @@ def run(
         group_kill=group_kill,
         cap_exceeded=cap_exceeded,
         descendant_held_pipes=descendant_held_pipes,
+        aborted=aborted,
+        abort_detail=abort_detail,
         elapsed_stages=[
             {"stage": "spawn", "elapsed_seconds": round(execution_started - started, 3)},
             {"stage": "execution", "elapsed_seconds": round(
@@ -344,8 +359,9 @@ def scrubbed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
     env["AGENT_BRIDGE_PEER"] = "1"
-    # Explicitly drop credentials that would otherwise leak into a peer run.
+    # Explicitly drop credentials and paid API/ADC selectors that would otherwise leak into a peer run.
     for banned in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+                   "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH",
                    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "TMPDIR"):
         env.pop(banned, None)
     if extra:
@@ -355,6 +371,8 @@ def scrubbed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     # only claude_token.child_auth_env(), merged after scrubbing by a Claude
     # launcher, may introduce this variable.
     env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    for gemini_paid_key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"):
+        env.pop(gemini_paid_key, None)
     env["AGENT_BRIDGE_DEPTH"] = "1"
     return env
 

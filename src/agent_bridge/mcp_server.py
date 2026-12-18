@@ -61,6 +61,15 @@ def _isolation_note(peer: str) -> str:
             "commands. Web access is off unless you set research for a turn, and "
             "then the peer may search and read public web pages."
         )
+    if peer == "gemini":
+        return (
+            "The peer runs in an empty working directory with --sandbox, --no-server, "
+            "--disable-slash-commands, --output-format stream-json, and scrubbed "
+            "credentials (paid API-key/Vertex/ADC variables stripped). It is sent only "
+            "your question: no transcript, no working tree, no environment, no "
+            "memories, no files. Stdout is monitored in real time; any tool call fails "
+            "closed and terminates the peer process group immediately."
+        )
     return (
         "The peer runs with no user config and no rules files, in an empty working "
         "directory, sandboxed against writes. It is sent only your question: no "
@@ -199,8 +208,6 @@ def _job_schema(verb: str) -> dict[str, Any]:
 def _build_peer_tools(peer: str, cfg: Config | None = None, *, caller: str | None = None) -> dict[str, dict[str, Any]]:
     """Build the consultation tool entries for a single target peer."""
     allowed = cfg.peer_allowed_classifications(peer) if cfg else None
-    if caller == "gemini" and cfg is not None and cfg.gemini_client_derived_enabled is not True and allowed is not None:
-        allowed = tuple(c for c in allowed if c not in ("client_derived", "client-derived"))
     if allowed and "client_derived" in allowed:
         allowed = (*allowed, "client-derived")
     start_schema = _start_schema(peer, allowed)
@@ -278,6 +285,10 @@ def build_tools(caller: str, cfg: Config | None = None) -> dict[str, dict[str, A
     """Tool table for one caller mode. Allowed peers depend on caller."""
     tools: dict[str, dict[str, Any]] = {}
     for peer in broker.PEERS_OF[caller]:
+        if peer == "gemini" and not (
+            cfg is not None and getattr(cfg, "peer_enabled", lambda _p: False)(peer) is True
+        ):
+            continue
         tools.update(_build_peer_tools(peer, cfg, caller=caller))
     return tools
 
@@ -331,7 +342,13 @@ class Server:
                 info = params.get("clientInfo") if isinstance(params, dict) else None
                 if isinstance(info, dict):
                     self.client_info = {k: v[:256] for k, v in info.items() if k in ("name", "version") and isinstance(v, str)}
-                peers = broker.PEERS_OF[self.caller]
+                peers = [
+                    p for p in broker.PEERS_OF[self.caller]
+                    if p != "gemini" or (
+                        self.cfg is not None
+                        and getattr(self.cfg, "peer_enabled", lambda _p: False)(p) is True
+                    )
+                ]
                 peer_label = peers[0] if len(peers) == 1 else " and ".join(peers)
                 result: Any = {
                     "protocolVersion": PROTOCOL_VERSION,

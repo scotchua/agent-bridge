@@ -204,11 +204,11 @@ def timeout_canary_config(cfg: config.Config, caller: str,
                           launcher_path: str | None = None,
                           *, peer: str | None = None) -> dict[str, Any]:
     """Build an isolated effective config for the controlled timeout stub."""
-    peer = broker.resolve_peer(caller, peer)
-    tag = caller if caller in broker.PEER_OF else f"{caller}-{peer}"
+    peer = broker.resolve_peer(caller, peer, cfg=cfg)
+    tag = caller if (caller in broker.PEER_OF and broker.PEER_OF[caller] == peer) else f"{caller}-{peer}"
     base = copy.deepcopy(cfg.raw)
     stub = _timeout_stub_executable(peer, launcher_path)
-    peer_config = base["peers"][peer]
+    peer_config = base["peers"].setdefault(peer, copy.deepcopy(cfg.peer(peer)))
     extra_env = dict(peer_config.get("extra_env") or {})
     extra_env[f"FAKE_{peer.upper()}_MODE"] = "hang"
     allowed = list(peer_config.get("allowed_versions") or [])
@@ -229,7 +229,7 @@ def timeout_canary_config(cfg: config.Config, caller: str,
     # by instruction. The other peer is unused here, so do not leave its real
     # executable path in a file the controlled stub could inspect.
     for other in config.PEERS:
-        if other != peer:
+        if other != peer and other in base["peers"]:
             base["peers"][other]["executable"] = None
     base["state_root"] = os.path.join(
         os.path.expanduser(base["state_root"]), "canary-timeout", tag)
@@ -247,8 +247,8 @@ def timeout_orphan_count(provenance: dict[str, Any]) -> int:
 
 def timeout_canary(cfg: config.Config, caller: str, *, peer: str | None = None) -> dict[str, Any]:
     """Timeout canary against a controlled stub, never a live expensive hang."""
-    peer = broker.resolve_peer(caller, peer)
-    tag = caller if caller in broker.PEER_OF else f"{caller}-{peer}"
+    peer = broker.resolve_peer(caller, peer, cfg=cfg)
+    tag = caller if (caller in broker.PEER_OF and broker.PEER_OF[caller] == peer) else f"{caller}-{peer}"
     path = os.path.join(REPO, "canaries", f".timeout-{tag}.json")
     launcher_path = f"{path}.cmd" if os.name == "nt" else None
     cleanup_errors: list[dict[str, str]] = []
@@ -307,7 +307,7 @@ def reachability_probe(cfg: config.Config, caller: str, timeout: float,
     produces a wall of identical failures and, worse, a report that could be
     misread as a clean run.
     """
-    peer = broker.resolve_peer(caller, peer)
+    peer = broker.resolve_peer(caller, peer, cfg=cfg)
     print(f"  probing {peer} reachability...", end=" ", flush=True)
     try:
         started = broker.start(cfg, caller, {
@@ -410,12 +410,19 @@ def report(rows: list[dict[str, Any]], timeouts: list[dict[str, Any]],
 
 
 def configured_versions(cfg: config.Config) -> dict[str, list[str]]:
+    peers = ("claude", "codex", "gemini") if cfg.peer_enabled("gemini") else ("claude", "codex")
     return {peer: list(cfg.peer(peer).get("allowed_versions") or [])
-            for peer in config.PEERS}
+            for peer in peers}
 
 
-def observed_versions(rows: list[dict[str, Any]]) -> dict[str, list[str]]:
-    observed = {peer: set() for peer in config.PEERS}
+def observed_versions(rows: list[dict[str, Any]],
+                      cfg: config.Config | None = None) -> dict[str, list[str]]:
+    peers = (
+        ("claude", "codex", "gemini")
+        if (cfg is None or cfg.peer_enabled("gemini"))
+        else ("claude", "codex")
+    )
+    observed = {peer: set() for peer in peers}
     for row in rows:
         direction = str(row.get("direction") or "")
         peer = direction.rsplit("->", 1)[-1]
@@ -482,7 +489,7 @@ def result_record(cfg: config.Config, args: argparse.Namespace,
         "verification_profile": setup_cmd.CANARY_VERIFICATION_PROFILE,
         "effective_config_sha256": config.effective_config_sha256(cfg.raw),
         "configured_versions": configured_versions(cfg),
-        "observed_versions": observed_versions(rows),
+        "observed_versions": observed_versions(rows, cfg),
         "controls_requested": requested,
         "controls_executed": executed,
         "skipped_controls": skipped,
@@ -512,7 +519,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--direction", default="both",
                         choices=["both", "codex-to-claude", "claude-to-codex",
-                                 "gemini-to-claude", "gemini-to-codex"])
+                                 "gemini-to-claude", "gemini-to-codex",
+                                 "claude-to-gemini", "codex-to-gemini"])
     parser.add_argument(
         "--config", default=None,
         help="Complete effective config or local overlay to merge with defaults.")
@@ -541,6 +549,8 @@ def main() -> int:
         "claude-to-codex": [("claude", "codex")],
         "gemini-to-claude": [("gemini", "claude")],
         "gemini-to-codex": [("gemini", "codex")],
+        "claude-to-gemini": [("claude", "gemini")],
+        "codex-to-gemini": [("codex", "gemini")],
     }[args.direction]
     callers = [caller for caller, _ in directions]
     rows: list[dict[str, Any]] = []
@@ -554,7 +564,7 @@ def main() -> int:
     initial["verdict"] = "INCOMPLETE"
     store.atomic_write_json(args.out, initial)
     for caller, wanted in directions:
-        peer = broker.resolve_peer(caller, wanted)
+        peer = broker.resolve_peer(caller, wanted, cfg=cfg)
         print(f"\n### {caller} -> {peer}")
         probes_executed += 1
         problem = reachability_probe(cfg, caller, args.job_timeout, peer=peer)

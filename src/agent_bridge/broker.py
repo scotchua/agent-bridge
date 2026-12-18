@@ -26,16 +26,21 @@ from .errors import BrokerError, ErrorCategory, hint, is_retryable, category_fro
 
 CALLERS = ("claude", "codex", "gemini")
 PEERS_OF = {caller: tuple(peer for peer in PEERS if peer != caller) for caller in CALLERS}
-PEER_OF = {caller: peers[0] for caller, peers in PEERS_OF.items() if len(peers) == 1}
+PEER_OF = {"claude": "codex", "codex": "claude"}
 
 
-def resolve_peer(caller: str, peer: str | None = None) -> str:
+def resolve_peer(caller: str, peer: str | None = None, *, cfg: Config | None = None) -> str:
     allowed = PEERS_OF.get(caller)
     if not allowed:
         raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
     if peer is None:
-        if len(allowed) == 1:
-            return allowed[0]
+        if cfg is not None:
+            enabled = tuple(p for p in allowed if cfg.peer_enabled(p))
+            if len(enabled) == 1:
+                return enabled[0]
+            raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
+        if caller in PEER_OF:
+            return PEER_OF[caller]
         raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
     if peer not in allowed:
         raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
@@ -120,8 +125,7 @@ def _validate_common(cfg: Config, args: dict[str, Any], allowed: set[str],
         raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
     normalized = classification.strip().lower()
     client_derived = normalized in {"client-derived", "client_derived"}
-    if ((client_derived and caller == "gemini" and cfg.gemini_client_derived_enabled is not True)
-            or (client_derived and "peer" not in cfg.client_derived_routes)
+    if ((client_derived and "peer" not in cfg.client_derived_routes)
             or normalized in {
                 c.lower() for c in cfg.refused_classifications
                 if c.lower() not in {"client-derived", "client_derived"}
@@ -679,7 +683,9 @@ def _request_preflight(cfg: Config, peer: str, prompt: str,
 
 def start(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = None, client_info: dict[str, str] | None = None) -> dict[str, Any]:
     budget_started = time.monotonic()
-    peer = resolve_peer(caller, peer)
+    peer = resolve_peer(caller, peer, cfg=cfg)
+    if not cfg.peer_enabled(peer):
+        raise BrokerError(ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING)
     _validate_common(cfg, args, START_FIELDS, peer, caller=caller)
     # Consume local-first receipts once at admission, not on handoff rechecks.
     _validate_local_first(cfg, args["prompt"], args.get("local_first"))
@@ -750,7 +756,9 @@ def start(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = 
 
 def continue_(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = None, client_info: dict[str, str] | None = None) -> dict[str, Any]:
     budget_started = time.monotonic()
-    peer = resolve_peer(caller, peer)
+    peer = resolve_peer(caller, peer, cfg=cfg)
+    if not cfg.peer_enabled(peer):
+        raise BrokerError(ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING)
     _validate_common(cfg, args, CONTINUE_FIELDS, peer, "continue", caller=caller)
     _validate_local_first(cfg, args["prompt"], args.get("local_first"))
     conversation_id = canonical_uuid(args.get("conversation_id"))
@@ -948,7 +956,7 @@ def _size_details_from_status(category: ErrorCategory,
 
 
 def poll(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = None) -> dict[str, Any]:
-    peer = resolve_peer(caller, peer)
+    peer = resolve_peer(caller, peer, cfg=cfg)
     job_id = _validate_identifier_request(args, "job_id")
     _authorize_job_caller(cfg, caller, job_id, peer)
     status = registry.read_status(cfg, job_id)
@@ -984,7 +992,7 @@ def poll(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = N
 
 
 def read(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = None) -> dict[str, Any]:
-    peer = resolve_peer(caller, peer)
+    peer = resolve_peer(caller, peer, cfg=cfg)
     job_id = _validate_identifier_request(args, "job_id")
     _authorize_job_caller(cfg, caller, job_id, peer)
     status = registry.reconcile(cfg, job_id)
@@ -1043,7 +1051,7 @@ def read(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = N
 
 
 def cancel(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = None) -> dict[str, Any]:
-    peer = resolve_peer(caller, peer)
+    peer = resolve_peer(caller, peer, cfg=cfg)
     job_id = _validate_identifier_request(args, "job_id")
     _authorize_job_caller(cfg, caller, job_id, peer)
     with registry.admission_gate(cfg):
@@ -1058,7 +1066,7 @@ def cancel(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None =
 
 
 def close(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = None) -> dict[str, Any]:
-    peer = resolve_peer(caller, peer)
+    peer = resolve_peer(caller, peer, cfg=cfg)
     conversation_id = _validate_identifier_request(args, "conversation_id")
     conversation = registry.load_conversation(cfg, conversation_id)
     if conversation.get("caller") != caller or (peer is not None and _record_peer(conversation) != peer):

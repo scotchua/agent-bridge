@@ -61,7 +61,7 @@ def mark(cfg: Any, job_id: str, peer: str, *, model: bool = False, caller: str |
 def _peer_only_inventory(cfg: Any, resolved: str | None,
                          peer_paths: dict[str, str | None]) -> dict[str, Any]:
     """Probe only consultation peer executables, skipping Ollama and local-model checks."""
-    executables = {name: {"path": peer_paths[name]} for name in ("claude", "codex")}
+    executables = {name: {"path": path} for name, path in peer_paths.items()}
     for name, item in executables.items():
         item.update(
             version=drift._version(item["path"], drift._quick_run),
@@ -90,7 +90,8 @@ def _peer_only_inventory(cfg: Any, resolved: str | None,
 def _inventory(cfg: Any) -> dict[str, Any]:
     home = drift._home()
     resolved = drift.discover_config(None, home=home)
-    peer_paths = {name: drift._executable(name, cfg) for name in ("claude", "codex")}
+    peer_names = ("claude", "codex") + (("gemini",) if hasattr(cfg, "peer_enabled") and cfg.peer_enabled("gemini") else ())
+    peer_paths = {name: drift._executable(name, cfg) for name in peer_names}
     return _peer_only_inventory(cfg, resolved, peer_paths)
 
 

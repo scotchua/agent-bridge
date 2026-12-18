@@ -44,13 +44,14 @@ AUTH_REASONS = (
     ("oauth_refresh_rejected", ("oauth refresh token is no longer valid",
                                 "refresh_token_reused", "refresh_token_expired",
                                 "refresh_token_invalidated")),
-    ("not_logged_in", ("not logged in", "no credentials")),
+    ("not_logged_in", ("not logged in", "no credentials", "not authenticated")),
     ("http_401", ("401 unauthorized", "401: unauthorized", "status code 401")),
     ("credential_rejected", ("failed to authenticate", "oauth session expired",
                              "missing bearer", "invalid api key")),
     ("login_required", ("please run `claude login`", "please run claude login",
                         "please run /login", "please run `codex login`",
-                        "please run codex login")),
+                        "please run codex login", "please run `agy login`",
+                        "please run agy login")),
 )
 
 

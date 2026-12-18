@@ -19,7 +19,16 @@ from .errors import BrokerError, ErrorCategory
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_CONFIG_PATH = os.path.join(REPO_ROOT, "config", "broker.json")
 SUPPORTED_CONFIG_VERSIONS = ("1",)
-PEERS = ("claude", "codex")
+PEERS = ("claude", "codex", "gemini")
+_DEFAULT_GEMINI_PEER: dict[str, Any] = {
+    "executable": None,
+    "allowed_versions": [],
+    "version_argv": ["--version"],
+    "model": None,
+    "timeout_seconds": 300,
+    "grace_seconds": 5,
+    "reasoning_effort": None,
+}
 CLIENT_DERIVED_ROUTES = frozenset({"peer", "execution"})
 
 #: Env var used to point the broker at a specific config file.
@@ -63,9 +72,11 @@ class Config:
         for key in REQUIRED_KEYS:
             if key not in raw:
                 raise ValueError(f"config missing required key {key!r}")
-        for peer in PEERS:
+        for peer in ("claude", "codex"):
             if peer not in raw["peers"]:
                 raise ValueError(f"config missing peers.{peer}")
+        if "gemini" in raw["peers"] and not isinstance(raw["peers"]["gemini"], dict):
+            raise ValueError("peers.gemini must be an object")
         # Validate the opt-in at load time. A malformed local overlay must not
         # become permissive merely because a particular process has not yet
         # asked about classifications.
@@ -104,7 +115,7 @@ class Config:
         return max(0, min(value, self.limit("prompt_max_chars") - 1))
 
     def request_timeout(self, peer: str) -> float:
-        value = float(self.peer(peer).get("timeout_seconds", 300 if peer == "claude" else 420))
+        value = float(self.peer(peer).get("timeout_seconds", 300 if peer in ("claude", "gemini") else 420))
         if not math.isfinite(value):
             raise ValueError(f"peers.{peer}.timeout_seconds must be finite")
         return max(0.0, value)
@@ -112,10 +123,6 @@ class Config:
     @property
     def allowed_classifications(self) -> tuple[str, ...]:
         return tuple(self.raw.get("allowed_source_classifications") or ())
-
-    @property
-    def gemini_client_derived_enabled(self) -> bool:
-        return operator_settings.gemini_client_derived_enabled()
 
     @property
     def client_derived_routes(self) -> frozenset[str]:
@@ -283,7 +290,21 @@ class Config:
     def peer(self, name: str) -> dict[str, Any]:
         if name not in PEERS:
             raise ValueError(f"unknown peer {name!r}")
+        if name == "gemini" and "gemini" not in self.raw["peers"]:
+            return dict(_DEFAULT_GEMINI_PEER)
         return dict(self.raw["peers"][name])
+
+    def peer_enabled(self, peer: str) -> bool:
+        """True when a consultation peer is configured to participate."""
+        if peer not in PEERS:
+            return False
+        spec = self.peer(peer)
+        if spec.get("enabled") is False:
+            return False
+        if peer == "gemini":
+            exe = spec.get("executable")
+            return isinstance(exe, str) and bool(exe.strip())
+        return True
 
     #: Environment names that must never be supplied through configuration.
     #: Credentials reach a peer through its own credential store, never through
@@ -291,6 +312,7 @@ class Config:
     BANNED_ENV = frozenset({
         "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH",
     })
 
     def peer_extra_env(self, name: str) -> dict[str, str]:

@@ -45,7 +45,7 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
         cfg = config.Config(raw, str(candidate))
     policy = RoomPolicy(cfg, allow_client)
     cfg = room_config(cfg, policy)
-    participants = list(config.PEERS)
+    participants = [p for p in ("claude", "codex") if p in config.PEERS]
     verify_private_directory(root)
     adapters = {p: BridgeAdapter(cfg, p, root / 'canary-results.json') for p in participants}
     if hermes_executable is not None:

@@ -69,7 +69,7 @@ from .platform import platform
 SCHEMA_VERSION = 1
 DEFAULT_TTL_SECONDS = 300
 CLIENT_DERIVED = frozenset({"client_derived", "client-derived"})
-PROVIDERS = frozenset({"claude", "codex"})
+PROVIDERS = frozenset({"claude", "codex", "gemini"})
 EXCEPTIONS_DIR = "identifier-exceptions"
 
 # Fixed refusal reasons, safe to log.

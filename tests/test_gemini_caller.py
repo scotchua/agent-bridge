@@ -96,21 +96,35 @@ class GeminiSafetyTests(unittest.TestCase):
                 broker.validate_handoff(sb.cfg, prep.args, peer, prep.cid,
                                         prep.session_id, resume=False, caller=caller)
 
-    def test_client_derived_refused_despite_route_opt_in(self):
+    def test_client_derived_follows_route_parity(self):
         cfg = mock.Mock()
         cfg.raw = {}
         cfg.prompt_budget.return_value = 1000
-        cfg.client_derived_routes = {"peer"}
         cfg.refused_classifications = ()
         cfg.peer_allowed_classifications.return_value = ("internal", "client_derived")
-        for peer in ("claude", "codex"):
-            for classification in ("client-derived", "client_derived"):
-                with self.subTest(peer=peer, classification=classification), self.assertRaises(BrokerError) as caught:
-                    broker._validate_common(cfg, {"prompt": "question", "source_classification": classification}, broker.START_FIELDS, peer, caller="gemini")
-                self.assertEqual(caught.exception.category, ErrorCategory.SOURCE_CLASSIFICATION_REFUSED)
-            schema = mcp_server.build_tools("gemini", cfg)[f"{peer}_start"]["inputSchema"]
-            self.assertNotIn("client_derived", schema["properties"]["source_classification"]["enum"])
-            self.assertNotIn("client-derived", schema["properties"]["source_classification"]["enum"])
+        cfg.peer_enabled.return_value = False
+
+        cfg.client_derived_routes = set()
+        for caller in ("claude", "codex", "gemini"):
+            for peer in ("claude", "codex"):
+                if caller == peer:
+                    continue
+                for classification in ("client-derived", "client_derived"):
+                    with self.subTest(routes="off", caller=caller, peer=peer, classification=classification), self.assertRaises(BrokerError) as caught:
+                        broker._validate_common(cfg, {"prompt": "question", "source_classification": classification}, broker.START_FIELDS, peer, caller=caller)
+                    self.assertEqual(caught.exception.category, ErrorCategory.SOURCE_CLASSIFICATION_REFUSED)
+
+        cfg.client_derived_routes = {"peer"}
+        for caller in ("claude", "codex", "gemini"):
+            for peer in ("claude", "codex"):
+                if caller == peer:
+                    continue
+                for classification in ("client-derived", "client_derived"):
+                    with self.subTest(routes="peer", caller=caller, peer=peer, classification=classification):
+                        broker._validate_common(cfg, {"prompt": "question", "source_classification": classification}, broker.START_FIELDS, peer, caller=caller)
+                schema = mcp_server.build_tools(caller, cfg)[f"{peer}_start"]["inputSchema"]
+                self.assertIn("client_derived", schema["properties"]["source_classification"]["enum"])
+                self.assertIn("client-derived", schema["properties"]["source_classification"]["enum"])
 
     def test_legacy_peer_fallback_is_only_for_single_peer_callers(self):
         self.assertEqual(broker._record_peer({"caller": "codex"}), "claude")

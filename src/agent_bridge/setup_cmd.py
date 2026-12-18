@@ -160,8 +160,9 @@ def _overlay_from_effective(base: dict[str, Any],
 
 
 def _configured_versions(cfg: config.Config) -> dict[str, list[str]]:
+    peers = ("claude", "codex", "gemini") if cfg.peer_enabled("gemini") else ("claude", "codex")
     return {peer: list(cfg.peer(peer).get("allowed_versions") or [])
-            for peer in config.PEERS}
+            for peer in peers}
 
 
 def validate_promotion(candidate: config.Config, results: dict[str, Any]) -> None:

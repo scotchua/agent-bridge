@@ -358,7 +358,12 @@ def write_status(
     document, because the losing side of a benign race should not crash. With
     strict=True it raises, which the tests use to prove the rule is real.
     """
-    if status not in ALL_STATUSES and status not in {"waiting_on_dependency:claude:consultation", "waiting_on_dependency:codex:consultation", "waiting_on_model:codex:consultation"}:
+    if status not in ALL_STATUSES and status not in {
+        "waiting_on_dependency:claude:consultation",
+        "waiting_on_dependency:codex:consultation",
+        "waiting_on_dependency:gemini:consultation",
+        "waiting_on_model:codex:consultation",
+    }:
         raise ValueError(f"invalid status {status!r}")
     job_dir = store.secure_mkdir(cfg.job_dir(job_id))
     path = os.path.join(job_dir, "status.json")
