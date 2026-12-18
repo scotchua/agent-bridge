@@ -87,6 +87,14 @@ def build_broker(cfg):
     processes = ProcessTable()
     registry = Registry(root / 'registry.db', audit, process_info=lambda pid: (p.start if (p := processes.get(pid)) else None))
     providers = cfg.get('providers', {})
+    # JSON config names providers; map names to the built-in classifiers.
+    # Store checks fail closed until a verified store check is configured
+    # (live unit), so start hooks cannot register from config alone.
+    from .broker import Provider as _Provider
+    from .providers import default_providers
+    if not all(isinstance(p, _Provider) for p in providers.values()):
+        known = default_providers({'claude': lambda sid: False, 'codex': lambda sid: False})
+        providers = {name: known[name] for name in providers if name in known}
     verified = cfg.get('verified_launch_paths', {})
     # JSON configuration expresses provider and mode as nested keys.
     verified = {(provider, mode): paths for provider, modes in verified.items()

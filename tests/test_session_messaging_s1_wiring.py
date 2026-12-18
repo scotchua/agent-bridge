@@ -50,6 +50,12 @@ class WiringTests(unittest.TestCase):
                 self.assertEqual(broker.dispatch(42, {'action': 'identity', 'pid': 999}), {'ok': False})
                 identity.assert_called_once_with(42)
 
+    def test_config_names_map_to_fail_closed_providers(self):
+        with tempfile.TemporaryDirectory() as home:
+            broker = launcher.build_broker({'state_dir': home, 'providers': {'claude': {}, 'codex': {}, 'unknown': {}}})
+            self.assertEqual(set(broker.providers), {'claude', 'codex'})
+            self.assertFalse(broker.providers['claude'].store('any-session'))
+
     def test_adapter_contract(self):
         runner = lambda launch, timeout: ('reply_posted', 'hello')
         for provider, adapter, ceiling in [('codex', CodexAdapter('/tmp/fake', 'model', runner=runner), 'read-only'), ('claude', ClaudeAdapter('/tmp/fake', real_config_verified=True, runner=runner), 'read')]:
