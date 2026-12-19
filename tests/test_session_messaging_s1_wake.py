@@ -417,6 +417,14 @@ class WakeTests(unittest.TestCase):
         self.coordinator.stop_all()
         self.assertEqual(self.messages.pending_wakes(), [])
 
+    def test_held_message_never_wakes_even_after_reenable(self):
+        """S1R-36 round 2: direct deliver() of a held message is refused."""
+        self.messages.hold(target='target')
+        self.assertEqual(self.deliver().outcome, 'refused')
+        self.assertIsNone(self.adapter.prompt)
+        self.messages.release_held('target')
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+
     def test_opt_out_and_stop_all(self):
         self.registry.opt_out(self.target)
         self.assertEqual(self.deliver().outcome, 'refused')

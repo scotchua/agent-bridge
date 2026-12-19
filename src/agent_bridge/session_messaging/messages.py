@@ -154,5 +154,6 @@ class MessageStore:
     def wake_eligible(self, message_id, target_session):
         """Replies and replies to replies cannot initiate an automatic wake."""
         with sqlite3.connect(self.path) as db:
-            row = db.execute('SELECT kind, in_reply_to FROM messages WHERE id=? AND target=? AND body IS NOT NULL', (message_id, target_session)).fetchone()
+            # S1R-36: a held message can never start a wake, whatever the caller.
+            row = db.execute('SELECT kind, in_reply_to FROM messages WHERE id=? AND target=? AND body IS NOT NULL AND held IS NULL', (message_id, target_session)).fetchone()
         return bool(row and row[0] != 'reply' and row[1] is None)

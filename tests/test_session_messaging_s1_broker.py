@@ -58,6 +58,23 @@ class BrokerTests(unittest.TestCase):
         self.table.rows[7] = Process(7, 6, 'g', '/hook', ('hook',), '/work')
         self.assertEqual(self.broker.dispatch(7, {'action': 'start_hook', 'session_id': 'one'}), {'ok': False})
 
+    def test_wake_own_noninteractive_start_does_not_cancel(self):
+        """S1R-38: the wake's own headless resume firing SessionStart cannot cancel itself."""
+        from agent_bridge.session_messaging.providers import non_interactive
+        sunk = []
+        self.broker.cancel_sink = sunk.append
+        self.broker.wake_lease = lambda session: True
+        self.broker.non_interactive = lambda name, process: 'exec' in process.argv
+        self.table.rows[1] = Process(1, 0, 'a', '/provider', ('provider', 'exec', 'resume'), '/work')
+        self.assertNotIn('wake_running', self.broker.dispatch(2, {'action': 'start_hook', 'session_id': 'one'}))
+        self.assertEqual(sunk, [])
+        p = lambda *argv: Process(9, 0, 's', '/x', argv, '/work')
+        self.assertTrue(non_interactive('codex', p('codex', 'exec', 'resume', 'id')))
+        self.assertFalse(non_interactive('codex', p('codex', 'resume', 'id')))
+        self.assertTrue(non_interactive('claude', p('claude', '-p', '--resume', 'id')))
+        self.assertFalse(non_interactive('claude', p('claude', '--resume', 'id')))
+        self.assertFalse(non_interactive('unknown', p('x', 'exec')))
+
     def test_build_broker_wires_real_lease_and_cancel_store(self):
         from agent_bridge.session_messaging.launcher import build_broker
         from agent_bridge.session_messaging.lifecycle import Lifecycle, take_cancel_request

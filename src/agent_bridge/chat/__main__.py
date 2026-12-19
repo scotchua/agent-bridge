@@ -99,15 +99,24 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
             # cancelled and reconciled (terminated, accounted) before the
             # lifecycle lock is released. If it cannot be reconciled in time,
             # ownership is kept so no other worker can race it.
-            session_closed.set()
-            session_thread.join(timeout=2)
-            if session_thread.is_alive():
-                for wake in coordinator.lifecycle.active_wakes():
+            try:
+                session_closed.set()
+                session_thread.join(timeout=2)
+                if session_thread.is_alive():
                     try:
-                        coordinator.stop(wake)
+                        wakes = coordinator.lifecycle.active_wakes()
                     except Exception:
-                        pass
-                session_thread.join(timeout=30)
+                        wakes = []  # S1R-40: still close the server below
+                    for wake in wakes:
+                        try:
+                            coordinator.stop(wake)
+                        except Exception:
+                            pass
+                    session_thread.join(timeout=30)
+            finally:
+                close_server()
+
+        def close_server():
             try:
                 original_close()
             finally:

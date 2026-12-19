@@ -115,6 +115,8 @@ class IdentityBroker:
         self.lock = threading.RLock()
         self.wake_lease = wake_lease or (lambda session_id: False)
         self.cancel_sink = None  # callable(session_id): durable cancel request for the coordinator
+        from .providers import non_interactive
+        self.non_interactive = non_interactive
         self._cancel_requested = set()
         self._last_lease = False
 
@@ -183,9 +185,14 @@ class IdentityBroker:
             # human opening the session cancels the automatic wake.
             self._last_lease = False
             try:
-                leased = bool(self.wake_lease(session_id))
+                # S1R-38: a wake's own non-interactive launch never cancels it.
+                automated = bool(self.non_interactive(name, process))
             except Exception:
-                leased = False
+                automated = False
+            try:
+                leased = not automated and bool(self.wake_lease(session_id))
+            except Exception:
+                leased = True  # S1R-41: an unreadable lease fails toward the person
             if leased:
                 self._cancel_requested.add(session_id)
                 self._last_lease = True

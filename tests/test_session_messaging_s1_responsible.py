@@ -67,6 +67,58 @@ class Tests(unittest.TestCase):
                 self.assertEqual(db.execute("select state from wakes where wake='w'").fetchone()[0], 'released with possible child')
                 self.assertIn('unverifiable', db.execute("select processes from held_releases where wake='w'").fetchone()[0])
 
+    def _no_marker_lifecycle(self, d):
+        from agent_bridge.session_messaging.tracker import EnvMarkerSource
+        tree = WakeProcessTree(SimpleNamespace(get=lambda pid: None), lambda: [], lambda pid: None, lambda pid, sig: None,
+                               store=Path(d)/'tracker', clock=time.monotonic, sleep=lambda s: None,
+                               marker_source=EnvMarkerSource(lambda pid: None))
+        branches = SimpleNamespace(create=lambda wake: None, delete=lambda wake: None, verify_gone=lambda wake: True)
+        lifecycle = Lifecycle(Path(d)/'db', Audit(Path(d)/'audit'), tree, branches)
+        self.addCleanup(lifecycle.close)
+        lifecycle.accounting_recover = lambda wake, session, provider: None
+        return lifecycle
+
+    def test_prelaunch_deferral_with_real_tracker_releases(self):
+        """S1R-37: a wake that never launched has no marker and nothing to scan."""
+        with tempfile.TemporaryDirectory() as d:
+            lifecycle = self._no_marker_lifecycle(d)
+            self.assertTrue(lifecycle.acquire('s', 'w'))
+            self.assertTrue(lifecycle.finish('w'))
+            self.assertTrue(lifecycle.acquire('s', 'w2'))
+            lifecycle.running('w2')
+            self.assertTrue(lifecycle.finish('w2', 'cancelled'))
+            self.assertTrue(lifecycle.acquire('s', 'w3'))
+            # A wake that reached launching without a marker stays held.
+            lifecycle.running('w3')
+            self.assertTrue(lifecycle.launching('w3', 'codex'))
+            self.assertFalse(lifecycle.finish('w3'))
+            self.assertFalse(lifecycle.acquire('s', 'w4'))
+
+    def test_release_held_accepts_unattributable_children_only(self):
+        """S1R-39: responsibility_unknown survivors do not deadlock a verified release."""
+        for reasons, ok in ((('marker_only', 'responsibility_unknown'), True), (('responsibility_unknown', 'bound'), False)):
+            with tempfile.TemporaryDirectory() as d:
+                found = [ProcessMatch(4 + i, '1', 'sleep', r) for i, r in enumerate(reasons)]
+                processes = SimpleNamespace(find=lambda wake: found, terminate=lambda wake, f: None, confirm_none_survive=lambda wake: False)
+                branches = SimpleNamespace(create=lambda wake: None, delete=lambda wake: None, verify_gone=lambda wake: True)
+                lifecycle = Lifecycle(Path(d)/'db', Audit(Path(d)/'audit'), processes, branches, approval_verifier=lambda wake, ref: ref == 'ok')
+                self.addCleanup(lifecycle.close)
+                self.assertTrue(lifecycle.acquire('s', 'w'))
+                self.assertFalse(lifecycle.finish('w'))
+                if ok:
+                    self.assertTrue(lifecycle.release_held('w', 'ok'))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Bound processes remain'):
+                        lifecycle.release_held('w', 'ok')
+
+    def test_cancel_store_is_private(self):
+        """S1R-41."""
+        import stat
+        from agent_bridge.session_messaging.lifecycle import request_cancel
+        with tempfile.TemporaryDirectory() as d:
+            request_cancel(Path(d)/'cancel.db', 's')
+            self.assertEqual(stat.S_IMODE((Path(d)/'cancel.db').stat().st_mode), 0o600)
+
     def test_spawn_missing_symbol(self):
         with patch('agent_bridge.session_messaging.spawn.sys.platform', 'darwin'), patch('agent_bridge.session_messaging.spawn.ctypes.CDLL', return_value=SimpleNamespace()):
             with self.assertRaisesRegex(RuntimeError, 'symbol missing'):

@@ -29,6 +29,20 @@ def codex_modes(process, ancestors, *, is_provider=lambda p: False):
     return _classify(process, ancestors, provider='codex', headless=lambda a: 'exec' in a and not (len(a) >= 2 and a[:2] == ('exec', 'resume')), resume=lambda a: bool(a) and (a[0] == 'resume' or a[:2] == ('exec', 'resume')), is_provider=is_provider)
 
 
+NON_INTERACTIVE = {
+    'claude': lambda args: '-p' in args or '--print' in args,
+    'codex': lambda args: bool(args) and args[0] == 'exec',
+}
+
+
+def non_interactive(name, process):
+    """S1R-38: a non-interactive launch (how wakes run) is automation, never a
+    person opening the session, so it must not cancel a wake. Unknown
+    providers count as interactive, so a person's start still cancels."""
+    check = NON_INTERACTIVE.get(name)
+    return bool(check and check(tuple(process.argv[1:])))
+
+
 def default_providers(stores):
     return {name: Provider(lambda path, name=name: Path(path).name == name, stores[name], classifier)
             for name, classifier in (('claude', claude_modes), ('codex', codex_modes))}

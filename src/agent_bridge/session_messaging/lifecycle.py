@@ -36,13 +36,20 @@ def session_has_active_wake(path, session):
     if not path.exists():
         return False
     try:
-        with sqlite3.connect(f'file:{path}?mode=ro', uri=True) as db:
+        # S1R-41: an escaped file URI, so a path with ? or # cannot change the mode.
+        with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) as db:
             return bool(db.execute("SELECT 1 FROM wakes WHERE session=? AND state NOT IN ('released', 'released with possible child')", (session,)).fetchone())
     except sqlite3.Error:
         return True
 
 
 def _cancel_db(path):
+    import os
+    path = Path(path)
+    if not path.exists():
+        # S1R-41: private like the other state stores.
+        os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+    os.chmod(path, 0o600)
     db = sqlite3.connect(path)
     db.execute('CREATE TABLE IF NOT EXISTS cancel_requests (session TEXT PRIMARY KEY, requested REAL NOT NULL)')
     return db
@@ -95,8 +102,12 @@ class Lifecycle:
             # missing usage. Current stores record accounting at 'launching',
             # so a wake that crashed before launch is never backfilled.
             db.execute('CREATE TABLE IF NOT EXISTS lifecycle_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            # S1R-37: durable record that a wake reached launching, so a wake
+            # that never launched is known to have no process to scan.
+            db.execute('CREATE TABLE IF NOT EXISTS launched_wakes (wake TEXT PRIMARY KEY)')
             if not db.execute("SELECT 1 FROM lifecycle_meta WHERE key='accounting_schema'").fetchone():
                 db.execute("INSERT OR IGNORE INTO accounting_pending SELECT wake, 'unknown' FROM wakes WHERE state IN ('running', 'launching', 'ended', 'cleaned')")
+                db.execute("INSERT OR IGNORE INTO launched_wakes SELECT wake FROM wakes WHERE state IN ('running', 'launching', 'ended', 'cleaned')")
                 db.execute("INSERT INTO lifecycle_meta VALUES ('accounting_schema', '1')")
         self.recover()
 
@@ -146,6 +157,7 @@ class Lifecycle:
             if cur.rowcount != 1:
                 return False
             db.execute('INSERT INTO accounting_pending VALUES (?,?)', (wake, provider))
+            db.execute('INSERT OR IGNORE INTO launched_wakes VALUES (?)', (wake,))
         return True
 
     def launched(self, wake):
@@ -190,10 +202,18 @@ class Lifecycle:
             if db.execute('SELECT 1 FROM unbound_launches WHERE wake=?', (wake,)).fetchone():
                 return False
         if state in ('registered', 'running', 'launching'):
+            from .tracker import MarkerUnavailable
+            with sqlite3.connect(self.path) as db:
+                launched = bool(db.execute('SELECT 1 FROM launched_wakes WHERE wake=?', (wake,)).fetchone())
             try:
                 found = self.processes.find(wake)
                 self.processes.terminate(wake, found)
                 if not self.processes.confirm_none_survive(wake):
+                    return self._fail(wake, session, 'termination_unconfirmed')
+            except MarkerUnavailable:
+                # S1R-37: no marker because no process was ever launched.
+                # A launched wake without a marker stays held.
+                if launched:
                     return self._fail(wake, session, 'termination_unconfirmed')
             except Exception:
                 return self._fail(wake, session, 'termination_unconfirmed')
@@ -263,7 +283,10 @@ class Lifecycle:
             if not unbound:
                 raise
             found, unverifiable = [], True
-        if (unbound and found) or any(p.reason != 'marker_only' for p in found):
+        # S1R-39: a verified release covers processes that cannot be
+        # attributed (marker_only, responsibility_unknown); they are recorded
+        # as possible children. Bound or unreadable-bound processes still block.
+        if (unbound and found) or any(p.reason not in ('marker_only', 'responsibility_unknown') for p in found):
             raise ValueError('Bound processes remain')
         if unbound:
             if self.accounting_recover is None:
