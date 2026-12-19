@@ -565,7 +565,7 @@ class CeilingOverrideToolTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SUDO_UID": "501"}, clear=False):
             self.assertEqual(self.tool._sudo_uid(), 501)
         with mock.patch.dict(os.environ, {"SUDO_UID": "0"}, clear=False):
-            self.assertEqual(self.tool._sudo_uid(), 0)
+            self.assertIsNone(self.tool._sudo_uid())  # root's own domain is never kicked
         for bad in ("", "-1", "abc", "501x", " 501", "501 ", "12.3"):
             with self.subTest(bad=bad):
                 with mock.patch.dict(os.environ, {"SUDO_UID": bad}, clear=False):

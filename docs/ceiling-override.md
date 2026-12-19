@@ -32,18 +32,16 @@ limited time.
 
 ## One-time install
 
-Run this once from the repository root to install the command root-owned
-outside the repository:
+The repository copy is writable by your user, and so by any agent. So the
+install copies it as root into a root-only staging file first, checks that
+copy against the reviewed SHA-256, and only then makes it the live command.
+Take `REVIEWED_SHA256` from the reviewer in chat, not from this file.
 
 ```sh
-sudo install -d -o root -g wheel -m 755 "/Library/Application Support/agent-bridge/bin" && sudo install -o root -g wheel -m 755 tools/ceiling-override "/Library/Application Support/agent-bridge/bin/ceiling-override"
+sudo sh -c 'set -eu; D="/Library/Application Support/agent-bridge"; B="$D/bin"; for p in "$D" "$B"; do if [ -L "$p" ]; then echo "refusing: $p is a link"; exit 1; fi; done; mkdir -p "$B"; chown root:wheel "$D" "$B"; chmod 755 "$D" "$B"; install -o root -g wheel -m 600 "$1" "$B/.ceiling-override.new"; echo "$2  $B/.ceiling-override.new" | shasum -a 256 -c - || { rm -f "$B/.ceiling-override.new"; exit 1; }; chmod 755 "$B/.ceiling-override.new"; mv -f "$B/.ceiling-override.new" "$B/ceiling-override"; echo installed' sh "$HOME/Claude/agent-bridge/tools/ceiling-override" REVIEWED_SHA256
 ```
 
-Compare the installed copy with the reviewed file in the repository:
-
-```sh
-shasum -a 256 tools/ceiling-override "/Library/Application Support/agent-bridge/bin/ceiling-override"
-```
+Run the same command again after any reviewed change to the tool.
 
 ## Usage
 

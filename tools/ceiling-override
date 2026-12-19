@@ -111,7 +111,7 @@ def _audit(dfd: int, entry: dict) -> None:
 
 def _sudo_uid() -> int | None:
     raw = os.environ.get("SUDO_UID", "")
-    return int(raw) if raw.isdigit() else None
+    return int(raw) if raw.isdigit() and int(raw) > 0 else None
 
 
 def _kick_feed() -> str:
@@ -119,7 +119,7 @@ def _kick_feed() -> str:
     if uid is None:
         return "not started (run with sudo from your own account)"
     try:
-        proc = subprocess.run(["/bin/launchctl", "kickstart", f"gui/{uid}/{FEED_LABEL}"],
+        proc = subprocess.run(["/bin/launchctl", "kickstart", "-k", f"gui/{uid}/{FEED_LABEL}"],
                               capture_output=True, text=True, timeout=15, check=False, shell=False)
     except (OSError, subprocess.SubprocessError):
         return "could not be started; it runs again within 10 minutes"
