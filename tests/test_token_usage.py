@@ -98,5 +98,30 @@ class CodexUsageTests(unittest.TestCase):
         self.assertIsNone(usage["total_reported"])
 
 
+class GeminiUsageTests(unittest.TestCase):
+    def test_final_result_usage_uses_observed_agy_field_names(self):
+        recorded = token_usage.gemini_stream_usage([], {"usage": {
+            "input_tokens": 10, "output_tokens": 20, "thinking_tokens": 7,
+            "cache_read_tokens": 3, "total_tokens": 30,
+        }})
+        self.assertTrue(recorded["usage_present"])
+        self.assertEqual(recorded["usage_source"], "result.usage")
+        self.assertEqual(recorded["usage"]["thinking_tokens_subset_of_output"], 7)
+        self.assertEqual(recorded["usage"]["total_tokens"], 30)
+
+    def test_response_step_is_a_fallback_and_absence_has_a_reason(self):
+        fallback = token_usage.gemini_stream_usage([{
+            "event": "step_update",
+            "step_update": {"step_type": "agent_response",
+                            "usage": {"input_tokens": 4, "output_tokens": 2}},
+        }], {"status": "SUCCESS"})
+        self.assertTrue(fallback["usage_present"])
+        self.assertEqual(fallback["usage_source"], "step_update.usage")
+        absent = token_usage.gemini_stream_usage([], {"status": "SUCCESS"})
+        self.assertFalse(absent["usage_present"])
+        self.assertEqual(absent["usage_absent_reason"],
+                         "agy_result_and_response_step_usage_missing")
+
+
 if __name__ == "__main__":
     unittest.main()

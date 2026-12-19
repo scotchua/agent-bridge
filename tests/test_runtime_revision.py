@@ -46,11 +46,12 @@ class RevisionTests(unittest.TestCase):
     def test_unknown_head_fails_closed_as_stale(self):
         self.assertEqual(revision.report(None), {"code_revision": "unavailable", "code_stale": True})
 
-    def test_doctor_counts_each_live_process_marker_and_removes_dead_ones(self):
+    def test_doctor_excludes_dead_and_expired_sessions_but_keeps_markers(self):
         with tempfile.TemporaryDirectory() as root:
-            for pid in (101, 102, 103):
+            for pid in (101, 102, 103, 104):
                 revision.record(os.path.join(root, f"consultation-server-claude-{pid}.json"),
-                                "a" * 40, pid=pid, started_at="2026-01-01T00:00:00+00:00")
+                                "a" * 40, pid=pid, started_at="2026-01-01T00:00:00+00:00",
+                                lease_until=2000 if pid != 104 else 999)
             bridge = SimpleNamespace(state_root=root)
             def alive(pid):
                 return pid != 103
@@ -58,12 +59,15 @@ class RevisionTests(unittest.TestCase):
                 return {"code_revision": "a" * 40,
                         "code_stale": path.endswith("-101.json")}
             with mock.patch.object(drift, "_bridge", return_value=bridge), \
+                 mock.patch.object(drift.time, "time", return_value=1000), \
                  mock.patch.object(drift.host_platform, "process_alive", side_effect=alive), \
                  mock.patch.object(drift.revision, "read_record", side_effect=marker):
                 status = drift.runtime_revision_status(home=root)
             self.assertEqual(status["stale_clients"],
-                             ["consultation (Claude): 1 of 2 sessions stale"])
-            self.assertFalse(os.path.exists(
+                             ["consultation (Claude): 1 live, 3 stale sessions"])
+            self.assertEqual(status["mcp_sessions"]["consultation (Claude)"],
+                             {"live": 1, "stale": 3})
+            self.assertTrue(os.path.exists(
                 os.path.join(root, "consultation-server-claude-103.json")))
 
     def test_marker_write_failure_does_not_stop_consultation_server(self):

@@ -349,6 +349,21 @@ def main() -> int:
         })
         return 0
 
+    if mode == "missing_usage":
+        payload = {**VALID}
+        _emit_turn_events(cid, json.dumps(payload), resume=resume)
+        _emit({
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "num_turns": 1,
+                "response": json.dumps(payload),
+                "structured_output": payload,
+                "conversation_id": cid,
+            },
+        })
+        return 0
+
     payload = {
         **VALID,
         "summary": "fake gemini continuation answer" if resume else VALID["summary"],
@@ -363,7 +378,10 @@ def main() -> int:
             "response": response_text,
             "structured_output": payload,
             "conversation_id": cid,
-            "usage": {"total_input_tokens": 250, "total_output_tokens": 80},
+            # Shape captured from agy 1.6 stream-json result events.
+            "usage": {"input_tokens": 250, "output_tokens": 80,
+                      "thinking_tokens": 40, "cache_read_tokens": 100,
+                      "total_tokens": 330},
         },
     })
     return 0

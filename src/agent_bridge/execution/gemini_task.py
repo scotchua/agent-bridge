@@ -35,12 +35,12 @@ from pathlib import Path
 from typing import Any, Mapping
 
 try:
-    from .. import model_rejection, operator_settings, runner
+    from .. import model_rejection, operator_settings, runner, token_usage
     from ..backends import gemini_backend
     from . import claude_task, gemini_exec_tool_gate, verify_policy
 except ImportError:  # Invoked directly by the execution worker.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from agent_bridge import model_rejection, operator_settings, runner
+    from agent_bridge import model_rejection, operator_settings, runner, token_usage
     from agent_bridge.backends import gemini_backend
     from agent_bridge.execution import claude_task, gemini_exec_tool_gate, verify_policy
 
@@ -744,7 +744,6 @@ def run_task(
         except TaskError:
             cid = None
         observed_ids = list(parsed.get("observed_ids") or [])
-        usage = res_obj.get("usage") if isinstance(res_obj, dict) and isinstance(res_obj.get("usage"), dict) else None
         receipt["gemini_session_id"] = cid
         receipt["observed_session_ids"] = observed_ids
         receipt["response_metadata"] = {
@@ -754,11 +753,7 @@ def run_task(
             "num_turns": res_obj.get("num_turns") if isinstance(res_obj, dict) else None,
             "result_status": res_obj.get("status") if isinstance(res_obj, dict) else None,
             "resumed": bool(resolved_resume_id),
-            "token_usage": {
-                "aggregation": "per_event_as_reported",
-                "usage_present": usage is not None,
-                "usage": usage,
-            },
+            "token_usage": token_usage.gemini_stream_usage(parsed["events"], res_obj),
         }
         gate_count = _read_gate_invocations(gate_log, gate_nonce)
         receipt["gate_invocations"] = gate_count

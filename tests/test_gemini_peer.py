@@ -30,6 +30,7 @@ from agent_bridge import (  # noqa: E402
     schema_validate,
     send_binding,
     store,
+    token_usage,
 )
 from agent_bridge.backends import gemini_backend  # noqa: E402
 from agent_bridge.errors import BrokerError, ErrorCategory  # noqa: E402
@@ -54,6 +55,11 @@ class FixtureParsingTests(unittest.TestCase):
         self.assertEqual(parsed["tool_events"], [])
         self.assertEqual(parsed["result"]["status"], "SUCCESS")
         self.assertEqual(parsed["result"]["structured_output"]["contract_version"], "2")
+        usage = token_usage.gemini_stream_usage(parsed["events"], parsed["result"])
+        self.assertTrue(usage["usage_present"])
+        self.assertEqual(usage["usage_source"], "result.usage")
+        self.assertEqual(usage["usage"]["input_tokens"], 6644)
+        self.assertEqual(usage["usage"]["total_tokens"], 7041)
 
     def test_continue_turn_fixture(self) -> None:
         raw = self._read_fixture("continue_turn.jsonl")
@@ -467,7 +473,9 @@ class GeminiPeerLifecycleTests(unittest.TestCase):
                     self.assertEqual(prov["caller"], caller)
                     self.assertEqual(prov["peer"], "gemini")
                     self.assertEqual(prov["peer_session_id"], "agy-conv-abc123")
-                    self.assertEqual(prov["token_usage"]["usage"]["total_input_tokens"], 250)
+                    self.assertTrue(prov["token_usage"]["usage_present"])
+                    self.assertEqual(prov["token_usage"]["usage"]["input_tokens"], 250)
+                    self.assertEqual(prov["token_usage"]["usage"]["total_tokens"], 330)
 
                     cont = self._call(caller, "gemini_continue", {
                         "conversation_id": started["conversation_id"],
@@ -503,6 +511,21 @@ class GeminiPeerLifecycleTests(unittest.TestCase):
             if idx % 2 == 1:
                 self.assertIn("--conversation", argv)
                 self.assertEqual(argv[argv.index("--conversation") + 1], "agy-conv-abc123")
+
+    def test_missing_agy_usage_is_explicitly_absent(self) -> None:
+        self.sb.env(FAKE_GEMINI_MODE="missing_usage")
+        started = self._call("claude", "gemini_start", {
+            "prompt": "No usage fixture",
+            "source_classification": "synthetic",
+        })
+        self.assertTrue(started["ok"], started)
+        status = self.sb.wait(started["job_id"])
+        self.assertEqual(status["status"], "complete", status)
+        usage = self.sb.provenance(started["job_id"])["token_usage"]
+        self.assertFalse(usage["usage_present"])
+        self.assertIsNone(usage["usage"])
+        self.assertEqual(usage["usage_absent_reason"],
+                         "agy_result_and_response_step_usage_missing")
 
     def test_realtime_tool_call_kill_deterministically_refuses_without_orphans(self) -> None:
         for tool_name in ("search_web", "invoke_subagent", "schedule", "send_message"):

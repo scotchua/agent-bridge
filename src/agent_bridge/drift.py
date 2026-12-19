@@ -9,6 +9,7 @@ import argparse
 import datetime as datetime
 import hashlib
 import json
+import math
 import os
 import plistlib
 import re
@@ -348,14 +349,16 @@ def _bridge() -> Any | None:
         return None
 
 
-def _server_revision_status(state_root: str, kind: str, caller: str) -> tuple[int, int]:
-    """Count live, stale fixed-name process markers and sweep dead processes."""
+def _server_revision_status(state_root: str, kind: str, caller: str,
+                            *, now: float | None = None) -> tuple[int, int]:
+    """Count live and stale fixed-name MCP markers without erasing audit state."""
     pattern = re.compile(rf"^{re.escape(kind)}-{caller}-(\d+)\.json$")
-    total = stale = 0
+    live = stale = 0
+    current_time = time.time() if now is None else now
     try:
         entries = list(os.scandir(state_root))
     except OSError:
-        return total, stale
+        return live, stale
     for entry in entries:
         match = pattern.fullmatch(entry.name)
         try:
@@ -365,29 +368,32 @@ def _server_revision_status(state_root: str, kind: str, caller: str) -> tuple[in
         if match is None or not is_file:
             continue
         pid = int(match.group(1))
-        if not host_platform.process_alive(pid):
-            try:
-                # entry came only from the fixed pattern in this state root.
-                os.unlink(entry.path)
-            except OSError:
-                pass
-            continue
-        total += 1
-        if revision.read_record(entry.path)["code_stale"]:
+        marker = store.read_json_or_none(entry.path)
+        lease = marker.get("lease_until") if isinstance(marker, dict) else None
+        lease_live = (isinstance(lease, (int, float)) and not isinstance(lease, bool)
+                      and math.isfinite(float(lease)) and float(lease) > current_time)
+        # A stale marker remains on disk for audit.  In particular, neither a
+        # dead process nor an expired/legacy lease may inflate live-session
+        # counts in doctor output.
+        if (not host_platform.process_alive(pid) or not lease_live
+                or revision.read_record(entry.path)["code_stale"]):
             stale += 1
-    return total, stale
+        else:
+            live += 1
+    return live, stale
 
 
 def _append_stale_sessions(result: dict[str, Any], state_root: str, kind: str,
                            label: str, caller: str) -> None:
-    total, stale = _server_revision_status(state_root, kind, caller)
+    live, stale = _server_revision_status(state_root, kind, caller)
+    result["mcp_sessions"][label] = {"live": live, "stale": stale}
     if stale:
-        result["stale_clients"].append(f"{label}: {stale} of {total} sessions stale")
+        result["stale_clients"].append(f"{label}: {live} live, {stale} stale sessions")
 
 
 def runtime_revision_status(config_path: str | None = None, *, home: str | None = None) -> dict[str, Any]:
     """Read long-running process revision markers without contacting clients."""
-    result: dict[str, Any] = {"worker": None, "stale_clients": []}
+    result: dict[str, Any] = {"worker": None, "stale_clients": [], "mcp_sessions": {}}
     resolved = discover_config(config_path, home=home)
     if resolved:
         try:

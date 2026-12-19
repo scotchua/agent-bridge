@@ -80,3 +80,56 @@ def codex_turn_usage(events: list[dict[str, Any]], *, cli_version: str | None,
     return {"aggregation": "per_event_as_reported",
             "usage_present": any(turn["usage_present"] for turn in turns),
             "turns": turns}
+
+
+def gemini_stream_usage(events: list[dict[str, Any]], result: Any) -> dict[str, Any]:
+    """Normalize the usage records observed in agy 1.6 stream-json output.
+
+    agy reports a cumulative usage object on the final ``result`` event.  It
+    also attaches a per-step usage object to completed ``agent_response``
+    ``step_update`` events.  Prefer the final object; it is the only observed
+    cumulative record for a resumed conversation.  The step record is a
+    fallback for a stream which reached a response but omitted final usage.
+    """
+    reported: Any = result.get("usage") if isinstance(result, dict) else None
+    source = "result.usage"
+    if not isinstance(reported, dict):
+        for event in reversed(events):
+            step = event.get("step_update") if isinstance(event, dict) else None
+            if (isinstance(step, dict) and step.get("step_type") == "agent_response"
+                    and isinstance(step.get("usage"), dict)):
+                reported = step["usage"]
+                source = "step_update.usage"
+                break
+    if not isinstance(reported, dict):
+        return {
+            "aggregation": "final_result_or_last_response_step_as_reported",
+            "usage_present": False,
+            "usage": None,
+            "usage_absent_reason": "agy_result_and_response_step_usage_missing",
+        }
+
+    usage = {
+        "input_tokens": _value(reported, "input_tokens"),
+        "output_tokens": _value(reported, "output_tokens"),
+        # Thinking is included in agy's output count, never an additional
+        # total component.
+        "thinking_tokens_subset_of_output": _value(reported, "thinking_tokens"),
+        "cache_read_tokens": _value(reported, "cache_read_tokens"),
+        # agy explicitly reports this field; do not derive a total from the
+        # other fields because its cache-accounting contract is undocumented.
+        "total_tokens": _value(reported, "total_tokens"),
+    }
+    if not any(value is not None for value in usage.values()):
+        return {
+            "aggregation": "final_result_or_last_response_step_as_reported",
+            "usage_present": False,
+            "usage": None,
+            "usage_absent_reason": "agy_usage_object_has_no_known_token_fields",
+        }
+    return {
+        "aggregation": "final_result_or_last_response_step_as_reported",
+        "usage_present": True,
+        "usage_source": source,
+        "usage": usage,
+    }
