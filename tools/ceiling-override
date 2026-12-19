@@ -1,0 +1,207 @@
+#!/usr/bin/python3 -I
+"""Turn agent-bridge's usage ceiling into a warning for one provider, for a while.
+
+Installed once, root-owned, outside the repository (see docs/ceiling-override.md):
+
+    sudo "/Library/Application Support/agent-bridge/bin/ceiling-override" set codex --hours 2
+    sudo "/Library/Application Support/agent-bridge/bin/ceiling-override" clear codex
+    "/Library/Application Support/agent-bridge/bin/ceiling-override" status
+
+Standard library only, isolated mode, no imports from the agent-bridge
+checkout: it runs as root, so it must not load code a user-level process can
+edit. Every set and clear is appended to a root-owned audit log, and the
+capacity feed is started right away so the change applies within seconds.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import secrets
+import stat
+import subprocess
+import sys
+import time
+
+BASE = "/Library/Application Support/agent-bridge"
+OVERRIDE_DIR = BASE + "/ceiling-overrides"
+AUDIT_LOG = "audit.log"
+MAX_OVERRIDE_HOURS = 24.0
+MIN_OVERRIDE_HOURS = 0.5
+ROUTES = ("codex", "claude", "gemini")
+FEED_LABEL = "com.agent-bridge.capacity-feed"
+NOFOLLOW = os.O_NOFOLLOW
+ODIR = os.O_DIRECTORY
+
+
+def _locked_root_dir(st: os.stat_result) -> bool:
+    return (stat.S_ISDIR(st.st_mode) and st.st_uid == 0
+            and not (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)))
+
+
+def _open_dir(path: str) -> int:
+    """Open a folder that every step from / to it is root-owned and locked, creating
+    the last two levels (agent-bridge, ceiling-overrides) if missing."""
+    fd = os.open("/", os.O_RDONLY | ODIR)
+    parts = [p for p in path.split("/") if p]
+    try:
+        if not _locked_root_dir(os.fstat(fd)):
+            raise SystemExit("refusing: / is not root-owned and locked")
+        for index, part in enumerate(parts):
+            try:
+                child = os.open(part, os.O_RDONLY | ODIR | NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                if index < len(parts) - 2:
+                    raise SystemExit(f"refusing: {part} is missing")
+                os.mkdir(part, 0o755, dir_fd=fd)
+                child = os.open(part, os.O_RDONLY | ODIR | NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            st = os.fstat(fd)
+            if index >= len(parts) - 2 and st.st_uid == 0:
+                os.fchmod(fd, 0o755)
+                st = os.fstat(fd)
+            if not _locked_root_dir(st):
+                raise SystemExit(f"refusing: {part} is not root-owned and locked")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def _replace_file(dfd: int, name: str, data: bytes) -> None:
+    tmp = f".{name}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o644, dir_fd=dfd)
+    try:
+        os.fchmod(fd, 0o644)
+        _write_all(fd, data)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except OSError:
+            pass
+        raise
+
+
+def _audit(dfd: int, entry: dict) -> None:
+    fd = os.open(AUDIT_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | NOFOLLOW, 0o644, dir_fd=dfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
+            raise SystemExit("refusing: audit log is not a root-owned file")
+        os.fchmod(fd, 0o644)
+        _write_all(fd, (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sudo_uid() -> int | None:
+    raw = os.environ.get("SUDO_UID", "")
+    return int(raw) if raw.isdigit() and int(raw) > 0 else None
+
+
+def _kick_feed() -> str:
+    uid = _sudo_uid()
+    if uid is None:
+        return "not started (run with sudo from your own account)"
+    try:
+        proc = subprocess.run(["/bin/launchctl", "kickstart", "-k", f"gui/{uid}/{FEED_LABEL}"],
+                              capture_output=True, text=True, timeout=15, check=False, shell=False)
+    except (OSError, subprocess.SubprocessError):
+        return "could not be started; it runs again within 10 minutes"
+    return "started" if proc.returncode == 0 else "could not be started; it runs again within 10 minutes"
+
+
+def _hours(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number of hours") from None
+    if not math.isfinite(number) or not MIN_OVERRIDE_HOURS <= number <= MAX_OVERRIDE_HOURS:
+        raise argparse.ArgumentTypeError(
+            f"must be between {MIN_OVERRIDE_HOURS:g} and {MAX_OVERRIDE_HOURS:g}")
+    return number
+
+
+def _when(epoch: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(epoch))
+
+
+def _status() -> int:
+    found = False
+    for route in ROUTES:
+        try:
+            with open(f"{OVERRIDE_DIR}/{route}.json", "rb") as handle:
+                record = json.loads(handle.read(4097).decode("utf-8"))
+        except (OSError, ValueError):
+            continue
+        expires = record.get("expires_at") if isinstance(record, dict) else None
+        if isinstance(expires, (int, float)) and expires > time.time():
+            found = True
+            print(f"{route}: ceiling overridden until {_when(expires)} "
+                  "(the ceiling returns 10 minutes before that)")
+    if not found:
+        print("No ceiling overrides are on.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Let held work go to a provider past the usage ceiling, for a limited time. "
+                    "set and clear need sudo; status does not. Paid fallback stays off.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    set_p = sub.add_parser("set", help="Override the ceiling for one provider.")
+    set_p.add_argument("route", choices=ROUTES)
+    set_p.add_argument("--hours", type=_hours, default=2.0,
+                       help=f"How long (default 2, {MIN_OVERRIDE_HOURS:g} to {MAX_OVERRIDE_HOURS:g}).")
+    clear_p = sub.add_parser("clear", help="End a provider's override now.")
+    clear_p.add_argument("route", choices=ROUTES)
+    sub.add_parser("status", help="Show live overrides.")
+    args = parser.parse_args(argv)
+    if args.command == "status":
+        return _status()
+    if os.geteuid() != 0:
+        print("This needs sudo, so only you can turn it on. Run it again with sudo in front.",
+              file=sys.stderr)
+        return 2
+    os.umask(0o022)
+    now = time.time()
+    dfd = _open_dir(OVERRIDE_DIR)
+    try:
+        who = {"sudo_uid": _sudo_uid(), "sudo_user": os.environ.get("SUDO_USER", "")[:64]}
+        if args.command == "clear":
+            try:
+                os.unlink(f"{args.route}.json", dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+            _audit(dfd, {"at": now, "action": "clear", "route": args.route, **who})
+            print(f"{args.route}: override cleared. Capacity check {_kick_feed()}.")
+            return 0
+        record = {"route": args.route, "set_at": now, "expires_at": now + args.hours * 3600,
+                  "set_by_uid": who["sudo_uid"]}
+        _replace_file(dfd, f"{args.route}.json", json.dumps(record, sort_keys=True).encode("utf-8"))
+        _audit(dfd, {"at": now, "action": "set", "route": args.route,
+                     "expires_at": record["expires_at"], **who})
+    finally:
+        os.close(dfd)
+    print(f"{args.route}: ceiling overridden until {_when(record['expires_at'])} (the ceiling "
+          f"returns 10 minutes before that). Capacity check {_kick_feed()}. Paid fallback stays off.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
