@@ -49,6 +49,30 @@ Listing and search retain PR 180's path, glob, protected-entry, symlink,
 recursive-descendant and bounded-scan checks. Deletion cannot be authorized
 through an unsupported alias. Model-directed commands remain refused.
 
+## Canonical agent names and startup failure
+
+Agent `tools:` frontmatter must list exactly one canonical name per resolved
+tool, in the pre-PR-180 order:
+
+- Execution: `tools: [view_file, write_to_file, replace_file_content, multi_replace_file_content, grep_search, find_by_name, list_dir, finish]`
+- Review: `tools: [view_file, grep_search, find_by_name, list_dir, finish]`
+
+Keep aliases in hook and permission allowlists: resolved tool calls may still
+report those names. Do not derive agent frontmatter from those allowlists.
+The fixture explicitly groups `read_file`/`view_file`,
+`write_file`/`write_to_file`, and `edit_file`/`replace_file_content`;
+regression tests check exact frontmatter and prohibit alias-group collisions.
+
+Claude's live execution-lane smoke with agy 1.6.1 at round-1 base `3c7c6f0`
+failed with `failed to construct executor: tool name conflict: multiple tools resolved with name "edit_file"`.
+The same command at pre-PR-180 commit `3058282` started normally. The round-1
+union of hook allowlists included alias pairs; documented names individually
+passing the registry fixture did not establish that they could coexist in
+frontmatter. This startup failure is the reason for the canonical-name rule.
+The other two alias groups are conservatively excluded from co-occurrence too.
+A fresh live smoke by Claude is required to confirm executor startup after this
+correction; offline tests cannot establish that result.
+
 ## Manual startup smoke check
 
 `agy --help` and `agy help agent` expose no settings-validation/dry-run mode or
@@ -116,3 +140,9 @@ failed to bind local HTTP servers, and the queue end-to-end check failed at
 verification with verdict `read`. The unchanged base gate/task code reproduces
 that same queue failure. Running the 23 runnable tests separately passed. These
 results do not establish live agy execution or Windows behavior.
+
+Round-2 correction: all 10 tool-gate tests pass, including exact canonical
+frontmatter and explicit alias-group collision checks. The complete Gemini
+module runs 28 tests: 25 pass, the same two localhost HTTP-server binds are
+denied by the sandbox, and the queue end-to-end check again fails with verdict
+`read`. Live executor startup remains for Claude to rerun on the agy host.

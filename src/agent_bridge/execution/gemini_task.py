@@ -181,11 +181,18 @@ def _auth(
     }
 
 
+# Agent frontmatter must select one canonical name per resolved tool. Hook and
+# permission allowlists also accept aliases; their union cannot be used here.
+EXECUTION_AGENT_TOOLS = (
+    "view_file", "write_to_file", "replace_file_content",
+    "multi_replace_file_content", "grep_search", "find_by_name", "list_dir", "finish",
+)
+REVIEW_AGENT_TOOLS = ("view_file", "grep_search", "find_by_name", "list_dir", "finish")
+
+
 def _agent_definition(name: str, *, readonly: bool = False) -> str:
-    tools = gemini_exec_tool_gate.READ_TOOLS | gemini_exec_tool_gate.TERMINAL_TOOLS
-    if not readonly:
-        tools |= gemini_exec_tool_gate.WRITE_TOOLS
-    tools_line = f"tools: [{', '.join(sorted(tools))}]\n"
+    tools = REVIEW_AGENT_TOOLS if readonly else EXECUTION_AGENT_TOOLS
+    tools_line = f"tools: [{', '.join(tools)}]\n"
     if readonly:
         return (
             "---\n"

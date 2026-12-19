@@ -374,7 +374,6 @@ class ToolGateTests(unittest.TestCase):
             permissions = json.loads(path.read_text())["permissions"]
             definition = gemini_task._agent_definition("test-agent")
             for tool in gemini_exec_tool_gate.READ_TOOLS | gemini_exec_tool_gate.WRITE_TOOLS:
-                self.assertIn(tool, definition)
                 self.assertIn(f"{tool}({wt.resolve()}/**)", permissions["allow"])
             for tool in gemini_exec_tool_gate.COMMAND_TOOLS:
                 self.assertIn(tool, permissions["deny"])
@@ -382,6 +381,27 @@ class ToolGateTests(unittest.TestCase):
             ro = gemini_task._scoped_settings(wt, path, readonly=True)
             for rule in json.loads(ro.read_text())["permissions"]["allow"]:
                 self.assertNotIn(rule.split("(")[0], gemini_exec_tool_gate.WRITE_TOOLS)
+
+    def test_agent_tool_lines_are_exactly_canonical(self) -> None:
+        expected = {
+            False: "tools: [view_file, write_to_file, replace_file_content, multi_replace_file_content, grep_search, find_by_name, list_dir, finish]",
+            True: "tools: [view_file, grep_search, find_by_name, list_dir, finish]",
+        }
+        for readonly, tools_line in expected.items():
+            with self.subTest(readonly=readonly):
+                definition = gemini_task._agent_definition("canonical-test", readonly=readonly)
+                self.assertEqual(
+                    [line for line in definition.splitlines() if line.startswith("tools:")],
+                    [tools_line],
+                )
+
+    def test_canonical_tools_do_not_repeat_alias_groups(self) -> None:
+        fixture = json.loads((TESTS_DIR / "fixtures/agy/registry-1.6.1.json").read_text())
+        for tools in (gemini_task.EXECUTION_AGENT_TOOLS, gemini_task.REVIEW_AGENT_TOOLS):
+            self.assertEqual(len(tools), len(set(tools)))
+            for aliases in fixture["alias_groups"]:
+                with self.subTest(tools=tools, aliases=aliases):
+                    self.assertLessEqual(len(set(tools).intersection(aliases)), 1)
 
     def test_allowlisted_names_are_documented_by_installed_agy(self) -> None:
         fixture = json.loads((TESTS_DIR / "fixtures/agy/registry-1.6.1.json").read_text())
