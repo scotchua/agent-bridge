@@ -1087,6 +1087,66 @@ class CompletedWorktreeConflictTests(unittest.TestCase):
             _git(active, "commit", "-qm", "finish")
             self.assertIsNone(self._check(state_root, repo, base_sha, tpath, "gemini/forms-acroforms"))
 
+    def test_untracked_install_output_is_not_work_in_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            state_root = tpath / "state"
+            repo, base_sha = _init_repo(tpath)
+            wt = self._branch_ahead(repo, tpath, base_sha, "gemini/pdf-delivery-prep")
+            # As in LedgerPDF: app/ is tracked, app/node_modules is not.
+            (wt / "app").mkdir()
+            (wt / "app" / "package.json").write_text("{}\n", encoding="utf-8")
+            _git(wt, "add", "app/package.json")
+            _git(wt, "commit", "-qm", "app")
+            (wt / "app" / "node_modules" / "pkg").mkdir(parents=True)
+            (wt / "app" / "node_modules" / "pkg" / "index.js").write_text("x\n", encoding="utf-8")
+            (wt / "__pycache__").mkdir()
+            (wt / "__pycache__" / "m.pyc").write_bytes(b"\x00")
+            self.assertIsNone(self._check(state_root, repo, base_sha, tpath, "gemini/forms-acroforms"))
+            rows = gemini_sessions.discover_antigravity_sessions(
+                repo=str(repo), base=base_sha, state_root=state_root,
+                brain_root=tpath / "no-brain", environ={},
+            )["repo_worktrees"]
+            row = next(r for r in rows if r["branch"] == "gemini/pdf-delivery-prep")
+            self.assertEqual(row["dirty_count"], 0)
+            self.assertEqual(len(row["install_output_paths"]), 2)
+
+            # Any other untracked file is still work in progress.
+            (wt / "notes.txt").write_text("draft\n", encoding="utf-8")
+            conflict = self._check(state_root, repo, base_sha, tpath, "gemini/forms-acroforms")
+            self.assertIsNotNone(conflict)
+            self.assertEqual(conflict["dirty_count"], 1)
+            (wt / "notes.txt").unlink()
+
+            # A tracked edit is still work in progress.
+            (wt / "app.py").write_text("edited\n", encoding="utf-8")
+            conflict = self._check(state_root, repo, base_sha, tpath, "gemini/forms-acroforms")
+            self.assertIsNotNone(conflict)
+            self.assertEqual(conflict["dirty_count"], 1)
+
+    def test_unknown_gui_state_blocks_only_recent_chats(self) -> None:
+        self.assertEqual(gemini_sessions.DEFAULT_RECENT_GUI_SECONDS, 600.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            state_root = tpath / "state"
+            repo, base_sha = _init_repo(tpath)
+            brain = tpath / "brain"
+            logs = brain / "3e0afa0f-b6c2-42df-9e06-4468de397925" / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            transcript = logs / "transcript.jsonl"
+            transcript.write_text(f'{{"path":"{repo}"}}\n', encoding="utf-8")
+            mtime = transcript.stat().st_mtime
+
+            def check(now: float):
+                return gemini_sessions.check_active_conflict(
+                    state_root, str(repo), base=base_sha, brain_root=brain, environ={}, now=now,
+                )
+
+            recent = check(mtime + 5 * 60)
+            self.assertIsNotNone(recent)
+            self.assertEqual(recent["reason"], "antigravity_gui_state_unknown")
+            self.assertIsNone(check(mtime + 20 * 60))
+
     def test_detached_job_worktree_with_commits_still_blocks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)

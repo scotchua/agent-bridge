@@ -19,7 +19,30 @@ REGISTRY_FILE = "gemini-sessions.json"
 REGISTRY_LOCK = "gemini-sessions.lock"
 MAX_REGISTRY_BYTES = 2 * 1024 * 1024
 MAX_BRAIN_DIRS = 500
-DEFAULT_RECENT_GUI_SECONDS = 3600.0
+# When the Antigravity GUI run state cannot be read, a repo-matching chat whose
+# transcript changed this recently is treated as possibly active (Scott,
+# 2026-12-18: shortened from one hour to 10 minutes).
+DEFAULT_RECENT_GUI_SECONDS = 600.0
+
+# Untracked dependency and cache folders are install output, not edits in
+# progress, so they never make a Gemini worktree count as dirty. Tracked
+# changes and any other untracked path still do.
+_INSTALL_OUTPUT_DIRS = frozenset({
+    "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", ".tox", ".nox", ".next", ".turbo", ".parcel-cache", ".gradle",
+})
+
+
+def _is_install_output(status_line: str) -> bool:
+    if not status_line.startswith("?? "):
+        return False
+    path = status_line[3:].strip()
+    if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+        path = path[1:-1]
+    parts = [part for part in path.replace("\\", "/").split("/") if part]
+    return any(part in _INSTALL_OUTPUT_DIRS for part in parts)
+
+
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 
 BANNED_GEMINI_ENV = (
@@ -335,13 +358,16 @@ def _inspect_repo_worktrees(
             continue
         wt_dir = Path(wt_path)
         dirty_paths: list[str] = []
+        install_output: list[str] = []
         dirty_unknown = False
         if wt_dir.is_dir():
             rc_st, st_out = _git_output(wt_dir, "status", "--porcelain")
             if rc_st != 0:
                 dirty_unknown = True
             elif st_out.strip():
-                dirty_paths = [ln for ln in st_out.splitlines() if ln.strip()]
+                status_lines = [ln for ln in st_out.splitlines() if ln.strip()]
+                install_output = [ln for ln in status_lines if _is_install_output(ln)]
+                dirty_paths = [ln for ln in status_lines if not _is_install_output(ln)]
         commits_ahead: int | None = None
         if base and not str(base).startswith("-") and head and wt_dir.is_dir():
             rc_rev, rev_out = _git_output(wt_dir, "rev-list", "--count", "--end-of-options", f"{base}..HEAD")
@@ -357,6 +383,7 @@ def _inspect_repo_worktrees(
             "dirty_count": len(dirty_paths),
             "dirty_unknown": dirty_unknown,
             "dirty_paths": dirty_paths[:20],
+            "install_output_paths": install_output[:20],
         })
     return rows
 
