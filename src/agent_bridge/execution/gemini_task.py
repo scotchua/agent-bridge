@@ -684,7 +684,7 @@ def run_task(
         "credential_source": "agy_login",
         "generation_capabilities": {
             "read_edit_write": "worktree_pre_tool_gate",
-            "delete": "worktree_pre_tool_gate",
+            "delete": "refused",
             "list": "worktree_pre_tool_gate",
             "search": "worktree_pre_tool_gate",
             "command_execution": "refused",
@@ -692,6 +692,9 @@ def run_task(
         "technical_gaps": [{
             "capability": "command_execution",
             "reason": gemini_exec_tool_gate.COMMAND_GAP,
+        }, {
+            "capability": "delete",
+            "reason": gemini_exec_tool_gate.DELETE_GAP,
         }],
     }
     if manifest is not None:

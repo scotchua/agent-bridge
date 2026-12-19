@@ -1,7 +1,7 @@
 """agy PreToolUse hook for Gemini implementation & review execution lanes.
 
 Enforces two execution-lane boundaries before any tool runs:
-1. Only allowlisted tools are permitted (file inspection/editing/deletion + ``finish``
+1. Only allowlisted tools are permitted (file inspection/editing + ``finish``
    for implementation, or read-only inspection + ``finish`` for review).
    Shell, web search, URL fetch, browser, subagents, scheduling, and MCP tools
    are always denied.
@@ -34,8 +34,6 @@ READ_TOOLS = frozenset({
     "grep_search",
     "find_by_name",
     "list_dir",
-    "list_directory",
-    "search_files",
 })
 PATH_REQUIRED_TOOLS = frozenset({
     "read_file",
@@ -43,17 +41,22 @@ PATH_REQUIRED_TOOLS = frozenset({
     "grep_search",
     "find_by_name",
     "list_dir",
-    "list_directory",
-    "search_files",
     "write_file",
     "write_to_file",
     "edit_file",
     "replace_file_content",
     "multi_replace_file_content",
 })
-DELETE_TOOLS = frozenset({"delete_file", "delete_directory"})
-TREE_TOOLS = frozenset({"grep_search", "find_by_name", "list_dir", "list_directory", "search_files"})
+# agy 1.6.1 has no documented native delete tool. Never put speculative
+# aliases into agent frontmatter: unknown names prevent executor construction.
+# Evidence and the manual startup check: docs/GEMINI-TOOL-REGISTRY.md.
+DELETE_TOOLS: frozenset[str] = frozenset()
+TREE_TOOLS = frozenset({"grep_search", "find_by_name", "list_dir"})
 COMMAND_TOOLS = frozenset({"run_command", "run_shell_command", "exec_command", "local_shell"})
+DELETE_GAP = (
+    "No native delete tool is documented by installed agy 1.6.1; "
+    "delete_file and delete_directory are not registered. Deletion is refused."
+)
 COMMAND_GAP = (
     "Native agy command tools have no verified connection to the execution lane's "
     "verified OS confinement wrapper. --sandbox alone does not establish "

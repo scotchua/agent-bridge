@@ -458,18 +458,19 @@ is never passed, and a worktree-scoped `PreToolUse` hook (`gemini_exec_tool_gate
 plus `--settings` permission allowlist confine file operations strictly to the
 disposable generation worktree before fresh-worktree verification runs.
 
-The implementation agent explicitly requests both CLI file-tool names and the
-legacy aliases: read/write/edit, `delete_file` / `delete_directory`,
-`list_directory` / `list_dir`, and `search_files` / `grep_search` /
-`find_by_name`. The scoped permission list and hook use the same capability
-sets. Every target must resolve inside the current worktree. Recursive
-inspection and deletion check descendants for symlink escapes before allowing
-the operation; deletion also refuses the worktree root and directories
-containing protected entries. Scans exceeding two seconds or 20,000 entries
-are refused to leave headroom inside the hook timeout. Git internals and the
-installed agent/hook stay protected. Review agents receive only the inspection tools. These are trusted
-CLI tool/hook checks, not an OS sandbox or protection against concurrent hostile
-filesystem changes.
+The implementation agent requests the documented agy file tools: read/write/edit,
+`list_dir`, `grep_search`, and `find_by_name`. Unsupported aliases
+`delete_file`, `delete_directory`, `list_directory`, and `search_files` are
+excluded: unknown tool names prevent agy executor construction. **Deletion is
+a technical gap** and is recorded as refused in implementation receipts.
+See [tool-name evidence and manual startup check](GEMINI-TOOL-REGISTRY.md).
+The scoped permission list and hook use the same capability sets. Every target
+must resolve inside the current worktree. Recursive inspection checks descendants
+for symlink escapes. Scans exceeding two seconds or 20,000 entries are refused
+to leave headroom inside the hook timeout. Git internals and the installed
+agent/hook stay protected. Review agents receive only inspection tools.
+These are trusted CLI tool/hook checks, not an OS sandbox or protection against
+concurrent hostile filesystem changes.
 
 **Remaining technical gap: model-directed commands are refused.** The native
 `agy` command tools have no verified connection to the bridge's OS

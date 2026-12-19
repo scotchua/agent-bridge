@@ -1,0 +1,25 @@
+{
+  "agy_version": "1.6.1",
+  "source": "Documentation embedded in the installed agy executable; see docs/GEMINI-TOOL-REGISTRY.md",
+  "scope": "Documented execution-lane tools, not an exhaustive runtime registry dump",
+  "tools": [
+    "edit_file",
+    "find_by_name",
+    "finish",
+    "grep_search",
+    "list_dir",
+    "multi_replace_file_content",
+    "read_file",
+    "replace_file_content",
+    "view_file",
+    "write_file",
+    "write_to_file"
+  ],
+  "capture_method": "agy --version; strings \"$(command -v agy)\"; inspect embedded customization, workflow and coding-tool documentation",
+  "documentation_evidence": [
+    "tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]",
+    "When taking actions, always use specialized tools such as grep_search, find_by_name, view_file, write_to_file, edit_file, multi_replace_file_content, and list_dir.",
+    "Use precise editing tools (`replace_file_content`)",
+    "The agent returns the result by calling its `finish` tool"
+  ]
+}
