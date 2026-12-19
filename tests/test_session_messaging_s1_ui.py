@@ -179,7 +179,7 @@ class RoomLimitTests(unittest.TestCase):
             delivered = threading.Event()
             with patch('agent_bridge.chat.__main__.config.load', return_value=cfg), \
                  patch('agent_bridge.chat.__main__.create_server', return_value=server), \
-                 patch('agent_bridge.session_messaging.launcher.deliver_once', side_effect=lambda _: delivered.set()) as deliver:
+                 patch('agent_bridge.session_messaging.launcher.deliver_once', side_effect=lambda *a: delivered.set()) as deliver:
                 actual, _, _, _ = build_app(root)
                 self.assertTrue(delivered.wait(3))
                 actual.server_close()
@@ -187,6 +187,61 @@ class RoomLimitTests(unittest.TestCase):
                 self.assertFalse(delivered.clear() or delivered.wait(1.2))
                 self.assertEqual(deliver.call_count, count)
                 coordinator.lifecycle.close.assert_called_once()
+
+    def test_close_cancels_stuck_delivery_before_releasing_lifecycle(self):
+        """S1R-33: a delivery blocked in a wake is cancelled and reconciled; close does not hang."""
+        from agent_bridge import config
+        from agent_bridge.chat.__main__ import build_app
+        from unittest.mock import MagicMock
+        import threading, time
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            raw = json.loads(Path(config.DEFAULT_CONFIG_PATH).read_text())
+            raw['session_messaging'] = {'enabled': True}
+            cfg = config.Config(raw, 'default')
+            coordinator = MagicMock()
+            coordinator.lifecycle.active_wakes.return_value = ['w1']
+            release = threading.Event()
+            started = threading.Event()
+            order = []
+            coordinator.stop.side_effect = lambda wake: order.append(('stop', wake)) or release.set() or True
+            coordinator.lifecycle.close.side_effect = lambda: order.append(('close',))
+            def blocked(*args):
+                started.set()
+                release.wait(20)
+            server = MagicMock()
+            server.session_coordinator = coordinator
+            with patch('agent_bridge.chat.__main__.config.load', return_value=cfg), \
+                 patch('agent_bridge.chat.__main__.create_server', return_value=server), \
+                 patch('agent_bridge.session_messaging.launcher.deliver_once', side_effect=blocked):
+                actual, _, _, _ = build_app(root)
+                self.assertTrue(started.wait(3))
+                begun = time.monotonic()
+                actual.server_close()
+                self.assertLess(time.monotonic() - begun, 10)
+            self.assertEqual(order, [('stop', 'w1'), ('close',)])
+
+    def test_deliver_once_honours_shutdown_and_holds_stopped_targets(self):
+        """S1R-33 and S1R-36 at the delivery loop."""
+        from agent_bridge.session_messaging.launcher import deliver_once
+        from unittest.mock import MagicMock
+        import threading
+        coordinator = MagicMock()
+        coordinator.messages.pending_wakes.return_value = [(1, 'a'), (2, 'stopped'), (3, 'a')]
+        coordinator.switches.is_enabled.side_effect = lambda target: target != 'stopped'
+        delivered = []
+        stop = threading.Event()
+        def deliver(mid, target):
+            delivered.append(mid)
+            stop.set()
+        coordinator.deliver.side_effect = deliver
+        deliver_once(coordinator, stop)
+        self.assertEqual(delivered, [1])
+        stop.clear()
+        coordinator.deliver.side_effect = lambda mid, target: delivered.append(mid)
+        deliver_once(coordinator, stop)
+        self.assertEqual(delivered, [1, 1, 3])
+        coordinator.messages.hold.assert_called_with(message_id=2)
 
     def test_cli_refuses_locked_lifecycle(self):
         from agent_bridge.session_messaging import launcher

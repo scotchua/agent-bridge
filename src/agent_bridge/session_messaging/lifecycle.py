@@ -28,6 +28,40 @@ class WakeState(str, Enum):
     RELEASED_POSSIBLE = 'released with possible child'
 
 
+def session_has_active_wake(path, session):
+    """S1R-3: read-only lease probe for the broker, which runs in another
+    process and never takes lifecycle ownership. Fails closed to True when
+    the store exists but cannot be read, so a human start still cancels."""
+    path = Path(path)
+    if not path.exists():
+        return False
+    try:
+        with sqlite3.connect(f'file:{path}?mode=ro', uri=True) as db:
+            return bool(db.execute("SELECT 1 FROM wakes WHERE session=? AND state NOT IN ('released', 'released with possible child')", (session,)).fetchone())
+    except sqlite3.Error:
+        return True
+
+
+def _cancel_db(path):
+    db = sqlite3.connect(path)
+    db.execute('CREATE TABLE IF NOT EXISTS cancel_requests (session TEXT PRIMARY KEY, requested REAL NOT NULL)')
+    return db
+
+
+def request_cancel(path, session, clock=time.time):
+    """Durable cancel request written by the broker for the coordinator."""
+    with _cancel_db(path) as db:
+        db.execute('INSERT OR REPLACE INTO cancel_requests VALUES (?, ?)', (session, clock()))
+
+
+def take_cancel_request(path, session):
+    """Consume one session's cancel request; True if one was pending."""
+    if not Path(path).exists():
+        return False
+    with _cancel_db(path) as db:
+        return db.execute('DELETE FROM cancel_requests WHERE session=?', (session,)).rowcount == 1
+
+
 class Lifecycle:
     def __init__(self, path, audit, processes, branches, *, clock=time.time,
                  approval_verifier=lambda wake, reference: False):

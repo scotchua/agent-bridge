@@ -41,6 +41,57 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(self.broker.identity(2).session_id, 'one')
         self.assertTrue(self.broker.cancel_requested('one'))
 
+    def test_lease_probe_runs_when_session_row_blocks_registration(self):
+        """S1R-3: the wake's own session row blocks a human's registration; the lease still cancels."""
+        self.assertTrue(self.broker.start_hook(2, 'one'))
+        sunk = []
+        self.broker.cancel_sink = sunk.append
+        self.broker.wake_lease = lambda session: session == 'one'
+        self.table.rows[4] = Process(4, 0, 'd', '/provider', ('provider',), '/work')
+        self.table.rows[5] = Process(5, 4, 'e', '/hook', ('hook',), '/work')
+        response = self.broker.dispatch(5, {'action': 'start_hook', 'session_id': 'one'})
+        self.assertFalse(response['ok'])
+        self.assertTrue(response['wake_running'])
+        self.assertEqual(sunk, ['one'])
+        # An unverified caller learns nothing about leases.
+        self.table.rows[6] = Process(6, 0, 'f', '/tool', ('tool',), '/work')
+        self.table.rows[7] = Process(7, 6, 'g', '/hook', ('hook',), '/work')
+        self.assertEqual(self.broker.dispatch(7, {'action': 'start_hook', 'session_id': 'one'}), {'ok': False})
+
+    def test_build_broker_wires_real_lease_and_cancel_store(self):
+        from agent_bridge.session_messaging.launcher import build_broker
+        from agent_bridge.session_messaging.lifecycle import Lifecycle, take_cancel_request
+        from types import SimpleNamespace
+        root = Path(self.tmp.name) / 'state'
+        broker = build_broker({'state_dir': str(root)}, local_first_min_bytes=2048)
+        self.assertFalse(broker.wake_lease('one'))
+        ok = SimpleNamespace(create=lambda wake: None)
+        lifecycle = Lifecycle(root / 'lifecycle.db', self.audit, ok, ok)
+        self.addCleanup(lifecycle.close)
+        self.assertTrue(lifecycle.acquire('one', 'w'))
+        self.assertTrue(broker.wake_lease('one'))
+        self.assertFalse(broker.wake_lease('two'))
+        broker.cancel_sink('one')
+        self.assertTrue(take_cancel_request(root / 'cancel.db', 'one'))
+        self.assertFalse(take_cancel_request(root / 'cancel.db', 'one'))
+
+    def test_hook_client_surfaces_wake_running(self):
+        """S1R-3: the hook prints a notice the session shows when a wake was running."""
+        import io, os, sys
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from agent_bridge.session_messaging import launcher
+        for response, expected in (({'ok': False, 'wake_running': True}, True), ({'ok': True}, False)):
+            read_fd, write_fd = os.pipe()
+            os.write(write_fd, b'{"session_id": "one"}'); os.close(write_fd)
+            stdin = os.fdopen(read_fd)
+            out = io.StringIO()
+            with patch.object(launcher, 'settings', return_value={'enabled': True, 'socket': '/nowhere'}), \
+                 patch.object(launcher, 'request', return_value=response), patch.object(sys, 'stdin', stdin), redirect_stdout(out):
+                self.assertEqual(launcher.start_hook(), 0)
+            stdin.close()
+            self.assertEqual('automatic wake was running' in out.getvalue(), expected)
+
     def test_start_hook_without_wake_lease(self):
         self.broker.wake_lease = lambda session: False
         response = self.broker.dispatch(2, {'action': 'start_hook', 'session_id': 'one'})

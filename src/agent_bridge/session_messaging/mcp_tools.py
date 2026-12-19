@@ -84,13 +84,13 @@ def tools(registry=None, messages=None, resolver=unavailable_resolver, *, forwar
                 raise ValueError('pagination unavailable for a message')
             if not any(row['id'] == a['message_id'] for row in rows):
                 raise ValueError('unavailable')
-            body = messages.read(a['message_id'], record.session_id)
+            # S1R-34: the frame limit is checked before delivery is recorded.
+            def fits(text):
+                return len(json.dumps({'ok': True, 'message': text}).encode()) + 1 < 60000
+            body = messages.read(a['message_id'], record.session_id, fits=fits)
             if body is None:
                 raise ValueError('unavailable')
-            result = {'ok': True, 'message': body}
-            if len(json.dumps(result).encode()) + 1 >= 60000:
-                raise ValueError('message too large')
-            return result
+            return {'ok': True, 'message': body}
         return _page(rows, record, 'thread:' + a['thread'], a)
 
     def reply(record, a):

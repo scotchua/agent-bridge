@@ -60,7 +60,12 @@ def start_hook():
         payload = json.loads(data)
         session_id = payload.get('session_id') if isinstance(payload, dict) else None
         if isinstance(session_id, str) and session_id:
-            request(cfg['socket'], {'action': 'start_hook', 'session_id': session_id})
+            response = request(cfg['socket'], {'action': 'start_hook', 'session_id': session_id})
+            # S1R-3: tell the person (hook stdout reaches the session) that an
+            # automatic wake was running for this session and is being cancelled.
+            if isinstance(response, dict) and response.get('wake_running') is True:
+                print('agent-bridge: an automatic wake was running for this session; it is being cancelled. '
+                      'Wait for it to stop before working here.')
     except Exception:
         pass
     return 0
@@ -108,7 +113,12 @@ def build_broker(cfg, local_first_min_bytes):
     # JSON configuration expresses provider and mode as nested keys.
     verified = {(provider, mode): paths for provider, modes in verified.items()
                 for mode, paths in modes.items()}
-    broker = IdentityBroker(registry, providers, verified, process_table=processes)
+    from .lifecycle import session_has_active_wake, request_cancel
+    # S1R-3: a real lease (any unreleased wake for the session) and a durable
+    # cancel request the coordinator consumes.
+    broker = IdentityBroker(registry, providers, verified, process_table=processes,
+                            wake_lease=lambda session_id: session_has_active_wake(root / 'lifecycle.db', session_id))
+    broker.cancel_sink = lambda session_id: request_cancel(root / 'cancel.db', session_id)
     broker.switches = switches
     broker.provider_routes = routes
     broker.messages = MessageStore(root / 'messages.db', registry, audit, local_first_min_bytes=local_first_min_bytes)
@@ -135,6 +145,7 @@ def build_coordinator(cfg, local_first_min_bytes):
     os.chmod(root / 'caps.db', 0o600)
     coordinator = WakeCoordinator(broker.registry, messages, lifecycle, caps, switches, None, audit)
     coordinator.provider_routes = broker.provider_routes
+    coordinator.cancel_path = root / 'cancel.db'
     return coordinator
 
 
@@ -144,11 +155,15 @@ def _allowed(cfg):
     return _state(cfg)[2].global_enabled()
 
 
-def deliver_once(coordinator):
-    coordinator.messages.expire()
-    with sqlite3.connect(coordinator.messages.path) as db:
-        rows = db.execute('SELECT id, target FROM messages WHERE delivered IS NULL AND body IS NOT NULL ORDER BY id').fetchall()
-    for message_id, target in rows:
+def deliver_once(coordinator, stop_event=None):
+    for message_id, target in coordinator.messages.pending_wakes():
+        # S1R-33: a shutdown stops between messages, never mid-delivery.
+        if stop_event is not None and stop_event.is_set():
+            return
+        # S1R-36: a message for a stopped session is held, not retried later.
+        if not coordinator.switches.is_enabled(target):
+            coordinator.messages.hold(message_id=message_id)
+            continue
         coordinator.deliver(message_id, target)
 
 

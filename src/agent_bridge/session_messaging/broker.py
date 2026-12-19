@@ -114,7 +114,9 @@ class IdentityBroker:
         self.peers = peer_credentials or PeerCredentials()
         self.lock = threading.RLock()
         self.wake_lease = wake_lease or (lambda session_id: False)
+        self.cancel_sink = None  # callable(session_id): durable cancel request for the coordinator
         self._cancel_requested = set()
+        self._last_lease = False
 
     @property
     def verified(self):
@@ -176,8 +178,22 @@ class IdentityBroker:
                 self.registry.remove_stale_pid(process.pid, old.provider_start)
             record = SessionRecord(name, session_id, process.pid, hook_pid, process.executable, process.cwd, process.start)
             registered = self.registry.register(record, verified_mode=(name, mode))
-            if registered and self.wake_lease(session_id):
+            # S1R-3: probe the lease for any verified provider process, even
+            # when the wake's own session row blocks this registration. A
+            # human opening the session cancels the automatic wake.
+            self._last_lease = False
+            try:
+                leased = bool(self.wake_lease(session_id))
+            except Exception:
+                leased = False
+            if leased:
                 self._cancel_requested.add(session_id)
+                self._last_lease = True
+                if self.cancel_sink is not None:
+                    try:
+                        self.cancel_sink(session_id)
+                    except Exception:
+                        self.registry.audit.append('registration_refuse', hashlib.sha256(session_id.encode()).hexdigest(), 'invalid')
             return registered
 
     def cancel_requested(self, session_id):
@@ -201,9 +217,11 @@ class IdentityBroker:
         if action == 'start_hook':
             session_id = request.get('session_id')
             with self.lock:
+                self._last_lease = False
                 ok = self.start_hook(pid, session_id)
                 response = {'ok': ok}
-                if ok and self.cancel_requested(session_id):
+                # Reported only from this call's verified lease probe.
+                if self._last_lease:
                     response['wake_running'] = True
                 return response
         record = self.identity(pid)

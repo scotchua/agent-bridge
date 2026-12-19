@@ -58,12 +58,30 @@ class WakeCoordinator:
         self._cancelled = set()
         self._inflight = set()
         self.bind = bind or getattr(lifecycle.processes, "bind_launch", None)
+        self.cancel_path = None  # S1R-3: broker's durable cancel requests
+        self.cancel_poll = 0.5
         self.lifecycle.accounting_recover = self._recover_accounting
         self.lifecycle.recover()
 
     def _wake_lock(self, wake):
         with self._locks_guard:
             return self._launch_locks.setdefault(wake, threading.RLock())
+
+    def _cancel_pending(self, session):
+        if self.cancel_path is None:
+            return False
+        from .lifecycle import take_cancel_request
+        try:
+            return take_cancel_request(self.cancel_path, session)
+        except Exception:
+            return True  # fail closed: an unreadable request store cancels
+
+    def _watch_cancel(self, wake_id, session, done):
+        # S1R-3: a human start reported by the broker cancels the running wake.
+        while not done.wait(self.cancel_poll):
+            if self._cancel_pending(session):
+                self.stop(wake_id)
+                return
 
     def _recover_accounting(self, wake, session, provider):
         self.ledger.record_call(wake, provider, None)
@@ -154,6 +172,17 @@ class WakeCoordinator:
                     self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'input_bound')
                     outcome = 'cancelled'
                     return WakeResult('refused', self.lifecycle.finish(wake_id, outcome), wake_id)
+                # S1R-3: recheck ownership after message preparation, right
+                # before any cap is consumed or the provider starts. A session
+                # taken over meanwhile defers, and the message goes back in the
+                # queue undelivered.
+                try:
+                    owned = self.ownership(target)
+                except Exception:
+                    owned = 'unknown'
+                if owned != 'closed' or self._cancel_pending(target_session_id):
+                    self.messages.requeue(message_id, target_session_id)
+                    return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
                 if not self.caps.check_and_consume(thread_id, target_session_id):
                     return WakeResult('refused', self.lifecycle.finish(wake_id), wake_id)
                 if wake_id in self._cancelled or not self.switches.is_enabled(target_session_id) or not self.lifecycle.launching(wake_id, target.provider):
@@ -175,7 +204,17 @@ class WakeCoordinator:
                         unbound = True
                         self.lifecycle.hold_unconfirmed(wake_id)
                     raise
-            adapter_outcome, reply, usages = self.adapter.wait(handle, self.timeout)
+            watch_done = threading.Event()
+            watcher = None
+            if self.cancel_path is not None:
+                watcher = threading.Thread(target=self._watch_cancel, args=(wake_id, target_session_id, watch_done), daemon=True)
+                watcher.start()
+            try:
+                adapter_outcome, reply, usages = self.adapter.wait(handle, self.timeout)
+            finally:
+                watch_done.set()
+                if watcher is not None:
+                    watcher.join()
             # U5-2: a wake that ran but reports no calls has missing usage.
             if not isinstance(usages, (list, tuple)) or not usages:
                 usages = [None]
@@ -230,8 +269,10 @@ class WakeCoordinator:
 
     def stop_session(self, session):
         self.switches.set_session(session, False)
+        self.messages.hold(target=session)  # S1R-36
         return all([self.stop(wake) for wake in self.lifecycle.active_wakes(session)])
 
     def stop_all(self):
         self.switches.set_global(False)
+        self.messages.hold()  # S1R-36
         return all([self.stop(wake) for wake in self.lifecycle.active_wakes()])

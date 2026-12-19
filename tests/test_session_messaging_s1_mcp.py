@@ -76,5 +76,25 @@ class SessionMCPTests(unittest.TestCase):
             self.assertIn('answer', self.call(server, 'read_session_thread', thread='thread1', message_id=reply['structuredContent']['message_id'])['structuredContent']['message'])
             self.assertFalse(self.call(server, 'deregister_session')['isError'])
 
+    def test_oversized_read_is_not_marked_delivered(self):
+        """S1R-34: a frame too large to return leaves the message undelivered."""
+        import sqlite3
+        server = self.server(session_messaging_enabled=True, registry=self.registry, messages=self.messages, resolver=lambda: self.current)
+        for record in self.records[:2]:
+            self.current = record
+            self.assertFalse(self.call(server, 'register_session')['isError'])
+        self.current = self.records[0]
+        mid = self.call(server, 'send_session_message', target='two', body='hello', classification='internal', thread='big', kind='question')['structuredContent']['message_id']
+        with sqlite3.connect(self.messages.path) as db:
+            db.execute('UPDATE messages SET body=? WHERE id=?', ('x' * 70000, mid))
+        self.current = self.records[1]
+        self.assertTrue(self.call(server, 'read_session_thread', thread='big', message_id=mid)['isError'])
+        with sqlite3.connect(self.messages.path) as db:
+            self.assertIsNone(db.execute('SELECT delivered FROM messages WHERE id=?', (mid,)).fetchone()[0])
+            db.execute('UPDATE messages SET body=? WHERE id=?', ('small', mid))
+        self.assertIn('small', self.call(server, 'read_session_thread', thread='big', message_id=mid)['structuredContent']['message'])
+        with sqlite3.connect(self.messages.path) as db:
+            self.assertIsNotNone(db.execute('SELECT delivered FROM messages WHERE id=?', (mid,)).fetchone()[0])
+
 
 if __name__ == '__main__': unittest.main()

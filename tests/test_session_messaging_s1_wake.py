@@ -55,6 +55,46 @@ class WakeTests(unittest.TestCase):
             self.assertIsNone(db.execute('SELECT delivered FROM messages WHERE id=?', (self.mid,)).fetchone()[0])
         self.assertIn(self.audit.records()[-2]['reason'], ('session_busy', 'invalid'))
 
+    def test_takeover_after_message_preparation_defers_and_requeues(self):
+        """S1R-3: ownership is rechecked after the message is read, right before start."""
+        ownership = iter(('closed', 'closed', 'open'))
+        self.coordinator.ownership = lambda target: next(ownership)
+        self.coordinator.caps = Caps(Path(self.lifecycle.path).parent/'recheck', self.audit, {'thread': 1})
+        result = self.deliver()
+        self.assertEqual(result.outcome, 'deferred')
+        self.assertIsNone(self.adapter.prompt)
+        with sqlite3.connect(self.messages.path) as db:
+            self.assertIsNone(db.execute('SELECT delivered FROM messages WHERE id=?', (self.mid,)).fetchone()[0])
+        with sqlite3.connect(self.coordinator.caps.path) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM reservations').fetchone()[0], 0)
+        self.assertIn((self.mid, 'target'), self.messages.pending_wakes())
+
+    def test_broker_cancel_request_before_start_defers(self):
+        from agent_bridge.session_messaging.lifecycle import request_cancel
+        self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
+        request_cancel(self.coordinator.cancel_path, 'target')
+        self.assertEqual(self.deliver().outcome, 'deferred')
+        self.assertIsNone(self.adapter.prompt)
+
+    def test_broker_cancel_request_during_wait_cancels_wake(self):
+        """S1R-3: the coordinator consumes the broker's cancel request and stops the active wake."""
+        from agent_bridge.session_messaging.lifecycle import request_cancel
+        self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
+        self.coordinator.cancel_poll = 0.05
+        coordinator = self.coordinator
+        def wait(handle, timeout):
+            request_cancel(coordinator.cancel_path, 'target')
+            for _ in range(200):
+                if coordinator._cancelled:
+                    return 'reply_posted', 'late reply', [(1, 1)]
+                threading.Event().wait(0.02)
+            raise AssertionError('wake was not cancelled')
+        # Patch the instance so the provenance fingerprint (class-bound) is unchanged.
+        self.adapter.wait = wait
+        result = self.deliver()
+        self.assertEqual(result.outcome, 'cancelled')
+        self.assertIsNone(result.reply_id)
+
     def test_ownership_changes_before_launch_leaves_message_queued(self):
         ownership = iter(('closed', 'open'))
         self.coordinator.ownership = lambda target: next(ownership)
@@ -366,6 +406,16 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(result.outcome, 'cancelled')
         self.assertTrue(result.released)
         self.assertIsNone(self.adapter.prompt)
+
+    def test_stop_holds_queued_messages_until_released(self):
+        """S1R-36: re-enabling never retries a message a stop held; only a release does."""
+        self.assertIn((self.mid, 'target'), self.messages.pending_wakes())
+        self.coordinator.stop_session('target')
+        self.assertNotIn((self.mid, 'target'), self.messages.pending_wakes())
+        self.assertEqual(self.messages.release_held('target'), 1)
+        self.assertIn((self.mid, 'target'), self.messages.pending_wakes())
+        self.coordinator.stop_all()
+        self.assertEqual(self.messages.pending_wakes(), [])
 
     def test_opt_out_and_stop_all(self):
         self.registry.opt_out(self.target)

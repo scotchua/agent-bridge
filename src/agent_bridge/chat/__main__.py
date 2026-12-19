@@ -88,19 +88,31 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
         def session_loop():
             while not session_closed.wait(1):
                 try:
-                    deliver_once(coordinator)
+                    deliver_once(coordinator, session_closed)
                 except Exception:
                     continue
         session_thread = threading.Thread(target=session_loop, daemon=True)
         session_thread.start()
         original_close = server.server_close
         def close():
+            # S1R-33: delivery stops between messages; a wake still running is
+            # cancelled and reconciled (terminated, accounted) before the
+            # lifecycle lock is released. If it cannot be reconciled in time,
+            # ownership is kept so no other worker can race it.
             session_closed.set()
-            session_thread.join()
+            session_thread.join(timeout=2)
+            if session_thread.is_alive():
+                for wake in coordinator.lifecycle.active_wakes():
+                    try:
+                        coordinator.stop(wake)
+                    except Exception:
+                        pass
+                session_thread.join(timeout=30)
             try:
                 original_close()
             finally:
-                coordinator.lifecycle.close()
+                if not session_thread.is_alive():
+                    coordinator.lifecycle.close()
         server.server_close = close
     server.peer_rounds, server.rounds_token = rounds, rounds_token
     return server, room_store, dispatcher, token
