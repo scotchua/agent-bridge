@@ -297,7 +297,7 @@ class ToolGateTests(unittest.TestCase):
             )
             self.assertEqual(args_ambig["decision"], "deny")
 
-    def test_file_capability_aliases_inside_outside_and_symlinks(self) -> None:
+    def test_registered_file_capabilities_inside_outside_and_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             wt = root / "worktree"
@@ -347,7 +347,7 @@ class ToolGateTests(unittest.TestCase):
             (sub / "file.txt").write_text("data")
             with mock.patch.object(gemini_exec_tool_gate.time, "monotonic", side_effect=[0.0, 3.0]):
                 result = gemini_exec_tool_gate.decide(json.dumps({"toolCall": {
-                    "name": "delete_directory", "args": {"path": str(sub)},
+                    "name": "grep_search", "args": {"path": str(sub)},
                 }}), worktree=str(wt), lane="execution")
                 self.assertEqual(result["decision"], "deny")
                 self.assertIn("budget exceeded", result["reason"])
@@ -374,7 +374,6 @@ class ToolGateTests(unittest.TestCase):
             permissions = json.loads(path.read_text())["permissions"]
             definition = gemini_task._agent_definition("test-agent")
             for tool in gemini_exec_tool_gate.READ_TOOLS | gemini_exec_tool_gate.WRITE_TOOLS:
-                self.assertIn(tool, definition)
                 self.assertIn(f"{tool}({wt.resolve()}/**)", permissions["allow"])
             for tool in gemini_exec_tool_gate.COMMAND_TOOLS:
                 self.assertIn(tool, permissions["deny"])
@@ -383,48 +382,73 @@ class ToolGateTests(unittest.TestCase):
             for rule in json.loads(ro.read_text())["permissions"]["allow"]:
                 self.assertNotIn(rule.split("(")[0], gemini_exec_tool_gate.WRITE_TOOLS)
 
-    def test_real_hook_allows_file_operations_and_audits_recursive_delete(self) -> None:
-        # Exercise the actual hook subprocess + filesystem operations offline;
-        # this does not claim a live agy model/tool dispatch.
+    def test_agent_tool_lines_are_exactly_canonical(self) -> None:
+        expected = {
+            False: "tools: [view_file, write_to_file, replace_file_content, multi_replace_file_content, grep_search, find_by_name, list_dir, finish]",
+            True: "tools: [view_file, grep_search, find_by_name, list_dir, finish]",
+        }
+        for readonly, tools_line in expected.items():
+            with self.subTest(readonly=readonly):
+                definition = gemini_task._agent_definition("canonical-test", readonly=readonly)
+                self.assertEqual(
+                    [line for line in definition.splitlines() if line.startswith("tools:")],
+                    [tools_line],
+                )
+
+    def test_canonical_tools_do_not_repeat_alias_groups(self) -> None:
+        fixture = json.loads((TESTS_DIR / "fixtures/agy/registry-1.6.1.json").read_text())
+        for tools in (gemini_task.EXECUTION_AGENT_TOOLS, gemini_task.REVIEW_AGENT_TOOLS):
+            self.assertEqual(len(tools), len(set(tools)))
+            for aliases in fixture["alias_groups"]:
+                with self.subTest(tools=tools, aliases=aliases):
+                    self.assertLessEqual(len(set(tools).intersection(aliases)), 1)
+
+    def test_allowlisted_names_are_documented_by_installed_agy(self) -> None:
+        fixture = json.loads((TESTS_DIR / "fixtures/agy/registry-1.6.1.json").read_text())
+        self.assertEqual(fixture["agy_version"], "1.6.1")
+        accepted = set(fixture["accepted_alias_names"])
+        self.assertEqual(set(fixture["model_visible_file_tools"]),
+                         {"read_file", "write_file", "edit_file"})
+        self.assertEqual(set(fixture["not_exposed_in_1_6_1"]),
+                         {"grep_search", "find_by_name", "list_dir"})
+        self.assertFalse(set(fixture["model_visible_file_tools"]) &
+                         set(fixture["not_exposed_in_1_6_1"]))
+        allowed = (gemini_exec_tool_gate.READ_TOOLS | gemini_exec_tool_gate.WRITE_TOOLS
+                   | gemini_exec_tool_gate.TERMINAL_TOOLS)
+        self.assertFalse(allowed - accepted, sorted(allowed - accepted))
+        # Check the emitted surfaces as well as constants, for both lanes.
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp)
+            for readonly in (False, True):
+                definition = gemini_task._agent_definition("registry-test", readonly=readonly)
+                line = next(line for line in definition.splitlines() if line.startswith("tools:"))
+                names = set(line.split("[", 1)[1].rstrip("]").split(", "))
+                self.assertFalse(names - accepted)
+                settings = gemini_task._scoped_settings(wt, wt / "settings.json", readonly=readonly)
+                rules = json.loads(settings.read_text())["permissions"]["allow"]
+                self.assertFalse({rule.split("(")[0] for rule in rules} - accepted)
+
+    def test_unsupported_aliases_are_denied_by_real_hook(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             wt = root / "worktree"
             wt.mkdir()
             _git(wt, "init", "-q")
             (wt / "file.txt").write_text("needle\n")
-            obsolete = wt / "obsolete"
-            obsolete.mkdir()
-            (obsolete / "child.txt").write_text("old\n")
-            _git(wt, "add", ".")
-            _git(wt, "commit", "-qm", "initial")
             log = root / "gate.jsonl"
             state = gemini_task._install_worktree_guards(wt, "test-agent", nonce="test-nonce", log_path=log)
             try:
                 hooks = json.loads((wt / ".agents/hooks.json").read_text())
                 import shlex
                 command = shlex.split(hooks["agent-bridge-exec-gate"]["PreToolUse"][0]["hooks"][0]["command"])
-                def allow(tool: str, target: Path) -> None:
+                for tool in ("list_dir", "grep_search", "delete_file", "delete_directory",
+                             "list_directory", "search_files"):
                     result = subprocess.run(command, input=json.dumps({"toolCall": {
-                        "name": tool, "args": {"path": str(target)},
+                        "name": tool, "args": {"path": str(wt)},
                     }}), text=True, capture_output=True, check=True, env={})
-                    self.assertEqual(json.loads(result.stdout)["decision"], "allow", result.stdout)
-                allow("list_directory", wt)
-                self.assertIn("file.txt", os.listdir(wt))
-                allow("search_files", wt)
-                self.assertIn("needle", (wt / "file.txt").read_text())
-                allow("delete_file", wt / "file.txt")
-                (wt / "file.txt").unlink()
-                allow("delete_directory", obsolete)
-                gemini_task._restore_worktree_guards(wt, state)
-                # A directory-delete allow cannot authorize an edit to a
-                # descendant that still exists.
-                (obsolete / "child.txt").write_text("unaudited edit\n")
-                with self.assertRaisesRegex(gemini_task.TaskError, "without matching"):
-                    gemini_task._verify_modified_paths(wt, log, "test-nonce", gemini_task._env())
-                shutil.rmtree(obsolete)
-                modified = gemini_task._verify_modified_paths(wt, log, "test-nonce", gemini_task._env())
-                self.assertEqual(set(modified) - {".agents/hooks.json", ".agents/agents/test-agent.md"},
-                                 {"file.txt", "obsolete/child.txt"})
+                    expected = "allow" if tool in ("list_dir", "grep_search") else "deny"
+                    self.assertEqual(json.loads(result.stdout)["decision"], expected, result.stdout)
+                self.assertEqual((wt / "file.txt").read_text(), "needle\n")
             finally:
                 gemini_task._restore_worktree_guards(wt, state)
 
@@ -446,6 +470,15 @@ class ToolGateTests(unittest.TestCase):
             receipt = json.loads(receipts[0].read_text())
             session_id = receipt["gemini_session_id"]
             self.assertEqual(receipt["technical_gaps"][0]["capability"], "command_execution")
+            self.assertEqual(receipt["generation_capabilities"]["delete"], "refused")
+            self.assertIn("delete", {gap["capability"] for gap in receipt["technical_gaps"]})
+            for capability in ("list", "search"):
+                self.assertEqual(receipt["generation_capabilities"][capability], "refused")
+                gap = next(gap for gap in receipt["technical_gaps"]
+                           if gap["capability"] == capability)
+                for detail in ("agy 1.6.1", "no listing or search tool", "run_command",
+                               "refused until command confinement is verified"):
+                    self.assertIn(detail, gap["reason"])
             gemini_task.run_task(brief=brief, repo=repo, base=base,
                                  task_root=root / "tasks", gemini_bin=agy,
                                  classification="synthetic", verify_argv=[],

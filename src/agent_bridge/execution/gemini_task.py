@@ -181,11 +181,18 @@ def _auth(
     }
 
 
+# Agent frontmatter must select one canonical name per resolved tool. Hook and
+# permission allowlists also accept aliases; their union cannot be used here.
+EXECUTION_AGENT_TOOLS = (
+    "view_file", "write_to_file", "replace_file_content",
+    "multi_replace_file_content", "grep_search", "find_by_name", "list_dir", "finish",
+)
+REVIEW_AGENT_TOOLS = ("view_file", "grep_search", "find_by_name", "list_dir", "finish")
+
+
 def _agent_definition(name: str, *, readonly: bool = False) -> str:
-    tools = gemini_exec_tool_gate.READ_TOOLS | gemini_exec_tool_gate.TERMINAL_TOOLS
-    if not readonly:
-        tools |= gemini_exec_tool_gate.WRITE_TOOLS
-    tools_line = f"tools: [{', '.join(sorted(tools))}]\n"
+    tools = REVIEW_AGENT_TOOLS if readonly else EXECUTION_AGENT_TOOLS
+    tools_line = f"tools: [{', '.join(tools)}]\n"
     if readonly:
         return (
             "---\n"
@@ -684,15 +691,25 @@ def run_task(
         "credential_source": "agy_login",
         "generation_capabilities": {
             "read_edit_write": "worktree_pre_tool_gate",
-            "delete": "worktree_pre_tool_gate",
-            "list": "worktree_pre_tool_gate",
-            "search": "worktree_pre_tool_gate",
+            "delete": "refused",
+            "list": "refused",
+            "search": "refused",
             "command_execution": "refused",
         },
         "technical_gaps": [{
             "capability": "command_execution",
             "reason": gemini_exec_tool_gate.COMMAND_GAP,
-        }],
+        }, {
+            "capability": "delete",
+            "reason": gemini_exec_tool_gate.DELETE_GAP,
+        }, *[{
+            "capability": capability,
+            "reason": (
+                "agy 1.6.1 exposes no listing or search tool (observed live); "
+                "these operations are available only through run_command, "
+                "which is refused until command confinement is verified."
+            ),
+        } for capability in ("list", "search")]],
     }
     if manifest is not None:
         receipt.update(job_source_manifest_sha256=manifest_sha256, job_source_checks=source_checks)
