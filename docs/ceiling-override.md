@@ -8,15 +8,16 @@ limited time.
 
 - Temporarily overrides the capacity feed's usage ceiling for one provider, from
   0.5 to 24 hours (default 2 hours).
-- Auto-expires: the ceiling returns **10 minutes before the stated end** (one
-  feed interval early) so it is back on time even if a feed pass runs late. It
-  lasts at most 24 hours.
-- If the override expires or is cleared while snapshots are stale or missing,
-  the feeder automatically restores the suspended refusal until the original
-  usage window resets.
+- Auto-expires: the ceiling returns **10 minutes before the stated end** at the
+  moment of the next dispatch decision, including after sleep and after `clear`,
+  without waiting for a capacity-feed pass. It lasts at most 24 hours.
+- While an override is active, the suspended over-ceiling window is recorded in
+  the router database; once the override expires or is cleared, dispatch
+  enforces the ceiling immediately and the feeder restores the refusal row until
+  the original usage window resets (even if snapshots are stale or missing).
 - Logs every `set` and `clear` to a root-owned audit log
   (`/Library/Application Support/agent-bridge/ceiling-overrides/audit.log`) and
-  kicks the capacity feed so the change applies right away.
+  kicks the capacity feed to refresh ledger state.
 - Paid fallback stays off.
 
 ## What it does and does not protect

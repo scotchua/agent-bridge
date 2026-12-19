@@ -56,6 +56,8 @@ from typing import Any
 from .. import runner
 from ..capacity_router import (CapacityObservation, MAX_FRESHNESS_SECONDS,
                                RoutingError, StageRouter)
+from . import ceiling_override
+from .ceiling_override import OVERRIDE_LEAD_SECONDS
 from .config import OrchestrationConfigError, load
 
 #: Recorded on every refusal this feeder writes.  Not a replayed source, so
@@ -80,12 +82,8 @@ _CODEX_LIMIT = re.compile(r"codex|legacy|bucket_[a-f0-9]{16}|bucket_[0-9]+")
 _UNKNOWN_STATES = {"unknown (absent)", "unknown (partial)"}
 #: A reset's replacement window must move materially, not merely jitter.
 RESET_ADVANCE_SECONDS = 10 * 60
-#: Persisted over-ceiling refusals suspended by an operator override so they
-#: can be restored on expiry without waiting for a fresh snapshot.
+#: Legacy suspended-refusal file migrated once into ``ceiling_suspensions``.
 SUSPENDED_FILE = "ceiling-override-suspended.json"
-#: Return the ceiling one feed interval before the override's stated end so
-#: the ceiling is back by the time the operator asked even if a pass is late.
-OVERRIDE_LEAD_SECONDS = 600.0
 
 
 def _number(value: Any, *, low: float | None = None,
@@ -247,29 +245,54 @@ def _load_suspended(snapshot_dir: Path) -> dict[str, dict[str, Any]]:
     return result
 
 
-def _save_suspended(snapshot_dir: Path, suspended: dict[str, dict[str, Any]]) -> None:
-    snapshot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    out_path = snapshot_dir / SUSPENDED_FILE
-    payload = (json.dumps(suspended, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=".ceiling-override-suspended.", dir=str(snapshot_dir))
+def _migrate_suspended_file(
+    router: StageRouter, snapshot_dir: Path, *, dry_run: bool
+) -> dict[str, dict[str, Any]]:
+    """One-time migration of the legacy JSON suspended file into the router table.
+
+    In dry-run mode returns valid legacy entries without modifying the router
+    or deleting the file.
+    """
+    legacy_path = snapshot_dir / SUSPENDED_FILE
+    if not os.path.lexists(legacy_path):
+        return {}
+    legacy = _load_suspended(snapshot_dir)
+    if dry_run:
+        return legacy
+    for route, entry in sorted(legacy.items()):
+        existing = router.ceiling_suspension(route)
+        prior_causes = _causes(existing["causes"]) if existing is not None else None
+        merged = _merge_causes(prior_causes or [], entry["causes"])
+        router.suspend_ceiling(route, until=entry["until"], causes=merged)
     try:
-        try:
-            if hasattr(os, "fchmod"):
-                os.fchmod(fd, 0o600)
-            view = memoryview(payload)
-            while view:
-                written = os.write(fd, view)
-                view = view[written:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp_name, out_path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+        legacy_path.unlink()
+    except OSError:
+        pass
+    return {}
+
+
+def _suspension_for(
+    router: StageRouter, route: str, legacy: Mapping[str, dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Read one route's current ceiling suspension, merging any dry-run legacy entry."""
+    row = router.ceiling_suspension(route)
+    until_candidates: list[float] = []
+    cause_groups: list[list[dict]] = []
+    if row is not None:
+        row_until = _number(row.get("until"), low=0, high=MAX_EPOCH)
+        row_causes = _causes(row.get("causes"))
+        if row_until is not None and row_causes is not None:
+            until_candidates.append(float(row_until))
+            cause_groups.append(row_causes)
+    if route in legacy:
+        until_candidates.append(float(legacy[route]["until"]))
+        cause_groups.append(legacy[route]["causes"])
+    if not until_candidates:
+        return None
+    return {
+        "until": max(until_candidates),
+        "causes": json.loads(_merge_causes(*cause_groups)),
+    }
 
 
 def _merge_causes(*groups: list[dict]) -> str:
@@ -469,14 +492,12 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
         if parsed_limit is None or parsed_limit <= 0:
             raise ValueError(f"ceiling for {route_name!r} must be above 0 and at most 100")
         validated_ceilings[route_name] = float(parsed_limit)
-    from . import ceiling_override
-
     now = router.clock() if now is None else now
     effective_override_dir = (
         ceiling_override.DEFAULT_OVERRIDE_DIR if override_dir is None else override_dir
     )
     effective_trust_root = Path("/") if override_trust_root is None else override_trust_root
-    suspended = _load_suspended(snapshot_dir)
+    legacy_suspended = _migrate_suspended_file(router, snapshot_dir, dry_run=dry_run)
     results = []
     for source, route in sorted(SOURCES.items()):
         effective_ceiling = validated_ceilings.get(route, float(ceiling_percent))
@@ -493,31 +514,35 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
             if override is not None and ceiling_returns_at is not None and now < ceiling_returns_at
             else None
         )
+        susp = _suspension_for(router, route, legacy_suspended)
         override_ended: str | None = None
-        if honored is None and route in suspended:
-            entry = suspended[route]
+        if honored is None and susp is not None:
             existing = _fresh_refusal(router.capacity_rows(), route, now)
-            if entry["until"] > now and existing is None:
+            if susp["until"] > now and existing is None:
                 if dry_run:
                     override_ended = "would_restore_after_override"
                 else:
                     router.record_refusal(
                         CapacityObservation(
                             route=route, observed_at=now,
-                            fresh_until=min(now + MAX_FRESHNESS_SECONDS, entry["until"]),
+                            fresh_until=min(now + MAX_FRESHNESS_SECONDS, susp["until"]),
                             available=False, source=FEED_SOURCE,
                         ),
-                        causes=_merge_causes(entry["causes"]),
+                        causes=_merge_causes(susp["causes"]),
                     )
+                    router.clear_ceiling_suspension(route)
                     override_ended = "restored_after_override"
-            # Keep the entry while another source's refusal is covering the
-            # route, so the ceiling still returns when that refusal ends even
-            # if snapshots have gone stale by then.
-            covered_elsewhere = (existing is not None and existing["source"] != FEED_SOURCE
-                                 and entry["until"] > now)
-            if not dry_run and not covered_elsewhere:
-                suspended.pop(route, None)
-                _save_suspended(snapshot_dir, suspended)
+            elif susp["until"] <= now:
+                if not dry_run:
+                    router.clear_ceiling_suspension(route)
+            else:
+                # Keep the suspension while another source's fresh refusal is
+                # covering the route, so read-side enforcement covers the moment
+                # that refusal ends.
+                if (not dry_run and existing is not None
+                        and existing["source"] == FEED_SOURCE
+                        and existing["fresh_until"] >= min(now + MAX_FRESHNESS_SECONDS, susp["until"])):
+                    router.clear_ceiling_suspension(route)
         snapshot_data = load_snapshot(snapshot_dir, source)
         reason, usable = usable_buckets(
             snapshot_data, source, now,
@@ -570,9 +595,9 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
             existing = _fresh_refusal(router.capacity_rows(), route, now)
             until_candidates = [max(b["resets_at"] for b in over)]
             cause_groups: list[list[dict]] = []
-            if route in suspended:
-                until_candidates.append(suspended[route]["until"])
-                cause_groups.append(suspended[route]["causes"])
+            if susp is not None:
+                until_candidates.append(susp["until"])
+                cause_groups.append(susp["causes"])
             record = None
             prior_causes = None
             if existing is not None and existing["source"] == FEED_SOURCE:
@@ -581,13 +606,13 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
                 if prior_causes:
                     cause_groups.append(prior_causes)
             cause_groups.append(over)
-            new_entry = {
-                "until": max(until_candidates),
-                "causes": json.loads(_merge_causes(*cause_groups)),
-            }
+            merged_causes = _merge_causes(*cause_groups)
             if not dry_run:
-                suspended[route] = new_entry
-                _save_suspended(snapshot_dir, suspended)
+                router.suspend_ceiling(
+                    route,
+                    until=max(until_candidates),
+                    causes=merged_causes,
+                )
             if existing is not None and existing["source"] == FEED_SOURCE:
                 held = (_number(record["hold_until"], low=0, high=MAX_EPOCH)
                         if record is not None else None)

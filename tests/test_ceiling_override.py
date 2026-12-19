@@ -21,8 +21,11 @@ sys.path.insert(0, os.path.join(_REPO_ROOT, "src"))
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-from agent_bridge.capacity_router import MAX_FRESHNESS_SECONDS, StageRouter
-from agent_bridge.orchestration import capacity_feed, ceiling_override
+from agent_bridge import capacity_router
+from agent_bridge.capacity_router import (
+    CAPACITY_NONE, DECLARED_SOURCE, MAX_FRESHNESS_SECONDS, PRESENCE_SOURCE,
+    CapacityObservation, RoutingError, StageRouter)
+from agent_bridge.orchestration import autodecide, capacity_feed, ceiling_override, gate
 from test_capacity_feed import Clock, NOW, claude_bucket, codex_bucket, snapshot
 
 
@@ -228,7 +231,13 @@ class CeilingOverrideFeedTests(unittest.TestCase):
         os.chmod(self.override_dir, 0o755)
         self.uid = os.getuid()
         self.clock = Clock()
-        self.router = StageRouter(self.root / "router.sqlite3", clock=self.clock)
+        self.router = StageRouter(
+            self.root / "router.sqlite3",
+            clock=self.clock,
+            override_dir=self.override_dir,
+            override_owner_uid=self.uid,
+            override_trust_root=self.root,
+        )
         self.suspended_path = self.snapshot_dir / capacity_feed.SUSPENDED_FILE
 
     def tearDown(self):
@@ -278,6 +287,7 @@ class CeilingOverrideFeedTests(unittest.TestCase):
         self.assertEqual(result["action"], "refused")
         self.assertEqual(result["reason"], "over_ceiling")
         self.assertEqual(self.status("codex"), "unavailable")
+        self.assertEqual(self.router.ceiling_suspensions(), [])
         self.assertFalse(self.suspended_path.exists())
 
     def test_honored_override_warns_without_refusal_row(self):
@@ -292,12 +302,13 @@ class CeilingOverrideFeedTests(unittest.TestCase):
         self.assertEqual(result["max_used_percent"], 95)
         self.assertEqual(self.router.capacity_rows(), [])
         self.assertNotEqual(self.status("codex"), "unavailable")
-        suspended = json.loads(self.suspended_path.read_text(encoding="utf-8"))
-        self.assertIn("codex", suspended)
-        self.assertEqual(suspended["codex"]["until"], NOW + 3600)
-        self.assertEqual(len(suspended["codex"]["causes"]), 1)
+        self.assertFalse(self.suspended_path.exists())
+        susp = self.router.ceiling_suspension("codex")
+        self.assertIsNotNone(susp)
+        self.assertEqual(susp["until"], NOW + 3600)
+        self.assertEqual(len(json.loads(susp["causes"])), 1)
 
-    def test_override_lifts_existing_refusal_and_writes_suspended_file(self):
+    def test_override_lifts_existing_refusal_and_writes_suspension(self):
         self.write_snapshot("claude", snapshot("claude", [
             claude_bucket(95, window="seven_day", resets_in=10800),
         ]))
@@ -312,10 +323,12 @@ class CeilingOverrideFeedTests(unittest.TestCase):
         self.assertEqual(result["reason"], "over_ceiling_operator_override")
         self.assertEqual(result["action"], "ended_own_refusal")
         self.assertNotEqual(self.status("claude"), "unavailable")
-        suspended = json.loads(self.suspended_path.read_text(encoding="utf-8"))
-        self.assertEqual(suspended["claude"]["until"], NOW + 10800)
+        self.assertFalse(self.suspended_path.exists())
+        susp = self.router.ceiling_suspension("claude")
+        self.assertIsNotNone(susp)
+        self.assertEqual(susp["until"], NOW + 10800)
         self.assertEqual(
-            {c["key"] for c in suspended["claude"]["causes"]},
+            {c["key"] for c in json.loads(susp["causes"])},
             {"claude|seven_day", "claude|five_hour"},
         )
 
@@ -367,8 +380,7 @@ class CeilingOverrideFeedTests(unittest.TestCase):
                          min(self.clock.now + MAX_FRESHNESS_SECONDS, NOW + 14400))
         causes = json.loads(self.router.refusal_causes("codex")["causes"])
         self.assertEqual({c["key"] for c in causes}, {"codex|primary|codex|300"})
-        suspended = json.loads(self.suspended_path.read_text(encoding="utf-8"))
-        self.assertNotIn("codex", suspended)
+        self.assertIsNone(self.router.ceiling_suspension("codex"))
 
     def test_after_expiry_with_missing_snapshot_restores_suspended_refusal(self):
         self.write_override("codex", set_at=NOW, expires_at=NOW + 3600)
@@ -395,8 +407,7 @@ class CeilingOverrideFeedTests(unittest.TestCase):
         result = self.run_feed()["codex"]
         self.assertNotIn("override_ended", result)
         self.assertEqual(self.router.capacity_rows(), [])
-        suspended = json.loads(self.suspended_path.read_text(encoding="utf-8"))
-        self.assertNotIn("codex", suspended)
+        self.assertIsNone(self.router.ceiling_suspension("codex"))
 
     def test_under_ceiling_unaffected(self):
         self.write_override("codex", expires_at=NOW + 7200)
@@ -404,6 +415,7 @@ class CeilingOverrideFeedTests(unittest.TestCase):
         result = self.run_feed()["codex"]
         self.assertEqual((result["action"], result["reason"]), ("none", "under_ceiling"))
         self.assertEqual(self.router.capacity_rows(), [])
+        self.assertEqual(self.router.ceiling_suspensions(), [])
         self.assertFalse(self.suspended_path.exists())
 
     def test_dry_run_writes_nothing(self):
@@ -414,6 +426,7 @@ class CeilingOverrideFeedTests(unittest.TestCase):
         self.assertEqual((result["action"], result["reason"]),
                          ("warned", "over_ceiling_operator_override"))
         self.assertEqual(self.router.capacity_rows(), [])
+        self.assertEqual(self.router.ceiling_suspensions(), [])
         self.assertFalse(self.suspended_path.exists())
 
         # Case 2: honored override with an existing feeder refusal.
@@ -425,17 +438,38 @@ class CeilingOverrideFeedTests(unittest.TestCase):
         self.assertEqual((result["action"], result["reason"]),
                          ("would_end_refusal", "over_ceiling_operator_override"))
         self.assertEqual(self.row("codex"), before)
+        self.assertEqual(self.router.ceiling_suspensions(), [])
         self.assertFalse(self.suspended_path.exists())
 
-        # Case 3: ended override with a suspended entry on disk.
+        # Case 3: ended override with a suspension row in the router DB.
         self.assertEqual(self.run_feed()["codex"]["action"], "ended_own_refusal")
-        suspended_before = self.suspended_path.read_text(encoding="utf-8")
+        row_before = self.row("codex").copy()
+        susp_before = self.router.ceiling_suspension("codex")
+        self.assertIsNotNone(susp_before)
         self.clear_override("codex")
         (self.snapshot_dir / "codex.json").unlink()
         self.clock.now = NOW + 120
-        self.run_feed(dry_run=True)
-        self.assertNotEqual(self.status("codex"), "unavailable")
-        self.assertEqual(self.suspended_path.read_text(encoding="utf-8"), suspended_before)
+        dry = self.run_feed(dry_run=True)["codex"]
+        self.assertEqual(dry["override_ended"], "would_restore_after_override")
+        self.assertEqual(self.row("codex"), row_before)
+        self.assertEqual(self.router.ceiling_suspension("codex"), susp_before)
+        # Read-side enforcement already reports unavailable without a feed write.
+        self.assertEqual(self.status("codex"), "unavailable")
+        self.assertTrue(self.router.report()["capacity"]["codex"].get("ceiling_override_ended"))
+
+        # Case 4: legacy JSON file is neither migrated nor deleted during dry_run.
+        legacy_payload = json.dumps({
+            "claude": {
+                "until": NOW + 7200,
+                "causes": [{"key": "claude|five_hour", "resets_at": NOW + 7200, "used_percent": 95}],
+            }
+        })
+        self.suspended_path.write_text(legacy_payload, encoding="utf-8")
+        dry_legacy = self.run_feed(dry_run=True)["claude"]
+        self.assertEqual(dry_legacy["override_ended"], "would_restore_after_override")
+        self.assertTrue(self.suspended_path.exists())
+        self.assertEqual(self.suspended_path.read_text(encoding="utf-8"), legacy_payload)
+        self.assertIsNone(self.router.ceiling_suspension("claude"))
 
     def test_corrupt_and_invalid_suspended_file_tolerated(self):
         bad_payloads = [
@@ -454,6 +488,373 @@ class CeilingOverrideFeedTests(unittest.TestCase):
                 results = self.run_feed()
                 self.assertEqual(set(results), {"codex", "claude", "gemini"})
                 self.assertEqual(self.router.capacity_rows(), [])
+                self.assertEqual(self.router.ceiling_suspensions(), [])
+                self.assertFalse(self.suspended_path.exists())
+
+    def test_feed_writes_suspension_before_ending_own_refusal(self):
+        self.write_snapshot("codex", snapshot("codex", [codex_bucket(95, resets_in=7200)]))
+        self.assertEqual(self.run_feed()["codex"]["action"], "refused")
+        self.write_override("codex", expires_at=NOW + 3600)
+
+        calls = []
+        orig_suspend = self.router.suspend_ceiling
+        orig_end = self.router.end_refusal
+
+        def tracked_suspend(*args, **kwargs):
+            calls.append("suspend_ceiling")
+            return orig_suspend(*args, **kwargs)
+
+        def tracked_end(*args, **kwargs):
+            calls.append("end_refusal")
+            return orig_end(*args, **kwargs)
+
+        with mock.patch.object(self.router, "suspend_ceiling", side_effect=tracked_suspend), \
+                mock.patch.object(self.router, "end_refusal", side_effect=tracked_end):
+            result = self.run_feed()["codex"]
+
+        self.assertEqual(result["action"], "ended_own_refusal")
+        self.assertEqual(calls, ["suspend_ceiling", "end_refusal"])
+        self.assertIsNotNone(self.router.ceiling_suspension("codex"))
+
+    def test_feed_keeps_suspension_while_another_source_covers_and_restores_later(self):
+        self.write_override("codex", set_at=NOW, expires_at=NOW + 3600)
+        self.write_snapshot("codex", snapshot("codex", [codex_bucket(95, resets_in=10800)]))
+        self.assertEqual(self.run_feed()["codex"]["action"], "warned")
+        self.assertIsNotNone(self.router.ceiling_suspension("codex"))
+
+        # Another source records a fresh trusted refusal covering the route.
+        self.router.observe_capacity(
+            CapacityObservation("codex", NOW, NOW + 1800, False, "quota:exhausted"),
+            trusted=True,
+        )
+        self.clear_override("codex")
+        (self.snapshot_dir / "codex.json").unlink()
+
+        self.clock.now = NOW + 120
+        covered = self.run_feed()["codex"]
+        self.assertNotIn("override_ended", covered)
+        self.assertEqual(self.row("codex")["source"], "quota:exhausted")
+        self.assertIsNotNone(self.router.ceiling_suspension("codex"))
+
+        # Once the other refusal expires, a later feed pass restores FEED_SOURCE and clears.
+        self.clock.now = NOW + 1801
+        restored = self.run_feed()["codex"]
+        self.assertEqual(restored["override_ended"], "restored_after_override")
+        self.assertEqual(self.row("codex")["source"], capacity_feed.FEED_SOURCE)
+        self.assertEqual(self.row("codex")["fresh_until"], NOW + 10800)
+        self.assertIsNone(self.router.ceiling_suspension("codex"))
+
+    def test_feed_migrates_legacy_json_file_keeping_max_until_and_deletes_file(self):
+        self.router.suspend_ceiling(
+            "claude",
+            until=NOW + 14400,
+            causes=json.dumps([
+                {"key": "claude|seven_day", "resets_at": NOW + 14400, "used_percent": 95}
+            ]),
+        )
+        self.suspended_path.write_text(json.dumps({
+            "claude": {
+                "until": NOW + 7200,
+                "causes": [{"key": "claude|five_hour", "resets_at": NOW + 7200, "used_percent": 92}],
+            },
+            "codex": {
+                "until": NOW + 9000,
+                "causes": [{"key": "codex|primary|codex|300", "resets_at": NOW + 9000, "used_percent": 96}],
+            },
+        }), encoding="utf-8")
+        # Keep claude overridden so its migrated suspension stays in the table;
+        # codex has no override so feed restores its refusal and clears its row.
+        self.write_override("claude", set_at=NOW, expires_at=NOW + 7200)
+
+        results = self.run_feed()
+        self.assertFalse(self.suspended_path.exists())
+        claude_susp = self.router.ceiling_suspension("claude")
+        self.assertIsNotNone(claude_susp)
+        self.assertEqual(claude_susp["until"], NOW + 14400)
+        self.assertEqual(
+            {c["key"] for c in json.loads(claude_susp["causes"])},
+            {"claude|seven_day", "claude|five_hour"},
+        )
+        self.assertEqual(results["codex"]["override_ended"], "restored_after_override")
+        self.assertEqual(self.row("codex")["source"], capacity_feed.FEED_SOURCE)
+        self.assertEqual(self.row("codex")["fresh_until"], NOW + 9000)
+        self.assertIsNone(self.router.ceiling_suspension("codex"))
+
+
+@unittest.skipIf(os.name != "posix", "POSIX-only ceiling override tests")
+class CeilingOverrideDispatchEnforcementTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name).resolve()
+        os.chmod(self.root, 0o755)
+        self.snapshot_dir = self.root / "snapshots"
+        self.snapshot_dir.mkdir(mode=0o755)
+        self.override_dir = self.root / "overrides"
+        self.override_dir.mkdir(mode=0o755)
+        os.chmod(self.override_dir, 0o755)
+        self.uid = os.getuid()
+        self.clock = Clock()
+        self.router = StageRouter(
+            self.root / "router.sqlite3",
+            clock=self.clock,
+            override_dir=self.override_dir,
+            override_owner_uid=self.uid,
+            override_trust_root=self.root,
+        )
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def write_snapshot(self, source, data):
+        text = data if isinstance(data, str) else json.dumps(data)
+        (self.snapshot_dir / f"{source}.json").write_text(text, encoding="utf-8")
+
+    def write_override(self, route, *, set_at=None, expires_at):
+        record = {
+            "route": route,
+            "set_at": self.clock.now - 60 if set_at is None else set_at,
+            "expires_at": expires_at,
+        }
+        path = self.override_dir / f"{route}.json"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        os.chmod(path, 0o644)
+        return path
+
+    def clear_override(self, route):
+        path = self.override_dir / f"{route}.json"
+        if path.exists():
+            path.unlink()
+
+    def run_feed(self, ceiling=90, **kwargs):
+        return {
+            r["route"]: r
+            for r in capacity_feed.feed(
+                self.router, self.snapshot_dir, ceiling,
+                override_dir=self.override_dir,
+                override_owner_uid=self.uid,
+                override_trust_root=self.root,
+                **kwargs,
+            )
+        }
+
+    def observe_available(self, route, *, lifetime=7200, source=DECLARED_SOURCE):
+        now = self.clock()
+        self.router.observe_capacity(
+            CapacityObservation(route, now, now + lifetime, True, source),
+            trusted=True,
+        )
+
+    def fresh_routes_db(self):
+        with self.router._db() as db:
+            return self.router._fresh_routes(db, self.clock())
+
+    def test_override_lead_seconds_shared_from_ceiling_override(self):
+        self.assertEqual(ceiling_override.OVERRIDE_LEAD_SECONDS, 600.0)
+        self.assertIs(capacity_feed.OVERRIDE_LEAD_SECONDS, ceiling_override.OVERRIDE_LEAD_SECONDS)
+        self.assertIs(capacity_router.OVERRIDE_LEAD_SECONDS, ceiling_override.OVERRIDE_LEAD_SECONDS)
+
+    def test_g1_sleep_past_lead_boundary_enforces_without_feed_pass(self):
+        self.write_snapshot("codex", snapshot("codex", [codex_bucket(95, resets_in=14400)]))
+        self.assertEqual(self.run_feed()["codex"]["action"], "refused")
+
+        self.write_override("codex", set_at=NOW, expires_at=NOW + 3600)
+        self.assertEqual(self.run_feed()["codex"]["action"], "ended_own_refusal")
+        self.assertIsNotNone(self.router.ceiling_suspension("codex"))
+
+        self.observe_available("codex", lifetime=7200, source=PRESENCE_SOURCE)
+        self.observe_available("claude", lifetime=7200, source=DECLARED_SOURCE)
+
+        # Just before expires_at - 600: override is still honored.
+        self.clock.now = NOW + 2999
+        self.assertEqual(self.fresh_routes_db(), {"claude", "codex"})
+        self.assertEqual(autodecide.fresh_routes(self.router), frozenset({"claude", "codex"}))
+        self.assertEqual(self.router.report()["capacity"]["codex"]["status"], "available")
+        self.assertNotIn("ceiling_override_ended", self.router.report()["capacity"]["codex"])
+
+        # Advance past expires_at - 600 (e.g. Mac wakes from sleep) with NO feed pass.
+        self.clock.now = NOW + 3000
+        self.assertEqual(self.fresh_routes_db(), {"claude"})
+        self.assertEqual(autodecide.fresh_routes(self.router), frozenset({"claude"}))
+
+        entry = self.router.report()["capacity"]["codex"]
+        self.assertEqual(entry["status"], "unavailable")
+        self.assertEqual(entry["available"], 0)
+        self.assertEqual(entry["source"], capacity_feed.FEED_SOURCE)
+        self.assertTrue(entry["trusted"])
+        self.assertTrue(entry["ceiling_override_ended"])
+
+        self.router.register("item-g1", "build", allowed_routes=["codex"])
+        blocked = self.router.assign("item-g1", "build", owner_id="owner",
+                                     lease_seconds=60, expected_revision=0)
+        self.assertEqual(blocked["state"], "blocked")
+        self.assertEqual(blocked["blocked_reason"], "no_fresh_eligible_route")
+
+        with self.assertRaisesRegex(RoutingError, "no_fresh_eligible_route"):
+            self.router.require_execution_presence("codex")
+
+    def test_clear_takes_effect_on_next_dispatch_without_feed_pass(self):
+        self.write_override("codex", set_at=NOW, expires_at=NOW + 7200)
+        self.write_snapshot("codex", snapshot("codex", [codex_bucket(95, resets_in=10800)]))
+        self.assertEqual(self.run_feed()["codex"]["action"], "warned")
+        self.observe_available("codex", lifetime=7200)
+
+        self.assertEqual(self.fresh_routes_db(), {"codex"})
+
+        # Root tool deletes the override record; NO feed pass runs.
+        self.clear_override("codex")
+        self.assertEqual(self.fresh_routes_db(), set())
+        self.assertEqual(autodecide.fresh_routes(self.router), frozenset())
+
+        entry = self.router.report()["capacity"]["codex"]
+        self.assertEqual(entry["status"], "unavailable")
+        self.assertEqual(entry["available"], 0)
+        self.assertEqual(entry["source"], capacity_feed.FEED_SOURCE)
+        self.assertTrue(entry["ceiling_override_ended"])
+
+        self.router.register("item-clear", "build", allowed_routes=["codex"])
+        blocked = self.router.assign("item-clear", "build", owner_id="owner",
+                                     lease_seconds=60, expected_revision=0)
+        self.assertEqual(blocked["state"], "blocked")
+        self.assertEqual(blocked["blocked_reason"], "no_fresh_eligible_route")
+
+    def test_g2_other_source_refusal_expires_after_override_end_with_no_feed_pass(self):
+        self.write_override("codex", set_at=NOW, expires_at=NOW + 3600)
+        self.write_snapshot("codex", snapshot("codex", [codex_bucket(95, resets_in=10800)]))
+        self.assertEqual(self.run_feed()["codex"]["action"], "warned")
+
+        # Another source's trusted refusal covers the route past the override's end.
+        self.router.observe_capacity(
+            CapacityObservation("codex", NOW, NOW + 4000, False, "quota:exhausted"),
+            trusted=True,
+        )
+        # Override ends; feed pass sees the other refusal and keeps the suspension.
+        self.clock.now = NOW + 3000
+        (self.snapshot_dir / "codex.json").unlink()
+        self.run_feed()
+        self.assertIsNotNone(self.router.ceiling_suspension("codex"))
+
+        # Other refusal expires with NO feed pass, and declaration replays available=1.
+        self.clock.now = NOW + 4001
+        self.observe_available("codex", lifetime=900, source=DECLARED_SOURCE)
+        self.assertEqual(self.fresh_routes_db(), set())
+        self.assertEqual(autodecide.fresh_routes(self.router), frozenset())
+
+        entry = self.router.report()["capacity"]["codex"]
+        self.assertEqual(entry["status"], "unavailable")
+        self.assertEqual(entry["available"], 0)
+        self.assertEqual(entry["source"], capacity_feed.FEED_SOURCE)
+        self.assertTrue(entry["ceiling_override_ended"])
+
+        self.router.register("item-g2", "build", allowed_routes=["codex"])
+        blocked = self.router.assign("item-g2", "build", owner_id="owner",
+                                     lease_seconds=60, expected_revision=0)
+        self.assertEqual(blocked["state"], "blocked")
+        self.assertEqual(blocked["blocked_reason"], "no_fresh_eligible_route")
+
+    def test_honored_override_keeps_route_eligible_with_fresh_available_row(self):
+        self.write_override("codex", set_at=NOW, expires_at=NOW + 7200)
+        self.write_snapshot("codex", snapshot("codex", [codex_bucket(95, resets_in=10800)]))
+        self.assertEqual(self.run_feed()["codex"]["action"], "warned")
+        self.observe_available("codex", lifetime=3600)
+
+        self.assertEqual(self.fresh_routes_db(), {"codex"})
+        self.assertEqual(autodecide.fresh_routes(self.router), frozenset({"codex"}))
+        entry = self.router.report()["capacity"]["codex"]
+        self.assertEqual(entry["status"], "available")
+        self.assertNotIn("ceiling_override_ended", entry)
+
+        self.router.require_execution_presence("codex")
+        self.router.register("item-honored", "build", allowed_routes=["codex"])
+        owned = self.router.assign("item-honored", "build", owner_id="owner",
+                                   lease_seconds=60, expected_revision=0)
+        self.assertEqual(owned["state"], "owned")
+        self.assertEqual(owned["owner_route"], "codex")
+
+    def test_suspension_until_passed_has_no_enforcement_and_no_fs_access(self):
+        self.write_override("codex", set_at=NOW, expires_at=NOW + 3600)
+        self.write_snapshot("codex", snapshot("codex", [codex_bucket(95, resets_in=1800)]))
+        self.assertEqual(self.run_feed()["codex"]["action"], "warned")
+        self.clear_override("codex")
+
+        self.clock.now = NOW + 1800
+        self.observe_available("codex", lifetime=600)
+        with mock.patch.object(
+            ceiling_override, "active_override",
+            side_effect=AssertionError("must not access override filesystem"),
+        ):
+            self.assertEqual(self.fresh_routes_db(), {"codex"})
+            entry = self.router.report()["capacity"]["codex"]
+            self.assertEqual(entry["status"], "available")
+            self.assertNotIn("ceiling_override_ended", entry)
+            self.assertEqual(self.router.capacity_fingerprint(), "codex")
+            self.assertEqual(
+                gate.capacity_digest(
+                    str(self.router.path), self.clock(),
+                    override_dir=self.override_dir,
+                    override_owner_uid=self.uid,
+                    override_trust_root=self.root,
+                ),
+                "codex",
+            )
+            self.router.register("item-passed", "build", allowed_routes=["codex"])
+            owned = self.router.assign("item-passed", "build", owner_id="owner",
+                                       lease_seconds=60, expected_revision=0)
+            self.assertEqual(owned["owner_route"], "codex")
+
+    def test_fingerprint_changes_immediately_when_enforcement_starts(self):
+        self.write_override("codex", set_at=NOW, expires_at=NOW + 3600)
+        self.write_snapshot("codex", snapshot("codex", [codex_bucket(95, resets_in=10800)]))
+        self.assertEqual(self.run_feed()["codex"]["action"], "warned")
+        self.observe_available("claude", lifetime=7200)
+        self.observe_available("codex", lifetime=7200)
+
+        def digest():
+            return gate.capacity_digest(
+                str(self.router.path), self.clock(),
+                override_dir=self.override_dir,
+                override_owner_uid=self.uid,
+                override_trust_root=self.root,
+            )
+
+        self.clock.now = NOW + 2999
+        self.assertEqual(self.router.capacity_fingerprint(), "claude,codex")
+        self.assertEqual(autodecide.capacity_fingerprint(self.router), "claude,codex")
+        self.assertEqual(digest(), "claude,codex")
+
+        # Cross expires_at - 600 with no feed pass: fingerprint changes immediately.
+        self.clock.now = NOW + 3000
+        self.assertEqual(self.router.capacity_fingerprint(), "claude")
+        self.assertEqual(autodecide.capacity_fingerprint(self.router), "claude")
+        self.assertEqual(digest(), "claude")
+
+        # When the only remaining route is retracted, all three return CAPACITY_NONE.
+        self.router.retract_capacity("claude", source=DECLARED_SOURCE)
+        self.assertEqual(self.router.capacity_fingerprint(), CAPACITY_NONE)
+        self.assertEqual(autodecide.capacity_fingerprint(self.router), CAPACITY_NONE)
+        self.assertEqual(digest(), CAPACITY_NONE)
+
+    def test_refresh_harness_presence_skips_probing_enforced_route(self):
+        probe = mock.Mock(return_value=True)
+        probed_router = StageRouter(
+            self.root / "probed.sqlite3",
+            clock=self.clock,
+            harness_probe=probe,
+            override_dir=self.override_dir,
+            override_owner_uid=self.uid,
+            override_trust_root=self.root,
+        )
+        probed_router.suspend_ceiling("codex", until=NOW + 3600, causes='[{"key":"k"}]')
+        probed_router.register("item-probe", "build", allowed_routes=["codex"])
+
+        blocked = probed_router.assign("item-probe", "build", owner_id="owner",
+                                       lease_seconds=60, expected_revision=0)
+        self.assertEqual(blocked["state"], "blocked")
+        self.assertEqual(blocked["blocked_reason"], "no_fresh_eligible_route")
+        probe.assert_not_called()
+
+        with self.assertRaisesRegex(RoutingError, "no_fresh_eligible_route"):
+            probed_router.require_execution_presence("codex")
+        probe.assert_not_called()
 
 
 @unittest.skipIf(os.name != "posix", "POSIX-only ceiling override tests")

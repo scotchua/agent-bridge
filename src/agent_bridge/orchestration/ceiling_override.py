@@ -35,6 +35,8 @@ MAX_OVERRIDE_HOURS = 24.0
 MAX_OVERRIDE_BYTES = 4096
 ROUTES = ("codex", "claude", "gemini")
 OVERRIDE_SOURCE = "operator:ceiling-override"
+#: Return the ceiling this many seconds before the override's stated end.
+OVERRIDE_LEAD_SECONDS = 600.0
 
 
 def _locked(st: os.stat_result, owners: tuple[int, ...]) -> bool:

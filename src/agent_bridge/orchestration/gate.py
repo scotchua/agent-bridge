@@ -68,7 +68,8 @@ from typing import Any
 
 from .. import python_runtime, store
 from ..capacity_router import (CapacityObservation, PRESENCE_SOURCE, RoutingError,
-                              capacity_fingerprint, upsert_observation,
+                              capacity_fingerprint, enforced_ceiling_routes,
+                              live_ceiling_suspensions, upsert_observation,
                               validate_observation)
 from . import (autoroute, claim_reconcile, close_publish, config as orchestration_config,
                literal_records, localfirst, release_install)
@@ -990,7 +991,9 @@ def _sqlite_uri_path(path: str) -> str:
             .replace("?", "%3F").replace("#", "%23"))
 
 
-def capacity_digest(capacity_db: str, now: float) -> str | None:
+def capacity_digest(capacity_db: str, now: float, *,
+                    override_dir: Any = None, override_owner_uid: int = 0,
+                    override_trust_root: Any = None) -> str | None:
     """The capacity fingerprint as the hook sees it, or None if unreadable.
 
     Read-only, like :func:`stage_binding`: the hook never writes the router's
@@ -1010,11 +1013,19 @@ def capacity_digest(capacity_db: str, now: float) -> str | None:
     try:
         db.row_factory = sqlite3.Row
         rows = [dict(row) for row in db.execute("SELECT * FROM capacity")]
+        suspensions = live_ceiling_suspensions(db, now)
     except sqlite3.Error:
         return None
     finally:
         db.close()
-    return capacity_fingerprint(rows, now)
+    enforced = enforced_ceiling_routes(
+        suspensions.values(),
+        now,
+        override_dir=override_dir,
+        override_owner_uid=override_owner_uid,
+        override_trust_root=override_trust_root,
+    )
+    return capacity_fingerprint(rows, now, enforced=enforced)
 
 
 _STAGE_OWNER_EXPIRED = "stage_owner_expired"

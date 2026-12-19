@@ -691,5 +691,143 @@ class StageArchivalTests(unittest.TestCase):
         self.assertEqual(stage_name(self.router, "item", "implementation"), "implementation#2")
 
 
+class CeilingSuspensionTableTests(unittest.TestCase):
+    """Portable tests for the router's ceiling_suspensions table and pure-read guards."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.clock = Clock()
+        self.path = os.path.join(self.temp.name, "router.sqlite3")
+        self.router = StageRouter(self.path, clock=self.clock)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def observe(self, route="codex", *, available=True, lifetime=600):
+        self.router.observe_capacity(CapacityObservation(
+            route, self.clock(), self.clock() + lifetime, available, "test-feed"),
+            trusted=True)
+
+    def test_suspend_ceiling_upsert_keeps_max_until_and_replaces_causes(self):
+        self.assertEqual(self.router.ceiling_suspensions(), [])
+        self.assertIsNone(self.router.ceiling_suspension("codex"))
+
+        self.router.suspend_ceiling("codex", until=2000.0, causes='[{"key":"a"}]')
+        first = self.router.ceiling_suspension("codex")
+        self.assertEqual(first, {
+            "route": "codex",
+            "until": 2000.0,
+            "causes": '[{"key":"a"}]',
+            "created_at": 1000.0,
+        })
+
+        self.clock.now = 1100.0
+        self.router.suspend_ceiling("codex", until=1500.0, causes='[{"key":"b"}]')
+        kept = self.router.ceiling_suspension("codex")
+        self.assertEqual(kept["until"], 2000.0)
+        self.assertEqual(kept["causes"], '[{"key":"b"}]')
+        self.assertEqual(kept["created_at"], 1000.0)
+
+        self.router.suspend_ceiling("codex", until=3000.0, causes='[{"key":"c"}]')
+        extended = self.router.ceiling_suspension("codex")
+        self.assertEqual(extended["until"], 3000.0)
+        self.assertEqual(extended["causes"], '[{"key":"c"}]')
+
+        self.router.suspend_ceiling("claude", until=2500.0, causes='[{"key":"d"}]')
+        self.assertEqual([row["route"] for row in self.router.ceiling_suspensions()],
+                         ["claude", "codex"])
+
+        self.assertTrue(self.router.clear_ceiling_suspension("codex"))
+        self.assertFalse(self.router.clear_ceiling_suspension("codex"))
+        self.assertIsNone(self.router.ceiling_suspension("codex"))
+
+    def test_suspend_ceiling_validates_route_until_and_causes(self):
+        with self.assertRaisesRegex(RoutingError, "route_invalid"):
+            self.router.suspend_ceiling("openai", until=2000.0, causes="[]")
+        with self.assertRaisesRegex(RoutingError, "route_invalid"):
+            self.router.ceiling_suspension("openai")
+        with self.assertRaisesRegex(RoutingError, "route_invalid"):
+            self.router.clear_ceiling_suspension("openai")
+
+        for bad_until in (float("nan"), float("inf"), float("-inf"), True, False, "2000", None):
+            with self.subTest(until=bad_until):
+                with self.assertRaisesRegex(RoutingError, "suspension_until_invalid"):
+                    self.router.suspend_ceiling("codex", until=bad_until, causes="[]")
+
+        for bad_causes in (None, [], {}):
+            with self.subTest(causes=bad_causes):
+                with self.assertRaisesRegex(RoutingError, "suspension_causes_invalid"):
+                    self.router.suspend_ceiling("codex", until=2000.0, causes=bad_causes)
+
+    def test_no_filesystem_access_when_no_live_suspensions(self):
+        from agent_bridge.orchestration import ceiling_override, gate
+
+        self.observe("codex", lifetime=600)
+        with mock.patch.object(
+            ceiling_override, "active_override",
+            side_effect=AssertionError("must not access override filesystem"),
+        ):
+            with self.router._db() as db:
+                self.assertEqual(self.router._fresh_routes(db, self.clock()), {"codex"})
+            self.assertEqual(self.router.report()["capacity"]["codex"]["status"], "available")
+            self.assertEqual(self.router.capacity_fingerprint(), "codex")
+            self.assertEqual(gate.capacity_digest(self.path, self.clock()), "codex")
+            self.router.register("item-1", "build", allowed_routes=["codex"])
+            owned = self.router.assign("item-1", "build", owner_id="owner",
+                                       lease_seconds=30, expected_revision=0)
+            self.assertEqual(owned["owner_route"], "codex")
+
+        # Expired suspension (until <= now) must also perform zero filesystem access.
+        self.router.suspend_ceiling("codex", until=1050.0, causes='[{"key":"a"}]')
+        self.clock.now = 1050.0
+        with mock.patch.object(
+            ceiling_override, "active_override",
+            side_effect=AssertionError("must not access override filesystem"),
+        ):
+            with self.router._db() as db:
+                self.assertEqual(self.router._fresh_routes(db, self.clock()), {"codex"})
+            self.assertEqual(self.router.report()["capacity"]["codex"]["status"], "available")
+            self.assertEqual(self.router.capacity_fingerprint(), "codex")
+            self.assertEqual(gate.capacity_digest(self.path, self.clock()), "codex")
+
+    def test_capacity_fingerprint_excludes_enforced_routes(self):
+        rows = [
+            {"route": "claude", "observed_at": 1000.0, "fresh_until": 2000.0,
+             "available": 1, "trusted": 1, "source": "feed"},
+            {"route": "codex", "observed_at": 1000.0, "fresh_until": 2000.0,
+             "available": 1, "trusted": 1, "source": "feed"},
+        ]
+        self.assertEqual(capacity_fingerprint(rows, 1500.0), "claude,codex")
+        self.assertEqual(capacity_fingerprint(rows, 1500.0, enforced=("codex",)), "claude")
+        self.assertEqual(capacity_fingerprint(rows, 1500.0, enforced=("claude", "codex")),
+                         CAPACITY_NONE)
+
+    def test_read_only_legacy_db_without_ceiling_suspensions_table(self):
+        from agent_bridge.orchestration import gate
+
+        legacy = os.path.join(self.temp.name, "legacy-no-suspensions.sqlite3")
+        with closing(sqlite3.connect(legacy)) as db:
+            db.execute("""CREATE TABLE capacity (
+                route TEXT PRIMARY KEY, observed_at REAL NOT NULL,
+                fresh_until REAL NOT NULL, available INTEGER NOT NULL,
+                source TEXT NOT NULL, trusted INTEGER NOT NULL DEFAULT 0)""")
+            db.execute("""CREATE TABLE stages (
+                item_id TEXT NOT NULL, stage TEXT NOT NULL, state TEXT NOT NULL,
+                allowed_routes TEXT NOT NULL, preferred_routes TEXT NOT NULL,
+                owner_id TEXT, owner_route TEXT, lease_until REAL,
+                author_owner TEXT, author_route TEXT, is_review INTEGER NOT NULL,
+                blocked_reason TEXT, revision INTEGER NOT NULL,
+                updated_at REAL NOT NULL, archived_at REAL, PRIMARY KEY(item_id, stage))""")
+            db.execute("INSERT INTO capacity VALUES('codex',1000.0,2000.0,1,'test',1)")
+            db.commit()
+
+        reader = StageRouter(legacy, clock=self.clock, read_only=True)
+        self.assertIsNone(reader.ceiling_suspension("codex"))
+        self.assertEqual(reader.ceiling_suspensions(), [])
+        self.assertEqual(reader.report()["capacity"]["codex"]["status"], "available")
+        self.assertEqual(reader.capacity_fingerprint(), "codex")
+        self.assertEqual(gate.capacity_digest(legacy, 1000.0), "codex")
+
+
 if __name__ == "__main__":
     unittest.main()
