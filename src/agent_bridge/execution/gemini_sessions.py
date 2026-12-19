@@ -243,6 +243,140 @@ def _bounded_transcript_text(transcript: Path) -> str:
         return ""
 
 
+_ANNOTATION_TITLE = re.compile(r'(?:^|\s)title:\s*"((?:[^"\\]|\\.)*)"')
+_ANNOTATION_ARCHIVED = re.compile(r"(?:^|\s)archived:\s*true(?![A-Za-z0-9_])")
+_ANNOTATION_ARCHIVED_AT = re.compile(r"(?:^|\s)archival_status_timestamp:\s*\{\s*seconds:\s*(\d+)")
+_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
+MAX_ANNOTATION_BYTES = 8192
+MAX_REPO_NAME_DIRS = 2000
+
+
+def _depth_at(raw: str, pos: int) -> int:
+    """Brace depth at ``pos``, ignoring braces inside quoted strings."""
+    depth = 0
+    i = 0
+    while i < pos:
+        ch = raw[i]
+        if ch == '"':
+            i += 1
+            while i < pos and raw[i] != '"':
+                i += 2 if raw[i] == "\\" else 1
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        i += 1
+    return depth
+
+
+def _top_level_text(raw: str) -> str:
+    """The text-proto with every nested ``{...}`` message blanked out.
+
+    Quoted strings are kept whole (braces inside them do not count), so a
+    ``title`` or ``archived`` field inside a submessage is never read as the
+    chat's own.
+    """
+    out: list[str] = []
+    depth = 0
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == '"':
+            j = i + 1
+            while j < len(raw) and raw[j] != '"':
+                j += 2 if raw[j] == "\\" else 1
+            if depth == 0:
+                out.append(raw[i:j + 1])
+            i = j + 1
+            continue
+        if ch == "{":
+            depth += 1
+            out.append(" ")
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            out.append(" ")
+        elif depth == 0:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _read_annotation(brain_root: Path, cid: str) -> dict[str, Any]:
+    """Title and archived flag Antigravity keeps beside the brain folder.
+
+    The operator names chats (for example "LedgerPDF" or "Agent-Bridge"), so a
+    title is better evidence of which repository a chat works on than words in
+    its transcript. Missing or unreadable annotations give no evidence.
+    """
+    path = brain_root.parent / "annotations" / f"{cid}.pbtxt"
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_ANNOTATION_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return {"title": None, "archived": False, "archived_at": None}
+    top = _top_level_text(raw)
+    match = _ANNOTATION_TITLE.search(top)
+    title = None
+    if match:
+        title = re.sub(r"\\(.)", r"\1", match.group(1)).strip() or None
+    # The same text with every string's contents blanked (same length), so
+    # words inside a quoted value are never read as fields.
+    bare = _QUOTED.sub(lambda m: '"' + " " * (len(m.group(0)) - 2) + '"', raw)
+    # archival_status_timestamp is itself a nested message, so read its
+    # seconds from the text, but only where the field name is top level.
+    archived_at = None
+    for at_match in _ANNOTATION_ARCHIVED_AT.finditer(bare):
+        if _depth_at(bare, at_match.start()) == 0:
+            archived_at = float(at_match.group(1))
+            break
+    archived = bool(_ANNOTATION_ARCHIVED.search(_top_level_text(bare)))
+    return {"title": title, "archived": archived, "archived_at": archived_at}
+
+
+def _norm_name(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", urllib.parse.unquote(value).lower())
+
+
+def _other_repo_names(repo_real: str) -> frozenset[str]:
+    """Normalized names of git repositories near ``repo_real``, excluding it.
+
+    Looks at the repository's siblings and at the grandparent's children and
+    grandchildren (for example ~/Claude/agent-bridge and ~/Claude/apps/ledgerpdf),
+    bounded, so a chat titled for another repository can be told apart.
+    """
+    target = Path(repo_real)
+    target_norm = _norm_name(target.name)
+    names: set[str] = set()
+    seen = 0
+    level_one = [target.parent, target.parent.parent]
+    candidates: list[Path] = []
+    for root in level_one:
+        try:
+            children = [c for c in root.iterdir() if c.is_dir()]
+        except OSError:
+            continue
+        candidates.extend(children)
+        if root == target.parent.parent:  # e.g. ~/Claude/apps/<repo> under ~/Claude
+            for child in children:
+                if (child / ".git").exists():
+                    continue
+                try:
+                    candidates.extend(c for c in child.iterdir() if c.is_dir())
+                except OSError:
+                    continue
+                if len(candidates) > MAX_REPO_NAME_DIRS:
+                    break
+    for cand in candidates:
+        seen += 1
+        if seen > MAX_REPO_NAME_DIRS:
+            break
+        if (cand / ".git").exists():
+            norm = _norm_name(cand.name)
+            if len(norm) >= 4 and norm != target_norm:
+                names.add(norm)
+    return frozenset(names)
+
+
 def _scan_brain_root(brain_root: Path, repo_needles: tuple[str, ...]) -> dict[str, dict[str, Any]]:
     hints: dict[str, dict[str, Any]] = {}
     if not brain_root.is_dir():
@@ -268,11 +402,17 @@ def _scan_brain_root(brain_root: Path, repo_needles: tuple[str, ...]) -> dict[st
         raw_text = _bounded_transcript_text(transcript)
         text_lower = (raw_text + "\n" + urllib.parse.unquote(raw_text)).lower() if repo_needles else ""
         matched = [needle for needle in repo_needles if needle in text_lower]
+        annotation = _read_annotation(brain_root, child.name)
         hints[child.name] = {
             "id": child.name,
             "transcript_mtime": st.st_mtime,
             "transcript_bytes": st.st_size,
             "repo_matches": matched,
+            "title": annotation["title"],
+            # Archived counts only if nothing was written after archiving: a
+            # chat archived while still running keeps blocking.
+            "archived": bool(annotation["archived"] and annotation["archived_at"] is not None
+                             and st.st_mtime <= annotation["archived_at"] + 5),
         }
     return hints
 
@@ -425,17 +565,28 @@ def _list_agy_conversations(agy_bin: str | Path | None) -> list[dict[str, Any]]:
     return rows
 
 
-def _gui_matches_repo(session: Mapping[str, Any], repo: str | None) -> bool:
+def _gui_matches_repo(session: Mapping[str, Any], repo: str | None,
+                      other_repo_names: frozenset[str] = frozenset()) -> bool:
     if not repo:
         return False
     repo_real = os.path.realpath(repo) if os.path.exists(repo) else repo
     repo_name = os.path.basename(repo_real).lower()
     if not repo_name:
         return False
+    name_pat = re.compile(rf"(?<![a-z0-9]){re.escape(repo_name)}(?![a-z0-9])") if len(repo_name) >= 4 else None
+    title = session.get("title")
+    if isinstance(title, str) and title.strip():
+        low = urllib.parse.unquote(title).lower()
+        if (repo_real.lower() in low or (name_pat is not None and name_pat.search(low))
+                or _norm_name(title) == _norm_name(repo_name)):
+            return True
+        if _norm_name(title) in other_repo_names:
+            # Titled for another repository: words about this one in its
+            # transcript do not make it a writer here.
+            return False
     matches = session.get("repo_matches")
     if isinstance(matches, list) and bool(matches):
         return True
-    name_pat = re.compile(rf"(?<![a-z0-9]){re.escape(repo_name)}(?![a-z0-9])") if len(repo_name) >= 4 else None
     for key in ("title", "summary"):
         val = session.get(key)
         if not isinstance(val, str):
@@ -468,6 +619,9 @@ def discover_antigravity_sessions(
         repo_real = os.path.realpath(repo) if os.path.exists(repo) else repo
         needles = tuple(dict.fromkeys([repo_real.lower(), f"/{os.path.basename(repo_real).lower()}"]))
     brain_hints = _scan_brain_root(b_root, needles)
+    other_names: frozenset[str] = frozenset()
+    if repo and any(h["title"] for h in brain_hints.values()):
+        other_names = _other_repo_names(os.path.realpath(repo) if os.path.exists(repo) else repo)
 
     gui_sessions, gui_status = _query_antigravity_ls(env)
     seen_ids = {row["id"] for row in gui_sessions}
@@ -477,26 +631,32 @@ def discover_antigravity_sessions(
             row["transcript_mtime"] = hint["transcript_mtime"]
             row["transcript_bytes"] = hint["transcript_bytes"]
             row["repo_matches"] = hint["repo_matches"]
+        # The language server is authoritative: the annotation-title rule
+        # only judges chats found by the transcript scan.
         row["matches_repo"] = _gui_matches_repo(row, repo)
 
     for cid, hint in sorted(brain_hints.items()):
         if cid in seen_ids:
             continue
-        if hint["repo_matches"] or not repo:
-            gui_sessions.append({
-                "id": cid,
-                "title": None,
-                "pinned": False,
-                "summary": None,
-                "run_state": "RUN_STATE_UNKNOWN",
-                "update_time": None,
-                "project_id": None,
-                "transcript_mtime": hint["transcript_mtime"],
-                "transcript_bytes": hint["transcript_bytes"],
-                "repo_matches": hint["repo_matches"],
-                "matches_repo": bool(hint["repo_matches"]),
-                "source": "brain_transcript_scan",
-            })
+        if hint["archived"]:
+            # An archived chat cannot be working on anything.
+            continue
+        row = {
+            "id": cid,
+            "title": hint["title"],
+            "pinned": False,
+            "summary": None,
+            "run_state": "RUN_STATE_UNKNOWN",
+            "update_time": None,
+            "project_id": None,
+            "transcript_mtime": hint["transcript_mtime"],
+            "transcript_bytes": hint["transcript_bytes"],
+            "repo_matches": hint["repo_matches"],
+            "source": "brain_transcript_scan",
+        }
+        row["matches_repo"] = _gui_matches_repo(row, repo, other_names)
+        if row["matches_repo"] or (not repo and not hint["archived"]):
+            gui_sessions.append(row)
 
     return {
         "antigravity_gui_sessions": gui_sessions,
