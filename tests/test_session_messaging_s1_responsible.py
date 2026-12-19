@@ -27,9 +27,45 @@ class Tests(unittest.TestCase):
         source = ResponsibleMarkerSource(table, SimpleNamespace(responsibility_get_pid_responsible_for_pid=Function()))
         marker = source.marker_for(table.get(42))
         self.assertTrue(source.matches(43, marker))
-        table.get = lambda pid: SimpleNamespace(pid=42, start='new')
-        self.assertFalse(source.matches(43, marker))
-        self.assertFalse(ResponsibleMarkerSource(table, SimpleNamespace()).matches(43, marker))
+        # S1R-7: root PID reused by a newer process. An older child stays
+        # unknown; the newcomer itself and its later children are strangers.
+        rows = {42: SimpleNamespace(pid=42, start='5'), 43: SimpleNamespace(pid=43, start='3'), 44: SimpleNamespace(pid=44, start='6')}
+        table.get = rows.get
+        self.assertIsNone(source.matches(43, marker))
+        self.assertFalse(source.matches(42, marker))
+        self.assertFalse(source.matches(44, marker))
+        table.get = lambda pid: None
+        self.assertIsNone(source.matches(43, marker))
+        class Other:
+            def __call__(self, pid): return 7
+        self.assertFalse(ResponsibleMarkerSource(table, SimpleNamespace(responsibility_get_pid_responsible_for_pid=Other())).matches(43, marker))
+        self.assertIsNone(ResponsibleMarkerSource(table, SimpleNamespace()).matches(43, marker))
+
+    def test_release_held_when_bind_failed_before_any_marker(self):
+        """S1R-23: the real tracker has no marker; verified approval releases it, usage recorded first."""
+        from agent_bridge.session_messaging.tracker import EnvMarkerSource
+        with tempfile.TemporaryDirectory() as d:
+            tree = WakeProcessTree(SimpleNamespace(get=lambda pid: None), lambda: [], lambda pid: None, lambda pid, sig: None,
+                                   store=Path(d)/'tracker', clock=time.monotonic, sleep=lambda s: None,
+                                   marker_source=EnvMarkerSource(lambda pid: None))
+            branches = SimpleNamespace(create=lambda wake: None, delete=lambda wake: None, verify_gone=lambda wake: True)
+            order = []
+            lifecycle = Lifecycle(Path(d)/'db', Audit(Path(d)/'audit'), tree, branches,
+                                  approval_verifier=lambda wake, ref: ref == 'ok')
+            self.addCleanup(lifecycle.close)
+            lifecycle.accounting_recover = lambda wake, session, provider: order.append(('usage_missing', wake, provider))
+            self.assertTrue(lifecycle.acquire('s', 'w'))
+            lifecycle.running('w')
+            self.assertTrue(lifecycle.launching('w', 'codex'))
+            self.assertFalse(lifecycle.hold_unconfirmed('w'))
+            with self.assertRaisesRegex(ValueError, 'marker unavailable'):
+                tree.find('w')
+            with self.assertRaises(ValueError): lifecycle.release_held('w', 'bad')
+            self.assertTrue(lifecycle.release_held('w', 'ok'))
+            self.assertEqual(order, [('usage_missing', 'w', 'codex')])
+            with sqlite3.connect(Path(d)/'db') as db:
+                self.assertEqual(db.execute("select state from wakes where wake='w'").fetchone()[0], 'released with possible child')
+                self.assertIn('unverifiable', db.execute("select processes from held_releases where wake='w'").fetchone()[0])
 
     def test_spawn_missing_symbol(self):
         with patch('agent_bridge.session_messaging.spawn.sys.platform', 'darwin'), patch('agent_bridge.session_messaging.spawn.ctypes.CDLL', return_value=SimpleNamespace()):
@@ -90,7 +126,11 @@ class Tests(unittest.TestCase):
                 while time.monotonic() < deadline:
                     matches = tree.find('w')
                     known.update({(m.pid, m.start): m.reason for m in matches})
-                    if len(matches) >= 5 and any('python' in m.executable.lower() for m in matches): break
+                    # While /bin/sh re-execs, the root can read inconsistently;
+                    # S1R-7 then reports detached children as unknown (safe).
+                    # Wait for a settled scan before asserting marker_only.
+                    if (len(matches) >= 5 and any('python' in m.executable.lower() for m in matches)
+                            and any(m.reason == 'marker_only' for m in matches)): break
                     time.sleep(.05)
                 self.assertGreaterEqual(len(matches), 5)
                 self.assertTrue(any('python' in m.executable.lower() for m in matches))
@@ -102,7 +142,7 @@ class Tests(unittest.TestCase):
                     tree.terminate('w', [])
                 for (child_pid, start), reason in known.items():
                     current = table.get(child_pid)
-                    if reason == 'marker_only' and current and str(current.start) == start:
+                    if reason in ('marker_only', 'responsibility_unknown') and current and str(current.start) == start:
                         try: os.kill(child_pid, signal.SIGKILL)
                         except ProcessLookupError: pass
                 try: os.kill(pid, signal.SIGKILL)
@@ -110,4 +150,5 @@ class Tests(unittest.TestCase):
                 reap(pid)
             deadline = time.monotonic() + 10
             while not tree.confirm_none_survive('w') and time.monotonic() < deadline: time.sleep(.1)
-            self.assertTrue(tree.confirm_none_survive('w'))
+            survivors = [(m.pid, m.reason, m.executable, getattr(table.get(m.pid), 'argv', None)) for m in tree.find('w')]
+            self.assertTrue(tree.confirm_none_survive('w'), survivors)

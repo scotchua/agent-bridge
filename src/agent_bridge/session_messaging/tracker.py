@@ -116,12 +116,31 @@ class ResponsibleMarkerSource(MarkerSource):
             current = self.table.get(root)
             if self.responsible is None:
                 return None
-            if current is None or current.pid != root or str(current.start) != start:
-                return False
             result = self.responsible(pid)
-            return None if result <= 0 else result == root
+            if result <= 0:
+                # No answer. A process that exited mid-scan is not a
+                # survivor; one still present stays unknown.
+                return False if self.table.get(pid) is None else None
+            if result != root:
+                return False
+            if current is not None and current.pid == root and str(current.start) == start:
+                return True
+            if current is not None and current.pid == root:
+                # The root PID now belongs to a different process. That
+                # process, and anything started after it, is responsible to
+                # the newcomer, not to our wake.
+                candidate = self.table.get(pid)
+                if pid == root or (candidate is not None and _started_after(candidate.start, current.start)):
+                    return False
+            # S1R-7: the root is unreadable, gone or reused, so this child's
+            # responsibility cannot be confirmed. Unknown counts as surviving.
+            return None
         except Exception:
             return None
+
+
+class MarkerUnavailable(ValueError):
+    """No durable marker was ever stored for this wake, so it cannot be scanned."""
 
 
 @dataclass(frozen=True)
@@ -242,7 +261,7 @@ class WakeProcessTree:
     def find(self, wake):
         self._ensure(wake)
         if wake not in self.markers:
-            raise ValueError('wake marker unavailable')
+            raise MarkerUnavailable('wake marker unavailable')
         return self.scan(wake, self.markers[wake])
 
     def _signal(self, match, sig):

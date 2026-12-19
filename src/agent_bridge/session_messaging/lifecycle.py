@@ -55,7 +55,15 @@ class Lifecycle:
             db.execute('CREATE TABLE IF NOT EXISTS accounting_pending (wake TEXT PRIMARY KEY, provider TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS disabled (session TEXT PRIMARY KEY, reason TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS unbound_launches (wake TEXT PRIMARY KEY)')
-            db.execute("INSERT OR IGNORE INTO accounting_pending SELECT wake, 'unknown' FROM wakes WHERE state IN ('running', 'launching')")
+            # S1R-9/S1R-32: a store written before durable accounting existed
+            # has no schema marker. Only then, every unreleased wake that may
+            # have run (running, launching, ended, cleaned) is treated as
+            # missing usage. Current stores record accounting at 'launching',
+            # so a wake that crashed before launch is never backfilled.
+            db.execute('CREATE TABLE IF NOT EXISTS lifecycle_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            if not db.execute("SELECT 1 FROM lifecycle_meta WHERE key='accounting_schema'").fetchone():
+                db.execute("INSERT OR IGNORE INTO accounting_pending SELECT wake, 'unknown' FROM wakes WHERE state IN ('running', 'launching', 'ended', 'cleaned')")
+                db.execute("INSERT INTO lifecycle_meta VALUES ('accounting_schema', '1')")
         self.recover()
 
     def close(self):
@@ -210,7 +218,17 @@ class Lifecycle:
             raise ValueError('Wake lease is not held for unconfirmed termination')
         if not unbound and pending:
             raise ValueError('Wake accounting is pending')
-        found = self.processes.find(wake)
+        from .tracker import MarkerUnavailable
+        unverifiable = False
+        try:
+            found = self.processes.find(wake)
+        except MarkerUnavailable:
+            # S1R-23: binding failed before any marker was stored, so absence
+            # cannot be verified at all. Only an unbound launch may proceed,
+            # on the verified approval, and it is recorded as unverifiable.
+            if not unbound:
+                raise
+            found, unverifiable = [], True
         if (unbound and found) or any(p.reason != 'marker_only' for p in found):
             raise ValueError('Bound processes remain')
         if unbound:
@@ -219,6 +237,8 @@ class Lifecycle:
             self.accounting_recover(wake, row[0], pending[0] if pending else 'unknown')
             self.accounting_done(wake)
         remaining = [{'pid': p.pid, 'start': p.start, 'executable': p.executable} for p in found]
+        if unverifiable:
+            remaining = [{'unverifiable': 'no launch marker was recorded'}]
         self.branches.delete(wake)
         if not self.branches.verify_gone(wake):
             raise ValueError('Branch deletion unconfirmed')

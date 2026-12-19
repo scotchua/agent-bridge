@@ -60,6 +60,21 @@ class TrackerTests(unittest.TestCase):
         del self.procs[10]
         self.assertFalse(self.tree.confirm_none_survive('responsible'))
 
+    def test_unreadable_root_does_not_clear_surviving_child(self):
+        """S1R-7 round 3: root enumerated but unreadable, detached child survives root exit."""
+        from types import SimpleNamespace
+        class Responsibility:
+            def __call__(self, pid): return 10
+        self.tree.marker_source = ResponsibleMarkerSource(self, SimpleNamespace(responsibility_get_pid_responsible_for_pid=Responsibility()))
+        self.tree.markers.clear()
+        self.tree.bind_launch('responsible', 10)
+        self.add(11, 1, marked=False)
+        self.unreadable.add(10)
+        self.assertIn((11, 'responsibility_unknown'), [(p.pid, p.reason) for p in self.tree.find('responsible')])
+        self.unreadable.discard(10)
+        del self.procs[10]
+        self.assertFalse(self.tree.confirm_none_survive('responsible'))
+
     def test_reparented_child(self):
         self.add(11, 10)
         self.tree.find('wake')

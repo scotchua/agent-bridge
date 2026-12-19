@@ -84,18 +84,44 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
         self.assertEqual(self.lifecycle.active_wakes('target'), [])
 
+    def _reopen(self, legacy):
+        self.lifecycle.close()
+        if legacy:
+            # A store written before durable accounting has no schema marker.
+            with sqlite3.connect(self.lifecycle.path) as db:
+                db.execute('DELETE FROM lifecycle_meta')
+        replacement = Lifecycle(self.lifecycle.path, self.audit, self.processes, self.branches)
+        self.addCleanup(replacement.close)
+        replacement.accounting_recover = self.coordinator._recover_accounting
+        replacement.recover()
+        return replacement
+
     def test_preupgrade_running_wake_recovers_missing_usage(self):
         self.assertTrue(self.lifecycle.acquire('target', 'preupgrade'))
         self.lifecycle.running('preupgrade')
         with sqlite3.connect(self.lifecycle.path) as db:
             self.assertIsNone(db.execute("SELECT provider FROM accounting_pending WHERE wake='preupgrade'").fetchone())
-        self.lifecycle.close()
-        replacement = Lifecycle(self.lifecycle.path, self.audit, self.processes, self.branches)
-        self.addCleanup(replacement.close)
-        replacement.accounting_recover = self.coordinator._recover_accounting
-        replacement.recover()
+        replacement = self._reopen(legacy=True)
         self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
         self.assertFalse(self.switches.is_enabled('target'))
+        self.assertEqual(replacement.active_wakes('target'), [])
+
+    def test_legacy_ended_wake_recovers_missing_usage(self):
+        """S1R-9: a legacy wake left 'ended' is not released without accounting."""
+        self.assertTrue(self.lifecycle.acquire('target', 'legacy-ended'))
+        with sqlite3.connect(self.lifecycle.path) as db:
+            db.execute("UPDATE wakes SET state='ended' WHERE wake='legacy-ended'")
+        replacement = self._reopen(legacy=True)
+        self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
+        self.assertEqual(replacement.active_wakes('target'), [])
+
+    def test_current_wake_that_never_launched_is_not_usage_missing(self):
+        """S1R-32: a current store's running wake that never reached launching consumed nothing."""
+        self.assertTrue(self.lifecycle.acquire('target', 'prelaunch'))
+        self.lifecycle.running('prelaunch')
+        replacement = self._reopen(legacy=False)
+        self.assertIsNone(self.coordinator.ledger.shutoff_reason('target'))
+        self.assertTrue(self.switches.is_enabled('target'))
         self.assertEqual(replacement.active_wakes('target'), [])
 
     def test_bad_state_remains_held(self):
