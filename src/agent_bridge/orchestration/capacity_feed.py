@@ -80,6 +80,12 @@ _CODEX_LIMIT = re.compile(r"codex|legacy|bucket_[a-f0-9]{16}|bucket_[0-9]+")
 _UNKNOWN_STATES = {"unknown (absent)", "unknown (partial)"}
 #: A reset's replacement window must move materially, not merely jitter.
 RESET_ADVANCE_SECONDS = 10 * 60
+#: Persisted over-ceiling refusals suspended by an operator override so they
+#: can be restored on expiry without waiting for a fresh snapshot.
+SUSPENDED_FILE = "ceiling-override-suspended.json"
+#: Return the ceiling one feed interval before the override's stated end so
+#: the ceiling is back by the time the operator asked even if a pass is late.
+OVERRIDE_LEAD_SECONDS = 600.0
 
 
 def _number(value: Any, *, low: float | None = None,
@@ -187,12 +193,7 @@ def _fresh_refusal(rows: list[dict], route: str, now: float) -> dict | None:
     return None
 
 
-def _causes(text: str | None) -> list[dict] | None:
-    """Read only cause records produced by this feeder's narrow schema."""
-    try:
-        causes = json.loads(text) if text is not None else None
-    except (TypeError, json.JSONDecodeError):
-        return None
+def _validate_causes(causes: Any) -> list[dict] | None:
     if not isinstance(causes, list) or not causes:
         return None
     result = []
@@ -206,6 +207,69 @@ def _causes(text: str | None) -> list[dict] | None:
             return None
         result.append({"key": key, "resets_at": float(reset), "used_percent": used})
     return result
+
+
+def _causes(text: str | None) -> list[dict] | None:
+    """Read only cause records produced by this feeder's narrow schema."""
+    try:
+        causes = json.loads(text) if text is not None else None
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return _validate_causes(causes)
+
+
+def _load_suspended(snapshot_dir: Path) -> dict[str, dict[str, Any]]:
+    """Read suspended over-ceiling entries, tolerating missing or corrupt data."""
+    path = snapshot_dir / SUSPENDED_FILE
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_SNAPSHOT_BYTES + 1)
+    except OSError:
+        return {}
+    if len(raw) > MAX_SNAPSHOT_BYTES:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    valid_routes = set(SOURCES.values())
+    result: dict[str, dict[str, Any]] = {}
+    for route, entry in data.items():
+        if route not in valid_routes or not isinstance(entry, dict):
+            continue
+        until = _number(entry.get("until"), low=0, high=MAX_EPOCH)
+        causes = _validate_causes(entry.get("causes"))
+        if until is None or causes is None:
+            continue
+        result[route] = {"until": float(until), "causes": causes}
+    return result
+
+
+def _save_suspended(snapshot_dir: Path, suspended: dict[str, dict[str, Any]]) -> None:
+    snapshot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out_path = snapshot_dir / SUSPENDED_FILE
+    payload = (json.dumps(suspended, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".ceiling-override-suspended.", dir=str(snapshot_dir))
+    try:
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, out_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _merge_causes(*groups: list[dict]) -> str:
@@ -389,7 +453,9 @@ def collect_gemini_snapshot(agy_bin: str | Path, snapshot_dir: Path, *, now: flo
 
 def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
          now: float | None = None, dry_run: bool = False,
-         route_ceilings: Mapping[str, float] | None = None) -> list[dict]:
+         route_ceilings: Mapping[str, float] | None = None,
+         override_dir: Path | None = None, override_owner_uid: int = 0,
+         override_trust_root: Path | None = None) -> list[dict]:
     """One pass over every source.  Returns what was decided for each route."""
     if _number(ceiling_percent, low=0, high=100) is None or ceiling_percent <= 0:
         raise ValueError("ceiling_percent must be a number above 0 and at most 100")
@@ -403,10 +469,55 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
         if parsed_limit is None or parsed_limit <= 0:
             raise ValueError(f"ceiling for {route_name!r} must be above 0 and at most 100")
         validated_ceilings[route_name] = float(parsed_limit)
+    from . import ceiling_override
+
     now = router.clock() if now is None else now
+    effective_override_dir = (
+        ceiling_override.DEFAULT_OVERRIDE_DIR if override_dir is None else override_dir
+    )
+    effective_trust_root = Path("/") if override_trust_root is None else override_trust_root
+    suspended = _load_suspended(snapshot_dir)
     results = []
     for source, route in sorted(SOURCES.items()):
         effective_ceiling = validated_ceilings.get(route, float(ceiling_percent))
+        override = ceiling_override.active_override(
+            route, now, override_dir=effective_override_dir,
+            owner_uid=override_owner_uid, trust_root=effective_trust_root,
+        )
+        ceiling_returns_at = (
+            override["expires_at"] - OVERRIDE_LEAD_SECONDS
+            if override is not None else None
+        )
+        honored = (
+            override
+            if override is not None and ceiling_returns_at is not None and now < ceiling_returns_at
+            else None
+        )
+        override_ended: str | None = None
+        if honored is None and route in suspended:
+            entry = suspended[route]
+            existing = _fresh_refusal(router.capacity_rows(), route, now)
+            if entry["until"] > now and existing is None:
+                if dry_run:
+                    override_ended = "would_restore_after_override"
+                else:
+                    router.record_refusal(
+                        CapacityObservation(
+                            route=route, observed_at=now,
+                            fresh_until=min(now + MAX_FRESHNESS_SECONDS, entry["until"]),
+                            available=False, source=FEED_SOURCE,
+                        ),
+                        causes=_merge_causes(entry["causes"]),
+                    )
+                    override_ended = "restored_after_override"
+            # Keep the entry while another source's refusal is covering the
+            # route, so the ceiling still returns when that refusal ends even
+            # if snapshots have gone stale by then.
+            covered_elsewhere = (existing is not None and existing["source"] != FEED_SOURCE
+                                 and entry["until"] > now)
+            if not dry_run and not covered_elsewhere:
+                suspended.pop(route, None)
+                _save_suspended(snapshot_dir, suspended)
         snapshot_data = load_snapshot(snapshot_dir, source)
         reason, usable = usable_buckets(
             snapshot_data, source, now,
@@ -415,6 +526,8 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
         result: dict[str, Any] = {"route": route, "action": "none", "reason": reason,
                                   "ceiling_percent": effective_ceiling,
                                   "usable_windows": len(usable), "over_ceiling": len(over)}
+        if override_ended is not None:
+            result["override_ended"] = override_ended
         if not over:
             if reason == "ok":
                 result["reason"] = "under_ceiling"
@@ -444,6 +557,49 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
                         result["reason"] = "reset_observed"
                     else:
                         result["reason"] = "refusal_changed"
+            results.append(result)
+            continue
+        if honored is not None:
+            result.update(
+                reason="over_ceiling_operator_override",
+                action="warned",
+                override_expires_at=honored["expires_at"],
+                ceiling_returns_at=ceiling_returns_at,
+                max_used_percent=max(b["used_percent"] for b in over),
+            )
+            existing = _fresh_refusal(router.capacity_rows(), route, now)
+            until_candidates = [max(b["resets_at"] for b in over)]
+            cause_groups: list[list[dict]] = []
+            if route in suspended:
+                until_candidates.append(suspended[route]["until"])
+                cause_groups.append(suspended[route]["causes"])
+            record = None
+            prior_causes = None
+            if existing is not None and existing["source"] == FEED_SOURCE:
+                until_candidates.append(float(existing["fresh_until"]))
+                record, prior_causes = _matching_record(router, route, existing)
+                if prior_causes:
+                    cause_groups.append(prior_causes)
+            cause_groups.append(over)
+            new_entry = {
+                "until": max(until_candidates),
+                "causes": json.loads(_merge_causes(*cause_groups)),
+            }
+            if not dry_run:
+                suspended[route] = new_entry
+                _save_suspended(snapshot_dir, suspended)
+            if existing is not None and existing["source"] == FEED_SOURCE:
+                held = (_number(record["hold_until"], low=0, high=MAX_EPOCH)
+                        if record is not None else None)
+                if held is not None and held >= now:
+                    result["action"] = "kept_existing_refusal"
+                elif dry_run:
+                    result["action"] = "would_end_refusal"
+                elif router.end_refusal(route, source=FEED_SOURCE,
+                                        observed_at=existing["observed_at"], now=now):
+                    result["action"] = "ended_own_refusal"
+                else:
+                    result["action"] = "kept_existing_refusal"
             results.append(result)
             continue
         # Refused until the last over-ceiling window resets, within the
