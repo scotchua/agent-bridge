@@ -458,6 +458,36 @@ is never passed, and a worktree-scoped `PreToolUse` hook (`gemini_exec_tool_gate
 plus `--settings` permission allowlist confine file operations strictly to the
 disposable generation worktree before fresh-worktree verification runs.
 
+The implementation agent explicitly requests both CLI file-tool names and the
+legacy aliases: read/write/edit, `delete_file` / `delete_directory`,
+`list_directory` / `list_dir`, and `search_files` / `grep_search` /
+`find_by_name`. The scoped permission list and hook use the same capability
+sets. Every target must resolve inside the current worktree. Recursive
+inspection and deletion check descendants for symlink escapes before allowing
+the operation; deletion also refuses the worktree root and directories
+containing protected entries. Scans exceeding two seconds or 20,000 entries
+are refused to leave headroom inside the hook timeout. Git internals and the
+installed agent/hook stay protected. Review agents receive only the inspection tools. These are trusted
+CLI tool/hook checks, not an OS sandbox or protection against concurrent hostile
+filesystem changes.
+
+**Remaining technical gap: model-directed commands are refused.** The native
+`agy` command tools have no verified connection to the bridge's OS
+confinement wrapper. Its `--sandbox` flag alone does not
+prove the required write boundary, credential isolation and network denial.
+`run_command`, `run_shell_command`, `exec_command` and `local_shell` therefore
+remain denied, even for an in-worktree working directory. Each implementation
+receipt records `generation_capabilities` and a `technical_gaps` entry for
+`command_execution`. No unconfined fallback is offered. Harness-directed
+`verify_argv` commands still run in the fresh verification worktree using the
+existing OS confinement backend and scrubbed environment shared by the Codex
+lane. Tool parity for model-directed test commands remains incomplete.
+
+Every implementation turn starts with the absolute **current execution
+worktree** path, including resumed conversations. The same resolved path is
+passed explicitly to the pre-tool hook. An old conversation's earlier
+worktree path grants no access to that old tree.
+
 Before dispatching work, callers can call `gemini_sessions` to discover:
 
 1. Running or idle Antigravity App GUI sessions via Antigravity's documented
