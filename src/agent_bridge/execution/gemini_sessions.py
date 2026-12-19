@@ -243,10 +243,61 @@ def _bounded_transcript_text(transcript: Path) -> str:
         return ""
 
 
-_ANNOTATION_TITLE = re.compile(r'(?:^|\s)title:"((?:[^"\\]|\\.)*)"')
-_ANNOTATION_ARCHIVED = re.compile(r"(?:^|\s)archived:true(?![A-Za-z0-9_])")
+_ANNOTATION_TITLE = re.compile(r'(?:^|\s)title:\s*"((?:[^"\\]|\\.)*)"')
+_ANNOTATION_ARCHIVED = re.compile(r"(?:^|\s)archived:\s*true(?![A-Za-z0-9_])")
+_ANNOTATION_ARCHIVED_AT = re.compile(r"(?:^|\s)archival_status_timestamp:\s*\{\s*seconds:\s*(\d+)")
 MAX_ANNOTATION_BYTES = 8192
 MAX_REPO_NAME_DIRS = 2000
+
+
+def _depth_at(raw: str, pos: int) -> int:
+    """Brace depth at ``pos``, ignoring braces inside quoted strings."""
+    depth = 0
+    i = 0
+    while i < pos:
+        ch = raw[i]
+        if ch == '"':
+            i += 1
+            while i < pos and raw[i] != '"':
+                i += 2 if raw[i] == "\\" else 1
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        i += 1
+    return depth
+
+
+def _top_level_text(raw: str) -> str:
+    """The text-proto with every nested ``{...}`` message blanked out.
+
+    Quoted strings are kept whole (braces inside them do not count), so a
+    ``title`` or ``archived`` field inside a submessage is never read as the
+    chat's own.
+    """
+    out: list[str] = []
+    depth = 0
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == '"':
+            j = i + 1
+            while j < len(raw) and raw[j] != '"':
+                j += 2 if raw[j] == "\\" else 1
+            if depth == 0:
+                out.append(raw[i:j + 1])
+            i = j + 1
+            continue
+        if ch == "{":
+            depth += 1
+            out.append(" ")
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            out.append(" ")
+        elif depth == 0:
+            out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _read_annotation(brain_root: Path, cid: str) -> dict[str, Any]:
@@ -261,12 +312,21 @@ def _read_annotation(brain_root: Path, cid: str) -> dict[str, Any]:
         with path.open("rb") as handle:
             raw = handle.read(MAX_ANNOTATION_BYTES).decode("utf-8", "replace")
     except OSError:
-        return {"title": None, "archived": False}
-    match = _ANNOTATION_TITLE.search(raw)
+        return {"title": None, "archived": False, "archived_at": None}
+    top = _top_level_text(raw)
+    match = _ANNOTATION_TITLE.search(top)
     title = None
     if match:
         title = re.sub(r"\\(.)", r"\1", match.group(1)).strip() or None
-    return {"title": title, "archived": bool(_ANNOTATION_ARCHIVED.search(raw))}
+    # archival_status_timestamp is itself a nested message, so read its
+    # seconds from the raw text, but only where the field name is top level.
+    archived_at = None
+    for at_match in _ANNOTATION_ARCHIVED_AT.finditer(raw):
+        if _depth_at(raw, at_match.start()) == 0:
+            archived_at = float(at_match.group(1))
+            break
+    return {"title": title, "archived": bool(_ANNOTATION_ARCHIVED.search(top)),
+            "archived_at": archived_at}
 
 
 def _norm_name(value: str) -> str:
@@ -292,7 +352,7 @@ def _other_repo_names(repo_real: str) -> frozenset[str]:
         except OSError:
             continue
         candidates.extend(children)
-        if root == target.parent.parent:
+        if root == target.parent.parent:  # e.g. ~/Claude/apps/<repo> under ~/Claude
             for child in children:
                 if (child / ".git").exists():
                     continue
@@ -308,7 +368,7 @@ def _other_repo_names(repo_real: str) -> frozenset[str]:
             break
         if (cand / ".git").exists():
             norm = _norm_name(cand.name)
-            if norm and norm != target_norm:
+            if len(norm) >= 4 and norm != target_norm:
                 names.add(norm)
     return frozenset(names)
 
@@ -345,7 +405,10 @@ def _scan_brain_root(brain_root: Path, repo_needles: tuple[str, ...]) -> dict[st
             "transcript_bytes": st.st_size,
             "repo_matches": matched,
             "title": annotation["title"],
-            "archived": annotation["archived"],
+            # Archived counts only if nothing was written after archiving: a
+            # chat archived while still running keeps blocking.
+            "archived": bool(annotation["archived"] and annotation["archived_at"] is not None
+                             and st.st_mtime <= annotation["archived_at"] + 5),
         }
     return hints
 
@@ -510,7 +573,8 @@ def _gui_matches_repo(session: Mapping[str, Any], repo: str | None,
     title = session.get("title")
     if isinstance(title, str) and title.strip():
         low = urllib.parse.unquote(title).lower()
-        if repo_real.lower() in low or (name_pat is not None and name_pat.search(low)):
+        if (repo_real.lower() in low or (name_pat is not None and name_pat.search(low))
+                or _norm_name(title) == _norm_name(repo_name)):
             return True
         if _norm_name(title) in other_repo_names:
             # Titled for another repository: words about this one in its
@@ -563,9 +627,9 @@ def discover_antigravity_sessions(
             row["transcript_mtime"] = hint["transcript_mtime"]
             row["transcript_bytes"] = hint["transcript_bytes"]
             row["repo_matches"] = hint["repo_matches"]
-            if not row.get("title") and hint["title"]:
-                row["title"] = hint["title"]
-        row["matches_repo"] = _gui_matches_repo(row, repo, other_names)
+        # The language server is authoritative: the annotation-title rule
+        # only judges chats found by the transcript scan.
+        row["matches_repo"] = _gui_matches_repo(row, repo)
 
     for cid, hint in sorted(brain_hints.items()):
         if cid in seen_ids:

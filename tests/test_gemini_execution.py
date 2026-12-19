@@ -1178,9 +1178,26 @@ class CompletedWorktreeConflictTests(unittest.TestCase):
                      'title:"Agent-Bridge" last_user_view_time:{seconds:1} pinned:true plan_execute:true')
             now = t.stat().st_mtime + 60
             self.assertIsNone(check(now))
-            # Archived chats never block.
-            chat("aaaaaaaa-0000-0000-0000-000000000002",
-                 'title:"Sample Repo" archived:true plan_execute:true')
+            # A chat archived after its last write does not block.
+            t2 = chat("aaaaaaaa-0000-0000-0000-000000000002", None)
+            archived_at = int(t2.stat().st_mtime) + 30
+            (annotations / "aaaaaaaa-0000-0000-0000-000000000002.pbtxt").write_text(
+                f'title:"Sample Repo" archived:true archival_status_timestamp:{{seconds:{archived_at} nanos:1}}',
+                encoding="utf-8")
+            self.assertIsNone(check(now))
+            # Archived with no timestamp, or written to after archiving, still blocks.
+            (annotations / "aaaaaaaa-0000-0000-0000-000000000002.pbtxt").write_text(
+                f'title:"Sample Repo" archived:true archival_status_timestamp:{{seconds:{archived_at - 600}}}',
+                encoding="utf-8")
+            running = check(now)
+            self.assertIsNotNone(running)
+            self.assertEqual(running["session_id"], "aaaaaaaa-0000-0000-0000-000000000002")
+            (annotations / "aaaaaaaa-0000-0000-0000-000000000002.pbtxt").write_text(
+                'title:"Sample Repo" archived:true', encoding="utf-8")
+            self.assertIsNotNone(check(now))
+            (annotations / "aaaaaaaa-0000-0000-0000-000000000002.pbtxt").write_text(
+                f'title:"Sample Repo" archived:true archival_status_timestamp:{{seconds:{archived_at}}}',
+                encoding="utf-8")
             self.assertIsNone(check(now))
             # A title that names no nearby repository falls back to the transcript.
             chat("aaaaaaaa-0000-0000-0000-000000000003", 'title:"Fix the forms bug" plan_execute:true')
@@ -1208,9 +1225,38 @@ class CompletedWorktreeConflictTests(unittest.TestCase):
             )
             self.assertIsNotNone(conflict)
             self.assertEqual(conflict["reason"], "antigravity_gui_state_unknown")
+            # A title written as "Sample Repo" still names sample-repo.
+            (annotations / f"{cid}.pbtxt").write_text('title: "Sample Repo"', encoding="utf-8")
+            self.assertIsNotNone(gemini_sessions.check_active_conflict(
+                state_root, str(repo), base=base_sha, brain_root=brain, environ={},
+                now=transcript.stat().st_mtime + 60,
+            ))
             # No annotations folder at all keeps the old transcript-only behaviour.
             self.assertEqual(gemini_sessions._read_annotation(tpath / "nowhere" / "brain", cid),
-                             {"title": None, "archived": False})
+                             {"title": None, "archived": False, "archived_at": None})
+
+    def test_annotation_reads_only_top_level_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "antigravity"
+            (root / "annotations").mkdir(parents=True)
+            cid = "cccccccc-0000-0000-0000-000000000001"
+            (root / "annotations" / f"{cid}.pbtxt").write_text(
+                'note:{title:"Agent-Bridge" archived:true archival_status_timestamp:{seconds:9}} '
+                'label:"has { brace and title:\\"x\\"" pinned:true',
+                encoding="utf-8")
+            self.assertEqual(gemini_sessions._read_annotation(root / "brain", cid),
+                             {"title": None, "archived": False, "archived_at": None})
+            (root / "annotations" / f"{cid}.pbtxt").write_text(
+                'title:"Ledger \\"PDF\\"" archived: true archival_status_timestamp: { seconds: 42 nanos: 1 }',
+                encoding="utf-8")
+            self.assertEqual(gemini_sessions._read_annotation(root / "brain", cid),
+                             {"title": 'Ledger "PDF"', "archived": True, "archived_at": 42.0})
+
+    def test_language_server_rows_ignore_title_exclusion(self) -> None:
+        other = frozenset({"agentbridge"})
+        row = {"id": "x", "title": "Agent-Bridge", "repo_matches": ["/sample-repo"]}
+        self.assertTrue(gemini_sessions._gui_matches_repo(row, "/tmp/sample-repo"))
+        self.assertFalse(gemini_sessions._gui_matches_repo(row, "/tmp/sample-repo", other))
 
     def test_detached_job_worktree_with_commits_still_blocks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
