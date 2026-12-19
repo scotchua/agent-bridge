@@ -36,10 +36,11 @@ _INSTALL_OUTPUT_DIRS = frozenset({
 def _is_install_output(status_line: str) -> bool:
     if not status_line.startswith("?? "):
         return False
-    path = status_line[3:].strip()
+    # Keep spaces that belong to the name; porcelain always separates with "/".
+    path = status_line[3:].rstrip("\r\n")
     if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
         path = path[1:-1]
-    parts = [part for part in path.replace("\\", "/").split("/") if part]
+    parts = [part for part in path.split("/") if part]
     return any(part in _INSTALL_OUTPUT_DIRS for part in parts)
 
 
