@@ -768,6 +768,101 @@ def _claude_help_has_flags(path: str | None, runner: Any = _run) -> dict[str, An
     return {"ok": bool(result and result.returncode == 0 and not missing), "missing": missing}
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_GEMINI_SLUG_RE = re.compile(r"^gemini-[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$")
+_GEMINI_EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max")
+_GEMINI_DISPLAY_EFFORT_RE = re.compile(r"\s*\((?:low|medium|high|xhigh|max)\)\s*$", re.IGNORECASE)
+
+
+def _split_gemini_effort(slug: str) -> tuple[str, str | None]:
+    low = slug.lower()
+    for eff in _GEMINI_EFFORT_SUFFIXES:
+        suffix = f"-{eff}"
+        if low.endswith(suffix) and len(slug) > len(suffix):
+            return slug[:-len(suffix)], eff
+    return slug, None
+
+
+def _gemini_probe_env() -> dict[str, str]:
+    from .backends import gemini_backend
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(Path.home()),
+        "LANG": "C.UTF-8",
+        "AGENT_BRIDGE_UNATTENDED": "1",
+        "AGENT_BRIDGE_DEPTH": "1",
+    }
+    for key in ("USER", "LOGNAME"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    if os.name == "nt":
+        for key in (
+            "SYSTEMROOT", "SystemRoot", "COMSPEC", "PATHEXT", "WINDIR",
+            "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+        ):
+            if os.environ.get(key):
+                env[key] = os.environ[key]
+    for banned in gemini_backend.BANNED_GEMINI_ENV_KEYS:
+        env.pop(banned, None)
+    return env
+
+
+def _parse_gemini_models_output(text: str) -> dict[str, Any] | None:
+    """Parse `agy models` TSV output into the normalized catalog shape."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text.replace("\r", ""))
+    seen: set[str] = set()
+    models: list[dict[str, Any]] = []
+    family_efforts: dict[str, list[str]] = {}
+    family_display: dict[str, str] = {}
+    for raw_line in cleaned.splitlines():
+        if "\t" not in raw_line:
+            continue
+        slug_raw, display_raw = raw_line.split("\t", 1)
+        slug = slug_raw.strip()
+        display_name = display_raw.strip()
+        if not slug or slug in seen or not _GEMINI_SLUG_RE.fullmatch(slug):
+            continue
+        seen.add(slug)
+        base, eff = _split_gemini_effort(slug)
+        if eff is not None:
+            models.append({
+                "slug": slug,
+                "display_name": display_name,
+                "supported_reasoning_levels": [{"effort": eff}, {"effort": "default"}],
+            })
+            efforts = family_efforts.setdefault(base, [])
+            if eff not in efforts:
+                efforts.append(eff)
+            if base not in family_display:
+                family_display[base] = _GEMINI_DISPLAY_EFFORT_RE.sub("", display_name).strip()
+        else:
+            models.append({
+                "slug": slug,
+                "display_name": display_name,
+                "supported_reasoning_levels": [{"effort": "default"}],
+            })
+    for base, efforts in family_efforts.items():
+        if base in seen:
+            continue
+        models.append({
+            "slug": base,
+            "display_name": family_display.get(base, base),
+            "supported_reasoning_levels": [{"effort": e} for e in efforts] + [{"effort": "default"}],
+            "synthesized_family": True,
+        })
+    return {"models": models} if models else None
+
+
+def _gemini_model_catalog(path: str | None, runner: Any = _run) -> dict[str, Any] | None:
+    """Return None when `agy models` cannot be read, never infer failure."""
+    if not path:
+        return None
+    result = runner([path, "models"], cwd=str(Path(path).parent), text="", env=_gemini_probe_env())
+    if not result or result.returncode:
+        return None
+    return _parse_gemini_models_output(_completed_text(result))
+
+
 def _model_catalog(path: str | None, runner: Any = _run) -> dict[str, Any] | None:
     """Return None when the free catalog cannot be read, never infer failure."""
     if not path:
@@ -784,34 +879,38 @@ def _model_catalog(path: str | None, runner: Any = _run) -> dict[str, Any] | Non
 
 def admission_model_catalog(*, runner: Any = _run, clock: Any = time.monotonic):
     """Read the configured consultation CLI's catalog, caching successes briefly."""
-    cache: dict[str, tuple[float, dict[str, Any]]] = {}
-    lock = threading.Lock()
+    cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+    meta_lock = threading.Lock()
+    key_locks: dict[tuple[str, str], threading.Lock] = {}
 
     def catalog(provider: str) -> dict[str, Any] | None:
-        if provider != "codex":
+        if provider not in {"codex", "gemini"}:
             return None
         bridge = _bridge()
         if bridge is None:
             return None
         try:
-            configured = bridge.peer("codex").get("executable")
+            configured = bridge.peer(provider).get("executable")
         except (AttributeError, ValueError):
             return None
         if not isinstance(configured, str) or not configured:
             return None
-        path = _executable("codex", bridge)
+        path = _executable(provider, bridge)
         if not path:
             return None
-        with lock:
+        cache_key = (provider, path)
+        with meta_lock:
+            key_lock = key_locks.setdefault(cache_key, threading.Lock())
+        with key_lock:
             now = clock()
-            cached = cache.get(path)
+            cached = cache.get(cache_key)
             if cached is not None and now - cached[0] < 300:
                 return cached[1]
-            result = _model_catalog(path, runner)
+            result = _model_catalog(path, runner) if provider == "codex" else _gemini_model_catalog(path, runner)
             if result is not None:
-                cache[path] = (clock(), result)
+                cache[cache_key] = (clock(), result)
             else:
-                cache.pop(path, None)
+                cache.pop(cache_key, None)
             return result
 
     return catalog

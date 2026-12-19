@@ -721,6 +721,96 @@ class GeminiPeerLifecycleTests(unittest.TestCase):
         report2 = health.inspect_peer(self.sb.cfg, "gemini")
         self.assertEqual(report2["auth"]["state"], "not_signed_in")
 
+    def test_build_argv_omits_matching_effort_and_run_detects_model_rejection(self) -> None:
+        raw = json.loads(Path(self.sb.config_path).read_text(encoding="utf-8"))
+        raw["peers"]["gemini"]["model"] = "gemini-4-neon-high"
+        raw["peers"]["gemini"]["reasoning_effort"] = "high"
+        cfg_path = os.path.join(self.sb.root, "gemini-effort.json")
+        Path(cfg_path).write_text(json.dumps(raw), encoding="utf-8")
+        cfg = config.load(cfg_path)
+        argv = gemini_backend.build_argv(
+            cfg, schema_file="/tmp/s.json", conversation_id=None,
+            resume=False, timeout_seconds=60, agent_name=FIXED_AGENT,
+        )
+        self.assertIn("gemini-4-neon-high", argv)
+        self.assertNotIn("--effort", argv)
+
+        from agent_bridge import runner
+        fake_res = runner.RunResult(
+            argv=argv,
+            returncode=1,
+            stdout=b"",
+            stderr=b'Error: invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized as a known model or custom model in settings\n',
+            duration_seconds=0.1,
+            timed_out=False,
+            pgid=None,
+            group_kill={},
+        )
+        schema_file = os.path.join(self.sb.root, "schema.json")
+        Path(schema_file).write_text('{"type":"object"}', encoding="utf-8")
+        attempt_dir = os.path.join(self.sb.root, "attempt-reject")
+        os.makedirs(attempt_dir, exist_ok=True)
+        with mock.patch.object(gemini_backend.runner, "run", return_value=fake_res):
+            outcome = gemini_backend.run_consultation(
+                cfg, prompt="hi", schema_file=schema_file, conversation_id=None,
+                resume=False, workspace=self.sb.root, attempt_dir=attempt_dir,
+            )
+        self.assertEqual(outcome.category, ErrorCategory.PEER_MODEL_UNAVAILABLE)
+        self.assertEqual(
+            outcome.notes.get("model_rejection"),
+            {"provider": "gemini", "model": "gemini-4-neon-high", "code": "model_not_found"},
+        )
+
+        # Pre-init result JSON / unparseable stdout rejection still classifies as PEER_MODEL_UNAVAILABLE.
+        aborted_res = runner.RunResult(
+            argv=argv,
+            returncode=1,
+            stdout=b'Error: invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized as a known model or custom model in settings\n',
+            stderr=b"",
+            duration_seconds=0.1,
+            timed_out=False,
+            pgid=None,
+            group_kill={},
+            aborted=True,
+            abort_detail={"reason": "unparseable_record", "event": "unknown", "tool_name": "unknown"},
+        )
+        aborted_attempt_dir = os.path.join(self.sb.root, "attempt-reject-aborted")
+        os.makedirs(aborted_attempt_dir, exist_ok=True)
+        with mock.patch.object(gemini_backend.runner, "run", return_value=aborted_res):
+            aborted_outcome = gemini_backend.run_consultation(
+                cfg, prompt="hi", schema_file=schema_file, conversation_id=None,
+                resume=False, workspace=self.sb.root, attempt_dir=aborted_attempt_dir,
+            )
+        self.assertEqual(aborted_outcome.category, ErrorCategory.PEER_MODEL_UNAVAILABLE)
+        self.assertEqual(
+            aborted_outcome.notes.get("model_rejection"),
+            {"provider": "gemini", "model": "gemini-4-neon-high", "code": "model_not_found"},
+        )
+
+        # Conflicting pinned effort or orchestrator effort fails before spawning agy.
+        for bad_model, bad_effort in (("gemini-4-neon-high", "low"), ("gemini-pro-orchestrator-neon", "medium")):
+            raw_bad = json.loads(Path(self.sb.config_path).read_text(encoding="utf-8"))
+            raw_bad["peers"]["gemini"]["model"] = bad_model
+            raw_bad["peers"]["gemini"]["reasoning_effort"] = bad_effort
+            bad_cfg_path = os.path.join(self.sb.root, f"bad-{bad_model}.json")
+            Path(bad_cfg_path).write_text(json.dumps(raw_bad), encoding="utf-8")
+            bad_cfg = config.load(bad_cfg_path)
+            with self.assertRaises(ValueError):
+                gemini_backend.build_argv(
+                    bad_cfg, schema_file=schema_file, conversation_id=None,
+                    resume=False, timeout_seconds=60, agent_name=FIXED_AGENT,
+                )
+            conflict_attempt_dir = os.path.join(self.sb.root, f"attempt-conflict-{bad_model}")
+            os.makedirs(conflict_attempt_dir, exist_ok=True)
+            with mock.patch.object(gemini_backend.runner, "run", side_effect=AssertionError("must not spawn")):
+                conflict_outcome = gemini_backend.run_consultation(
+                    bad_cfg, prompt="hi", schema_file=schema_file, conversation_id=None,
+                    resume=False, workspace=self.sb.root, attempt_dir=conflict_attempt_dir,
+                )
+            self.assertEqual(conflict_outcome.category, ErrorCategory.PEER_MODEL_UNAVAILABLE)
+            self.assertTrue(conflict_outcome.notes.get("effort_conflict"))
+            self.assertNotIn("model_rejection", conflict_outcome.notes)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,12 +35,12 @@ from pathlib import Path
 from typing import Any, Mapping
 
 try:
-    from .. import operator_settings, runner
+    from .. import model_rejection, operator_settings, runner
     from ..backends import gemini_backend
     from . import claude_task, gemini_exec_tool_gate, verify_policy
 except ImportError:  # Invoked directly by the execution worker.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from agent_bridge import operator_settings, runner
+    from agent_bridge import model_rejection, operator_settings, runner
     from agent_bridge.backends import gemini_backend
     from agent_bridge.execution import claude_task, gemini_exec_tool_gate, verify_policy
 
@@ -54,8 +54,26 @@ MAX_BRIEF_BYTES = claude_task.MAX_BRIEF_BYTES
 EXEC_TOOL_GATE_SCRIPT = Path(__file__).with_name("gemini_exec_tool_gate.py")
 ALLOWED_SUBSCRIPTION_ALIASES = frozenset({"", "default", "pro", "flash", "flash_lite"})
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "default"})
+EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max")
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 BANNED_ENV_KEYS = gemini_backend.BANNED_GEMINI_ENV_KEYS
+
+
+def _resolve_cli_effort(model: str | None, effort: str) -> str | None:
+    if model is None:
+        return None if effort in ("", "default") else effort
+    low = model.lower()
+    for suffix in EFFORT_SUFFIXES:
+        token = f"-{suffix}"
+        if low.endswith(token) and len(low) > len(token):
+            if effort not in ("", "default", suffix):
+                raise TaskError(f"Gemini model {model!r} conflicts with effort {effort!r}")
+            return None
+    if "orchestrator" in re.findall(r"[a-z0-9]+", low):
+        if effort not in ("", "default"):
+            raise TaskError(f"Gemini model {model!r} does not support effort {effort!r}; use effort='default'")
+        return None
+    return None if effort in ("", "default") else effort
 
 
 def _checked_model(model: str | None) -> str | None:
@@ -525,8 +543,9 @@ def _command(
     ]
     if model:
         argv += [f"--model={model}"]
-    if effort and effort != "default":
-        argv += [f"--effort={effort}"]
+    cli_effort = _resolve_cli_effort(model, effort)
+    if cli_effort:
+        argv += [f"--effort={cli_effort}"]
     if resume_session_id:
         argv += [f"--conversation={resume_session_id}"]
     return argv
@@ -572,6 +591,7 @@ def run_task(
 
     resolved_model = _checked_model(model)
     resolved_effort = _checked_effort(effort)
+    _resolve_cli_effort(resolved_model, resolved_effort)
     resolved_resume_id = _checked_session_id(resume_session_id)
     if resolved_resume_id and resume_binding is not None:
         bound_repo = resume_binding.get("repo")
@@ -743,6 +763,13 @@ def run_task(
         gate_count = _read_gate_invocations(gate_log, gate_nonce)
         receipt["gate_invocations"] = gate_count
         if parsed.get("agy_errors") or r.returncode:
+            rejection = model_rejection.gemini(r.stdout, r.stderr, r.returncode, resolved_model)
+            if rejection:
+                receipt["model_rejection"] = rejection
+                from agent_bridge import model_rejection_memory
+                model_rejection_memory.record(rejection)
+                receipt["response_metadata"] = {}
+                raise claude_task.ModelUnavailable(claude_task.MODEL_UNAVAILABLE_DETAIL, rejection)
             detail_raw = _error_detail(parsed, res_obj, r.stderr, r.returncode, label="Gemini")
             detail = _redact_output(detail_raw.encode("utf-8", "replace"), env).decode("utf-8", "replace")
             raise TaskError(detail[:300])
@@ -969,6 +996,8 @@ def main(argv: list[str] | None = None) -> int:
         failure: dict[str, object] = {"ok": False, "error": type(exc).__name__}
         if isinstance(exc, TaskError):
             failure["error_detail"] = str(exc)
+        if isinstance(exc, claude_task.ModelUnavailable):
+            failure["model_rejection"] = exc.model_rejection
         print(json.dumps(failure, sort_keys=True))
         return 1
     ok = result.get("status") == "complete"

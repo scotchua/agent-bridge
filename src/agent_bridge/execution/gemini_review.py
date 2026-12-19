@@ -23,12 +23,12 @@ from pathlib import Path
 from typing import Any, Mapping
 
 try:
-    from .. import operator_settings, runner
+    from .. import model_rejection, operator_settings, runner
     from ..backends import gemini_backend
     from . import claude_task, codex_review, gemini_exec_tool_gate, gemini_task
 except ImportError:  # Direct invocation by execution worker.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from agent_bridge import operator_settings, runner
+    from agent_bridge import model_rejection, operator_settings, runner
     from agent_bridge.backends import gemini_backend
     from agent_bridge.execution import claude_task, codex_review, gemini_exec_tool_gate, gemini_task
 
@@ -64,8 +64,9 @@ def _review_command(
     ]
     if model:
         argv += [f"--model={model}"]
-    if effort and effort != "default":
-        argv += [f"--effort={effort}"]
+    cli_effort = gemini_task._resolve_cli_effort(model, effort)
+    if cli_effort:
+        argv += [f"--effort={cli_effort}"]
     return argv
 
 
@@ -160,6 +161,7 @@ def run_review(
 
     resolved_model = gemini_task._checked_model(model)
     resolved_effort = gemini_task._checked_effort(reasoning_effort)
+    gemini_task._resolve_cli_effort(resolved_model, resolved_effort)
 
     env = gemini_task._env()
     runtime_env = runner.env_with_script_runtime(str(gemini_bin), env)
@@ -302,6 +304,13 @@ def run_review(
         if stream_tool_calls > 0 and gate_count < stream_tool_calls:
             raise TaskError("Gemini review PreToolUse gate recorded zero invocations for tool-using stream")
         if parsed.get("agy_errors") or result.returncode:
+            rejection = model_rejection.gemini(result.stdout, result.stderr, result.returncode, resolved_model)
+            if rejection:
+                receipt["model_rejection"] = rejection
+                from agent_bridge import model_rejection_memory
+                model_rejection_memory.record(rejection)
+                receipt["response_metadata"] = {}
+                raise claude_task.ModelUnavailable(claude_task.MODEL_UNAVAILABLE_DETAIL, rejection)
             detail_raw = gemini_task._error_detail(parsed, res_obj, result.stderr, result.returncode, label="Gemini review")
             detail = gemini_task._redact_output(detail_raw.encode("utf-8", "replace"), env).decode("utf-8", "replace")
             raise TaskError(detail[:300])
@@ -386,7 +395,10 @@ def main(argv: list[str] | None = None) -> int:
         del values["command"]
         result = run_review(**values)
     except (OSError, ValueError, TaskError, subprocess.SubprocessError) as exc:
-        print(json.dumps({"ok": False, "error": type(exc).__name__, "error_detail": str(exc)}, sort_keys=True))
+        failure: dict[str, object] = {"ok": False, "error": type(exc).__name__, "error_detail": str(exc)}
+        if isinstance(exc, claude_task.ModelUnavailable):
+            failure["model_rejection"] = exc.model_rejection
+        print(json.dumps(failure, sort_keys=True))
         return 1
     print(json.dumps({"ok": True, **result}, sort_keys=True))
     return 0

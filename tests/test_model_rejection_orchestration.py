@@ -149,5 +149,86 @@ class RejectionOrchestrationTests(LaneRejectionTests):
             self.assertNotIn(message, json.dumps(surfaced))
         self.assertNotIn(message, json.dumps(audit._queue_report(str(queue.root))))
 
+    def test_gemini_rejection_detection_and_queue_surface(self):
+        from agent_bridge import drift, model_rejection
+        positive_plain = (
+            'Error: invalid model selection (--model "gemini-9-bad" --effort ""): '
+            'model gemini-9-bad is not recognized as a known model or custom model in settings'
+        )
+        positive_json = json.dumps({
+            'event': 'result',
+            'result': {'status': 'ERROR', 'num_turns': 0, 'usage': {'output_tokens': 0}, 'error': positive_plain},
+        })
+        for out, err in (
+            (positive_plain, ''),
+            ('', positive_plain),
+            (positive_json, ''),
+            ('invalid model selection: model gemini-9-bad is not recognized as a known model.', '',),
+            ('invalid model selection: (gemini-9-bad) is not recognized as a known model', '',),
+        ):
+            self.assertEqual(
+                model_rejection.gemini(out, err, 1, 'gemini-9-bad'),
+                {'provider': 'gemini', 'model': 'gemini-9-bad', 'code': 'model_not_found'},
+            )
+        negatives = [
+            (positive_plain, '', 0, 'gemini-9-bad'),
+            (positive_plain, '', 1, 'other-model'),
+            ('invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized as a known model', '', 1, 'gemini-4-neon'),
+            ('invalid model selection (--model "gemini-4-hydrogen-low" --effort "high"): --model gemini-4-hydrogen-low conflicts with --effort=high', '', 1, 'gemini-4-hydrogen-low'),
+            ('invalid model selection (--model "gemini-pro-orchestrator" --effort "medium"): --effort is not supported for model "gemini-pro-orchestrator"', '', 1, 'gemini-pro-orchestrator'),
+            (json.dumps({'event': 'step_update', 'step_update': {'text': 'hi'}}) + '\n' + positive_json, '', 1, 'gemini-9-bad'),
+            (json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'num_turns': 1, 'error': positive_plain}}), '', 1, 'gemini-9-bad'),
+            (json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'num_turns': 0, 'usage': {'output_tokens': 5}, 'error': positive_plain}}), '', 1, 'gemini-9-bad'),
+        ]
+        for out, err, rc, model in negatives:
+            with self.subTest(out=out[:40], rc=rc, model=model):
+                self.assertIsNone(model_rejection.gemini(out, err, rc, model))
+
+        state = self.root / 'gem-state'
+        rejection = {'provider': 'gemini', 'model': 'gemini-neon', 'code': 'model_not_found'}
+        with mock.patch.dict(os.environ, {'AGENT_BRIDGE_STATE_ROOT': str(state)}):
+            memory.record(rejection)
+        catalog = drift._parse_gemini_models_output(
+            'gemini-4-neon-high\tGemini Neon (High)\n'
+            'gemini-4-neon-medium\tGemini Neon (Medium)\n'
+        )
+        queue = eq.ExecutionQueue(
+            self.root / 'gem-queue', None, model_reserved=lambda x: None,
+            state_root=str(state), home=str(self.home), model_catalog=lambda p: catalog,
+        )
+        with self.assertRaises(eq.ExecutionAdmissionError) as caught:
+            queue.submit(
+                caller='codex', provider='gemini', repo=str(self.repo), brief=str(self.brief),
+                base='HEAD', classification='synthetic', model='gemini-neon', effort='high',
+                item_id='ig', stage='sg', owner_id='og', stage_revision=1,
+            )
+        self.assertEqual(str(caught.exception), 'model_unavailable')
+        self.assertEqual(caught.exception.suggested_model, 'gemini-4-neon-high')
+
+        job_id = '55555555555545558555555555555555'
+        job = queue.root / job_id
+        job.mkdir()
+        (job / 'request.json').write_text(json.dumps({'effort': 'high', 'provider': 'gemini'}))
+        (job / 'receipt.json').write_text(json.dumps({
+            'job_id': job_id, 'state': 'failed', 'caller': 'codex', 'provider': 'gemini',
+            'harness': {'error': 'ModelUnavailable', 'model_rejection': rejection},
+        }))
+        surfaced = queue.result(job_id)
+        self.assertEqual(surfaced['error'], 'model_unavailable')
+        self.assertEqual(surfaced['model_rejection'], rejection)
+        self.assertEqual(surfaced['suggested_model'], 'gemini-4-neon-high')
+
+        # A catalog-listed model that was recorded in rejection memory is blocked at admission.
+        with mock.patch.dict(os.environ, {'AGENT_BRIDGE_STATE_ROOT': str(state)}):
+            memory.record({'provider': 'gemini', 'model': 'gemini-4-neon-medium', 'code': 'model_not_found'})
+        with self.assertRaises(eq.ExecutionAdmissionError) as blocked:
+            queue.submit(
+                caller='codex', provider='gemini', repo=str(self.repo), brief=str(self.brief),
+                base='HEAD', classification='synthetic', model='gemini-4-neon-medium', effort='medium',
+                item_id='ig2', stage='sg', owner_id='og', stage_revision=1,
+            )
+        self.assertEqual(str(blocked.exception), 'model_unavailable')
+
+
 if __name__ == '__main__':
     unittest.main()

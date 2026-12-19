@@ -1165,5 +1165,140 @@ class CompletedWorktreeConflictTests(unittest.TestCase):
             self.assertEqual(conflict["commits_ahead"], 1)
 
 
+class GeminiEffortAndModelRejectionTests(unittest.TestCase):
+    def test_command_omits_effort_for_suffixed_slug_and_refuses_conflicts(self) -> None:
+        settings = Path("/tmp/agy-settings.json")
+        agy = Path("/usr/local/bin/agy")
+        argv = gemini_task._command(
+            agy, settings_file=settings, agent_name="a", model="gemini-4-neon-high",
+            effort="high", timeout=60,
+        )
+        self.assertIn("--model=gemini-4-neon-high", argv)
+        self.assertFalse(any(tok.startswith("--effort=") for tok in argv))
+
+        argv_def = gemini_task._command(
+            agy, settings_file=settings, agent_name="a", model="gemini-4-neon-high",
+            effort="default", timeout=60,
+        )
+        self.assertFalse(any(tok.startswith("--effort=") for tok in argv_def))
+
+        rev_argv = gemini_review._review_command(
+            agy, settings_file=settings, agent_name="a", model="gemini-4-neon-medium",
+            effort="medium", timeout=60,
+        )
+        self.assertIn("--model=gemini-4-neon-medium", rev_argv)
+        self.assertFalse(any(tok.startswith("--effort=") for tok in rev_argv))
+
+        orch_argv = gemini_task._command(
+            agy, settings_file=settings, agent_name="a", model="gemini-pro-orchestrator",
+            effort="default", timeout=60,
+        )
+        self.assertFalse(any(tok.startswith("--effort=") for tok in orch_argv))
+
+        with self.assertRaises(gemini_task.TaskError):
+            gemini_task._command(
+                agy, settings_file=settings, agent_name="a", model="gemini-4-neon-high",
+                effort="low", timeout=60,
+            )
+        with self.assertRaises(gemini_task.TaskError):
+            gemini_review._review_command(
+                agy, settings_file=settings, agent_name="a", model="gemini-pro-orchestrator",
+                effort="medium", timeout=60,
+            )
+
+    def test_run_task_and_run_review_record_model_unavailable_and_memory(self) -> None:
+        import io
+        import contextlib
+        from unittest import mock
+        from agent_bridge import model_rejection_memory
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            state_root = tpath / "state"
+            repo, base_sha = _init_repo(tpath)
+            (repo / "app.py").write_text("v2\n", encoding="utf-8")
+            _git(repo, "add", "app.py")
+            _git(repo, "commit", "-qm", "v2")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+            brief = tpath / "brief.md"
+            brief.write_text("Check model rejection.", encoding="utf-8")
+            bad_agy = tpath / "bad_agy.py"
+            bad_agy.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                "argv = sys.argv[1:]\n"
+                "if '--version' in argv: print('1.6.0'); sys.exit(0)\n"
+                "if argv[:2] == ['login', '--status']: print('Signed in as u@corp.test (Google OAuth).'); sys.exit(0)\n"
+                "_ = sys.stdin.read()\n"
+                "print(json.dumps({'event':'result','result':{'status':'ERROR','num_turns':0,'usage':{'output_tokens':0},"
+                "'error':'invalid model selection (--model \"gemini-9-bad\" --effort \"medium\"): model gemini-9-bad is not recognized as a known model or custom model in settings'}}))\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            bad_agy.chmod(0o755)
+            with mock.patch.dict(os.environ, {"AGENT_BRIDGE_STATE_ROOT": str(state_root)}):
+                task_root = tpath / "tasks"
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = gemini_task.main([
+                        str(brief), "--repo", str(repo), "--task-root", str(task_root),
+                        "--gemini-bin", str(bad_agy), "--classification", "synthetic",
+                        "--model", "gemini-9-bad", "--effort", "medium", "--base", base_sha,
+                    ])
+                self.assertEqual(rc, 1)
+                printed = json.loads(buf.getvalue())
+                self.assertEqual(printed["error"], "ModelUnavailable")
+                self.assertEqual(
+                    printed["model_rejection"],
+                    {"provider": "gemini", "model": "gemini-9-bad", "code": "model_not_found"},
+                )
+                receipt = json.loads(next(task_root.glob("*/receipt.json")).read_text(encoding="utf-8"))
+                self.assertEqual(receipt["error"], "ModelUnavailable")
+                self.assertEqual(receipt["model_rejection"], printed["model_rejection"])
+                self.assertIn("gemini-9-bad", model_rejection_memory.active(str(state_root), "gemini"))
+
+                rev_root = tpath / "reviews"
+                rbuf = io.StringIO()
+                with contextlib.redirect_stdout(rbuf):
+                    rrc = gemini_review.main([
+                        "run", str(brief), "--repo", str(repo), "--base", base_sha, "--head", head_sha,
+                        "--classification", "synthetic", "--author-provider", "codex",
+                        "--gemini-bin", str(bad_agy), "--tasks-dir", str(rev_root),
+                        "--model", "gemini-9-bad", "--reasoning-effort", "medium",
+                    ])
+                self.assertEqual(rrc, 1)
+                rprinted = json.loads(rbuf.getvalue())
+                self.assertEqual(rprinted["error"], "ModelUnavailable")
+                self.assertEqual(rprinted["model_rejection"], printed["model_rejection"])
+                rreceipt = json.loads(next(rev_root.glob("*/receipt.json")).read_text(encoding="utf-8"))
+                self.assertEqual(rreceipt["error"], "ModelUnavailable")
+                self.assertEqual(rreceipt["model_rejection"], printed["model_rejection"])
+
+                # Effort-conflict failure from agy must NOT poison rejection memory.
+                conflict_agy = tpath / "conflict_agy.py"
+                conflict_agy.write_text(
+                    "#!/usr/bin/env python3\nimport json, sys\n"
+                    "argv = sys.argv[1:]\n"
+                    "if '--version' in argv: print('1.6.0'); sys.exit(0)\n"
+                    "if argv[:2] == ['login', '--status']: print('Signed in as u@corp.test (Google OAuth).'); sys.exit(0)\n"
+                    "_ = sys.stdin.read()\n"
+                    "print(json.dumps({'event':'result','result':{'status':'ERROR','num_turns':0,'usage':{'output_tokens':0},"
+                    "'error':'invalid model selection (--model \"gemini-4-hydrogen\" --effort \"high\"): --effort is not supported for model \"gemini-4-hydrogen\"'}}))\n"
+                    "sys.exit(1)\n",
+                    encoding="utf-8",
+                )
+                conflict_agy.chmod(0o755)
+                cbuf = io.StringIO()
+                with contextlib.redirect_stdout(cbuf):
+                    crc = gemini_task.main([
+                        str(brief), "--repo", str(repo), "--task-root", str(tpath / "ctasks"),
+                        "--gemini-bin", str(conflict_agy), "--classification", "synthetic",
+                        "--model", "gemini-4-hydrogen", "--effort", "high", "--base", base_sha,
+                    ])
+                self.assertEqual(crc, 1)
+                cprinted = json.loads(cbuf.getvalue())
+                self.assertNotEqual(cprinted["error"], "ModelUnavailable")
+                self.assertNotIn("model_rejection", cprinted)
+                self.assertNotIn("gemini-4-hydrogen", model_rejection_memory.active(str(state_root), "gemini"))
+
+
 if __name__ == "__main__":
     unittest.main()
