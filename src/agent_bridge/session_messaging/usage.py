@@ -90,7 +90,11 @@ def openai(body, streamed=False):
         for event in _events(body):
             kind = event['type']
             resp = event.get('response')
-            event_rid = resp.get('id') if isinstance(resp, dict) else event.get('response_id')
+            # S1R-10/S1R-31 round 2: every id the event carries must agree.
+            ids = {x for x in ((resp.get('id') if isinstance(resp, dict) else None), event.get('response_id')) if x is not None}
+            if len(ids) > 1:
+                return None
+            event_rid = next(iter(ids)) if ids else None
             if state == 'done':
                 return None
             if kind == 'response.created':

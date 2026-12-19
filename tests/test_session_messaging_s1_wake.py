@@ -40,7 +40,7 @@ class WakeTests(unittest.TestCase):
         self.adapter.build = lambda record, prompt, ceiling: Launch((str(fake),), {'PATH': str(p)}, '/tmp', prompt)
         gate = ProvenanceGate(p/'provenance', self.adapter, {'codex_resume': 'test', 'claude_resume': 'test'}, provider_routes={'codex': 'codex_resume', 'claude': 'claude_resume', 'third': 'codex_resume'}, default_ceilings={'third': 'inspect'}, executable_paths={name: '/verified' for name in ('codex_resume', 'claude_resume', 'codex_queue', 'peer_rounds')})
         for provider, route in gate.provider_routes.items():
-            gate.record_negative_test(route, provider, gate.fingerprint(route, provider), 'a' * 64)
+            gate.record_negative_test(route, provider, gate.fingerprint(route, provider, '/work'), 'a' * 64, cwd='/work')
         self.coordinator = WakeCoordinator(self.registry, self.messages, self.lifecycle, self.caps, self.switches, self.adapter, self.audit, provenance=gate, ownership=lambda target: 'closed', input_config={name: {'framing_allowance': 0, 'tokenizer_byte_level': True} for name in ('codex', 'claude', 'third')})
         self.mid = self.messages.submit(self.sender, 'target', 'hello', 'internal', {'kind': 'message'}, thread='thread', kind='request')
 
@@ -109,6 +109,17 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(result.outcome, 'cancelled')
         self.assertIsNone(result.reply_id)
         self.assertFalse(take_cancel_request(self.coordinator.cancel_path, 'target'))
+
+    def test_wake_from_untested_folder_is_refused(self):
+        """S1R-11 round 2: negative-test evidence covers the session folder it was taken in."""
+        from agent_bridge.session_messaging.provenance import adapter_fingerprint
+        self.adapter.build = lambda record, prompt, ceiling: __import__('agent_bridge.session_messaging.adapters', fromlist=['Launch']).Launch(
+            (str(Path(self.lifecycle.path).parent/'fake'),), {'PATH': str(Path(self.lifecycle.path).parent)}, record.cwd, prompt)
+        gate = self.coordinator.provenance
+        self.assertNotEqual(gate.fingerprint('codex_resume', 'codex', '/work'), gate.fingerprint('codex_resume', 'codex', '/elsewhere'))
+        gate.record_negative_test('codex_resume', 'codex', gate.fingerprint('codex_resume', 'codex', '/work'), 'a' * 64, cwd='/work')
+        self.assertTrue(gate.route_enabled('codex_resume', 'codex', '/work'))
+        self.assertFalse(gate.route_enabled('codex_resume', 'codex', '/elsewhere'))
 
     def test_manual_read_during_preparation_is_not_undone(self):
         """S1R-3 (Codex r4): a person's read during preparation wins; the wake defers."""

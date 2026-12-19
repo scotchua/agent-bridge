@@ -41,6 +41,20 @@ class Tests(unittest.TestCase):
         self.assertFalse(ResponsibleMarkerSource(table, SimpleNamespace(responsibility_get_pid_responsible_for_pid=Other())).matches(43, marker))
         self.assertIsNone(ResponsibleMarkerSource(table, SimpleNamespace()).matches(43, marker))
 
+    def test_unreadable_live_child_is_not_treated_as_exited(self):
+        """S1R-7 round 2: no responsibility answer and no metadata read is only
+        'exited' when the kernel says the pid is gone."""
+        class NoAnswer:
+            def __call__(self, pid): return -1
+        table = SimpleNamespace(get=lambda pid: None)
+        lib = SimpleNamespace(responsibility_get_pid_responsible_for_pid=NoAnswer())
+        marker = '[42,"old"]'
+        self.assertIsNone(ResponsibleMarkerSource(table, lib, alive=lambda pid: True).matches(43, marker))
+        self.assertFalse(ResponsibleMarkerSource(table, lib, alive=lambda pid: False).matches(43, marker))
+        from agent_bridge.session_messaging.tracker import _pid_alive
+        import os
+        self.assertTrue(_pid_alive(os.getpid()))
+
     def test_release_held_when_bind_failed_before_any_marker(self):
         """S1R-23: the real tracker has no marker; verified approval releases it, usage recorded first."""
         from agent_bridge.session_messaging.tracker import EnvMarkerSource

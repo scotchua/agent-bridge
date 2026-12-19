@@ -19,6 +19,17 @@ def new_marker():
     return secrets.token_hex(16)
 
 
+def _pid_alive(pid):
+    """True unless the kernel reports the pid gone (unknown counts as alive)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except Exception:
+        return True
+    return True
+
+
 def launch_env(base_env, marker):
     return {**base_env, MARKER_VAR: marker}
 
@@ -97,8 +108,9 @@ class EnvMarkerSource(MarkerSource):
 
 
 class ResponsibleMarkerSource(MarkerSource):
-    def __init__(self, table, library=None):
+    def __init__(self, table, library=None, alive=None):
         self.table = table
+        self.alive = alive or _pid_alive
         try:
             lib = library if library is not None else ctypes.CDLL('/usr/lib/libSystem.B.dylib')
             self.responsible = lib.responsibility_get_pid_responsible_for_pid
@@ -120,7 +132,9 @@ class ResponsibleMarkerSource(MarkerSource):
             if result <= 0:
                 # No answer. A process that exited mid-scan is not a
                 # survivor; one still present stays unknown.
-                return False if self.table.get(pid) is None else None
+                # S1R-7 round 2: a failed metadata read is not proof of exit;
+                # only the kernel saying the pid is gone is.
+                return False if self.table.get(pid) is None and not self.alive(pid) else None
             if result != root:
                 return False
             if current is not None and current.pid == root and str(current.start) == start:

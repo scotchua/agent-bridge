@@ -31,13 +31,15 @@ ROUTES = {
 HUMAN_ORIGINS = frozenset(('composer', 'bridge', 'remote control', 'composer injection'))
 
 
-def adapter_fingerprint(adapter, provider_version, route, executable, provider, *, ceiling=None):
+def adapter_fingerprint(adapter, provider_version, route, executable, provider, *, ceiling=None, cwd=None):
     if not isinstance(provider_version, str) or not provider_version.strip():
         raise ValueError('A pinned provider version is required')
     if not isinstance(executable, str) or not Path(executable).is_absolute():
         raise ValueError('A verified absolute executable path is required')
     prompt = '__agent_bridge_provenance_prompt__'
-    record = SessionRecord(provider, 'synthetic-session', 1, 2, executable, '/synthetic-cwd')
+    # S1R-11 round 2: the record carries the real session folder, so the
+    # launch folder the adapter derives from it is what the evidence binds.
+    record = SessionRecord(provider, 'synthetic-session', 1, 2, executable, cwd or '/synthetic-cwd')
     if ceiling is None:
         from .providers import PROVIDER_CONFIG
         ceiling = PROVIDER_CONFIG.get(provider, {}).get('default_ceiling')
@@ -85,29 +87,34 @@ class ProvenanceGate:
         self.provider_routes = dict(provider_routes or {'codex': 'codex_resume', 'claude': 'claude_resume'})
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(self.path) as db:
-            db.execute('CREATE TABLE IF NOT EXISTS negative_tests_by_provider (route TEXT NOT NULL, provider TEXT NOT NULL, fingerprint TEXT NOT NULL, evidence_digest TEXT NOT NULL, PRIMARY KEY (route, provider))')
+            # Evidence is keyed by session folder too (S1R-11); old rows are not honoured.
+            db.execute('CREATE TABLE IF NOT EXISTS negative_tests_by_folder (route TEXT NOT NULL, provider TEXT NOT NULL, cwd TEXT NOT NULL, fingerprint TEXT NOT NULL, evidence_digest TEXT NOT NULL, PRIMARY KEY (route, provider, cwd))')
 
-    def fingerprint(self, route, provider):
+    @staticmethod
+    def _folder(cwd):
+        return os.path.realpath(cwd) if cwd else ''
+
+    def fingerprint(self, route, provider, cwd=None):
         if self.provider_routes.get(provider) != route:
             raise KeyError((route, provider))
         return adapter_fingerprint(self.adapter, self.versions[route], self.routes[route], self.executable_paths[route], provider,
-                                   ceiling=self.default_ceilings.get(provider))
+                                   ceiling=self.default_ceilings.get(provider), cwd=self._folder(cwd) or None)
 
-    def route_enabled(self, route, provider):
+    def route_enabled(self, route, provider, cwd=None):
         entry = self.routes.get(route)
         if route == 'codex_queue' or not entry or not entry.eligible or entry.origin_kind is not None:
             return False
         try:
-            fingerprint = self.fingerprint(route, provider)
+            fingerprint = self.fingerprint(route, provider, cwd)
             with sqlite3.connect(self.path) as db:
-                row = db.execute('SELECT fingerprint, evidence_digest FROM negative_tests_by_provider WHERE route=? AND provider=?', (route, provider)).fetchone()
+                row = db.execute('SELECT fingerprint, evidence_digest FROM negative_tests_by_folder WHERE route=? AND provider=? AND cwd=?', (route, provider, self._folder(cwd))).fetchone()
             return bool(row and row[0] == fingerprint and re.fullmatch(r'[0-9a-f]{64}', row[1]))
         except Exception:
             return False
 
-    def record_negative_test(self, route, provider, fingerprint, evidence_digest):
+    def record_negative_test(self, route, provider, fingerprint, evidence_digest, cwd=None):
         """Trusted test runner only; evidence is a SHA-256 digest, never text."""
         if self.provider_routes.get(provider) != route or route not in self.routes or any(not isinstance(x, str) or not re.fullmatch(r'[0-9a-f]{64}', x) for x in (fingerprint, evidence_digest)):
             raise ValueError('Invalid negative-test record')
         with sqlite3.connect(self.path) as db:
-            db.execute('INSERT OR REPLACE INTO negative_tests_by_provider VALUES (?, ?, ?, ?)', (route, provider, fingerprint, evidence_digest))
+            db.execute('INSERT OR REPLACE INTO negative_tests_by_folder VALUES (?, ?, ?, ?, ?)', (route, provider, self._folder(cwd), fingerprint, evidence_digest))
