@@ -73,7 +73,7 @@ from ..capacity_router import (CapacityObservation, PRESENCE_SOURCE, RoutingErro
 from . import (autoroute, claim_reconcile, close_publish, config as orchestration_config,
                literal_records, localfirst, release_install)
 
-CLIENTS = ("claude", "codex")
+CLIENTS = ("claude", "codex", "gemini")
 RECEIPT_DIR = "routing"
 AUDIT_LEDGER = "audit.jsonl"
 EVENT_LEDGER = "gate-events.jsonl"
@@ -87,6 +87,9 @@ HOOK_NAME = "agent-bridge-gate-hook"
 EDIT_TOOLS = {
     "claude": frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"}),
     "codex": frozenset({"apply_patch"}),
+    # agy's Antigravity tools use these names in PreToolUse payloads.
+    "gemini": frozenset({"write_file", "write_to_file", "edit_file", "replace",
+                          "replace_file_content", "multi_replace_file_content"}),
 }
 #: Tools whose call runs a shell command.
 SHELL_TOOLS = {
@@ -94,8 +97,10 @@ SHELL_TOOLS = {
     # Codex names its shell tool "Bash" in hook input (its hooks documentation);
     # the internal names are kept so an older or differently built host still matches.
     "codex": frozenset({"Bash", "local_shell", "shell", "shell_command", "exec_command"}),
+    "gemini": frozenset({"run_shell_command"}),
 }
-PATH_FIELDS = ("file_path", "notebook_path", "path")
+PATH_FIELDS = ("file_path", "notebook_path", "path", "Path", "TargetFile", "AbsolutePath",
+               "filePath")
 #: Tools whose call reads a named file whole. Claude Code's ``Read`` is
 #: deterministic: the read gate judges every call, the same way ``EDIT_TOOLS``
 #: is judged, rather than reading command text. Codex has no equivalent tool;
@@ -104,11 +109,13 @@ PATH_FIELDS = ("file_path", "notebook_path", "path")
 READ_TOOLS = {
     "claude": frozenset({"Read"}),
     "codex": frozenset(),
+    "gemini": frozenset({"read_file", "view_file"}),
 }
 #: The matcher each client's hook entry carries.
 MATCHERS = {
     "claude": "Edit|Write|MultiEdit|NotebookEdit|Bash|Read",
     "codex": "apply_patch|Bash|local_shell|shell|shell_command|exec_command",
+    "gemini": "write_file|write_to_file|edit_file|replace|replace_file_content|multi_replace_file_content|run_shell_command|read_file|view_file",
 }
 #: The matcher each client's *PostToolUse* hook entry carries (Phase 5,
 #: design section 2.9). Claude only: Phase 0 (docs/verified-cli-behaviour.md)
@@ -1851,7 +1858,7 @@ def shell_writes(command: str) -> bool:
 
 def _command_text(tool_input: Any) -> str:
     if isinstance(tool_input, dict):
-        value = tool_input.get("command", tool_input.get("cmd"))
+        value = tool_input.get("command", tool_input.get("cmd", tool_input.get("Command")))
     else:
         value = tool_input
     if isinstance(value, list):
@@ -1946,10 +1953,57 @@ def _read_tool_paths(tool_input: Any, cwd: str) -> list[str]:
     are recorded by the caller for the event, not read here: the read gate
     judges the file's own on-disk size, never the requested range (design
     section 2.1)."""
-    path = tool_input.get("file_path") if isinstance(tool_input, dict) else None
+    path = None
+    if isinstance(tool_input, dict):
+        for key in PATH_FIELDS:
+            value = tool_input.get(key)
+            if isinstance(value, str) and value:
+                path = value
+                break
     if not isinstance(path, str) or not path:
         return []
     return [path if os.path.isabs(path) else os.path.join(cwd, path)]
+
+
+CEILING_OVERRIDE_TOOL = "/Library/Application Support/agent-bridge/bin/ceiling-override"
+#: Any spelling that names, or a glob that could expand to, the operator tool.
+#: macOS file names ignore case, so neither does this.
+_CEILING_NAMED = re.compile(r"ceiling-ov", re.I)
+#: The one name that contains it and stays readable: the tool's own docs page.
+_CEILING_DOCS = re.compile(r"ceiling-override\.md", re.I)
+
+
+def _ceiling_override_invocation(command: str) -> bool:
+    """Whether a shell line could start the operator-only ceiling utility.
+
+    Shell syntax has too many ways to start a program (wrappers, pipes into
+    interpreters, substitution, subshells, newlines, reader options such as
+    ``rg --pre``) for a parser to judge which mention of the name would run
+    it. So any mention is refused, in the raw text or in the shell words with
+    quotes and backslashes removed, except the docs page
+    ``ceiling-override.md``. Reading and searching the docs stays possible;
+    searching for the bare name does not. The guard is against an agent
+    lifting its own ceiling by accident or in passing, not against a
+    determined one that builds the name at run time.
+    """
+    if not isinstance(command, str):
+        return True
+    texts = [command]
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>")
+        lexer.whitespace_split = True
+        texts.append(" ".join(lexer))
+    except ValueError:
+        # Unbalanced quotes: also judge the text with every quote and
+        # backslash dropped, which is how the shell would join the pieces.
+        texts.append(re.sub(r"[\"'\\]", "", command))
+    for text in texts:
+        if CEILING_OVERRIDE_TOOL.lower() in text.lower():
+            return True
+        for match in _CEILING_NAMED.finditer(text):
+            if not _CEILING_DOCS.match(text, match.start()):
+                return True
+    return False
 
 
 def classify(client: str, tool_name: str, tool_input: Any, cwd: str) -> tuple[str, list[str]]:
@@ -3566,6 +3620,9 @@ def judge(client: str, tool_name: str, tool_input: Any, cwd: str, *,
         return Decision("deny", "client_invalid", "gate configured with an unknown client")
     if tool_name in SHELL_TOOLS[client]:
         command = _command_text(tool_input)
+        if _ceiling_override_invocation(command):
+            return Decision("deny", "operator_only_ceiling_override",
+                            "delegation-first gate: only Scott runs the ceiling override")
         if _git_landing_read(command):
             # These calls still mutate Git/worktree state. Preserve the old
             # protected-target check before the receipt-free read fast path.
@@ -3685,6 +3742,19 @@ def hook_output(decision: Decision, updated_input: dict[str, Any] | None = None)
         "permissionDecision": "deny",
         "permissionDecisionReason": f"{decision.reason} [{decision.code}]",
     }}
+
+
+def client_hook_output(client: str, decision: Decision,
+                       updated_input: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return the wire response expected by the client that ran this hook."""
+    if client == "gemini":
+        # agy's Antigravity hook contract is intentionally smaller than the
+        # Claude/Codex contract: a bare decision object, with no updated-input
+        # channel.  Its hook config is responsible for treating a malformed
+        # response as a deny, so preserve the explicit reason here.
+        return ({"decision": "allow"} if decision.allowed else
+                {"decision": "deny", "reason": decision.reason})
+    return hook_output(decision, updated_input)
 
 
 def inline_output_update(client: str, payload: dict[str, Any], decision: Decision, *,
@@ -4078,12 +4148,32 @@ def run_hook(client: str, state_root: str, payload: dict[str, Any], *,
              decide: Any = None, allowed_pilot_tasks: frozenset[str] = frozenset(),
              config_path: str | None = None) -> Decision:
     tool_name = payload.get("tool_name")
+    tool_input = payload.get("tool_input")
+    if client == "gemini":
+        call = payload.get("toolCall")
+        if isinstance(call, dict):
+            tool_name = call.get("name")
+            parameter_keys = [key for key in ("args", "parameters", "arguments")
+                              if key in call and call[key] is not None]
+            # Multiple parameter containers are ambiguous; do not silently
+            # select one and leave an uninspected one to the host.
+            tool_input = call[parameter_keys[0]] if len(parameter_keys) == 1 else None
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
+    gemini_input_missing = (
+        client == "gemini" and isinstance(tool_name, str)
+        and tool_name in (EDIT_TOOLS["gemini"] | SHELL_TOOLS["gemini"] | READ_TOOLS["gemini"])
+        and not isinstance(tool_input, dict))
     if not isinstance(tool_name, str):
         tool_name = "unknown"
         decision = Decision("deny", "hook_input_invalid", "delegation-first gate: hook input has no tool_name")
+    elif gemini_input_missing:
+        # Missing or ambiguous parameters (several containers) cannot be
+        # judged, so a gated Gemini tool call is refused rather than read as
+        # harmless.
+        decision = Decision("deny", "hook_input_invalid",
+                            "delegation-first gate: Gemini tool call has missing or ambiguous parameters")
     else:
-        decision = judge(client, tool_name, payload.get("tool_input"), cwd,
+        decision = judge(client, tool_name, tool_input, cwd,
                          state_root=state_root, clock=clock, protected=protected,
                          capacity_db=capacity_db, local_queue_root=local_queue_root,
                          worker_executable=worker_executable, decide=decide,
@@ -4779,7 +4869,8 @@ def main(argv: list[str] | None = None) -> int:
                 record_event(state_root, args.client or "unknown", "unknown", decision)
             except Exception:  # noqa: BLE001  the deny stands whether or not it could be logged
                 pass
-    if out.emit(json.dumps(hook_output(decision, updated_input), sort_keys=True) + "\n"):
+    if out.emit(json.dumps(client_hook_output(args.client or "unknown", decision, updated_input),
+                     sort_keys=True) + "\n"):
         watchdog.cancel()
         # Let the cancelled timer thread finish before the interpreter shuts
         # down. A daemon thread still alive during finalization is a known

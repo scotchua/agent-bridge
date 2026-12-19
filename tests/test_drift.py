@@ -142,6 +142,18 @@ class IsolatedDriftTests(unittest.TestCase):
                 runner = mock.Mock(return_value=completed(version + "\n"))
                 self.assertEqual(drift._version(str(self.bin / name), runner), version)
 
+    def test_inventory_reports_gemini_binary_version_and_unknown_workspace_hook(self) -> None:
+        agy = self.home / "agy"
+        agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        agy.chmod(0o700)
+        bridge = self.bridge(self.home / "codex")
+        bridge.peer.return_value = {"executable": str(agy)}
+        with mock.patch.object(drift, "_executable", side_effect=lambda name, _: str(agy) if name == "gemini" else None):
+            current = drift.inventory(str(self.config), home=str(self.home), bridge=bridge,
+                                      runner=lambda *_args, **_kwargs: completed("agy 1.6.0\n"))
+        self.assertEqual(current["executables"]["gemini"]["version"], "agy 1.6.0")
+        self.assertEqual(current["hooks"]["gemini"]["status"], "unknown")
+
     def test_codex_probe_uses_configured_and_default_home(self) -> None:
         from agent_bridge.execution import codex_task
         environments = []

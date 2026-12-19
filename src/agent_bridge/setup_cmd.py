@@ -21,7 +21,7 @@ from typing import Any
 
 from . import config, preflight, python_runtime, store
 
-#: Places a Claude or Codex CLI commonly lands, beyond whatever is on PATH.
+#: Places a peer CLI commonly lands, beyond whatever is on PATH.
 EXTRA_LOOKUP = {
     "claude": [
         "~/.local/bin/claude",
@@ -32,6 +32,11 @@ EXTRA_LOOKUP = {
         "~/.local/bin/codex",
         "/opt/homebrew/bin/codex",
         "/usr/local/bin/codex",
+    ],
+    "gemini": [
+        "~/.local/bin/agy",
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
     ],
 }
 
@@ -122,6 +127,21 @@ def codex_signed_in(path: str, codex_home: str) -> bool | None:
     return {"signed_in": True, "not_signed_in": False}.get(state)
 
 
+def gemini_signed_in(path: str, cfg: config.Config) -> bool | None:
+    """Use agy's status command only; never inspect a credential store."""
+    from .backends import gemini_backend
+    try:
+        proc = subprocess.run([path, "login", "--status"], capture_output=True,
+                              timeout=30, check=False, shell=False,
+                              env=gemini_backend._scrub_gemini_env(cfg))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = ((proc.stdout or b"") + (proc.stderr or b"")).decode("utf-8", "replace").lower()
+    if proc.returncode != 0 or "not authenticated" in text or "not logged in" in text:
+        return False
+    return True if text.strip() else None
+
+
 def write_candidate(path: str, proposed_overlay: dict[str, Any],
                     active: config.Config | None = None) -> config.Config:
     """Write one complete candidate without changing the active overlay."""
@@ -188,7 +208,7 @@ def validate_promotion(candidate: config.Config, results: dict[str, Any]) -> Non
                 or sorted(set(values)) != allowed):
             raise ValueError(f"canary results are not bound to the {peer} version")
 
-    validate_canary_evidence(results)
+    validate_canary_evidence(results, peers=tuple(configured))
 
 
 CANARY_VERIFICATION_PROFILE = "full-both-peers-v1"
@@ -203,7 +223,7 @@ MINIMUM_CANARY_CONTROLS = {
 }
 
 
-def validate_canary_evidence(results: dict[str, Any]) -> None:
+def validate_canary_evidence(results: dict[str, Any], *, peers: tuple[str, ...] = ("claude", "codex")) -> None:
     """Require full both-peer controls and successful underlying evidence.
 
     This checks a local report for completeness, not authenticity against a
@@ -217,18 +237,29 @@ def validate_canary_evidence(results: dict[str, Any]) -> None:
         raise ValueError("canary results have no requested/executed control counts")
     if results.get("skipped_controls") or results.get("blocked"):
         raise ValueError("canary results contain skipped or blocked controls")
-    if set(requested) != set(MINIMUM_CANARY_CONTROLS) or set(executed) != set(requested):
+    directions = tuple(f"{source}->{target}" for source in peers for target in peers if source != target)
+    if len(directions) < 2:
+        raise ValueError("canary evidence requires at least two peer directions")
+    per_direction = {
+        "reachability_probes": 1,
+        "one_turn_calls": 10,
+        "three_turn_conversations": 3,
+        "three_turn_calls": 9,
+        "schema_pressure_calls": 1,
+        "timeout_canaries": 1,
+    }
+    minimum = {name: count * len(directions) for name, count in per_direction.items()}
+    if set(requested) != set(minimum) or set(executed) != set(requested):
         raise ValueError("canary results do not name every required control")
-    for name, minimum in MINIMUM_CANARY_CONTROLS.items():
+    for name, required in minimum.items():
         count = requested[name]
-        if type(count) is not int or count < minimum or type(executed[name]) is not int or executed[name] != count:
+        if type(count) is not int or count < required or type(executed[name]) is not int or executed[name] != count:
             raise ValueError(f"canary control {name!r} was not fully executed")
     rows, timeouts = results.get("rows"), results.get("timeouts")
     if not isinstance(rows, list) or not isinstance(timeouts, list):
         raise ValueError("canary results omit underlying evidence")
-    totals = {name: 0 for name in MINIMUM_CANARY_CONTROLS}
-    totals["reachability_probes"] = 2
-    directions = ("codex->claude", "claude->codex")
+    totals = {name: 0 for name in minimum}
+    totals["reachability_probes"] = len(directions)
     if any(not isinstance(r, dict) or r.get("direction") not in directions for r in rows + timeouts):
         raise ValueError("canary evidence has an invalid direction")
     import re
@@ -310,7 +341,7 @@ def promote_candidate(candidate_path: str, results_path: str,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="agent-bridge-setup",
-        description="Find the Claude and Codex CLIs, check them, and pin them.")
+        description="Find the Claude, Codex, and enabled Gemini CLIs, check them, and pin them.")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--write", action="store_true",
                          help="Deprecated direct activation mode (always refused).")
@@ -322,6 +353,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Durable canary results required with --promote.")
     parser.add_argument("--claude", help="Force a specific claude binary.")
     parser.add_argument("--codex", help="Force a specific codex binary.")
+    parser.add_argument("--gemini", help="Force a specific agy binary when Gemini is enabled.")
     args = parser.parse_args(argv)
     store.set_umask()
     home = os.path.abspath(os.path.expanduser(os.environ.get("HOME", "~")))
@@ -372,7 +404,8 @@ def main(argv: list[str] | None = None) -> int:
     except BrokerError as exc:
         print(f"\nSTATE ROOT PROBLEM\n  {error_hint(exc.category)}")
         problems.append("state root does not keep owner-only permissions")
-    for peer in ("claude", "codex"):
+    peers = ("claude", "codex", "gemini") if active.peer_enabled("gemini") else ("claude", "codex")
+    for peer in peers:
         forced = getattr(args, peer)
         candidates = [os.path.expanduser(forced)] if forced else find_all(peer)
         print(f"\n{peer}:")
@@ -386,8 +419,10 @@ def main(argv: list[str] | None = None) -> int:
             version = version_of(path)
             if peer == "claude":
                 signed = claude_signed_in(path)
-            else:
+            elif peer == "codex":
                 signed = codex_signed_in(path, codex_home)
+            else:
+                signed = gemini_signed_in(path, active)
             rows.append((path, version, signed))
             flag = {True: "signed in", False: "NOT signed in",
                     None: "sign-in unknown"}[signed]
@@ -437,6 +472,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {item}")
         print("\n  claude:  <path> auth login")
         print(f"  codex:   CODEX_HOME={codex_home} <path> login")
+        if active.peer_enabled("gemini"):
+            print("  gemini: <path> login")
 
     if args.candidate and not problems:
         try:

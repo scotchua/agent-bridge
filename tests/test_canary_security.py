@@ -6,6 +6,7 @@ import contextlib
 from pathlib import Path
 import sys
 import unittest
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
@@ -31,9 +32,51 @@ def evidence():
                 for d in ('codex->claude', 'claude->codex')], skipped_controls=[], blocked={})
 
 
+def evidence_for(peers):
+    directions = [f'{caller}->{peer}' for caller in peers for peer in peers if caller != peer]
+    rows = []
+    for direction in directions:
+        for kind in ([f'one-turn {i}' for i in range(1, 11)] +
+                     [f'3-turn {i} t{t}' for i in range(1, 4) for t in range(1, 4)] +
+                     ['schema-pressure']):
+            rows.append(dict(direction=direction, kind=kind, status='complete',
+                             contract_valid=True, acceptable=True,
+                             peer_session_id='synthetic-session',
+                             session_id_as_intended=True))
+    controls = {
+        'reachability_probes': len(directions), 'one_turn_calls': 10 * len(directions),
+        'three_turn_conversations': 3 * len(directions), 'three_turn_calls': 9 * len(directions),
+        'schema_pressure_calls': len(directions), 'timeout_canaries': len(directions),
+    }
+    return dict(verification_profile=setup_cmd.CANARY_VERIFICATION_PROFILE,
+                controls_requested=controls, controls_executed=dict(controls), rows=rows,
+                timeouts=[dict(direction=d, status='timed_out', orphans=0) for d in directions],
+                skipped_controls=[], blocked={})
+
+
 class CanarySecurityTests(unittest.TestCase):
     def test_full_synthetic_controls_accepted(self):
         setup_cmd.validate_canary_evidence(evidence())
+
+    def test_gemini_enabled_requires_the_four_extra_peer_directions(self):
+        peers = ('claude', 'codex', 'gemini')
+        result = evidence_for(peers)
+        setup_cmd.validate_canary_evidence(result, peers=peers)
+        self.assertEqual({row['direction'] for row in result['rows']}, {
+            'claude->codex', 'codex->claude', 'claude->gemini',
+            'gemini->claude', 'codex->gemini', 'gemini->codex',
+        })
+
+    def test_both_lists_gemini_pairs_only_when_gemini_is_enabled(self):
+        disabled = SimpleNamespace(peer_enabled=lambda _: False)
+        enabled = SimpleNamespace(peer_enabled=lambda _: True)
+        self.assertEqual(canaries.directions_for('both', disabled), [
+            ('claude', 'codex'), ('codex', 'claude'),
+        ])
+        self.assertEqual(set(canaries.directions_for('both', enabled)), {
+            ('claude', 'codex'), ('codex', 'claude'), ('claude', 'gemini'),
+            ('gemini', 'claude'), ('codex', 'gemini'), ('gemini', 'codex'),
+        })
 
     def test_incomplete_and_inconsistent_controls_rejected(self):
         variants = []
