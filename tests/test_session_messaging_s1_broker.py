@@ -70,6 +70,7 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(sunk, [])
         p = lambda *argv: Process(9, 0, 's', '/x', argv, '/work')
         self.assertTrue(non_interactive('codex', p('codex', 'exec', 'resume', 'id')))
+        self.assertTrue(non_interactive('codex', p('codex', '-c', 'setting=value', 'exec')))
         self.assertFalse(non_interactive('codex', p('codex', 'resume', 'id')))
         self.assertTrue(non_interactive('claude', p('claude', '-p', '--resume', 'id')))
         self.assertFalse(non_interactive('claude', p('claude', '--resume', 'id')))

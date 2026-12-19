@@ -103,15 +103,21 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
                 session_closed.set()
                 session_thread.join(timeout=2)
                 if session_thread.is_alive():
-                    try:
-                        wakes = coordinator.lifecycle.active_wakes()
-                    except Exception:
-                        wakes = []  # S1R-40: still close the server below
-                    for wake in wakes:
+                    def stop_wakes():
                         try:
-                            coordinator.stop(wake)
+                            wakes = coordinator.lifecycle.active_wakes()
                         except Exception:
-                            pass
+                            wakes = []  # S1R-40: still close the server below
+                        for wake in wakes:
+                            try:
+                                coordinator.stop(wake)
+                            except Exception:
+                                pass
+                    # S1R-33 round 2: a stop blocked on a stalled launch can
+                    # never hold the server open; both waits are bounded.
+                    stopper = threading.Thread(target=stop_wakes, daemon=True)
+                    stopper.start()
+                    stopper.join(timeout=30)
                     session_thread.join(timeout=30)
             finally:
                 close_server()

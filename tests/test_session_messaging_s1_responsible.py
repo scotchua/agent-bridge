@@ -111,6 +111,25 @@ class Tests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'Bound processes remain'):
                         lifecycle.release_held('w', 'ok')
 
+    def test_release_held_launching_wake_over_unknown_responsibility(self):
+        """S1R-39 round 2: a wake left in launching releases over responsibility_unknown only."""
+        for reason, ok in (('responsibility_unknown', True), ('marker_only', False)):
+            with tempfile.TemporaryDirectory() as d:
+                found = [ProcessMatch(4, '1', 'sleep', reason)]
+                processes = SimpleNamespace(find=lambda wake: found, terminate=lambda wake, f: None, confirm_none_survive=lambda wake: False)
+                branches = SimpleNamespace(create=lambda wake: None, delete=lambda wake: None, verify_gone=lambda wake: True)
+                lifecycle = Lifecycle(Path(d)/'db', Audit(Path(d)/'audit'), processes, branches, approval_verifier=lambda wake, ref: ref == 'ok')
+                self.addCleanup(lifecycle.close)
+                lifecycle.accounting_recover = lambda wake, session, provider: None
+                self.assertTrue(lifecycle.acquire('s', 'w'))
+                lifecycle.running('w')
+                self.assertTrue(lifecycle.launching('w', 'codex'))
+                if ok:
+                    self.assertTrue(lifecycle.release_held('w', 'ok'))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Bound processes remain'):
+                        lifecycle.release_held('w', 'ok')
+
     def test_cancel_store_is_private(self):
         """S1R-41."""
         import stat

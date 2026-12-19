@@ -286,7 +286,10 @@ class Lifecycle:
         # S1R-39: a verified release covers processes that cannot be
         # attributed (marker_only, responsibility_unknown); they are recorded
         # as possible children. Bound or unreadable-bound processes still block.
-        if (unbound and found) or any(p.reason not in ('marker_only', 'responsibility_unknown') for p in found):
+        # Round 2: an unbound launch (including a wake left in launching) may
+        # release over responsibility_unknown survivors only; a marker_only
+        # survivor there may be the provider itself and must be ended first.
+        if (unbound and any(p.reason != 'responsibility_unknown' for p in found)) or any(p.reason not in ('marker_only', 'responsibility_unknown') for p in found):
             raise ValueError('Bound processes remain')
         if unbound:
             if self.accounting_recover is None:

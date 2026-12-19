@@ -31,7 +31,9 @@ def codex_modes(process, ancestors, *, is_provider=lambda p: False):
 
 NON_INTERACTIVE = {
     'claude': lambda args: '-p' in args or '--print' in args,
-    'codex': lambda args: bool(args) and args[0] == 'exec',
+    # Same test as codex_modes' headless check, so global options before
+    # exec (codex -c k=v exec ...) still count (S1R-38 round 2).
+    'codex': lambda args: 'exec' in args,
 }
 
 

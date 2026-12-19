@@ -110,6 +110,59 @@ class WakeTests(unittest.TestCase):
         self.assertIsNone(result.reply_id)
         self.assertFalse(take_cancel_request(self.coordinator.cancel_path, 'target'))
 
+    def test_manual_read_during_preparation_is_not_undone(self):
+        """S1R-3 (Codex r4): a person's read during preparation wins; the wake defers."""
+        real_ownership = iter(('closed', 'closed', 'open'))
+        def ownership(target):
+            state = next(real_ownership)
+            if state == 'open':
+                self.messages.read(self.mid, 'target')  # the person reads it via MCP
+                return 'closed'
+            return state
+        self.coordinator.ownership = ownership
+        self.assertEqual(self.deliver().outcome, 'deferred')
+        self.assertIsNone(self.adapter.prompt)
+        with sqlite3.connect(self.messages.path) as db:
+            self.assertIsNotNone(db.execute('SELECT delivered FROM messages WHERE id=?', (self.mid,)).fetchone()[0])
+        self.assertNotIn((self.mid, 'target'), self.messages.pending_wakes())
+
+    def test_stop_during_preparation_holds_the_message(self):
+        """S1R-36 (Codex r4): the preparation read no longer hides the message from hold."""
+        calls = []
+        def ownership(target):
+            calls.append(1)
+            if len(calls) == 3:
+                self.coordinator.stop_session('target')
+            return 'closed'
+        self.coordinator.ownership = ownership
+        self.assertIn(self.deliver().outcome, ('deferred', 'cancelled'))
+        self.assertIsNone(self.adapter.prompt)
+        with sqlite3.connect(self.messages.path) as db:
+            delivered, held = db.execute('SELECT delivered, held FROM messages WHERE id=?', (self.mid,)).fetchone()
+        self.assertIsNone(delivered)
+        self.assertEqual(held, 1)
+
+    def test_broker_cancel_records_usage_before_finish(self):
+        """S1R-42: a broker cancel never turns valid usage into usage_missing."""
+        from agent_bridge.session_messaging.lifecycle import request_cancel
+        self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
+        self.coordinator.cancel_poll = 0.02
+        coordinator = self.coordinator
+        recovered = []
+        coordinator.lifecycle.accounting_recover = lambda *a: recovered.append(a)
+        def wait(handle, timeout):
+            request_cancel(coordinator.cancel_path, 'target')
+            for _ in range(200):
+                if coordinator._cancelled:
+                    threading.Event().wait(0.1)  # give a racing finish time to run
+                    return 'reply_posted', 'late reply', [(1, 1)]
+                threading.Event().wait(0.02)
+            raise AssertionError('wake was not cancelled')
+        self.adapter.wait = wait
+        self.assertEqual(self.deliver().outcome, 'cancelled')
+        self.assertEqual(recovered, [])
+        self.assertTrue(self.switches.is_enabled('target'))
+
     def test_busy_and_cancel_together_consumes_cancel_row(self):
         """S1R-3 round 4: the short-circuit no longer leaves a stale cancel row."""
         from agent_bridge.session_messaging.lifecycle import request_cancel, take_cancel_request

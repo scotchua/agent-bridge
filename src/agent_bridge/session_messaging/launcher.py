@@ -191,7 +191,11 @@ def main(argv=None):
             return 2
         if args.command == 'session-broker':
             broker = build_broker(cfg, effective_config.local_first_min_bytes())
-            with broker.bind(cfg['socket'], cfg.get('socket_group')) as sock:
+            # S1R-1: any socket_group key, even null, is refused as obsolete.
+            group = None
+            if 'socket_group' in cfg:
+                group = cfg['socket_group'] if cfg['socket_group'] is not None else ''
+            with broker.bind(cfg['socket'], group) as sock:
                 broker.serve_forever(sock, threading.Event())
         else:
             try:

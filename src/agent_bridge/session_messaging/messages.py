@@ -46,10 +46,22 @@ class MessageStore:
                 return db.execute('UPDATE messages SET held=NULL WHERE held=1').rowcount
             return db.execute('UPDATE messages SET held=NULL WHERE held=1 AND target=?', (target,)).rowcount
 
-    def requeue(self, message_id, target_session):
-        """Undo a delivery that did not reach the target (S1R-3 late deferral)."""
+    def mark_delivered(self, message_id, target_session):
+        """S1R-3/S1R-36: a wake marks its message delivered only right before
+        launch. Returns the stamp, or None if it was read meanwhile, held,
+        or expired, so a manual delivery is never undone."""
+        stamp = self.clock()
         with sqlite3.connect(self.path) as db:
-            db.execute('UPDATE messages SET delivered=NULL WHERE id=? AND target=? AND body IS NOT NULL', (message_id, target_session))
+            row = db.execute('SELECT digest FROM messages WHERE id=? AND target=? AND delivered IS NULL AND body IS NOT NULL AND held IS NULL', (message_id, target_session)).fetchone()
+            if not row or db.execute('UPDATE messages SET delivered=? WHERE id=? AND delivered IS NULL', (stamp, message_id)).rowcount != 1:
+                return None
+        self.audit.append('message_deliver', row[0])
+        return stamp
+
+    def unmark(self, message_id, target_session, stamp):
+        """Undo only this wake's own delivery mark."""
+        with sqlite3.connect(self.path) as db:
+            return db.execute('UPDATE messages SET delivered=NULL WHERE id=? AND target=? AND delivered=? AND body IS NOT NULL', (message_id, target_session, stamp)).rowcount == 1
 
     def pending_wakes(self):
         self.expire()
@@ -122,7 +134,7 @@ class MessageStore:
         with sqlite3.connect(self.path) as db:
             db.execute('UPDATE messages SET body=NULL WHERE body IS NOT NULL AND ((delivered IS NULL AND created<=?) OR (delivered IS NOT NULL AND delivered<=?))', (now-86400, now-30*86400))
 
-    def read(self, message_id, target_session, fits=None):
+    def read(self, message_id, target_session, fits=None, mark=True):
         """Deliver a message. `fits(text)` is checked before the message is
         marked delivered (S1R-34): a frame the caller cannot send raises
         MessageTooLarge and leaves the message undelivered."""
@@ -141,6 +153,8 @@ class MessageStore:
             text = f'Sender: {row[0]}\n{NOTICE}\n\n--- BEGIN AGENT DATA {boundary} ---\n{row[1]}\n--- END AGENT DATA {boundary} ---'
             if fits is not None and not fits(text):
                 raise MessageTooLarge('message too large')
+            if not mark:
+                return text  # wake preparation; mark_delivered follows at launch
             db.execute('UPDATE messages SET delivered=COALESCE(delivered,?) WHERE id=?', (self.clock(), message_id))
         self.audit.append('message_deliver', result.digest)
         return text

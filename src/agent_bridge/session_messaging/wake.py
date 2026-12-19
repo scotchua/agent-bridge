@@ -78,9 +78,18 @@ class WakeCoordinator:
 
     def _watch_cancel(self, wake_id, session, done):
         # S1R-3: a human start reported by the broker cancels the running wake.
+        # S1R-42: interrupt the run only. The delivery thread records the
+        # run's usage and then finishes the wake, so valid counts are never
+        # pre-empted by missing-usage recovery.
         while not done.wait(self.cancel_poll):
             if self._cancel_pending(session):
-                self.stop(wake_id)
+                with self._wake_lock(wake_id):
+                    self._cancelled.add(wake_id)
+                try:
+                    processes = self.lifecycle.processes
+                    processes.terminate(wake_id, processes.find(wake_id))
+                except Exception:
+                    pass  # the delivery thread's finish still terminates and confirms
                 return
 
     def _recover_accounting(self, wake, session, provider):
@@ -148,7 +157,7 @@ class WakeCoordinator:
                     owned = 'unknown'
                 if owned != 'closed':
                     return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
-                wrapped = self.messages.read(message_id, target_session_id)
+                wrapped = self.messages.read(message_id, target_session_id, mark=False)
                 if not wrapped or wrapped == WITHHELD:
                     raise ValueError('Message unavailable')
                 # The sender line is routing data, not part of the wake notice.
@@ -183,11 +192,18 @@ class WakeCoordinator:
                 # Consume the cancel request first so it is never left behind.
                 cancel = self._cancel_pending(target_session_id)
                 if owned != 'closed' or cancel:
-                    self.messages.requeue(message_id, target_session_id)
+                    return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
+                # Mark delivered only now; a person who read it meanwhile wins.
+                stamp = self.messages.mark_delivered(message_id, target_session_id)
+                if stamp is None:
                     return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
                 if not self.caps.check_and_consume(thread_id, target_session_id):
                     return WakeResult('refused', self.lifecycle.finish(wake_id), wake_id)
                 if wake_id in self._cancelled or not self.switches.is_enabled(target_session_id) or not self.lifecycle.launching(wake_id, target.provider):
+                    # Not launched: the message goes back, held if stopped.
+                    self.messages.unmark(message_id, target_session_id, stamp)
+                    if not self.switches.is_enabled(target_session_id):
+                        self.messages.hold(target=target_session_id, message_id=message_id)
                     outcome = 'cancelled'
                     return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
                 run_started = True
