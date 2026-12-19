@@ -508,11 +508,28 @@ def result_record(cfg: config.Config, args: argparse.Namespace,
     }
     if result["verdict"] == "PASS":
         try:
-            setup_cmd.validate_canary_evidence(result)
+            setup_cmd.validate_canary_evidence(result, peers=tuple(configured_versions(cfg)))
         except ValueError as exc:
             result["verdict"] = "FAIL"
             result["verification_error"] = str(exc)
     return result
+
+
+def directions_for(direction: str, cfg: config.Config) -> list[tuple[str, str]]:
+    """The complete directed canary matrix for the enabled teammates."""
+    enabled_peers = ("claude", "codex", "gemini") if cfg.peer_enabled("gemini") else ("claude", "codex")
+    return {
+        # `both` means every enabled teammate can exercise every other one.
+        # Gemini adds the four ordered pairs involving it, never a partial
+        # one-way route.
+        "both": [(caller, peer) for caller in enabled_peers for peer in enabled_peers if caller != peer],
+        "codex-to-claude": [("codex", "claude")],
+        "claude-to-codex": [("claude", "codex")],
+        "gemini-to-claude": [("gemini", "claude")],
+        "gemini-to-codex": [("gemini", "codex")],
+        "claude-to-gemini": [("claude", "gemini")],
+        "codex-to-gemini": [("codex", "gemini")],
+    }[direction]
 
 
 def main() -> int:
@@ -543,15 +560,7 @@ def main() -> int:
         parser.error("--out must not overwrite a config input or active config")
     cfg = config.load(args.config)
 
-    directions = {
-        "both": [("codex", "claude"), ("claude", "codex")],
-        "codex-to-claude": [("codex", "claude")],
-        "claude-to-codex": [("claude", "codex")],
-        "gemini-to-claude": [("gemini", "claude")],
-        "gemini-to-codex": [("gemini", "codex")],
-        "claude-to-gemini": [("claude", "gemini")],
-        "codex-to-gemini": [("codex", "gemini")],
-    }[args.direction]
+    directions = directions_for(args.direction, cfg)
     callers = [caller for caller, _ in directions]
     rows: list[dict[str, Any]] = []
     blocked: dict[str, str] = {}

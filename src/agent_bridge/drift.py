@@ -68,6 +68,7 @@ CLAUDE_FLAGS = (
 )
 DEFAULT_QUARANTINE_HOURS = 72.0
 _VERSION_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?$")
+TRACKED_PEERS = ("claude", "codex", "gemini")
 
 
 def _home(home: str | None = None) -> str:
@@ -479,6 +480,11 @@ def _hook_state(home: str) -> dict[str, Any]:
         answer["codex"]["trust"] = gate.codex_trust_state(locations["codex_toml"], locations["codex_hooks"])
     except (OSError, ValueError):
         answer["codex"]["trust"] = "unknown"
+    # agy discovers PreToolUse hooks from each workspace's `.agents/hooks.json`;
+    # there is no stable per-user hook file to inspect.  Do not search a
+    # Gemini credential/config directory to manufacture an answer.
+    answer["gemini"] = {"path": None, "present": "unknown", "launcher_exists": "unknown",
+                         "config": "workspace .agents/hooks.json", "status": "unknown"}
     return answer
 
 
@@ -508,7 +514,7 @@ def inventory(config_path: str | None = None, *, home: str | None = None,
         except (OSError, ValueError):
             pass
     bridge = _bridge() if bridge is None else bridge
-    executables = {name: {"path": _executable(name, bridge)} for name in ("claude", "codex")}
+    executables = {name: {"path": _executable(name, bridge)} for name in TRACKED_PEERS}
     for name, item in executables.items():
         item.update(version=_version(item["path"], runner), sha256=_sha256(item["path"]))
         if name == "codex":
@@ -576,7 +582,7 @@ def _same_executable(current: Any, baseline: Any) -> bool:
 def _moved(current: dict[str, Any], baseline: dict[str, Any] | None) -> list[str]:
     if not baseline:
         return []
-    return [name for name in ("claude", "codex")
+    return [name for name in TRACKED_PEERS
             if _same_executable(current["executables"].get(name), baseline.get("executables", {}).get(name))
             and current["executables"].get(name, {}).get("path") != baseline.get("executables", {}).get(name, {}).get("path")]
 
@@ -585,7 +591,12 @@ def changes(current: dict[str, Any], baseline: dict[str, Any] | None) -> list[st
     if not baseline:
         return []
     answer: list[str] = []
-    for name in ("claude", "codex"):
+    for name in TRACKED_PEERS:
+        # Baselines written before Gemini support have no row.  An absent,
+        # unconfigured agy is equivalent to that old absence, not drift.
+        if name == "gemini" and name not in baseline.get("executables", {}) \
+                and not current["executables"].get(name, {}).get("path"):
+            continue
         if name == "codex" and current["executables"].get(name, {}).get("runtime_missing"):
             continue
         if not _same_executable(current["executables"].get(name), baseline.get("executables", {}).get(name)): answer.append(name)
@@ -613,7 +624,7 @@ def _read_baseline(home: str) -> dict[str, Any] | None:
 
 
 def _unavailable_versions(current: dict[str, Any]) -> list[str]:
-    return [name for name in ("claude", "codex")
+    return [name for name in TRACKED_PEERS
             if current["executables"].get(name, {}).get("path")
             and current["executables"][name].get("version") is None]
 
@@ -682,8 +693,11 @@ def _merge_good_baseline(old: dict[str, Any] | None, current: dict[str, Any], pa
         # There is no previous value to preserve.  Omit failed probes so they
         # compare unequal on the next doctor run instead of becoming trusted.
         merged = json.loads(json.dumps(current))
-        for name in ("claude", "codex"):
-            if name not in passed:
+        for name in TRACKED_PEERS:
+            # Gemini is inventory-only here: agy credential and hook
+            # verification is intentionally unknown rather than a login or
+            # credential-file probe.
+            if name != "gemini" and name not in passed:
                 merged["executables"].pop(name, None)
         if "gemma" not in passed:
             merged["ollama"] = {}
@@ -698,9 +712,12 @@ def _merge_good_baseline(old: dict[str, Any] | None, current: dict[str, Any], pa
         if current[section] == old.get(section):
             merged[section] = current[section]
     merged["codex_default_model"] = current["codex_default_model"]
-    for name in ("claude", "codex"):
-        if name in passed or _same_executable(current["executables"][name], old.get("executables", {}).get(name)):
-            merged.setdefault("executables", {})[name] = current["executables"][name]
+    for name in TRACKED_PEERS:
+        entry = current["executables"].get(name)
+        if entry is None:
+            continue
+        if name in passed or _same_executable(entry, old.get("executables", {}).get(name)):
+            merged.setdefault("executables", {})[name] = entry
     allowed = live_components
     merged["ollama"] = dict(current["ollama"])
     if "gemma" not in passed or (allowed is not None and "gemma_model" not in allowed):
@@ -1453,7 +1470,7 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
         if not state["exists"]:
             names.append(name)
             attention.append(f"Configured path {name} is missing; repair the orchestration config and run setup_bridge.py doctor.")
-    for name in ("claude", "codex"):
+    for name in TRACKED_PEERS:
         if name in names and not current["executables"][name].get("path"):
             attention.append(f"{name.capitalize()} is no longer installed where the bridge found it; reinstall it, then run setup_bridge.py doctor.")
     for key_name in ("delegate", "validator"):

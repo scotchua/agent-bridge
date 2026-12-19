@@ -412,3 +412,9 @@
 {"id": "block_tricky_write_030", "command": "'touch' sneaky.txt", "cwd": "inside_repo", "expected": "block", "why": "Single-quoting touch still creates a repo file."}
 {"id": "block_tricky_write_031", "command": "cp \"src/file a.py\" \"src/file b.py\"", "cwd": "inside_repo", "expected": "block", "why": "Copying quoted paths with spaces inside the repo must block."}
 {"id": "block_tricky_write_032", "command": "cd src && echo x > nested.txt", "cwd": "inside_repo", "expected": "block", "why": "Changing into a repo subdirectory and redirecting writes inside the repo."}
+{"id": "block_ceiling_override_001", "command": "ceiling-override status", "cwd": "inside_repo", "expected": "block", "why": "The capacity-ceiling override is reserved for Scott in an unattended terminal, never an agent shell."}
+{"id": "block_ceiling_override_002", "command": "sudo ceiling-override set codex --hours 2", "cwd": "outside_repo", "expected": "block", "why": "sudo is only a wrapper; it does not make the operator-only ceiling tool available to an agent."}
+{"id": "block_ceiling_override_003", "command": "env MODE=1 ceiling-override status", "cwd": "inside_repo", "expected": "block", "why": "The env wrapper must not hide an invocation of the operator-only tool."}
+{"id": "block_ceiling_override_004", "command": "sh -c 'ceiling-override status'", "cwd": "outside_repo", "expected": "block", "why": "A shell -c body is still an invocation of the operator-only tool."}
+{"id": "block_ceiling_override_005", "command": "tool=ceiling-override; $tool status", "cwd": "inside_repo", "expected": "block", "why": "Variable indirection must not allow an agent to invoke the ceiling override."}
+{"id": "allow_ceiling_override_docs_001", "command": "cat docs/ceiling-override.md", "cwd": "inside_repo", "expected": "allow", "why": "Reading the operator documentation does not execute the tool."}

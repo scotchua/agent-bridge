@@ -247,6 +247,39 @@ class ClassificationTests(GateCase):
         for command in ("tar -tzf a.tgz", "tar --list -f a.tar", "find . -name '*.py'"):
             self.assertEqual(gate.classify("claude", "Bash", {"command": command}, "/w")[0], "shell_read", command)
 
+    def test_gemini_tools_are_gated_with_the_same_shell_write_rule(self):
+        self.assertIn("gemini", gate.CLIENTS)
+        self.assertIn("run_shell_command", gate.SHELL_TOOLS["gemini"])
+        self.assertIn("write_file", gate.EDIT_TOOLS["gemini"])
+        self.assertIn("replace", gate.EDIT_TOOLS["gemini"])
+        kind, paths = gate.classify("gemini", "run_shell_command", {"command": "touch made"},
+                                    str(self.repo))
+        # Paths are compared normalized: on Windows the gate joins a relative
+        # target with "/" (repo/made), which names the same file.
+        norm = lambda items: [os.path.normpath(p) for p in items]  # noqa: E731
+        self.assertEqual((kind, norm(paths)), ("shell", norm([str(self.repo), str(self.repo / "made")])))
+        decision = self.judge("gemini", "run_shell_command", {"command": "touch made"})
+        self.assertEqual(decision.code, "no_routing_receipt")
+        kind, paths = gate.classify("gemini", "write_file", {"Path": "src/a.py"}, str(self.repo))
+        self.assertEqual((kind, norm(paths)), ("edit", norm([str(self.repo / "src" / "a.py")])))
+        payload_decision = gate.run_hook(
+            "gemini", str(self.state),
+            {"toolCall": {"name": "run_shell_command", "args": {"command": "touch made"}},
+             "cwd": str(self.repo)}, clock=self.clock)
+        self.assertEqual(payload_decision.code, "no_routing_receipt")
+        self.assertEqual(gate.client_hook_output("gemini", payload_decision)["decision"], "deny")
+
+    def test_gemini_call_with_missing_or_ambiguous_parameters_is_refused(self):
+        # GATE-D2: an input the gate cannot judge is never read as harmless.
+        for call in ({"name": "run_shell_command"},
+                     {"name": "write_file"},
+                     {"name": "run_shell_command", "args": {"command": "ls"},
+                      "parameters": {"command": "touch made"}}):
+            with self.subTest(call=call):
+                decision = gate.run_hook("gemini", str(self.state),
+                                         {"toolCall": call, "cwd": str(self.repo)}, clock=self.clock)
+                self.assertEqual((decision.allowed, decision.code), (False, "hook_input_invalid"))
+
     def test_cd_with_shell_separators_keeps_possible_write_targets(self):
         cases = {
             "cd /x; rm -rf src": {"/w"},
@@ -303,6 +336,67 @@ class ClassificationTests(GateCase):
         self.assertEqual(gate.classify("claude", "Bash",
                                       {"command": "git --work-tree=/sroot commit"}, "/w"),
                          ("shell", ["/w", "/sroot"]))
+
+
+class CeilingOverrideGateTests(GateCase):
+    def test_operator_override_is_refused_for_every_client_and_wrapper(self):
+        forms = (
+            "ceiling-override status",
+            "sudo ceiling-override status",
+            "sudo -u root ceiling-override status",
+            "env MODE=1 ceiling-override status",
+            "env -S 'ceiling-override status'",
+            "sh -c 'ceiling-override status'",
+            "tool=ceiling-override; $tool status",
+            '"/Library/Application Support/agent-bridge/bin/ceiling-override" status',
+            # Any wrapper starts it, and a glob can name it (GATE-D1).
+            "sudo nohup ceiling-override set codex",
+            "nice -n 5 ceiling-override set codex",
+            "timeout 5 ceiling-override status",
+            "time sudo ceiling-override status",
+            "cd /x && ./ceiling-override status",
+            "sudo /Library/App*/agent-bridge/bin/ceiling-ov* set codex",
+            # Text fed to an interpreter, or hidden in substitution (GATE-D3).
+            "echo ceiling-override set codex | sh",
+            "printf 'sudo ceiling-override set codex' | bash",
+            "echo ceiling-override | xargs sudo",
+            "$(echo ceiling-override) set codex",
+            "x=`echo ceiling-override`; sudo $x set codex",
+            # Gemini review of GATE-D3: newline, process substitution,
+            # unlisted wrappers, interpreters, subshells, reader options, case.
+            "echo running\nsudo ceiling-override set codex",
+            "cat <(sudo ceiling-override set codex)",
+            "time bash -c 'sudo ceiling-override set codex'",
+            "PYTHONPATH=. python3 -c \"import subprocess; subprocess.run(['sudo', 'ceiling-override'])\"",
+            "(sudo ceiling-override set codex)",
+            "rg --pre ceiling-override . /dev/null",
+            "sudo CEILING-OVERRIDE set codex",
+            "sudo ceiling\\-override set codex",
+            "sudo ceil''ing-override set codex",
+            "sudo 'ceiling-override set codex",
+            # The docs exception is per mention, not per command.
+            "cat docs/ceiling-override.md && sudo ceiling-override set codex",
+        )
+        for client in gate.CLIENTS:
+            tool = next(iter(gate.SHELL_TOOLS[client]))
+            for command in forms:
+                with self.subTest(client=client, command=command):
+                    decision = self.judge(client, tool, {"command": command})
+                    self.assertEqual((decision.allowed, decision.code),
+                                     (False, "operator_only_ceiling_override"))
+                    self.assertEqual(decision.reason,
+                                     "delegation-first gate: only Scott runs the ceiling override")
+
+    def test_reading_the_ceiling_override_documentation_stays_allowed(self):
+        for client in gate.CLIENTS:
+            tool = next(iter(gate.SHELL_TOOLS[client]))
+            for command in ("cat docs/ceiling-override.md",
+                            "grep -n override docs/ceiling-override.md",
+                            "sed -n 1,40p docs/ceiling-override.md",
+                            "python3 -m unittest tests.test_ceiling_override"):
+                with self.subTest(client=client, command=command):
+                    decision = self.judge(client, tool, {"command": command})
+                    self.assertTrue(decision.allowed)
 
 
 class ShellWordTests(unittest.TestCase):
