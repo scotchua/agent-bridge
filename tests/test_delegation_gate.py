@@ -254,11 +254,14 @@ class ClassificationTests(GateCase):
         self.assertIn("replace", gate.EDIT_TOOLS["gemini"])
         kind, paths = gate.classify("gemini", "run_shell_command", {"command": "touch made"},
                                     str(self.repo))
-        self.assertEqual((kind, paths), ("shell", [str(self.repo), str(self.repo / "made")]))
+        # Paths are compared normalized: on Windows the gate joins a relative
+        # target with "/" (repo/made), which names the same file.
+        norm = lambda items: [os.path.normpath(p) for p in items]  # noqa: E731
+        self.assertEqual((kind, norm(paths)), ("shell", norm([str(self.repo), str(self.repo / "made")])))
         decision = self.judge("gemini", "run_shell_command", {"command": "touch made"})
         self.assertEqual(decision.code, "no_routing_receipt")
         kind, paths = gate.classify("gemini", "write_file", {"Path": "src/a.py"}, str(self.repo))
-        self.assertEqual((kind, paths), ("edit", [str(self.repo / "src" / "a.py")]))
+        self.assertEqual((kind, norm(paths)), ("edit", norm([str(self.repo / "src" / "a.py")])))
         payload_decision = gate.run_hook(
             "gemini", str(self.state),
             {"toolCall": {"name": "run_shell_command", "args": {"command": "touch made"}},
