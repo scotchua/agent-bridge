@@ -121,6 +121,70 @@ class WakeTests(unittest.TestCase):
         self.assertTrue(gate.route_enabled('codex_resume', 'codex', '/work'))
         self.assertFalse(gate.route_enabled('codex_resume', 'codex', '/elsewhere'))
 
+    def _cancel_store(self):
+        from agent_bridge.session_messaging.lifecycle import request_cancel, take_cancel_request
+        self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
+        self.coordinator.cancel_poll = 3600
+        return (lambda: request_cancel(self.coordinator.cancel_path, 'target')), (lambda: take_cancel_request(self.coordinator.cancel_path, 'target'))
+
+    def test_launch_gate_catches_cancel_during_cap_reservation(self):
+        """S1R-3 new approach: one locked check right before start."""
+        request, pending = self._cancel_store()
+        consume = self.coordinator.caps.check_and_consume
+        self.coordinator.caps.check_and_consume = lambda *a: (request(), consume(*a))[1]
+        self.assertIn(self.deliver().outcome, ('cancelled', 'deferred'))
+        self.assertIsNone(self.adapter.prompt)
+        self.assertFalse(pending())
+        self.assertIn((self.mid, 'target'), self.messages.pending_wakes())
+
+    def test_busy_exits_consume_cancel_request(self):
+        for busy_call in (1, 2):
+            with self.subTest(busy_call=busy_call):
+                request, pending = self._cancel_store()
+                request()
+                calls = []
+                def ownership(target):
+                    calls.append(1)
+                    return 'open' if len(calls) == busy_call else 'closed'
+                self.coordinator.ownership = ownership
+                self.assertEqual(self.deliver().outcome, 'deferred')
+                self.assertFalse(pending())
+
+    def test_reply_gate_catches_cancel_during_usage_recording(self):
+        request, pending = self._cancel_store()
+        record = self.coordinator.ledger.record_call
+        self.coordinator.ledger.record_call = lambda *a: (request(), record(*a))[1]
+        result = self.deliver()
+        self.assertEqual(result.outcome, 'cancelled')
+        self.assertIsNone(result.reply_id)
+        self.assertFalse(pending())
+
+    def test_unmark_never_erases_a_manual_read(self):
+        stamp = self.messages.mark_delivered(self.mid, 'target')
+        self.assertIsNotNone(stamp)
+        self.messages.read(self.mid, 'target')
+        self.assertFalse(self.messages.unmark(self.mid, 'target', stamp))
+        with sqlite3.connect(self.messages.path) as db:
+            self.assertIsNotNone(db.execute('SELECT delivered FROM messages WHERE id=?', (self.mid,)).fetchone()[0])
+
+    def test_mark_refuses_expired_and_held(self):
+        with sqlite3.connect(self.messages.path) as db:
+            db.execute('UPDATE messages SET created=created-90000 WHERE id=?', (self.mid,))
+        self.assertIsNone(self.messages.mark_delivered(self.mid, 'target'))
+        mid = self.messages.submit(self.sender, 'target', 'again', 'internal', {'kind': 'message'}, thread='thread', kind='request')
+        self.messages.hold(message_id=mid)
+        self.assertIsNone(self.messages.mark_delivered(mid, 'target'))
+
+    def test_cap_refusal_after_stop_holds_the_message(self):
+        """S1R-36: a stop during cap reservation leaves the message held, not delivered."""
+        def refuse(*a):
+            self.coordinator.stop_session('target')
+            return False
+        self.coordinator.caps.check_and_consume = refuse
+        self.assertEqual(self.deliver().outcome, 'refused')
+        with sqlite3.connect(self.messages.path) as db:
+            self.assertEqual(db.execute('SELECT delivered, held FROM messages WHERE id=?', (self.mid,)).fetchone(), (None, 1))
+
     def test_manual_read_during_preparation_is_not_undone(self):
         """S1R-3 (Codex r4): a person's read during preparation wins; the wake defers."""
         real_ownership = iter(('closed', 'closed', 'open'))

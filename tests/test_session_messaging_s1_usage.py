@@ -49,7 +49,9 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(openai(stream(ev('response.created', 'a'), ev('response.in_progress', 'a'), text,
                                        ev('response.completed', 'a', usage=usage)), True), (1, 2))
         conflicting = {'type': 'response.completed', 'response_id': 'b', 'response': {'id': 'a', 'usage': usage}}
+        null_nested = {'type': 'response.completed', 'response_id': 'a', 'response': {'id': None, 'usage': usage}}
         for events in ((ev('response.created', 'a'), conflicting),
+                       (ev('response.created', 'a'), null_nested),
                        (ev('response.created', 'a'), ev('response.completed', 'b', usage=usage)),
                        (ev('response.created', 'a'), ev('response.failed', 'a'), ev('response.completed', 'a', usage=usage)),
                        (ev('response.created', 'a'), ev('response.in_progress', 'b'), ev('response.completed', 'a', usage=usage)),

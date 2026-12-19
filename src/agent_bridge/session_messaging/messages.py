@@ -25,7 +25,7 @@ class MessageStore:
             db.execute('CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, sender TEXT, target TEXT, body TEXT, classification TEXT, metadata TEXT, digest TEXT, reason TEXT, created REAL, delivered REAL, automatic INTEGER)')
 
             columns = {row[1] for row in db.execute('PRAGMA table_info(messages)')}
-            for name, definition in (('thread', 'TEXT'), ('kind', 'TEXT'), ('in_reply_to', 'INTEGER'), ('held', 'INTEGER')):
+            for name, definition in (('thread', 'TEXT'), ('kind', 'TEXT'), ('in_reply_to', 'INTEGER'), ('held', 'INTEGER'), ('wake_mark', 'REAL')):
                 if name not in columns:
                     db.execute(f'ALTER TABLE messages ADD COLUMN {name} {definition}')
 
@@ -52,16 +52,21 @@ class MessageStore:
         or expired, so a manual delivery is never undone."""
         stamp = self.clock()
         with sqlite3.connect(self.path) as db:
-            row = db.execute('SELECT digest FROM messages WHERE id=? AND target=? AND delivered IS NULL AND body IS NOT NULL AND held IS NULL', (message_id, target_session)).fetchone()
-            if not row or db.execute('UPDATE messages SET delivered=? WHERE id=? AND delivered IS NULL', (stamp, message_id)).rowcount != 1:
+            db.execute('BEGIN IMMEDIATE')
+            # One write with every condition, inside the transaction: not
+            # read, not held, body present, and not past its 24-hour life.
+            if db.execute('UPDATE messages SET delivered=?, wake_mark=? WHERE id=? AND target=? AND delivered IS NULL AND body IS NOT NULL AND held IS NULL AND created>?',
+                          (stamp, stamp, message_id, target_session, stamp - 86400)).rowcount != 1:
                 return None
+            row = db.execute('SELECT digest FROM messages WHERE id=?', (message_id,)).fetchone()
         self.audit.append('message_deliver', row[0])
         return stamp
 
     def unmark(self, message_id, target_session, stamp):
         """Undo only this wake's own delivery mark."""
         with sqlite3.connect(self.path) as db:
-            return db.execute('UPDATE messages SET delivered=NULL WHERE id=? AND target=? AND delivered=? AND body IS NOT NULL', (message_id, target_session, stamp)).rowcount == 1
+            # wake_mark is cleared by any manual read, so a person's read is never undone.
+            return db.execute('UPDATE messages SET delivered=NULL, wake_mark=NULL WHERE id=? AND target=? AND wake_mark=? AND body IS NOT NULL', (message_id, target_session, stamp)).rowcount == 1
 
     def pending_wakes(self):
         self.expire()
@@ -155,7 +160,7 @@ class MessageStore:
                 raise MessageTooLarge('message too large')
             if not mark:
                 return text  # wake preparation; mark_delivered follows at launch
-            db.execute('UPDATE messages SET delivered=COALESCE(delivered,?) WHERE id=?', (self.clock(), message_id))
+            db.execute('UPDATE messages SET delivered=COALESCE(delivered,?), wake_mark=NULL WHERE id=?', (self.clock(), message_id))
         self.audit.append('message_deliver', result.digest)
         return text
 

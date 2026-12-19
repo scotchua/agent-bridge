@@ -91,6 +91,9 @@ def openai(body, streamed=False):
             kind = event['type']
             resp = event.get('response')
             # S1R-10/S1R-31 round 2: every id the event carries must agree.
+            # A present but null id is malformed, not absent.
+            if (isinstance(resp, dict) and 'id' in resp and resp['id'] is None) or ('response_id' in event and event['response_id'] is None):
+                return None
             ids = {x for x in ((resp.get('id') if isinstance(resp, dict) else None), event.get('response_id')) if x is not None}
             if len(ids) > 1:
                 return None

@@ -134,6 +134,7 @@ class WakeCoordinator:
                 self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'session_busy')
             except ValueError:
                 self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'invalid')
+            self._cancel_pending(target_session_id)  # S1R-3: never leave a stale request
             try:
                 return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
             finally:
@@ -156,6 +157,7 @@ class WakeCoordinator:
                 except Exception:
                     owned = 'unknown'
                 if owned != 'closed':
+                    self._cancel_pending(target_session_id)
                     return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
                 wrapped = self.messages.read(message_id, target_session_id, mark=False)
                 if not wrapped or wrapped == WITHHELD:
@@ -198,8 +200,16 @@ class WakeCoordinator:
                 if stamp is None:
                     return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
                 if not self.caps.check_and_consume(thread_id, target_session_id):
+                    if not self.switches.is_enabled(target_session_id):
+                        self.messages.unmark(message_id, target_session_id, stamp)
+                        self.messages.hold(target=target_session_id, message_id=message_id)
                     return WakeResult('refused', self.lifecycle.finish(wake_id), wake_id)
-                if wake_id in self._cancelled or not self.switches.is_enabled(target_session_id) or not self.lifecycle.launching(wake_id, target.provider):
+                # S1R-3 (new approach): the single launch gate. Under the wake
+                # lock, immediately before the provider starts, it consumes any
+                # durable cancel request together with the other stop signals.
+                if (wake_id in self._cancelled or not self.switches.is_enabled(target_session_id)
+                        or self._cancel_pending(target_session_id)
+                        or not self.lifecycle.launching(wake_id, target.provider)):
                     # Not launched: the message goes back, held if stopped.
                     self.messages.unmark(message_id, target_session_id, stamp)
                     if not self.switches.is_enabled(target_session_id):
@@ -246,6 +256,10 @@ class WakeCoordinator:
                 self.ledger.record_call(wake_id, target.provider, usage)
             run_started = False
             with self._wake_lock(wake_id):
+                # S1R-3 (new approach): the single reply gate, after usage is
+                # recorded and immediately before the reply is posted.
+                if self._cancel_pending(target_session_id):
+                    self._cancelled.add(wake_id)
                 if wake_id in self._cancelled:
                     adapter_outcome = 'cancelled'
                 if adapter_outcome == 'reply_posted':

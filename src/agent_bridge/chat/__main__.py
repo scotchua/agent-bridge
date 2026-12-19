@@ -94,6 +94,8 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
         session_thread = threading.Thread(target=session_loop, daemon=True)
         session_thread.start()
         original_close = server.server_close
+        stoppers = []
+
         def close():
             # S1R-33: delivery stops between messages; a wake still running is
             # cancelled and reconciled (terminated, accounted) before the
@@ -116,6 +118,7 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
                     # S1R-33 round 2: a stop blocked on a stalled launch can
                     # never hold the server open; both waits are bounded.
                     stopper = threading.Thread(target=stop_wakes, daemon=True)
+                    stoppers.append(stopper)
                     stopper.start()
                     stopper.join(timeout=30)
                     session_thread.join(timeout=30)
@@ -126,7 +129,9 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
             try:
                 original_close()
             finally:
-                if not session_thread.is_alive():
+                # S1R-33/40: ownership is released only when no thread can
+                # still change wake state, the stopper included.
+                if not session_thread.is_alive() and not any(t.is_alive() for t in stoppers):
                     coordinator.lifecycle.close()
         server.server_close = close
     server.peer_rounds, server.rounds_token = rounds, rounds_token
