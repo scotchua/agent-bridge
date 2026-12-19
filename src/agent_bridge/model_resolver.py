@@ -158,11 +158,144 @@ def resolve_claude_for_lane(requested):
     return requested, "requested"
 
 
+_GEMINI_EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max")
+_GEMINI_FAMILY_TOKENS = ("neon", "carbon", "helium", "hydrogen")
+
+
+def _split_gemini_effort(slug: str) -> tuple[str, str | None]:
+    low = slug.lower()
+    for eff in _GEMINI_EFFORT_SUFFIXES:
+        suffix = f"-{eff}"
+        if low.endswith(suffix) and len(slug) > len(suffix):
+            return slug[:-len(suffix)], eff
+    return slug, None
+
+
+def _resolve_gemini_for_lane(requested: str, effort: str, *, catalog, home=None, state_root=None):
+    req_raw = requested.strip()
+    req = req_raw.lower()
+    eff = (effort or "default").strip().lower()
+    if req == "default" or catalog is None:
+        return requested, Decision("requested", model=requested)
+    try:
+        from . import drift
+        models = drift._resolver_catalog(catalog)
+    except Exception:
+        models = None
+    if not models:
+        return requested, Decision("requested", model=requested)
+
+    synthesized: set[str] = set()
+    rows = catalog.get("models") if isinstance(catalog, Mapping) else None
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, Mapping) and row.get("synthesized_family") is True and isinstance(row.get("slug"), str):
+                synthesized.add(row["slug"].lower())
+
+    try:
+        excluded, successors = load_resolver_settings(home=home)
+        reserved = autoroute.load_policy(str(state_root)).reserved_models if state_root else ()
+    except Exception:
+        return requested, Decision("unavailable")
+
+    models_by_cf = {slug.lower(): slug for slug in models}
+    reserved_tokens = tuple(t.casefold() for t in reserved if t)
+    excluded_cf = {item.casefold() for item in excluded}
+
+    def _eligible(slug: str, wanted_eff: str) -> bool:
+        return (
+            slug in models
+            and autoroute.reserved_model_match(slug, reserved_tokens) is None
+            and slug.casefold() not in excluded_cf
+            and (not models[slug] or wanted_eff in models[slug])
+        )
+
+    def _order_candidates(candidates: list[str]) -> list[str]:
+        def _rank(slug: str) -> tuple[int, int]:
+            _, slug_eff = _split_gemini_effort(slug)
+            is_synth = 1 if slug.lower() in synthesized else 0
+            if eff == "default":
+                eff_rank = 0 if slug_eff == "medium" else (1 if slug_eff is not None else 2)
+            else:
+                eff_rank = 0 if slug_eff == eff else (1 if slug_eff is not None else 2)
+            return (is_synth, eff_rank)
+
+        return sorted(candidates, key=_rank)
+
+    def _first_eligible(candidates: list[str]) -> str | None:
+        for cand in _order_candidates(candidates):
+            if _eligible(cand, eff):
+                return cand
+        return None
+
+    matched_slug = models_by_cf.get(req)
+    if matched_slug is not None:
+        if not models[matched_slug] or eff in models[matched_slug]:
+            return requested, Decision("requested", model=requested)
+        base, slug_eff = _split_gemini_effort(matched_slug)
+        if slug_eff is not None:
+            same_effort = f"{base}-{eff}"
+            if _eligible(same_effort, eff):
+                return requested, Decision("unavailable", model=same_effort, reason="effort_mismatch")
+            if _eligible(base, eff):
+                return requested, Decision("unavailable", model=base, reason="effort_mismatch")
+            return requested, Decision("unavailable", model=None, reason="effort_mismatch")
+        return requested, Decision("unavailable", model=None, reason="effort_not_supported")
+
+    pin_key = req_raw if req_raw in successors else (req if req in successors else None)
+    if pin_key is not None:
+        target = successors[pin_key]
+        if target is None:
+            return requested, Decision("unavailable", model=None, reason="blocked_by_map")
+        if _eligible(target, eff):
+            return requested, Decision("unavailable", model=target, reason="model_not_in_catalog")
+        return requested, Decision("unavailable", model=None, reason="no_eligible_replacement")
+
+    ordered_slugs = list(models.keys())
+    tokens = set(re.findall(r"[a-z0-9]+", req))
+    suggestion: str | None = None
+
+    def _slug_tokens(slug: str) -> set[str]:
+        return set(re.findall(r"[a-z0-9]+", slug.lower()))
+
+    if "orchestrator" in tokens:
+        orch = [s for s in ordered_slugs if "orchestrator" in _slug_tokens(s)]
+        if "neon" in tokens:
+            preferred = [s for s in orch if "neon" in _slug_tokens(s)] + orch
+        else:
+            preferred = [s for s in orch if s == "gemini-pro-orchestrator"] + orch
+        suggestion = _first_eligible(preferred)
+    else:
+        matched_family = next((fam for fam in _GEMINI_FAMILY_TOKENS if fam in tokens), None)
+        if matched_family is not None:
+            fam_slugs = [s for s in ordered_slugs if matched_family in _slug_tokens(s)]
+            suggestion = _first_eligible(fam_slugs)
+        elif "flash" in tokens or "lite" in tokens:
+            for fam in ("hydrogen", "helium"):
+                fam_slugs = [s for s in ordered_slugs if fam in _slug_tokens(s)]
+                suggestion = _first_eligible(fam_slugs)
+                if suggestion is not None:
+                    break
+        elif "pro" in tokens:
+            pro_slugs = [
+                s for s in ordered_slugs
+                if not (_slug_tokens(s) & {"hydrogen", "helium", "orchestrator"})
+            ]
+            suggestion = _first_eligible(pro_slugs)
+        elif "auto" in tokens or "gemini" in tokens:
+            non_orch = [s for s in ordered_slugs if "orchestrator" not in _slug_tokens(s)]
+            suggestion = _first_eligible(non_orch)
+
+    return requested, Decision("unavailable", model=suggestion, reason="model_not_in_catalog")
+
+
 def resolve_for_lane(provider: str, requested: str, effort: str, *, catalog, home=None, state_root=None):
     """Return the requested model and a proposal, never an unqualified replacement."""
     if provider == "claude":
         model, action = resolve_claude_for_lane(requested)
         return model, Decision(action, model=model)
+    if provider == "gemini":
+        return _resolve_gemini_for_lane(requested, effort, catalog=catalog, home=home, state_root=state_root)
     if provider != "codex" or catalog is None:
         return requested, Decision("requested", model=requested)
     try:
