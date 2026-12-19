@@ -1,20 +1,7 @@
 {
   "agy_version": "1.6.1",
-  "source": "Documentation embedded in the installed agy executable; see docs/GEMINI-TOOL-REGISTRY.md",
-  "scope": "Documented execution-lane tools, not an exhaustive runtime registry dump",
-  "tools": [
-    "edit_file",
-    "find_by_name",
-    "finish",
-    "grep_search",
-    "list_dir",
-    "multi_replace_file_content",
-    "read_file",
-    "replace_file_content",
-    "view_file",
-    "write_file",
-    "write_to_file"
-  ],
+  "source": "Embedded package documentation and Claude live smoke; see docs/GEMINI-TOOL-REGISTRY.md",
+  "scope": "Accepted lane names are separate from file tools actually exposed to the model",
   "capture_method": "agy --version; strings \"$(command -v agy)\"; inspect embedded customization, workflow and coding-tool documentation",
   "documentation_evidence": [
     "tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]",
@@ -35,5 +22,29 @@
       "edit_file",
       "replace_file_content"
     ]
-  ]
+  ],
+  "accepted_alias_names": [
+    "edit_file",
+    "find_by_name",
+    "finish",
+    "grep_search",
+    "list_dir",
+    "multi_replace_file_content",
+    "read_file",
+    "replace_file_content",
+    "view_file",
+    "write_file",
+    "write_to_file"
+  ],
+  "model_visible_file_tools": [
+    "read_file",
+    "write_file",
+    "edit_file"
+  ],
+  "not_exposed_in_1_6_1": [
+    "grep_search",
+    "find_by_name",
+    "list_dir"
+  ],
+  "live_observation": "Canonical tool lines start successfully. Available file tools: read_file, write_file, edit_file. No directory-listing or content-search tool is declared; these operations require run_command, which the lane refuses."
 }

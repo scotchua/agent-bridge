@@ -1,4 +1,4 @@
-# Gemini tool-name compatibility (GLP-1)
+# Gemini tool-name compatibility and capabilities (GLP-1 / GLP-2)
 
 Inspected installed **agy 1.6.1**, reported by `agy --version`, on
 2026-12-19. No account or credential files were read or changed.
@@ -30,24 +30,35 @@ Relevant embedded documentation excerpts:
 - The embedded workflow documentation describes returning results by calling
   the `finish` tool.
 
-[The versioned fixture](../tests/fixtures/agy/registry-1.6.1.json) records the
-execution-lane names documented by that installed package. It is a documented
-subset, **not an exhaustive runtime registry dump**. The regression test checks
-all allowlisted names, generated agent frontmatter and permission allow rules
-against this independent list, for implementation and review. Update this
-evidence from the installed package when upgrading agy; do not add guessed
-aliases to satisfy the test. Strings elsewhere in the binary, including protocol
-fields named `delete_file` or `list_directory`, do not prove registration.
+## Live observation: agy 1.6.1
+
+Claude's live smoke after the GLP-1 canonical-name correction confirmed that
+startup works. The synthetic task asked Gemini to list a folder, search for a
+string and write a file. Gemini reported the resolved file tools as
+`read_file`, `write_file`, and `edit_file`, with no directory-listing or
+content-search tool declared. The names `view_file`, `write_to_file`,
+`replace_file_content` and `multi_replace_file_content` resolve to that file
+set. Package strings and accepted agent names do not establish model visibility.
+
+[The versioned fixture](../tests/fixtures/agy/registry-1.6.1.json) separates
+`accepted_alias_names` from `model_visible_file_tools` and
+`not_exposed_in_1_6_1`. The embedded example also lists `run_command`,
+`manage_task` and `search_web`; it is documentation, not a live registry dump.
+Update both documentary and live evidence when upgrading agy.
 
 | Capability | Mapping or technical gap |
 | --- | --- |
+| Read/write/edit | Resolved tools: `read_file`, `write_file`, `edit_file`; guarded inside the worktree. |
 | Delete file/directory | Gap: no documented native delete tool; reported executor errors confirm `delete_file` and `delete_directory` are unregistered. Both remain excluded and denied. Receipts record deletion as refused. |
-| Directory listing | `list_dir`; `find_by_name` also supports locating directories by name. |
-| Content search | `grep_search`; `search_files` is excluded. |
+| Directory listing | Refused: agy 1.6.1 exposes no listing tool; available only through `run_command`, refused until command confinement is verified. |
+| Content search | Refused: agy 1.6.1 exposes no search tool; available only through `run_command`, refused until command confinement is verified. |
 
-Listing and search retain PR 180's path, glob, protected-entry, symlink,
-recursive-descendant and bounded-scan checks. Deletion cannot be authorized
-through an unsupported alias. Model-directed commands remain refused.
+`list_dir`, `grep_search` and `find_by_name` are **allowed if agy exposes them;
+not exposed in 1.6.1, observed live**. Keep them in the hook and permission
+allowlists, with PR 180's path, glob, protected-entry, symlink,
+recursive-descendant and bounded-scan checks, for future agy versions.
+Receipts record list and search as refused, each with its own technical gap.
+Deletion cannot be authorized through an unsupported alias.
 
 ## Canonical agent names and startup failure
 
@@ -70,8 +81,9 @@ union of hook allowlists included alias pairs; documented names individually
 passing the registry fixture did not establish that they could coexist in
 frontmatter. This startup failure is the reason for the canonical-name rule.
 The other two alias groups are conservatively excluded from co-occurrence too.
-A fresh live smoke by Claude is required to confirm executor startup after this
-correction; offline tests cannot establish that result.
+Claude subsequently confirmed startup with these canonical lines (see the live
+observation above). Claude must rerun the live smoke after GLP-2; offline tests
+cannot establish that result.
 
 ## Manual startup smoke check
 
@@ -145,4 +157,12 @@ Round-2 correction: all 10 tool-gate tests pass, including exact canonical
 frontmatter and explicit alias-group collision checks. The complete Gemini
 module runs 28 tests: 25 pass, the same two localhost HTTP-server binds are
 denied by the sandbox, and the queue end-to-end check again fails with verdict
-`read`. Live executor startup remains for Claude to rerun on the agy host.
+`read`. That round-2 report predates Claude’s successful startup smoke above. The GLP-2
+live smoke rerun remains for Claude on the agy host.
+
+GLP-2 offline verification: all 10 tool-gate tests pass, including receipt
+assertions for refused list/search and the split visibility/accepted-name
+fixture. The complete Gemini module runs 28 tests: 25 pass, two localhost
+HTTP-server binds are denied, and the queue end-to-end check fails at
+verification with verdict `read`, matching the previously documented failures.
+This does not establish the GLP-2 live smoke result; Claude must rerun it.

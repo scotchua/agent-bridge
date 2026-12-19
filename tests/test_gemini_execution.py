@@ -406,10 +406,16 @@ class ToolGateTests(unittest.TestCase):
     def test_allowlisted_names_are_documented_by_installed_agy(self) -> None:
         fixture = json.loads((TESTS_DIR / "fixtures/agy/registry-1.6.1.json").read_text())
         self.assertEqual(fixture["agy_version"], "1.6.1")
-        registered = set(fixture["tools"])
+        accepted = set(fixture["accepted_alias_names"])
+        self.assertEqual(set(fixture["model_visible_file_tools"]),
+                         {"read_file", "write_file", "edit_file"})
+        self.assertEqual(set(fixture["not_exposed_in_1_6_1"]),
+                         {"grep_search", "find_by_name", "list_dir"})
+        self.assertFalse(set(fixture["model_visible_file_tools"]) &
+                         set(fixture["not_exposed_in_1_6_1"]))
         allowed = (gemini_exec_tool_gate.READ_TOOLS | gemini_exec_tool_gate.WRITE_TOOLS
                    | gemini_exec_tool_gate.TERMINAL_TOOLS)
-        self.assertFalse(allowed - registered, sorted(allowed - registered))
+        self.assertFalse(allowed - accepted, sorted(allowed - accepted))
         # Check the emitted surfaces as well as constants, for both lanes.
         with tempfile.TemporaryDirectory() as tmp:
             wt = Path(tmp)
@@ -417,10 +423,10 @@ class ToolGateTests(unittest.TestCase):
                 definition = gemini_task._agent_definition("registry-test", readonly=readonly)
                 line = next(line for line in definition.splitlines() if line.startswith("tools:"))
                 names = set(line.split("[", 1)[1].rstrip("]").split(", "))
-                self.assertFalse(names - registered)
+                self.assertFalse(names - accepted)
                 settings = gemini_task._scoped_settings(wt, wt / "settings.json", readonly=readonly)
                 rules = json.loads(settings.read_text())["permissions"]["allow"]
-                self.assertFalse({rule.split("(")[0] for rule in rules} - registered)
+                self.assertFalse({rule.split("(")[0] for rule in rules} - accepted)
 
     def test_unsupported_aliases_are_denied_by_real_hook(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -466,6 +472,13 @@ class ToolGateTests(unittest.TestCase):
             self.assertEqual(receipt["technical_gaps"][0]["capability"], "command_execution")
             self.assertEqual(receipt["generation_capabilities"]["delete"], "refused")
             self.assertIn("delete", {gap["capability"] for gap in receipt["technical_gaps"]})
+            for capability in ("list", "search"):
+                self.assertEqual(receipt["generation_capabilities"][capability], "refused")
+                gap = next(gap for gap in receipt["technical_gaps"]
+                           if gap["capability"] == capability)
+                for detail in ("agy 1.6.1", "no listing or search tool", "run_command",
+                               "refused until command confinement is verified"):
+                    self.assertIn(detail, gap["reason"])
             gemini_task.run_task(brief=brief, repo=repo, base=base,
                                  task_root=root / "tasks", gemini_bin=agy,
                                  classification="synthetic", verify_argv=[],

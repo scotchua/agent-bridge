@@ -692,8 +692,8 @@ def run_task(
         "generation_capabilities": {
             "read_edit_write": "worktree_pre_tool_gate",
             "delete": "refused",
-            "list": "worktree_pre_tool_gate",
-            "search": "worktree_pre_tool_gate",
+            "list": "refused",
+            "search": "refused",
             "command_execution": "refused",
         },
         "technical_gaps": [{
@@ -702,7 +702,14 @@ def run_task(
         }, {
             "capability": "delete",
             "reason": gemini_exec_tool_gate.DELETE_GAP,
-        }],
+        }, *[{
+            "capability": capability,
+            "reason": (
+                "agy 1.6.1 exposes no listing or search tool (observed live); "
+                "these operations are available only through run_command, "
+                "which is refused until command confinement is verified."
+            ),
+        } for capability in ("list", "search")]],
     }
     if manifest is not None:
         receipt.update(job_source_manifest_sha256=manifest_sha256, job_source_checks=source_checks)

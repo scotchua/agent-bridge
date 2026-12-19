@@ -458,11 +458,20 @@ is never passed, and a worktree-scoped `PreToolUse` hook (`gemini_exec_tool_gate
 plus `--settings` permission allowlist confine file operations strictly to the
 disposable generation worktree before fresh-worktree verification runs.
 
-The implementation agent requests the documented agy file tools: read/write/edit,
-`list_dir`, `grep_search`, and `find_by_name`. Unsupported aliases
-`delete_file`, `delete_directory`, `list_directory`, and `search_files` are
-excluded: unknown tool names prevent agy executor construction. **Deletion is
-a technical gap** and is recorded as refused in implementation receipts.
+Claude's live smoke with agy 1.6.1 confirms canonical agent startup and the
+resolved file tool set `read_file`, `write_file`, `edit_file`. Listing and
+content search are not exposed to the model, even when requested in the agent
+tools line. Both require `run_command`, which is refused until command
+confinement is verified. Receipts therefore record `list` and `search` as
+`refused`, each with a technical gap. `list_dir`, `grep_search`, and
+`find_by_name` remain in the hook and permission allowlists: **allowed if agy
+exposes them; not exposed in 1.6.1, observed live**. Their worktree boundary
+checks remain in force for future versions that expose them.
+
+Unsupported aliases `delete_file`, `delete_directory`, `list_directory`, and
+`search_files` are excluded: unknown tool names prevent agy executor
+construction. **Deletion is a technical gap** and is recorded as refused in
+implementation receipts.
 See [tool-name evidence and manual startup check](GEMINI-TOOL-REGISTRY.md).
 The scoped permission list and hook use the same capability sets. Every target
 must resolve inside the current worktree. Recursive inspection checks descendants
