@@ -22,8 +22,10 @@ class UsageTests(unittest.TestCase):
         stop = {'type': 'message_stop'}
         self.assertEqual(anthropic(stream(start, delta, stop), True), (2, 3))
         self.assertIsNone(anthropic(stream(start, delta), True))
-        completed = {'type': 'response.completed', 'response': {'usage': {'input_tokens': 2, 'output_tokens': 3}}}
-        self.assertEqual(openai(stream(completed), True), (2, 3))
+        created = {'type': 'response.created', 'response': {'id': 'r1'}}
+        completed = {'type': 'response.completed', 'response': {'id': 'r1', 'usage': {'input_tokens': 2, 'output_tokens': 3}}}
+        self.assertEqual(openai(stream(created, completed), True), (2, 3))
+        self.assertIsNone(openai(stream(completed), True))
         self.assertIsNone(openai(stream({'type': 'response.created'}), True))
         for parser in (anthropic, openai):
             for value in (-1, True, '2', None):
@@ -37,6 +39,23 @@ class UsageTests(unittest.TestCase):
         self.assertIsNone(anthropic(stream(bad, start, delta, {'type': 'message_stop'}), True))
         done = {'type': 'response.completed', 'response': {'usage': {'input_tokens': 1, 'output_tokens': 2}}}
         self.assertIsNone(openai(stream(done, {'type': 'response.created'}), True))
+
+    def test_openai_response_lifecycle(self):
+        """S1R-31 normal phases parse; S1R-10 mismatched or failed responses do not."""
+        def ev(kind, rid, **extra):
+            return {'type': kind, 'response': {'id': rid, **extra}}
+        usage = {'input_tokens': 1, 'output_tokens': 2}
+        text = {'type': 'response.output_text.delta', 'delta': 'hi'}
+        self.assertEqual(openai(stream(ev('response.created', 'a'), ev('response.in_progress', 'a'), text,
+                                       ev('response.completed', 'a', usage=usage)), True), (1, 2))
+        for events in ((ev('response.created', 'a'), ev('response.completed', 'b', usage=usage)),
+                       (ev('response.created', 'a'), ev('response.failed', 'a'), ev('response.completed', 'a', usage=usage)),
+                       (ev('response.created', 'a'), ev('response.in_progress', 'b'), ev('response.completed', 'a', usage=usage)),
+                       (ev('response.created', 'a'), ev('response.created', 'a'), ev('response.completed', 'a', usage=usage)),
+                       (ev('response.created', 'a'), ev('response.incomplete', 'a', usage=usage)),
+                       (ev('response.created', 'a'), ev('response.completed', 'a', usage=usage), text)):
+            with self.subTest(events=events):
+                self.assertIsNone(openai(stream(*events), True))
 
     def test_bounds(self):
         self.assertEqual(bound_input(['é', 'a'], 2, True), 7)

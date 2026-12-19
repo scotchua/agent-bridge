@@ -82,20 +82,36 @@ def openai(body, streamed=False):
         if not streamed:
             obj = json.loads(body) if isinstance(body, (str, bytes)) else body
             return _usage(obj.get('usage'))
-        completed = []
-        started = False
+        # S1R-10/S1R-31: usage counts only for one verified response
+        # lifecycle: created -> (in_progress)* -> completed, all with the same
+        # response id. Anything else (another response, failed, incomplete,
+        # events after the terminal one) is missing usage.
+        rid, state, usage = None, None, None
         for event in _events(body):
-            if completed:
+            kind = event['type']
+            resp = event.get('response')
+            event_rid = resp.get('id') if isinstance(resp, dict) else event.get('response_id')
+            if state == 'done':
                 return None
-            if event['type'] in ('response.created', 'response.in_progress'):
-                if started:
+            if kind == 'response.created':
+                if state is not None or not isinstance(event_rid, str) or not event_rid:
                     return None
-                started = True
-            if event['type'] == 'response.completed':
-                completed.append(_usage(event['response']['usage']))
-            elif completed and ('usage' in event or (isinstance(event.get('response'), dict) and 'usage' in event['response'])):
+                rid, state = event_rid, 'open'
+                continue
+            if state is None:
                 return None
-        return completed[0] if len(completed) == 1 else None
+            if event_rid is not None and event_rid != rid:
+                return None
+            if kind == 'response.in_progress':
+                if event_rid != rid:
+                    return None
+            elif kind == 'response.completed':
+                if event_rid != rid:
+                    return None
+                usage, state = _usage(resp.get('usage')), 'done'
+            elif kind in ('response.failed', 'response.incomplete', 'error') or (isinstance(resp, dict) and 'usage' in resp):
+                return None
+        return usage if state == 'done' else None
     except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
         return None
 

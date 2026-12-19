@@ -64,6 +64,9 @@ def adapter_fingerprint(adapter, provider_version, route, executable, provider, 
                'stdin': bool(launch.stdin), 'provider': provider, 'ceiling': ceiling,
                'runner': [runner_cls.__module__ + '.' + runner_cls.__qualname__, identity],
                'resolved': [resolved, executable_digest],
+               # S1R-11: the launch folder can select project configuration
+               # (Claude's wake_dir), so evidence is bound to it as well.
+               'cwd': os.path.realpath(launch.cwd) if launch.cwd else None,
                'env': sorted((k, hashlib.sha256(v.encode()).hexdigest()) for k, v in launch.env.items())}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 

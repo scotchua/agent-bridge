@@ -114,12 +114,12 @@ class AdditionalBrokerTests(BrokerTests):
         import socket, threading, json, os, stat
         path = Path(self.tmp.name) / 'sockdir' / 'broker.sock'
         try:
-            sock = self.broker.bind(path, socket_group=os.getgid())
+            sock = self.broker.bind(path)
         except PermissionError:
             self.skipTest('Unix sockets prohibited by sandbox')
         self.addCleanup(sock.close)
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o660)
-        self.assertEqual(stat.S_IMODE(os.stat(path.parent).st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(path.parent).st_mode), 0o700)
         stop = threading.Event()
         thread = threading.Thread(target=self.broker.serve_forever, args=(sock, stop), kwargs={'connection_timeout': .1, 'max_connections': 1})
         thread.start()
@@ -184,11 +184,11 @@ class ServerUnitTests(unittest.TestCase):
                 os.umask(current)
                 observed.append(current)
             sock.bind.side_effect = bind
-            with patch('agent_bridge.session_messaging.broker.socket.socket', return_value=sock), patch('agent_bridge.session_messaging.broker.os.chmod') as chmod, patch('agent_bridge.session_messaging.broker.os.chown'):
-                broker.bind(Path(d) / 'dir' / 'socket', socket_group=os.getgid())
+            with patch('agent_bridge.session_messaging.broker.socket.socket', return_value=sock), patch('agent_bridge.session_messaging.broker.os.chmod') as chmod:
+                broker.bind(Path(d) / 'dir' / 'socket')
             self.assertEqual(observed, [0o177])
-            self.assertEqual(chmod.call_args.args[1], 0o660)
-            self.assertEqual(chmod.call_args_list[0].args[1], 0o750)
+            self.assertEqual(chmod.call_args.args[1], 0o600)
+            self.assertEqual(chmod.call_args_list[0].args[1], 0o700)
 
     def test_serve_loop_stops_and_dispatches(self):
         import threading, socket
@@ -215,21 +215,31 @@ class PermissionPlanTests(unittest.TestCase):
         from agent_bridge.session_messaging.launcher import build_broker
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'socket-dir' / 'broker.sock'
-            self.assertEqual(bind_permissions_plan(path, os.getgid()),
-                             ((path.parent, 0o750, os.getgid()), (path, 0o660, os.getgid())))
+            self.assertEqual(bind_permissions_plan(path), ((path.parent, 0o700), (path, 0o600)))
+            # S1R-1 narrowed: a separate-account group is refused, not half-supported.
+            with self.assertRaisesRegex(ValueError, 'separate-account broker is not supported'):
+                bind_permissions_plan(path, os.getgid())
             root = Path(d) / 'state'
             build_broker({'state_dir': str(root)}, local_first_min_bytes=2048)
             self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
             for name in ('audit.db', 'switches.db', 'registry.db', 'messages.db'):
                 self.assertEqual(stat.S_IMODE((root / name).stat().st_mode), 0o600)
 
-    def test_serve_refuses_without_group(self):
+    def test_serve_refuses_separate_account_group(self):
         from unittest.mock import patch, MagicMock
         from agent_bridge.session_messaging import launcher
         with tempfile.TemporaryDirectory() as d:
             config = MagicMock()
-            config.raw = {'session_messaging': {'enabled': True, 'socket': str(Path(d) / 'sock' / 'broker')}}
+            config.raw = {'session_messaging': {'enabled': True, 'socket': str(Path(d) / 'sock' / 'broker'), 'socket_group': 'staff'}}
             config.local_first_min_bytes.return_value = 2048
             with patch.object(launcher.config, 'load', return_value=config), patch.object(launcher, '_allowed', return_value=True), patch.object(launcher, 'build_broker', return_value=IdentityBroker(MagicMock(), {})):
-                with self.assertRaisesRegex(ValueError, 'socket_group is required'):
+                with self.assertRaisesRegex(ValueError, 'separate-account broker is not supported'):
                     launcher.main(['session-broker', 'serve'])
+
+    def test_broker_imports_without_grp(self):
+        """S1R-35: the broker module must import where grp does not exist."""
+        import os, subprocess, sys
+        code = "import sys; sys.modules['grp'] = None; import agent_bridge.session_messaging.broker"
+        env = {**os.environ, 'PYTHONPATH': os.pathsep.join(p for p in sys.path if p)}
+        result = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)

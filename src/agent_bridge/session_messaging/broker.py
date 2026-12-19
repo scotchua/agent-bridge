@@ -11,7 +11,6 @@ import ctypes
 import sys
 import threading
 import inspect
-import grp
 
 MODES = frozenset(('desktop', 'tui', 'headless', 'resume', 'nested'))
 
@@ -96,14 +95,15 @@ class Provider:
     classifier: object  # callable(process, ancestor processes) -> iterable of modes
 
 
-def bind_permissions_plan(path, socket_group):
-    if socket_group is None or isinstance(socket_group, bool):
-        raise ValueError('session_messaging.socket_group is required')
-    gid = socket_group if type(socket_group) is int else grp.getgrnam(socket_group).gr_gid
-    if gid < 0:
-        raise ValueError('Invalid socket group')
+def bind_permissions_plan(path, socket_group=None):
+    # S1R-1 (Scott, 2026-12-19, narrowed scope): S1 runs the broker as the
+    # same account as the sessions it serves (macOS). A separate service
+    # account needs a privileged identity helper to read another account's
+    # process data, so that mode is refused rather than half-working.
+    if socket_group is not None:
+        raise ValueError('separate-account broker is not supported in S1; remove session_messaging.socket_group')
     path = Path(path)
-    return ((path.parent, 0o750, gid), (path, 0o660, gid))
+    return ((path.parent, 0o700), (path, 0o600))
 
 
 class IdentityBroker:
@@ -264,12 +264,13 @@ class IdentityBroker:
             return
 
     def bind(self, path, socket_group=None):
-        (directory, directory_mode, gid), (path, socket_mode, _) = bind_permissions_plan(path, socket_group)
+        (directory, directory_mode), (path, socket_mode) = bind_permissions_plan(path, socket_group)
         state_dir = Path(self.registry.path).parent.resolve()
         if directory.resolve() == state_dir or directory.resolve() in state_dir.parents:
             raise ValueError('Socket directory must be separate from private state')
         directory.mkdir(mode=directory_mode, parents=True, exist_ok=True)
-        os.chown(directory, -1, gid)
+        if directory.stat().st_uid != os.geteuid():
+            raise ValueError('Socket directory is not owned by the broker account')
         os.chmod(directory, directory_mode)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
@@ -278,7 +279,6 @@ class IdentityBroker:
                 sock.bind(str(path))
             finally:
                 os.umask(old_umask)
-            os.chown(path, -1, gid)
             os.chmod(path, socket_mode)
             sock.listen()
             return sock

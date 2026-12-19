@@ -106,9 +106,9 @@ class FingerprintBindingTests(unittest.TestCase):
             def provenance_identity(self): return self.identity
         class Adapter:
             def __init__(self, path):
-                self.runner = Runner(); self.env = {'PATH': str(path), 'CODEX_HOME': '/one'}
+                self.runner = Runner(); self.env = {'PATH': str(path), 'CODEX_HOME': '/one'}; self.cwd = str(path)
             def build(self, record, prompt, ceiling):
-                return Launch(('fake',), self.env, '/tmp', prompt)
+                return Launch(('fake',), self.env, self.cwd, prompt)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); first = root/'first'; second = root/'second'
             first.mkdir(); second.mkdir()
@@ -120,6 +120,9 @@ class FingerprintBindingTests(unittest.TestCase):
             adapter.runner.identity = 'two'; self.assertNotEqual(original, fp()); adapter.runner.identity = 'one'
             adapter.env['CODEX_HOME'] = '/two'; self.assertNotEqual(original, fp()); adapter.env['CODEX_HOME'] = '/one'
             adapter.env['PATH'] = str(second); self.assertNotEqual(original, fp()); adapter.env['PATH'] = str(first)
+            # S1R-11 round 3: a different launch folder (Claude's wake_dir) changes it.
+            adapter.cwd = str(second); self.assertNotEqual(original, fp()); adapter.cwd = str(first)
+            self.assertEqual(original, fp())
             (first/'fake').write_text('changed'); self.assertNotEqual(original, fp())
             adapter.runner = object()
             with self.assertRaises(AttributeError): fp()
