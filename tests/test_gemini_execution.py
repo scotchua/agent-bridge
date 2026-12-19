@@ -83,6 +83,7 @@ if log_path:
         }) + "\\n")
 
 raw_in = sys.stdin.read()
+message = json.loads(raw_in)["message"]["content"]
 conv_id = None
 for idx, tok in enumerate(argv):
     if tok == "--conversation" and idx + 1 < len(argv):
@@ -123,7 +124,12 @@ if "--json-schema" in argv:
     }}))
     sys.exit(0)
 
-target = os.path.join(os.getcwd(), "app.py")
+# A resumed fake derives its edit target from the new message, never cwd.
+# This catches missing/stale workspace instructions in a preserved session.
+workspace_line = message.splitlines()[0]
+assert workspace_line == "Current execution worktree: " + os.path.realpath(os.getcwd()), workspace_line
+current_worktree = workspace_line.split(": ", 1)[1]
+target = os.path.join(current_worktree, "app.py")
 gate_res = _run_pretool("edit_file", {"Path": target, "Target": "x", "Replacement": "y"})
 if gate_res.get("decision") != "allow":
     sys.exit(2)
@@ -246,6 +252,8 @@ class ToolGateTests(unittest.TestCase):
             )
             self.assertEqual(ro_allow["decision"], "allow")
 
+            link.unlink()  # Recursive inspection now rejects escaping descendants.
+
             # Normal Includes/Excludes globs must work while dot/gemini.md includes still fail closed
             grep_ok = gemini_exec_tool_gate.decide(
                 json.dumps({"toolCall": {"name": "grep_search", "parameters": {
@@ -288,6 +296,176 @@ class ToolGateTests(unittest.TestCase):
                 worktree=str(wt), lane="execution",
             )
             self.assertEqual(args_ambig["decision"], "deny")
+
+    def test_file_capability_aliases_inside_outside_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "worktree"
+            wt.mkdir()
+            (wt / "file.txt").write_text("needle\n")
+            directory = wt / "obsolete"
+            directory.mkdir()
+            (directory / "child.txt").write_text("old\n")
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "secret").write_text("private\n")
+            for tool in sorted(gemini_exec_tool_gate.TREE_TOOLS | gemini_exec_tool_gate.DELETE_TOOLS):
+                with self.subTest(tool=tool):
+                    def decide(path: Path, lane: str = "execution") -> dict:
+                        return gemini_exec_tool_gate.decide(json.dumps({"toolCall": {
+                            "name": tool, "args": {"path": str(path)},
+                        }}), worktree=str(wt), lane=lane)
+                    self.assertEqual(decide(directory)["decision"], "allow")
+                    self.assertEqual(decide(outside)["decision"], "deny")
+                    self.assertEqual(decide(directory / "*")["decision"], "deny")
+                    link = wt / "escape"
+                    link.symlink_to(outside, target_is_directory=True)
+                    self.assertEqual(decide(link)["decision"], "deny")
+                    # A safe target directory with an escaping descendant is
+                    # unsafe too, even though the target itself resolves inside.
+                    nested = directory / "escape"
+                    nested.symlink_to(outside, target_is_directory=True)
+                    self.assertEqual(decide(directory)["decision"], "deny")
+                    nested.unlink()
+                    link.unlink()
+                    if tool in gemini_exec_tool_gate.DELETE_TOOLS:
+                        self.assertEqual(decide(directory, "review")["decision"], "deny")
+                        self.assertEqual(decide(wt)["decision"], "deny")
+                        protected = directory / ".git"
+                        protected.mkdir()
+                        self.assertEqual(decide(directory)["decision"], "deny")
+                        protected.rmdir()
+            self.assertEqual((outside / "secret").read_text(), "private\n")
+
+    def test_slow_recursive_boundary_inspection_refuses_before_hook_timeout(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp)
+            (wt / "file.txt").write_text("data")
+            sub = wt / "sub"
+            sub.mkdir()
+            (sub / "file.txt").write_text("data")
+            with mock.patch.object(gemini_exec_tool_gate.time, "monotonic", side_effect=[0.0, 3.0]):
+                result = gemini_exec_tool_gate.decide(json.dumps({"toolCall": {
+                    "name": "delete_directory", "args": {"path": str(sub)},
+                }}), worktree=str(wt), lane="execution")
+                self.assertEqual(result["decision"], "deny")
+                self.assertIn("budget exceeded", result["reason"])
+
+    def test_command_capability_fails_closed_everywhere(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp) / "worktree"
+            wt.mkdir()
+            (wt / "escape").symlink_to(Path(tmp), target_is_directory=True)
+            for tool in gemini_exec_tool_gate.COMMAND_TOOLS:
+                for cwd in (wt, Path(tmp), wt / "escape"):
+                    with self.subTest(tool=tool, cwd=cwd):
+                        result = gemini_exec_tool_gate.decide(json.dumps({"toolCall": {
+                            "name": tool, "args": {"cwd": str(cwd), "CommandLine": "echo test"},
+                        }}), worktree=str(wt), lane="execution")
+                        self.assertEqual(result["decision"], "deny")
+                        self.assertEqual(result["reason"], gemini_exec_tool_gate.COMMAND_GAP)
+
+    def test_scoped_agent_permissions_include_capabilities_and_command_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp) / "worktree"
+            wt.mkdir()
+            path = gemini_task._scoped_settings(wt, Path(tmp) / "settings.json")
+            permissions = json.loads(path.read_text())["permissions"]
+            definition = gemini_task._agent_definition("test-agent")
+            for tool in gemini_exec_tool_gate.READ_TOOLS | gemini_exec_tool_gate.WRITE_TOOLS:
+                self.assertIn(tool, definition)
+                self.assertIn(f"{tool}({wt.resolve()}/**)", permissions["allow"])
+            for tool in gemini_exec_tool_gate.COMMAND_TOOLS:
+                self.assertIn(tool, permissions["deny"])
+                self.assertNotIn(tool, definition.split("---")[1])
+            ro = gemini_task._scoped_settings(wt, path, readonly=True)
+            for rule in json.loads(ro.read_text())["permissions"]["allow"]:
+                self.assertNotIn(rule.split("(")[0], gemini_exec_tool_gate.WRITE_TOOLS)
+
+    def test_real_hook_allows_file_operations_and_audits_recursive_delete(self) -> None:
+        # Exercise the actual hook subprocess + filesystem operations offline;
+        # this does not claim a live agy model/tool dispatch.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "worktree"
+            wt.mkdir()
+            _git(wt, "init", "-q")
+            (wt / "file.txt").write_text("needle\n")
+            obsolete = wt / "obsolete"
+            obsolete.mkdir()
+            (obsolete / "child.txt").write_text("old\n")
+            _git(wt, "add", ".")
+            _git(wt, "commit", "-qm", "initial")
+            log = root / "gate.jsonl"
+            state = gemini_task._install_worktree_guards(wt, "test-agent", nonce="test-nonce", log_path=log)
+            try:
+                hooks = json.loads((wt / ".agents/hooks.json").read_text())
+                import shlex
+                command = shlex.split(hooks["agent-bridge-exec-gate"]["PreToolUse"][0]["hooks"][0]["command"])
+                def allow(tool: str, target: Path) -> None:
+                    result = subprocess.run(command, input=json.dumps({"toolCall": {
+                        "name": tool, "args": {"path": str(target)},
+                    }}), text=True, capture_output=True, check=True, env={})
+                    self.assertEqual(json.loads(result.stdout)["decision"], "allow", result.stdout)
+                allow("list_directory", wt)
+                self.assertIn("file.txt", os.listdir(wt))
+                allow("search_files", wt)
+                self.assertIn("needle", (wt / "file.txt").read_text())
+                allow("delete_file", wt / "file.txt")
+                (wt / "file.txt").unlink()
+                allow("delete_directory", obsolete)
+                gemini_task._restore_worktree_guards(wt, state)
+                # A directory-delete allow cannot authorize an edit to a
+                # descendant that still exists.
+                (obsolete / "child.txt").write_text("unaudited edit\n")
+                with self.assertRaisesRegex(gemini_task.TaskError, "without matching"):
+                    gemini_task._verify_modified_paths(wt, log, "test-nonce", gemini_task._env())
+                shutil.rmtree(obsolete)
+                modified = gemini_task._verify_modified_paths(wt, log, "test-nonce", gemini_task._env())
+                self.assertEqual(set(modified) - {".agents/hooks.json", ".agents/agents/test-agent.md"},
+                                 {"file.txt", "obsolete/child.txt"})
+            finally:
+                gemini_task._restore_worktree_guards(wt, state)
+
+    def test_resume_message_rebinds_file_edit_to_new_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base = _init_repo(root)
+            brief = root / "brief.md"
+            brief.write_text("Update app.py")
+            log = root / "calls.jsonl"
+            agy = root / "fake-agy"
+            agy.write_text(FAKE_AGY_SCRIPT.replace("__LOG_PATH__", str(log)))
+            agy.chmod(0o700)
+            gemini_task.run_task(brief=brief, repo=repo, base=base,
+                                        task_root=root / "tasks", gemini_bin=agy,
+                                        classification="synthetic", verify_argv=[])
+            receipts = list((root / "tasks").glob("*/receipt.json"))
+            self.assertEqual(len(receipts), 1)
+            receipt = json.loads(receipts[0].read_text())
+            session_id = receipt["gemini_session_id"]
+            self.assertEqual(receipt["technical_gaps"][0]["capability"], "command_execution")
+            gemini_task.run_task(brief=brief, repo=repo, base=base,
+                                 task_root=root / "tasks", gemini_bin=agy,
+                                 classification="synthetic", verify_argv=[],
+                                 resume_session_id=session_id)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(len(calls), 2)
+            self.assertNotEqual(calls[0]["cwd"], calls[1]["cwd"])
+            self.assertEqual(calls[1]["worktree_env"], calls[1]["cwd"])
+            patches = list((root / "tasks").glob("*/changes.patch"))
+            self.assertTrue(any("resumed:" + session_id in path.read_text() for path in patches))
+            second_gate = Path(calls[1]["cwd"]).parent / "gate-invocations.jsonl"
+            entries = [json.loads(line) for line in second_gate.read_text().splitlines()]
+            self.assertTrue(any(row.get("tool") == "edit_file" and row.get("decision") == "allow"
+                                and row.get("rel_paths") == ["app.py"] for row in entries))
+            # The previous path is still outside the new hook's allowed root.
+            old_path = str(Path(calls[0]["cwd"]) / "app.py")
+            result = gemini_exec_tool_gate.decide(json.dumps({"toolCall": {
+                "name": "edit_file", "args": {"path": old_path},
+            }}), worktree=calls[1]["cwd"], lane="execution")
+            self.assertEqual(result["decision"], "deny")
 
 
 class SessionDiscoveryAndConflictTests(unittest.TestCase):

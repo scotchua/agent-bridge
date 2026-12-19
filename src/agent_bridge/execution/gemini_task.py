@@ -182,12 +182,16 @@ def _auth(
 
 
 def _agent_definition(name: str, *, readonly: bool = False) -> str:
+    tools = gemini_exec_tool_gate.READ_TOOLS | gemini_exec_tool_gate.TERMINAL_TOOLS
+    if not readonly:
+        tools |= gemini_exec_tool_gate.WRITE_TOOLS
+    tools_line = f"tools: [{', '.join(sorted(tools))}]\n"
     if readonly:
         return (
             "---\n"
             f"name: {name}\n"
             "description: Read-only independent code review agent.\n"
-            "tools: [view_file, grep_search, find_by_name, list_dir, finish]\n"
+            f"{tools_line}"
             "---\n"
             "Perform an independent read-only code review of the repository and diff. "
             "Do not edit any file, run shell commands, or use web tools.\n"
@@ -196,8 +200,7 @@ def _agent_definition(name: str, *, readonly: bool = False) -> str:
         "---\n"
         f"name: {name}\n"
         "description: Bounded repository implementation agent inside this isolated git worktree.\n"
-        "tools: [view_file, write_to_file, replace_file_content, "
-        "multi_replace_file_content, grep_search, find_by_name, list_dir, finish]\n"
+        f"{tools_line}"
         "---\n"
         "Implement the requested change inside the current git worktree using file tools only. "
         "Do not run shell commands, search the web, or spawn subagents.\n"
@@ -466,6 +469,7 @@ def _verify_modified_paths(
     if not entries:
         raise TaskError("Gemini PreToolUse gate recorded zero invocations for edited worktree")
     allowed_writes: set[str] = set()
+    allowed_deletes: set[str] = set()
     for row in entries:
         if row.get("decision") == "allow" and row.get("tool") in gemini_exec_tool_gate.WRITE_TOOLS:
             raw_paths = row.get("rel_paths")
@@ -473,6 +477,8 @@ def _verify_modified_paths(
                 for p in raw_paths:
                     if isinstance(p, str) and p:
                         allowed_writes.add(_norm_rel(p))
+                        if row.get("tool") in gemini_exec_tool_gate.DELETE_TOOLS:
+                            allowed_deletes.add(_norm_rel(p))
     for rel in modified:
         norm = _norm_rel(rel)
         parts = [p for p in norm.split("/") if p and p != "."]
@@ -480,20 +486,23 @@ def _verify_modified_paths(
             raise TaskError(f"Gemini edited forbidden git path: {rel}")
         if parts and parts[0] in gemini_exec_tool_gate.FORBIDDEN_WRITE_TOP_ENTRIES:
             raise TaskError(f"Gemini edited protected workspace path: {rel}")
-        if norm not in allowed_writes:
+        # Recursive deletion logs the directory target, whereas git reports
+        # each removed file. Only delete tools authorize descendant removals,
+        # and only when that descendant is actually absent.
+        deleted_under_allow = (not os.path.lexists(gen / rel) and any(
+            norm.startswith(parent + "/") for parent in allowed_deletes
+        ))
+        if norm not in allowed_writes and not deleted_under_allow:
             raise TaskError(f"Gemini edited path without matching PreToolUse write gate allow: {rel}")
     return modified
 
 
 def _scoped_settings(worktree: Path, settings_path: Path, *, readonly: bool = False) -> Path:
     real = os.path.realpath(worktree)
-    read_tools = ["read_file", "view_file", "grep_search", "find_by_name", "list_dir"]
-    write_tools = [
-        "write_file", "write_to_file", "edit_file",
-        "replace_file_content", "multi_replace_file_content",
-    ]
+    read_tools = sorted(gemini_exec_tool_gate.READ_TOOLS)
+    write_tools = sorted(gemini_exec_tool_gate.WRITE_TOOLS)
     allowed_tools = read_tools if readonly else (read_tools + write_tools)
-    deny_rules: list[str] = []
+    deny_rules: list[str] = sorted(gemini_exec_tool_gate.COMMAND_TOOLS)
     for tool in write_tools:
         deny_rules.extend([
             f"{tool}({real}/.agents/**)",
@@ -673,6 +682,17 @@ def run_task(
             else ({"source": "unverified", "verified": False} if resolved_resume_id else None)
         ),
         "credential_source": "agy_login",
+        "generation_capabilities": {
+            "read_edit_write": "worktree_pre_tool_gate",
+            "delete": "worktree_pre_tool_gate",
+            "list": "worktree_pre_tool_gate",
+            "search": "worktree_pre_tool_gate",
+            "command_execution": "refused",
+        },
+        "technical_gaps": [{
+            "capability": "command_execution",
+            "reason": gemini_exec_tool_gate.COMMAND_GAP,
+        }],
     }
     if manifest is not None:
         receipt.update(job_source_manifest_sha256=manifest_sha256, job_source_checks=source_checks)
@@ -714,9 +734,14 @@ def run_task(
         )
         gen_env = runner.env_with_script_runtime(str(gemini_bin), _env(gen, readonly=False))
         outbound_text = (
+            f"Current execution worktree: {gen.resolve()}\n"
+            "This is the allowed root for this turn, including a resumed conversation. "
+            "Use this path instead of any workspace path from earlier turns.\n\n"
             "TASK BRIEF\n\n"
             f"{brief_text}\n\n"
-            "Instructions: Edit only files needed inside this git worktree using the file tools. "
+            "Instructions: Read, edit, delete, list and search only inside the current worktree "
+            "using the file tools. Command execution is unavailable because the native "
+            "tool cannot guarantee the required confinement. "
             "Do not use shell commands, web search, or subagents."
         )
         outbound = outbound_text.encode("utf-8")
