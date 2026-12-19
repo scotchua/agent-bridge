@@ -95,6 +95,31 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(result.outcome, 'cancelled')
         self.assertIsNone(result.reply_id)
 
+    def test_cancel_requested_just_before_wait_ends_suppresses_reply(self):
+        """S1R-3 round 4: no poll runs before the wait returns; the final check still cancels."""
+        from agent_bridge.session_messaging.lifecycle import request_cancel, take_cancel_request
+        self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
+        self.coordinator.cancel_poll = 3600
+        coordinator = self.coordinator
+        def wait(handle, timeout):
+            request_cancel(coordinator.cancel_path, 'target')
+            return 'reply_posted', 'late reply', [(1, 1)]
+        self.adapter.wait = wait
+        result = self.deliver()
+        self.assertEqual(result.outcome, 'cancelled')
+        self.assertIsNone(result.reply_id)
+        self.assertFalse(take_cancel_request(self.coordinator.cancel_path, 'target'))
+
+    def test_busy_and_cancel_together_consumes_cancel_row(self):
+        """S1R-3 round 4: the short-circuit no longer leaves a stale cancel row."""
+        from agent_bridge.session_messaging.lifecycle import request_cancel, take_cancel_request
+        self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
+        request_cancel(self.coordinator.cancel_path, 'target')
+        ownership = iter(('closed', 'closed', 'open'))
+        self.coordinator.ownership = lambda target: next(ownership)
+        self.assertEqual(self.deliver().outcome, 'deferred')
+        self.assertFalse(take_cancel_request(self.coordinator.cancel_path, 'target'))
+
     def test_ownership_changes_before_launch_leaves_message_queued(self):
         ownership = iter(('closed', 'open'))
         self.coordinator.ownership = lambda target: next(ownership)

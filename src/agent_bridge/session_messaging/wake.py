@@ -180,7 +180,9 @@ class WakeCoordinator:
                     owned = self.ownership(target)
                 except Exception:
                     owned = 'unknown'
-                if owned != 'closed' or self._cancel_pending(target_session_id):
+                # Consume the cancel request first so it is never left behind.
+                cancel = self._cancel_pending(target_session_id)
+                if owned != 'closed' or cancel:
                     self.messages.requeue(message_id, target_session_id)
                     return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
                 if not self.caps.check_and_consume(thread_id, target_session_id):
@@ -215,6 +217,12 @@ class WakeCoordinator:
                 watch_done.set()
                 if watcher is not None:
                     watcher.join()
+                # S1R-3: a final synchronous check after the run, so a cancel
+                # requested between the last poll and the end of the wait
+                # still suppresses the reply and its request row is consumed.
+                if self._cancel_pending(target_session_id):
+                    with self._wake_lock(wake_id):
+                        self._cancelled.add(wake_id)
             # U5-2: a wake that ran but reports no calls has missing usage.
             if not isinstance(usages, (list, tuple)) or not usages:
                 usages = [None]
