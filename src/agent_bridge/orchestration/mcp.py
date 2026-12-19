@@ -1062,6 +1062,10 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 reserved = autoroute.reserved_model_match(args["model"], policy.reserved_models)
                 if reserved is not None:
                     return {"ok": False, "error": f"review_dispatch_refused:model_reserved_to_operator:{reserved}"}
+                if hasattr(router, "_db") and hasattr(router, "_ceiling_enforced"):
+                    with router._db() as db:
+                        if provider in router._ceiling_enforced(db, router.clock()):
+                            raise RoutingError("no_fresh_eligible_route")
                 result = call(execution.submit, {
                     "caller": caller, "classification": repo_policy.classification,
                     "verify_argv": [], "paid_fallback": False, "kind": "review",

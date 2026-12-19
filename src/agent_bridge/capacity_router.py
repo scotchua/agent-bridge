@@ -32,6 +32,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
+from .orchestration import ceiling_override
+from .orchestration.ceiling_override import OVERRIDE_LEAD_SECONDS
+
 
 ROUTES = frozenset({"claude", "codex", "gemini", "local"})
 TERMINAL_STATES = frozenset({"complete", "blocked"})
@@ -58,6 +61,9 @@ DECLARED_SOURCE = "policy:operator-declared"
 REPLAYED_SOURCES = frozenset({PRESENCE_SOURCE, DECLARED_SOURCE})
 BROKER_PROBE_SOURCE = "broker-probe:harness-ready"
 HARNESS_PROBE_FRESHNESS_SECONDS = 60.0
+#: Source recorded by the capacity feed and reported when a suspended ceiling
+#: returns at dispatch time before the next feed pass restores the refusal row.
+CEILING_FEED_SOURCE = "quota:over-ceiling"
 
 #: What :func:`capacity_fingerprint` returns when no route is eligible.  A
 #: word rather than an empty string, so a receipt shows the state was computed
@@ -88,12 +94,19 @@ class StageRouter:
 
     def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time,
                  harness_probe: Callable[[str], bool] | None = None,
-                 read_only: bool = False):
+                 read_only: bool = False,
+                 override_dir: Path | str | None = None,
+                 override_owner_uid: int = 0,
+                 override_trust_root: Path | str | None = None):
         self.path = Path(path)
         self.read_only = read_only
         self.clock = clock
         # Injected only by the broker's composition root, never from a tool.
         self._harness_probe = harness_probe
+        # Test-only override hooks; None uses ceiling_override production defaults.
+        self._override_dir = None if override_dir is None else Path(override_dir)
+        self._override_owner_uid = override_owner_uid
+        self._override_trust_root = None if override_trust_root is None else Path(override_trust_root)
         if not read_only:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._init_db()
@@ -134,6 +147,9 @@ class StageRouter:
                 route TEXT PRIMARY KEY, source TEXT NOT NULL,
                 observed_at REAL NOT NULL, causes TEXT NOT NULL,
                 hold_until REAL, ended_at REAL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS ceiling_suspensions (
+                route TEXT PRIMARY KEY, until REAL NOT NULL,
+                causes TEXT NOT NULL, created_at REAL NOT NULL)""")
             # An installed ledger predates the column.  Adding it with a
             # default of 0 is the migration and also the fix: every row an
             # earlier version accepted through the model-facing tool becomes
@@ -264,6 +280,82 @@ class StageRouter:
             db.execute("COMMIT")
             return cursor.rowcount == 1
 
+    def suspend_ceiling(self, route: str, *, until: float, causes: str) -> None:
+        """Record an over-ceiling window suspended by an operator override.
+
+        Upserts keeping ``max(until)`` and the given ``causes``.
+        """
+        if route not in ROUTES:
+            raise RoutingError("route_invalid")
+        if isinstance(until, bool) or not isinstance(until, (int, float)) or not math.isfinite(until):
+            raise RoutingError("suspension_until_invalid")
+        if not isinstance(causes, str):
+            raise RoutingError("suspension_causes_invalid")
+        now = self.clock()
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""INSERT INTO ceiling_suspensions(route,until,causes,created_at)
+                VALUES(?,?,?,?) ON CONFLICT(route) DO UPDATE SET
+                until=MAX(ceiling_suspensions.until, excluded.until),
+                causes=excluded.causes""",
+                       (route, float(until), causes, float(now)))
+            db.execute("COMMIT")
+
+    def ceiling_suspension(self, route: str) -> dict | None:
+        """Return one route's ceiling suspension row, if any."""
+        if route not in ROUTES:
+            raise RoutingError("route_invalid")
+        with self._db() as db:
+            try:
+                row = db.execute(
+                    "SELECT route, until, causes, created_at FROM ceiling_suspensions WHERE route=?",
+                    (route,),
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return None
+                raise
+        return dict(row) if row is not None else None
+
+    def clear_ceiling_suspension(self, route: str) -> bool:
+        """Remove one route's ceiling suspension row."""
+        if route not in ROUTES:
+            raise RoutingError("route_invalid")
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            cursor = db.execute("DELETE FROM ceiling_suspensions WHERE route=?", (route,))
+            db.execute("COMMIT")
+            return cursor.rowcount > 0
+
+    def ceiling_suspensions(self) -> list[dict]:
+        """Return every ceiling suspension row in route order."""
+        with self._db() as db:
+            try:
+                rows = db.execute(
+                    "SELECT route, until, causes, created_at FROM ceiling_suspensions ORDER BY route"
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return []
+                raise
+        return [dict(row) for row in rows]
+
+    def _ceiling_enforced(self, db: sqlite3.Connection, now: float) -> set[str]:
+        """Pure-read helper: routes with a live suspension whose override is not honored now.
+
+        Does no filesystem access when no live suspension rows exist.
+        """
+        live = live_ceiling_suspensions(db, now)
+        if not live:
+            return set()
+        return enforced_ceiling_routes(
+            live.values(),
+            now,
+            override_dir=self._override_dir,
+            override_owner_uid=self._override_owner_uid,
+            override_trust_root=self._override_trust_root,
+        )
+
     def register(self, item_id: str, stage: str, *, allowed_routes: Iterable[str],
                  preferred_routes: Iterable[str] | None = None,
                  is_review: bool = False, author_owner: str | None = None,
@@ -333,12 +425,14 @@ class StageRouter:
 
         ``trusted=1`` is part of the WHERE clause rather than a check on the
         way out, so there is no path through this class where an untrusted row
-        reaches an assignment decision.
+        reaches an assignment decision.  Any route with an enforced ceiling
+        suspension (override ended or cleared) is excluded immediately.
         """
-        return {row["route"] for row in db.execute(
+        available = {row["route"] for row in db.execute(
             "SELECT route FROM capacity WHERE available=1 AND trusted=1 "
             "AND observed_at<=? AND fresh_until>=?",
             (now + 1, now)).fetchall()}
+        return available - self._ceiling_enforced(db, now)
 
     def retract_capacity(self, route: str, *, source: str) -> bool:
         """Remove this route's row, but only if ``source`` is what wrote it.
@@ -366,6 +460,14 @@ class StageRouter:
             return [dict(row) for row in
                     db.execute("SELECT * FROM capacity ORDER BY route")]
 
+    def capacity_fingerprint(self, now: float | None = None) -> str:
+        """Digest of eligible capacity, excluding enforced ceiling suspensions."""
+        stamp = float(self.clock()) if now is None else float(now)
+        with self._db() as db:
+            rows = [dict(row) for row in db.execute("SELECT * FROM capacity ORDER BY route")]
+            enforced = self._ceiling_enforced(db, stamp)
+        return capacity_fingerprint(rows, stamp, enforced=enforced)
+
     def _refresh_harness_presence(self, routes: Iterable[str]) -> dict[str, str]:
         """Broker-only evidence, with durable success/failure rate limiting.
 
@@ -386,6 +488,9 @@ class StageRouter:
             now = self.clock()
             with self._db() as db:
                 db.execute("BEGIN IMMEDIATE")
+                if route in self._ceiling_enforced(db, now):
+                    db.execute("COMMIT")
+                    continue
                 row = db.execute("SELECT * FROM capacity WHERE route=?", (route,)).fetchone()
                 if (row and row["trusted"]
                         and row["observed_at"] <= now + 1 and row["fresh_until"] >= now):
@@ -417,9 +522,11 @@ class StageRouter:
                 # it ran wins, as does any other fresh trusted observation.
                 row = db.execute("SELECT * FROM capacity WHERE route=?", (route,)).fetchone()
                 current = self.clock()
-                if ready and current < until and not (
-                        row and row["trusted"]
-                        and row["observed_at"] <= current + 1 and row["fresh_until"] >= current):
+                if (ready and current < until
+                        and route not in self._ceiling_enforced(db, current)
+                        and not (
+                            row and row["trusted"]
+                            and row["observed_at"] <= current + 1 and row["fresh_until"] >= current)):
                     observation = CapacityObservation(route, now, until, True, BROKER_PROBE_SOURCE)
                     validate_observation(observation, current)
                     db.execute("""INSERT INTO capacity
@@ -436,6 +543,9 @@ class StageRouter:
     def require_execution_presence(self, route: str) -> None:
         """Refresh execution presence at broker admission; never renew a stage."""
         if self._harness_probe is None:
+            with self._db() as db:
+                if route in self._ceiling_enforced(db, self.clock()):
+                    raise RoutingError("no_fresh_eligible_route")
             return
         failures = self._refresh_harness_presence([route])
         with self._db() as db:
@@ -715,6 +825,26 @@ class StageRouter:
                                             "observed_at": row["observed_at"],
                                             "fresh_until": row["fresh_until"], "source": row["source"],
                                             "trusted": bool(row["trusted"])}
+            enforced = self._ceiling_enforced(db, now)
+            if enforced:
+                live = live_ceiling_suspensions(db, now)
+                for route in sorted(enforced):
+                    existing = capacities.get(route)
+                    susp = live.get(route)
+                    observed_at = (susp["created_at"] if susp is not None
+                                   else (existing["observed_at"] if existing is not None else now))
+                    fresh_until = (susp["until"] if susp is not None
+                                   else (existing["fresh_until"] if existing is not None else now))
+                    capacities[route] = {
+                        "status": "unavailable",
+                        "available": 0,
+                        "observed_at": observed_at,
+                        "fresh_until": fresh_until,
+                        "source": CEILING_FEED_SOURCE,
+                        "trusted": True,
+                        "ceiling_override_ended": True,
+                    }
+                capacities = dict(sorted(capacities.items()))
             blocked = [dict(row) for row in db.execute(
                 "SELECT item_id,stage,blocked_reason FROM stages WHERE state='blocked' "
                 "AND archived_at IS NULL ORDER BY item_id,stage")]
@@ -762,7 +892,66 @@ def upsert_observation(db: sqlite3.Connection, observation: CapacityObservation,
                 observation.source, int(bool(trusted))))
 
 
-def capacity_fingerprint(rows: Iterable[Mapping], now: float) -> str:
+def live_ceiling_suspensions(db: sqlite3.Connection, now: float) -> dict[str, dict]:
+    """Return live ``ceiling_suspensions`` rows (``until > now``) keyed by route.
+
+    Tolerates an older read-only database that predates the table.
+    """
+    try:
+        rows = db.execute(
+            "SELECT route, until, causes, created_at FROM ceiling_suspensions WHERE until>?",
+            (now,),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return {}
+        raise
+    result: dict[str, dict] = {}
+    for row in rows:
+        if isinstance(row, sqlite3.Row):
+            entry = dict(row)
+        else:
+            entry = {"route": row[0], "until": row[1], "causes": row[2], "created_at": row[3]}
+        result[str(entry["route"])] = entry
+    return result
+
+
+def enforced_ceiling_routes(
+    suspensions: Iterable[Mapping],
+    now: float,
+    *,
+    override_dir: Path | str | None = None,
+    override_owner_uid: int = 0,
+    override_trust_root: Path | str | None = None,
+) -> set[str]:
+    """Routes with a live suspension whose operator override is not honored now.
+
+    Does no filesystem access when no live suspension rows exist.
+    """
+    live = [row for row in suspensions if float(row.get("until", 0.0)) > now]
+    if not live:
+        return set()
+    effective_dir = (
+        ceiling_override.DEFAULT_OVERRIDE_DIR if override_dir is None else Path(override_dir)
+    )
+    effective_root = Path("/") if override_trust_root is None else Path(override_trust_root)
+    enforced: set[str] = set()
+    for row in live:
+        route = str(row["route"])
+        override = ceiling_override.active_override(
+            route,
+            now,
+            override_dir=effective_dir,
+            owner_uid=override_owner_uid,
+            trust_root=effective_root,
+        )
+        if override is None or now >= override["expires_at"] - OVERRIDE_LEAD_SECONDS:
+            enforced.add(route)
+    return enforced
+
+
+def capacity_fingerprint(rows: Iterable[Mapping], now: float, *,
+                         enforced: Iterable[str] = ()) -> str:
     """A digest of the capacity a routing decision actually depended on.
 
     Recorded in every automatic receipt for the same reason the policy
@@ -795,9 +984,11 @@ def capacity_fingerprint(rows: Iterable[Mapping], now: float) -> str:
     value stamped in a receipt and the value checked against it cannot drift
     apart through two implementations.
     """
+    enforced_set = {str(route) for route in enforced}
     eligible = sorted(
         str(row["route"]) for row in rows
         if row.get("available") and row.get("trusted")
         and float(row.get("observed_at", 0.0)) <= now + 1
-        and float(row.get("fresh_until", 0.0)) >= now)
+        and float(row.get("fresh_until", 0.0)) >= now
+        and str(row["route"]) not in enforced_set)
     return ",".join(eligible) if eligible else CAPACITY_NONE

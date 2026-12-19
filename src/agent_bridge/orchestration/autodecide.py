@@ -64,8 +64,7 @@ from typing import Any
 
 from .. import store
 from ..capacity_router import (CapacityObservation, DECLARED_SOURCE, PRESENCE_SOURCE,
-                               RoutingError, StageRouter, MAX_FRESHNESS_SECONDS,
-                               capacity_fingerprint as _fingerprint)
+                               RoutingError, StageRouter, MAX_FRESHNESS_SECONDS)
 from . import autoroute, gate, localfirst, capacity_feed
 
 #: How long an automatically claimed stage is leased for. Long enough that an
@@ -275,7 +274,7 @@ def capacity_fingerprint(router: StageRouter) -> str:
     a receipt is shared, so everyone who compares against it has to compute
     it the same way.
     """
-    return _fingerprint(router.capacity_rows(), float(router.clock()))
+    return router.capacity_fingerprint()
 
 
 def _own_stage(router: StageRouter, *, item_id: str, stage: str, route: str,
