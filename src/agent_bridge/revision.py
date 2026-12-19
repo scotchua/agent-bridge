@@ -12,6 +12,10 @@ from .execution import hostenv
 
 _REVISION = re.compile(r"^[0-9a-f]{40,64}$")
 _HEAD_CACHE_SECONDS = 3.0
+# A stdio MCP process that has not received a request in this interval is no
+# longer a live client session for doctor reporting.  This is reporting only:
+# it never terminates the process or removes its audit marker.
+PROCESS_RECORD_LEASE_SECONDS = 15 * 60.0
 _head_cache: dict[str, tuple[float, str | None]] = {}
 
 
@@ -77,13 +81,28 @@ def report(loaded: str | None, *, checkout: str | None = None) -> dict[str, Any]
 
 
 def record(path: str, loaded: str | None, *, pid: int | None = None,
-           started_at: str | None = None) -> None:
+           started_at: str | None = None, last_activity_at: float | None = None,
+           lease_until: float | None = None) -> None:
+    """Write one process marker with a renewable, reporting-only lease."""
     value: dict[str, Any] = {"code_revision": loaded or "unavailable"}
     if pid is not None:
         value["pid"] = pid
     if started_at is not None:
         value["started_at"] = started_at
+    activity = time.time() if last_activity_at is None else last_activity_at
+    if isinstance(activity, (int, float)) and not isinstance(activity, bool):
+        value["last_activity_at"] = float(activity)
+        expiry = (float(activity) + PROCESS_RECORD_LEASE_SECONDS
+                  if lease_until is None else lease_until)
+        if isinstance(expiry, (int, float)) and not isinstance(expiry, bool):
+            value["lease_until"] = float(expiry)
     store.atomic_write_json(path, value)
+
+
+def touch_record(path: str, loaded: str | None, *, pid: int,
+                 started_at: str) -> None:
+    """Renew this process's reporting lease after an MCP request."""
+    record(path, loaded, pid=pid, started_at=started_at)
 
 
 def process_record_path(state_root: str, kind: str, caller: str, pid: int | None = None) -> str:

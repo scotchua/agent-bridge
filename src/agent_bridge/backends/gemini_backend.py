@@ -32,7 +32,7 @@ import sys
 import time
 from typing import Any
 
-from .. import model_rejection, preflight, runner, store
+from .. import model_rejection, preflight, runner, store, token_usage
 from ..config import Config
 from ..errors import BrokerError, ErrorCategory
 from .base import PeerOutcome, auth_failure_reason
@@ -538,7 +538,6 @@ def run_consultation(
     )
     outcome.peer_session_id = conversation_id if (resume and conversation_id) else returned_cid
 
-    usage = res_obj.get("usage") if isinstance(res_obj, dict) and isinstance(res_obj.get("usage"), dict) else None
     outcome.notes.update({
         "descendant_held_pipes": result.descendant_held_pipes,
         "requested_model": spec.get("model"),
@@ -555,11 +554,7 @@ def run_consultation(
             bool(returned_cid) if not resume else (returned_cid == conversation_id and not migrated)
         ),
         "session_migrated": migrated,
-        "token_usage": {
-            "aggregation": "per_event_as_reported",
-            "usage_present": usage is not None,
-            "usage": usage,
-        },
+        "token_usage": token_usage.gemini_stream_usage(parsed["events"], res_obj),
     })
 
     if parsed["agy_errors"] or result.returncode not in (0, None):

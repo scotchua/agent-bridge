@@ -308,6 +308,7 @@ class Server:
         self.cfg = cfg
         self._code_revision = revision.capture()
         self._revision_record_path: str | None = None
+        self._revision_started_at: str | None = None
         # Production startup always receives Config.  Keep the lightweight
         # in-memory test doubles usable without treating an arbitrary object
         # as a filesystem path.
@@ -315,14 +316,23 @@ class Server:
             self._revision_record_path = revision.process_record_path(
                 cfg.state_root, "consultation-server", caller)
             try:
+                self._revision_started_at = store.utc_now()
                 revision.record(self._revision_record_path, self._code_revision,
-                                pid=os.getpid(), started_at=store.utc_now())
+                                pid=os.getpid(), started_at=self._revision_started_at)
             except OSError:
                 sys.stderr.write("agent-bridge: revision marker unavailable\n")
         self.tools = build_tools(caller, cfg)
 
     # ---- JSON-RPC plumbing ---------------------------------------------
     def handle(self, message: Any) -> dict[str, Any] | None:
+        if self._revision_record_path is not None and self._revision_started_at is not None:
+            try:
+                revision.touch_record(self._revision_record_path, self._code_revision,
+                                      pid=os.getpid(), started_at=self._revision_started_at)
+            except OSError:
+                # The original marker warning is sufficient; a reporting
+                # marker must not take down a working stdio server.
+                pass
         # Validate the frame BEFORE dereferencing it. A batch containing a bare
         # scalar, for example `[1]`, previously raised AttributeError here,
         # outside the try below, and took the whole server down.

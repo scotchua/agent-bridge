@@ -52,12 +52,14 @@ class Server:
         self.execution, self.interval = execution, interval
         self._code_revision = revision.capture()
         self._revision_record_path: str | None = None
+        self._revision_started_at: str | None = None
         if state_root is not None:
             self._revision_record_path = revision.process_record_path(
                 state_root, "orchestration-server", caller)
             try:
+                self._revision_started_at = store.utc_now()
                 revision.record(self._revision_record_path, self._code_revision,
-                                pid=os.getpid(), started_at=store.utc_now())
+                                pid=os.getpid(), started_at=self._revision_started_at)
             except OSError:
                 sys.stderr.write("agent-bridge: revision marker unavailable\n")
         self._state_root = state_root
@@ -143,6 +145,12 @@ class Server:
                 "structuredContent": payload, "isError": not payload.get("ok", False)}
 
     def handle(self, message: Any) -> dict[str, Any] | None:
+        if self._revision_record_path is not None and self._revision_started_at is not None:
+            try:
+                revision.touch_record(self._revision_record_path, self._code_revision,
+                                      pid=os.getpid(), started_at=self._revision_started_at)
+            except OSError:
+                pass
         if not isinstance(message, dict) or not isinstance(message.get("method"), str):
             return self._error(None, -32600, "invalid request")
         request_id = message.get("id")
