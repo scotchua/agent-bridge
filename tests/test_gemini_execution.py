@@ -1246,6 +1246,12 @@ class CompletedWorktreeConflictTests(unittest.TestCase):
                 encoding="utf-8")
             self.assertEqual(gemini_sessions._read_annotation(root / "brain", cid),
                              {"title": None, "archived": False, "archived_at": None})
+            # Field names inside a top-level string value are not fields.
+            (root / "annotations" / f"{cid}.pbtxt").write_text(
+                'title:"x" note:"see archived: true archival_status_timestamp:{seconds:7}"',
+                encoding="utf-8")
+            self.assertEqual(gemini_sessions._read_annotation(root / "brain", cid),
+                             {"title": "x", "archived": False, "archived_at": None})
             (root / "annotations" / f"{cid}.pbtxt").write_text(
                 'title:"Ledger \\"PDF\\"" archived: true archival_status_timestamp: { seconds: 42 nanos: 1 }',
                 encoding="utf-8")

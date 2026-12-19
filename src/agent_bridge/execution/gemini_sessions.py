@@ -246,6 +246,7 @@ def _bounded_transcript_text(transcript: Path) -> str:
 _ANNOTATION_TITLE = re.compile(r'(?:^|\s)title:\s*"((?:[^"\\]|\\.)*)"')
 _ANNOTATION_ARCHIVED = re.compile(r"(?:^|\s)archived:\s*true(?![A-Za-z0-9_])")
 _ANNOTATION_ARCHIVED_AT = re.compile(r"(?:^|\s)archival_status_timestamp:\s*\{\s*seconds:\s*(\d+)")
+_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
 MAX_ANNOTATION_BYTES = 8192
 MAX_REPO_NAME_DIRS = 2000
 
@@ -318,15 +319,18 @@ def _read_annotation(brain_root: Path, cid: str) -> dict[str, Any]:
     title = None
     if match:
         title = re.sub(r"\\(.)", r"\1", match.group(1)).strip() or None
+    # The same text with every string's contents blanked (same length), so
+    # words inside a quoted value are never read as fields.
+    bare = _QUOTED.sub(lambda m: '"' + " " * (len(m.group(0)) - 2) + '"', raw)
     # archival_status_timestamp is itself a nested message, so read its
-    # seconds from the raw text, but only where the field name is top level.
+    # seconds from the text, but only where the field name is top level.
     archived_at = None
-    for at_match in _ANNOTATION_ARCHIVED_AT.finditer(raw):
-        if _depth_at(raw, at_match.start()) == 0:
+    for at_match in _ANNOTATION_ARCHIVED_AT.finditer(bare):
+        if _depth_at(bare, at_match.start()) == 0:
             archived_at = float(at_match.group(1))
             break
-    return {"title": title, "archived": bool(_ANNOTATION_ARCHIVED.search(top)),
-            "archived_at": archived_at}
+    archived = bool(_ANNOTATION_ARCHIVED.search(_top_level_text(bare)))
+    return {"title": title, "archived": archived, "archived_at": archived_at}
 
 
 def _norm_name(value: str) -> str:
