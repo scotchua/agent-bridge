@@ -7,7 +7,7 @@ import sys
 
 def spawn_wake(argv, env, cwd):
     if sys.platform.startswith('linux'):
-        return subprocess.Popen(argv, env=env, cwd=cwd, start_new_session=True).pid
+        return subprocess.Popen(argv, env=env, cwd=cwd, start_new_session=True, shell=False).pid
     if sys.platform != 'darwin':
         raise NotImplementedError('wake spawning unavailable on this platform')
     lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
