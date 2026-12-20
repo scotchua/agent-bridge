@@ -369,6 +369,8 @@ def main() -> int:
         "summary": "fake gemini continuation answer" if resume else VALID["summary"],
     }
     response_text = json.dumps(payload)
+    if prompt and "TASK BRIEF" in prompt:
+        response_text += "\nBRIDGE-STATUS: complete"
     _emit_turn_events(cid, response_text, resume=resume)
     _emit({
         "event": "result",

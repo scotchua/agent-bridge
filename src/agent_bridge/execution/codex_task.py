@@ -452,6 +452,22 @@ def _command(codex_bin:Path,model:str|None,reasoning_effort:str|None,workspace:P
         argv+=["-m",model]
     return argv
 
+STATUS_INSTRUCTION = "\n\nEnd your final message with exactly one line: BRIDGE-STATUS: complete, BRIDGE-STATUS: incomplete, or BRIDGE-STATUS: blocked: <short reason>.\n"
+CONTINUATION_PROMPT = ("Continue the task in the brief from where you left off; do not redo finished work." + STATUS_INSTRUCTION).encode()
+
+def _resume_command(codex_bin, model, reasoning_effort, workspace, last_message_file, thread_id):
+    argv = _command(codex_bin, None, reasoning_effort, workspace, last_message_file)
+    i = argv.index("-s")
+    del argv[i:i+2]
+    i = argv.index("-C")
+    del argv[i:i+2]
+    return argv[:2] + ["resume", thread_id, "-"] + argv[2:]
+
+def _round_status(message: bytes) -> str:
+    text = message.decode("utf-8", "replace")
+    match = re.search(r"(?m)^BRIDGE-STATUS: (complete|incomplete|blocked: [^\r\n]+)\s*$", text)
+    return match.group(1) if match else "missing"
+
 def _parse_events(stdout:bytes):
     thread_id=None; errors=[]; events=[]
     for line in stdout.decode("utf-8","replace").splitlines():
@@ -743,12 +759,16 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
                   client_derived_routes: tuple[str, ...] = (),exception_id:str|None=None,
                   verify_argv:list[list[str]]|None=None,base:str="HEAD",timeout:int=900,
                   verify_timeout:int|None=None,cleanup_timeout:int=60,job_source:Path|None=None,
-                  verification_default:str|None=None,runtime_env:dict[str,str]|None=None):
+                  verification_default:str|None=None,runtime_env:dict[str,str]|None=None,
+                  max_continuations:int=6):
     # The operator settings file decides; the argument is the legacy fallback.
     client_derived_routes=operator_settings.client_derived_routes(legacy=[client_derived_routes])
     if classification not in ALLOWED_CLASSIFICATIONS and not (
             classification == "client_derived" and "execution" in client_derived_routes):
         raise TaskError("execution lane refuses client-derived material")
+    if isinstance(max_continuations,bool) or not isinstance(max_continuations,int) or max_continuations < 0:
+        raise TaskError("max_continuations invalid")
+    max_continuations=min(max_continuations,20)
     requested_verify_timeout=verify_timeout
     if verify_timeout is None: verify_timeout=300
     if (any(isinstance(value,bool) or not isinstance(value,int) or value < 1
@@ -835,39 +855,81 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
             _git(repo,"worktree","add","--detach",str(gen),base_sha,timeout=120,env=env)
         marker=(gen/".git").read_bytes()
         last_message_file=job/"codex-last-message.txt"
-        argv=_command(codex_bin,model,reasoning_effort,gen,last_message_file)
         codex_env={**codex_runtime_env,"CODEX_HOME":str(codex_home)}
-        outbound=("TASK BRIEF\n\n"+brief_text).encode()
-        _release_send(outbound,"codex",classification,job,client_derived_routes,exception_id)
-        r=_run(argv,cwd=gen,env=codex_env,timeout=timeout,input_bytes=outbound)
-        for n,data in (("codex.stdout",r.stdout),("codex.stderr",r.stderr)):
-            (job/n).write_bytes(data); os.chmod(job/n,0o600)
-            receipt[n.replace(".","_")+"_sha256"]=hashlib.sha256(data).hexdigest()
-        thread_id,error_messages,events=_parse_events(r.stdout)
-        failed=r.returncode not in (0,None) or any(e.get("type")=="turn.failed" for e in events)
-        receipt["response_metadata"]={"thread_id":thread_id,"event_count":len(events),
-                                      "event_types":sorted({str(e.get("type")) for e in events})[:20],
-                                      "error_event_count":len(error_messages),
-                                      "token_usage":token_usage.codex_turn_usage(
-                                          events, cli_version=receipt["executable_version"],
-                                          resumed=False)}
-        if failed:
-            rejection=model_rejection.codex(r.stdout,r.stderr,r.returncode,argv[argv.index("-m")+1] if "-m" in argv else None)
-            if rejection:
-                receipt["model_rejection"]=rejection
-                from agent_bridge import model_rejection_memory
-                model_rejection_memory.record(rejection)
-                receipt["response_metadata"]={}
-                raise ModelUnavailable(MODEL_UNAVAILABLE_DETAIL, rejection)
-            raise TaskError(_with_error_detail(f"Codex exited with status {r.returncode}",error_messages))
-        if not thread_id: raise TaskError("Codex did not report a thread id")
-        last_message=last_message_file.read_bytes() if last_message_file.is_file() else b""
-        if not last_message.strip(): raise TaskError("Codex produced no final message")
-        receipt["last_message_sha256"]=hashlib.sha256(last_message).hexdigest()
-        if manifest is not None:
-            _worktree_checkpoint(gen,pinned_git_dir,base_sha,"generation_worktree_before_patch",source_checks,env,
-                                  marker_bytes=marker)
-        elif (gen/".git").read_bytes()!=marker: raise TaskError("Codex altered git metadata")
+        outbound=("TASK BRIEF\n\n"+brief_text+STATUS_INSTRUCTION).encode()
+        deadline=time.monotonic()+timeout
+        thread_id=None
+        previous_hash=None
+        flat_rounds=0
+        receipt.update(rounds=0,round_status=[],stop_reason=None,token_usage_per_round=[])
+        while True:
+            remaining=deadline-time.monotonic()
+            if remaining <= 0:
+                receipt["stop_reason"]="timeout"
+                break
+            resumed=receipt["rounds"] > 0
+            argv=(_resume_command(codex_bin,model,reasoning_effort,gen,last_message_file,thread_id)
+                  if resumed else _command(codex_bin,model,reasoning_effort,gen,last_message_file))
+            if last_message_file.exists(): last_message_file.unlink()
+            _release_send(outbound,"codex",classification,job,client_derived_routes,exception_id)
+            remaining=deadline-time.monotonic()
+            if remaining <= 0:
+                receipt["stop_reason"]="timeout"
+                break
+            try:
+                r=_run(argv,cwd=gen,env=codex_env,timeout=remaining,input_bytes=outbound)
+            except TaskError as exc:
+                if str(exc).startswith("command timed out after "):
+                    receipt["stop_reason"]="timeout"
+                raise
+            receipt["rounds"]+=1
+            if manifest is not None:
+                _worktree_checkpoint(gen,pinned_git_dir,base_sha,"generation_worktree_before_patch",source_checks,env,marker_bytes=marker)
+            elif (gen/".git").read_bytes()!=marker: raise TaskError("Codex altered git metadata")
+            for n,data in (("codex.stdout",r.stdout),("codex.stderr",r.stderr)):
+                (job/n).write_bytes(data); os.chmod(job/n,0o600)
+                receipt[n.replace(".","_")+"_sha256"]=hashlib.sha256(data).hexdigest()
+            round_thread,error_messages,events=_parse_events(r.stdout)
+            if thread_id and round_thread and thread_id != round_thread:
+                raise TaskError("Codex reported a different thread id")
+            thread_id=thread_id or round_thread
+            usage=token_usage.codex_turn_usage(events,cli_version=receipt["executable_version"],resumed=resumed)
+            receipt["token_usage_per_round"].append(usage)
+            receipt["response_metadata"]={"thread_id":thread_id,"event_count":len(events),
+                "event_types":sorted({str(e.get("type")) for e in events})[:20],
+                "error_event_count":len(error_messages),"token_usage":usage}
+            last_message=last_message_file.read_bytes() if last_message_file.is_file() else b""
+            receipt["round_status"].append(_round_status(last_message))
+            failed=r.returncode not in (0,None) or any(e.get("type") in ("turn.failed","error") for e in events)
+            if failed:
+                rejection=model_rejection.codex(r.stdout,r.stderr,r.returncode,model)
+                receipt["stop_reason"]="model_rejection" if rejection else "failed_turn"
+                if rejection:
+                    receipt["model_rejection"]=rejection
+                    from agent_bridge import model_rejection_memory
+                    model_rejection_memory.record(rejection)
+                    receipt["response_metadata"]={}
+                    raise ModelUnavailable(MODEL_UNAVAILABLE_DETAIL, rejection)
+                raise TaskError(_with_error_detail(f"Codex exited with status {r.returncode}",error_messages))
+            if not thread_id: raise TaskError("Codex did not report a thread id")
+            if not last_message.strip(): raise TaskError("Codex produced no final message")
+            receipt["last_message_sha256"]=hashlib.sha256(last_message).hexdigest()
+            status=receipt["round_status"][-1]
+            if status == "complete" or status.startswith("blocked: "):
+                receipt["stop_reason"]="blocked" if status.startswith("blocked:") else "complete"
+                break
+            try: diff=_patch(gen,base_sha,env)
+            except NoPatchError: diff=b""
+            digest=hashlib.sha256(diff).digest()
+            flat_rounds=flat_rounds+1 if digest==previous_hash else 0
+            previous_hash=digest
+            if flat_rounds >= 2:
+                receipt["stop_reason"]="no_progress"
+                break
+            if receipt["rounds"]-1 >= max_continuations:
+                receipt["stop_reason"]="max_continuations"
+                break
+            outbound=CONTINUATION_PROMPT
         patch=_patch(gen,base_sha,env); pp=job/"changes.patch"; pp.write_bytes(patch); os.chmod(pp,0o600)
         _remove(repo,gen,env,cleanup_timeout,git_dir=pinned_git_dir if manifest is not None else None)
         if manifest is not None:

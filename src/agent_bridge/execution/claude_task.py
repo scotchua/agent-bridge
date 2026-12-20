@@ -805,6 +805,9 @@ def run_task(*,brief:Path,repo:Path,task_root:Path,claude_bin:Path,claude_config
         # The response itself stays in the private output log.  Its digest is
         # enough to bind a no-patch outcome to the provider's final message.
         receipt["last_message_sha256"]=hashlib.sha256(response["result"].encode("utf-8","surrogatepass")).hexdigest()
+        from agent_bridge.execution.codex_task import _round_status
+        status = _round_status(response["result"].encode("utf-8", "surrogatepass"))
+        receipt.update(rounds=1, round_status=[status], stop_reason=("blocked" if status.startswith("blocked: ") else "complete" if status == "complete" else "single_run"))
         if manifest is not None:
             _worktree_checkpoint(gen,pinned_git_dir,base_sha,"generation_worktree_before_patch",source_checks,env,
                                   marker_bytes=marker)

@@ -85,7 +85,7 @@ def main() -> int:
     workspace = _option(argv, "-C") or os.getcwd()
     last_message = _option(argv, "--output-last-message")
 
-    thread_id = str(uuid.uuid4())
+    thread_id = argv[argv.index("resume") + 1] if "resume" in argv else str(uuid.uuid4())
     if mode != "no_thread":
         _event({"type": "thread.started", "thread_id": thread_id})
 
@@ -107,7 +107,7 @@ def main() -> int:
     _event({"type": "turn.completed", "thread_id": thread_id})
     if last_message and mode != "no_last_message":
         pathlib.Path(last_message).write_text(
-            "applied the synthetic change\n", encoding="utf-8")
+            "applied the synthetic change\nBRIDGE-STATUS: complete\n", encoding="utf-8")
     return 0
 
 

@@ -319,6 +319,16 @@ anything outside this repository. `agent_bridge.orchestration.delegation.harness
 reports the bundled files present; it still cannot and does not report a live
 pass, since that needs this machine's own signed-in CLIs.
 
+Codex and Gemini generation can continue the same thread or session when its final message reports
+`BRIDGE-STATUS: incomplete` or omits the status line. Each continuation passes
+through the same release check. Generation stops on complete, blocked, a failed
+turn, the deadline, the continuation limit, or two rounds with no diff change.
+The harness defaults to six continuations and caps the setting at 20. Its receipt
+records `rounds`, `round_status`, `stop_reason`, `token_usage_per_round`, and
+the thread or session ID in `response_metadata`. Claude runs once and reports
+`rounds`, `round_status`, and `stop_reason` in the same receipt. The final patch still requires verification
+and review; a generation stop reason alone does not authorize landing.
+
 Verification commands are checked once, at admission, against the policy
 both harnesses enforce (`src/agent_bridge/execution/verify_policy.py`): a
 fixed set of programs named without a path (`git`, `pytest`, `python`,

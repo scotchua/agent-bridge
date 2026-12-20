@@ -37,12 +37,12 @@ from typing import Any, Mapping
 try:
     from .. import model_rejection, operator_settings, runner, token_usage
     from ..backends import gemini_backend
-    from . import claude_task, gemini_exec_tool_gate, verify_policy
+    from . import claude_task, codex_task, gemini_exec_tool_gate, verify_policy
 except ImportError:  # Invoked directly by the execution worker.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from agent_bridge import model_rejection, operator_settings, runner, token_usage
     from agent_bridge.backends import gemini_backend
-    from agent_bridge.execution import claude_task, gemini_exec_tool_gate, verify_policy
+    from agent_bridge.execution import claude_task, codex_task, gemini_exec_tool_gate, verify_policy
 
 
 TaskError = claude_task.TaskError
@@ -468,8 +468,10 @@ def _verify_modified_paths(
     gate_log: Path,
     gate_nonce: str,
     env: dict[str, str],
+    guard_state: dict[str, object] | None = None,
 ) -> list[str]:
-    modified = _modified_worktree_paths(gen, env)
+    guards = {str(Path(guard_state[key]).relative_to(gen)) for key in ("agent_path", "hooks_path")} if guard_state else set()
+    modified = [p for p in _modified_worktree_paths(gen, env) if p not in guards]
     if not modified:
         return []
     entries = _read_gate_entries(gate_log, gate_nonce)
@@ -588,7 +590,11 @@ def run_task(
     resume_session_id: str | None = None,
     resume_binding: Mapping[str, Any] | None = None,
     allowed_account_domains: tuple[str, ...] = (),
+    max_continuations: int = 6,
 ) -> dict[str, object]:
+    if isinstance(max_continuations, bool) or not isinstance(max_continuations, int) or max_continuations < 0:
+        raise TaskError("max_continuations invalid")
+    max_continuations = min(max_continuations, 20)
     if os.name == "nt":
         raise TaskError("Gemini POSIX hook quoting does not support Windows execution lane")
     client_derived_routes = operator_settings.client_derived_routes(legacy=[client_derived_routes])
@@ -759,64 +765,118 @@ def run_task(
             "Instructions: Read, edit, delete, list and search only inside the current worktree "
             "using the file tools. Command execution is unavailable because the native "
             "tool cannot guarantee the required confinement. "
-            "Do not use shell commands, web search, or subagents."
+            "Do not use shell commands, web search, or subagents." + codex_task.STATUS_INSTRUCTION
         )
-        outbound = outbound_text.encode("utf-8")
-        stdin_payload = gemini_backend.stdin_message(outbound_text).encode("utf-8")
-        receipt["outbound_text_sha256"] = hashlib.sha256(outbound).hexdigest()
-        receipt["stdin_payload_sha256"] = hashlib.sha256(stdin_payload).hexdigest()
-        claude_task._release_send(stdin_payload, "gemini", classification, job, client_derived_routes, exception_id)
+        deadline = time.monotonic() + timeout
+        session_id = resolved_resume_id
+        previous_hash = None
+        flat_rounds = 0
+        receipt.update(rounds=0, round_status=[], stop_reason=None, token_usage_per_round=[])
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                receipt["stop_reason"] = "timeout"
+                break
+            gen_command = _command(gemini_bin, settings_file=settings_file, agent_name=agent_name,
+                                   model=resolved_model, effort=resolved_effort, timeout=remaining,
+                                   resume_session_id=session_id)
+            outbound = outbound_text.encode("utf-8")
+            stdin_payload = gemini_backend.stdin_message(outbound_text).encode("utf-8")
+            receipt["outbound_text_sha256"] = hashlib.sha256(outbound).hexdigest()
+            receipt["stdin_payload_sha256"] = hashlib.sha256(stdin_payload).hexdigest()
+            claude_task._release_send(stdin_payload, "gemini", classification, job, client_derived_routes, exception_id)
 
-        r = claude_task._run(gen_command, cwd=gen, env=gen_env, timeout=timeout + 15, input_bytes=stdin_payload)
-        for name, data in (("gemini.stdout", r.stdout), ("gemini.stderr", r.stderr)):
-            redacted = _redact_output(data, env)
-            (job / name).write_bytes(redacted)
-            os.chmod(job / name, 0o600)
-            receipt[name.replace(".", "_") + "_sha256"] = hashlib.sha256(redacted).hexdigest()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                receipt["stop_reason"] = "timeout"
+                break
+            try:
+                r = claude_task._run(gen_command, cwd=gen, env=gen_env, timeout=remaining, input_bytes=stdin_payload)
+            except TaskError as exc:
+                if str(exc).startswith("command timed out after "):
+                    receipt["stop_reason"] = "timeout"
+                raise
+            receipt["rounds"] += 1
+            for name, data in (("gemini.stdout", r.stdout), ("gemini.stderr", r.stderr)):
+                redacted = _redact_output(data, env)
+                (job / name).write_bytes(redacted)
+                os.chmod(job / name, 0o600)
+                receipt[name.replace(".", "_") + "_sha256"] = hashlib.sha256(redacted).hexdigest()
 
-        parsed = gemini_backend._parse_stream_json(r.stdout)
-        res_obj = parsed["result"] if isinstance(parsed.get("result"), dict) else None
-        raw_cid = (
-            res_obj.get("conversation_id") or res_obj.get("session_id")
-            if isinstance(res_obj, dict)
-            else None
-        )
-        try:
-            cid = _checked_session_id(raw_cid) if isinstance(raw_cid, str) and raw_cid.strip() else None
-        except TaskError:
-            cid = None
-        observed_ids = list(parsed.get("observed_ids") or [])
-        receipt["gemini_session_id"] = cid
-        receipt["observed_session_ids"] = observed_ids
-        receipt["response_metadata"] = {
-            "session_id": cid,
-            "gemini_session_id": cid,
-            "observed_session_ids": observed_ids,
-            "num_turns": res_obj.get("num_turns") if isinstance(res_obj, dict) else None,
-            "result_status": res_obj.get("status") if isinstance(res_obj, dict) else None,
-            "resumed": bool(resolved_resume_id),
-            "token_usage": token_usage.gemini_stream_usage(parsed["events"], res_obj),
-        }
-        gate_count = _read_gate_invocations(gate_log, gate_nonce)
-        receipt["gate_invocations"] = gate_count
-        if parsed.get("agy_errors") or r.returncode:
-            rejection = model_rejection.gemini(r.stdout, r.stderr, r.returncode, resolved_model)
-            if rejection:
-                receipt["model_rejection"] = rejection
-                from agent_bridge import model_rejection_memory
-                model_rejection_memory.record(rejection)
-                receipt["response_metadata"] = {}
-                raise claude_task.ModelUnavailable(claude_task.MODEL_UNAVAILABLE_DETAIL, rejection)
-            detail_raw = _error_detail(parsed, res_obj, r.stderr, r.returncode, label="Gemini")
-            detail = _redact_output(detail_raw.encode("utf-8", "replace"), env).decode("utf-8", "replace")
-            raise TaskError(detail[:300])
-        if not isinstance(res_obj, dict) or res_obj.get("status") != "SUCCESS":
-            raise TaskError("Gemini output failed success contract")
-        resp_text = res_obj.get("response") if isinstance(res_obj.get("response"), str) else ""
-        if not resp_text.strip():
-            raise TaskError("Gemini produced empty response (check tool permissions)")
-        receipt["last_message_sha256"] = hashlib.sha256(resp_text.encode("utf-8", "surrogatepass")).hexdigest()
+            parsed = gemini_backend._parse_stream_json(r.stdout)
+            res_obj = parsed["result"] if isinstance(parsed.get("result"), dict) else None
+            raw_cid = (
+                res_obj.get("conversation_id") or res_obj.get("session_id")
+                if isinstance(res_obj, dict)
+                else None
+            )
+            try:
+                cid = _checked_session_id(raw_cid) if isinstance(raw_cid, str) and raw_cid.strip() else None
+            except TaskError:
+                cid = None
+            observed_ids = list(parsed.get("observed_ids") or [])
+            if session_id and cid and session_id != cid:
+                raise TaskError("Gemini reported a different session id")
+            session_id = session_id or cid
+            receipt["gemini_session_id"] = cid
+            receipt["observed_session_ids"] = observed_ids
+            receipt["response_metadata"] = {
+                "session_id": cid,
+                "gemini_session_id": cid,
+                "observed_session_ids": observed_ids,
+                "num_turns": res_obj.get("num_turns") if isinstance(res_obj, dict) else None,
+                "result_status": res_obj.get("status") if isinstance(res_obj, dict) else None,
+                "resumed": bool(resolved_resume_id) or receipt["rounds"] > 1,
+                "token_usage": token_usage.gemini_stream_usage(parsed["events"], res_obj),
+            }
+            usage = receipt["response_metadata"]["token_usage"]
+            usage["resumed"] = bool(resolved_resume_id) or receipt["rounds"] > 1
+            receipt["token_usage_per_round"].append(usage)
+            receipt["round_status"].append(codex_task._round_status((res_obj.get("response", "") if isinstance(res_obj, dict) and isinstance(res_obj.get("response"), str) else "").encode()))
+            gate_count = _read_gate_invocations(gate_log, gate_nonce)
+            receipt["gate_invocations"] = gate_count
+            if parsed.get("agy_errors") or r.returncode:
+                receipt["stop_reason"] = "failed_turn"
+                rejection = model_rejection.gemini(r.stdout, r.stderr, r.returncode, resolved_model)
+                if rejection:
+                    receipt["stop_reason"] = "model_rejection"
+                    receipt["model_rejection"] = rejection
+                    from agent_bridge import model_rejection_memory
+                    model_rejection_memory.record(rejection)
+                    receipt["response_metadata"] = {}
+                    raise claude_task.ModelUnavailable(claude_task.MODEL_UNAVAILABLE_DETAIL, rejection)
+                detail_raw = _error_detail(parsed, res_obj, r.stderr, r.returncode, label="Gemini")
+                detail = _redact_output(detail_raw.encode("utf-8", "replace"), env).decode("utf-8", "replace")
+                raise TaskError(detail[:300])
+            if not isinstance(res_obj, dict) or res_obj.get("status") != "SUCCESS":
+                raise TaskError("Gemini output failed success contract")
+            resp_text = res_obj.get("response") if isinstance(res_obj.get("response"), str) else ""
+            if not resp_text.strip():
+                raise TaskError("Gemini produced empty response (check tool permissions)")
+            receipt["last_message_sha256"] = hashlib.sha256(resp_text.encode("utf-8", "surrogatepass")).hexdigest()
 
+            _verify_guard_integrity(guard_state)
+            if manifest is not None:
+                claude_task._worktree_checkpoint(gen, pinned_git_dir, base_sha, "generation_round", source_checks, env, marker_bytes=marker)
+            elif (gen / ".git").read_bytes() != marker:
+                raise TaskError("Gemini altered git metadata")
+            _verify_modified_paths(gen, gate_log, gate_nonce, env, guard_state)
+            status = receipt["round_status"][-1]
+            if status == "complete" or status.startswith("blocked: "):
+                receipt["stop_reason"] = "blocked" if status.startswith("blocked:") else "complete"
+                break
+            if not session_id:
+                raise TaskError("Gemini did not report a session id")
+            digest = claude_task._content_snapshot(gen, env)["sha256"]
+            flat_rounds = flat_rounds + 1 if digest == previous_hash else 0
+            previous_hash = digest
+            if flat_rounds >= 2:
+                receipt["stop_reason"] = "no_progress"
+                break
+            if receipt["rounds"] - 1 >= max_continuations:
+                receipt["stop_reason"] = "max_continuations"
+                break
+            outbound_text = codex_task.CONTINUATION_PROMPT.decode()
         _verify_guard_integrity(guard_state)
         _restore_worktree_guards(gen, guard_state)
         guard_state = None
@@ -1021,6 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--verify-timeout", type=int, default=300)
     p.add_argument("--cleanup-timeout", type=int, default=60)
     p.add_argument("--verification-default", default="explicit")
+    p.add_argument("--max-continuations", type=int, default=6)
     p.add_argument("--resume-session-id", default=None)
     p.add_argument("--allowed-account-domain", action="append", default=[], dest="allowed_account_domains")
     p.add_argument("--verify-json", action="append", default=[])
