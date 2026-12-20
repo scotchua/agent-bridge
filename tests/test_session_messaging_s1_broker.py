@@ -127,6 +127,18 @@ class BrokerTests(unittest.TestCase):
         request_cancel(path, 'one', clock=lambda: 10, wake='b')
         self.assertFalse(take_cancel_request(path, 'one', 'a', created=5))
         self.assertTrue(take_cancel_request(path, 'one', 'b', created=8))
+        # A backward clock step: b's row predates a's created time and survives.
+        request_cancel(path, 'one', clock=lambda: 91, wake='b')
+        self.assertFalse(take_cancel_request(path, 'one', 'a', created=100))
+        self.assertTrue(take_cancel_request(path, 'one', 'b', created=90))
+
+    def test_negative_probe_keeps_no_cache_entry(self):
+        from agent_bridge.session_messaging.launcher import build_broker
+        broker = build_broker({'state_dir': str(Path(self.tmp.name) / 'state')}, local_first_min_bytes=2048)
+        for n in range(50):
+            self.assertFalse(broker.wake_lease('s%d' % n))
+        cells = [c.cell_contents for c in broker.wake_lease.__closure__ if isinstance(c.cell_contents, dict)]
+        self.assertEqual(cells, [{}])
 
     def test_hook_client_surfaces_wake_running(self):
         """S1R-3: the hook prints a notice the session shows when a wake was running."""

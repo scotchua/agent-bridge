@@ -121,8 +121,11 @@ def build_broker(cfg, local_first_min_bytes):
     probed = {}
     def lease(session_id):
         wake = probe_active_wake(root / 'lifecycle.db', session_id)
+        if wake is None:
+            probed.pop(session_id, None)  # no sink call follows; keep nothing
+            return False
         probed[session_id] = wake
-        return wake is not None
+        return True
     def write_cancel(session_id):
         wake = probed.pop(session_id, FAILED_PROBE)
         threading.Thread(target=cancel_probed_wake, args=(root / 'cancel.db', root / 'lifecycle.db', session_id, wake),

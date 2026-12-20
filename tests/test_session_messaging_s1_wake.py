@@ -87,7 +87,7 @@ class WakeTests(unittest.TestCase):
         """S1R-3: requests name their wake; a late write for a released wake is stale."""
         from agent_bridge.session_messaging.lifecycle import request_cancel, cancel_active_wake, take_cancel_request
         self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
-        request_cancel(self.coordinator.cancel_path, 'target', wake='released-wake')
+        request_cancel(self.coordinator.cancel_path, 'target', clock=lambda: 0, wake='released-wake')
         request_cancel(self.coordinator.cancel_path, 'target', clock=lambda: 0)  # unattributed, older than any wake
         self.assertEqual(self.deliver().outcome, 'reply_posted')
         self.assertFalse(take_cancel_request(self.coordinator.cancel_path, 'target'))
