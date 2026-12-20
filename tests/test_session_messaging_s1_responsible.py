@@ -182,10 +182,25 @@ class Tests(unittest.TestCase):
         table = ProcessTable()
         env = launch_env({'PATH': '/usr/bin:/bin'}, new_marker())
         script = 'sleep 30 & ( sleep 30 & ) ; ( python3 -c "import os,time; os.setsid(); time.sleep(30)" & ) ; sleep 30'
+        # Security: the test inspects only processes that did not exist before
+        # it started and that run the shells, sleep or python it launches, so
+        # it never reads an unrelated process's environment or arguments.
+        before = set(enumerate_pids())
+        ours = ('sh', 'bash', 'dash', 'zsh', 'sleep', 'python', 'python3')
+        def own_pids():
+            found = []
+            for candidate in enumerate_pids():
+                if candidate in before:
+                    continue
+                info = table.get(candidate)
+                name = os.path.basename(info.executable).lower() if info and info.executable else ''
+                if name in ours or name.startswith('python'):
+                    found.append(candidate)
+            return found
         pid = spawn_wake(['/bin/sh', '-c', script], env, '/')
         known = {}
         with tempfile.TemporaryDirectory() as d:
-            tree = WakeProcessTree(table, enumerate_pids, read_env, os.kill, store=Path(d)/'db',
+            tree = WakeProcessTree(table, own_pids, read_env, os.kill, store=Path(d)/'db',
                                    clock=time.monotonic, sleep=time.sleep, grace=.2, interval=.05)
             terminated = False
             try:
@@ -227,7 +242,8 @@ class Tests(unittest.TestCase):
                     tree.terminate('w', [])
                 for (child_pid, start), reason in known.items():
                     current = table.get(child_pid)
-                    if reason in ('marker_only', 'responsibility_unknown') and current and str(current.start) == start:
+                    # Only a process carrying this test's marker is provably ours.
+                    if reason == 'marker_only' and current and str(current.start) == start:
                         try: os.kill(child_pid, signal.SIGKILL)
                         except ProcessLookupError: pass
                 try: os.kill(pid, signal.SIGKILL)
@@ -235,5 +251,5 @@ class Tests(unittest.TestCase):
                 reap(pid)
             deadline = time.monotonic() + 10
             while not tree.confirm_none_survive('w') and time.monotonic() < deadline: time.sleep(.1)
-            survivors = [(m.pid, m.reason, m.executable, getattr(table.get(m.pid), 'argv', None)) for m in tree.find('w')]
+            survivors = [(m.pid, m.reason) for m in tree.find('w')]  # no arguments in logs
             self.assertTrue(tree.confirm_none_survive('w'), survivors)

@@ -39,7 +39,7 @@ def screen(body: str, classification: str, metadata: Mapping[str, str],
         keys, values = list(metadata.keys()), list(metadata.values())
         if any(not isinstance(v, str) or not _SAFE.fullmatch(v) for v in [*keys, *values]):
             return ScreenResult(False, digest, reason="metadata")
-        contents = [body, *values]
+        contents = [body, *keys, *values]  # keys are persisted too
         classes = tuple(sorted({c for value in contents for c in identifier_classes(value)}))
         if classes:
             return ScreenResult(False, digest, classes, "identifier")

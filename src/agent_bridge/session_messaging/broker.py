@@ -87,11 +87,19 @@ class PeerCredentials:
             return struct.unpack('i', sock.getsockopt(0, 2, 4))[0]  # SOL_LOCAL, LOCAL_PEERPID
         raise OSError('peer pid unavailable')
 
+    def uid(self, sock):
+        if sys.platform.startswith('linux'):
+            return struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))[1]
+        if sys.platform == 'darwin':
+            # SOL_LOCAL, LOCAL_PEERCRED: struct xucred {u_int cr_version; uid_t cr_uid; ...}
+            return struct.unpack('II', sock.getsockopt(0, 1, 76)[:8])[1]
+        raise OSError('peer uid unavailable')
+
 
 @dataclass(frozen=True)
 class Provider:
     matches: object  # callable(executable) -> bool
-    store: object  # callable(session_id) -> bool
+    store: object  # callable(session_id, record) -> bool; must confirm the session belongs to record's provider process
     classifier: object  # callable(process, ancestor processes) -> iterable of modes
 
 
@@ -172,13 +180,16 @@ class IdentityBroker:
                 matchers = self.verified.get((name, mode), ())
                 if not any(m(process.executable) if callable(m) else m == process.executable for m in matchers):
                     return self._refuse('unverified_launch_mode', session_id)
-                if not self.providers[name].store(session_id):
+                record = SessionRecord(name, session_id, process.pid, hook_pid, process.executable, process.cwd, process.start)
+                # Security: the store check receives the provider process and
+                # must confirm the session belongs to it, not merely exists.
+                # A check that cannot take the process fails closed.
+                if not self.providers[name].store(session_id, record):
                     return self._refuse('unknown_session', session_id)
             except Exception:
                 return self._refuse('invalid', session_id)
             if old:
                 self.registry.remove_stale_pid(process.pid, old.provider_start)
-            record = SessionRecord(name, session_id, process.pid, hook_pid, process.executable, process.cwd, process.start)
             registered = self.registry.register(record, verified_mode=(name, mode))
             # S1R-3: probe the lease for any verified provider process, even
             # when the wake's own session row blocks this registration. A
@@ -241,7 +252,7 @@ class IdentityBroker:
                 args = request.get('arguments', {})
                 if not isinstance(args, dict):
                     return {'ok': False}
-                if action == 'register_session' and not self.providers[record.provider].store(record.session_id):
+                if action == 'register_session' and not self.providers[record.provider].store(record.session_id, record):
                     return {'ok': False}
                 spec = tools(self.registry, self.messages, resolver=lambda: record)[action]
                 shape = spec['inputSchema']
@@ -259,7 +270,7 @@ class IdentityBroker:
                 return spec['handler'](args)
             if action in ('register', 'update'):
 
-                if not self.providers[record.provider].store(record.session_id):
+                if not self.providers[record.provider].store(record.session_id, record):
                     return {'ok': False}
                 self.registry.opt_in(record, request.get('label'), request.get('task_record'), ceiling_request=request.get('ceiling_request'))
             elif action == 'deregister':

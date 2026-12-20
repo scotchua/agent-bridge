@@ -30,7 +30,7 @@ class WiringTests(unittest.TestCase):
 
     def test_broker_and_resolver(self):
         with tempfile.TemporaryDirectory() as home:
-            provider = Provider(lambda path: True, lambda sid: True, lambda p, a: {'tui'})
+            provider = Provider(lambda path: True, lambda sid, record: True, lambda p, a: {'tui'})
             broker = launcher.build_broker({'state_dir': home, 'providers': {'example': provider}}, 8000)
             self.assertIs(broker.providers['example'], provider)
             self.assertEqual(broker.verified, {})
@@ -54,7 +54,7 @@ class WiringTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             broker = launcher.build_broker({'state_dir': home, 'providers': {'claude': {}, 'codex': {}, 'unknown': {}}}, 8000)
             self.assertEqual(set(broker.providers), {'claude', 'codex'})
-            self.assertFalse(broker.providers['claude'].store('any-session'))
+            self.assertFalse(broker.providers['claude'].store('any-session', None))
 
     def test_adapter_contract(self):
         runner = lambda launch, timeout: ('reply_posted', 'hello')

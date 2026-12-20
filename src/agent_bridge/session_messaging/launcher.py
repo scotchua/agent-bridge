@@ -24,6 +24,14 @@ def request(path, payload, timeout=0.5):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         sock.connect(os.fspath(path))
+        # Security: send nothing until the listener is proven to run as this
+        # account, so a substituted socket cannot receive message data.
+        from .broker import PeerCredentials
+        try:
+            if PeerCredentials().uid(sock) != os.geteuid():
+                return None
+        except OSError:
+            return None
         sock.sendall(json.dumps(payload).encode('utf-8') + b'\n')
         data = b''
         while b'\n' not in data and len(data) <= 65536:
@@ -77,11 +85,34 @@ HOOKS = {
 }
 
 
+def trusted_state_dir(root):
+    """Security: refuse state another account could redirect. The directory
+    must be a real directory owned by this account, every ancestor must be
+    owned by this account or root and not writable by others (unless sticky
+    and root-owned, like /tmp), and every existing entry must be a regular
+    file or directory owned by this account, never a symlink."""
+    import stat as st
+    uid = os.geteuid()
+    info = os.lstat(root)
+    if st.S_ISLNK(info.st_mode) or not st.S_ISDIR(info.st_mode) or info.st_uid != uid:
+        raise ValueError('session messaging state directory is not a private directory')
+    for ancestor in Path(os.path.abspath(root)).parents:
+        a = os.stat(ancestor)
+        writable = a.st_mode & (st.S_IWGRP | st.S_IWOTH)
+        if a.st_uid not in (uid, 0) or (writable and not (a.st_mode & st.S_ISVTX and a.st_uid == 0)):
+            raise ValueError('session messaging state directory has an untrusted ancestor')
+    for entry in os.scandir(root):
+        e = entry.stat(follow_symlinks=False)
+        if entry.is_symlink() or e.st_uid != uid or not (st.S_ISREG(e.st_mode) or st.S_ISDIR(e.st_mode)):
+            raise ValueError('session messaging state directory holds an untrusted entry')
+
+
 def _state(cfg):
     from .audit import Audit
     from .switches import Switches
     root = Path(cfg.get('state_dir', Path.home() / '.agent-bridge' / 'session-messaging'))
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    trusted_state_dir(root)
     os.chmod(root, 0o700)
     audit = Audit(root / 'audit.db')
     os.chmod(root / 'audit.db', 0o600)

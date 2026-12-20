@@ -86,7 +86,7 @@ def configured_providers(table, stores):
         else:
             raise ValueError('Invalid classifier')
         result[name] = Provider(lambda path, executable=executable: Path(path).name == executable,
-                                stores.get(name, lambda sid: False), classify)
+                                stores.get(name, lambda sid, record: False), classify)
         ceilings[name] = (default, set(allowed))
         routes[name] = route
     return result, ceilings, routes

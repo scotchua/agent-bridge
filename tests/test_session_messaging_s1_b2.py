@@ -37,7 +37,7 @@ class BoundaryTests(unittest.TestCase):
                 'executable': 'gemini', 'classifier': 'generic', 'headless_tokens': ['--print'],
                 'resume_tokens': ['--resume'], 'default_ceiling': 'read',
                 'allowed_ceilings': ['read', 'write'], 'route': 'gemini_resume'}},
-                'store_checks': {'gemini': lambda session: session == 'abc'},
+                'store_checks': {'gemini': lambda session, record: session == 'abc' and record.provider_pid == 2},
                 'verified_launch_paths': {'gemini': {'headless': ['/bin/gemini']}}}
             with patch.object(launcher.config, 'load') as load:
                 load.return_value.local_first_min_bytes.return_value = 100

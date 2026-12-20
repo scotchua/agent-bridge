@@ -31,7 +31,7 @@ class BrokerTests(unittest.TestCase):
         self.table = FakeTable()
         self.audit = Audit(Path(self.tmp.name) / 'audit')
         self.registry = Registry(Path(self.tmp.name) / 'registry', self.audit, process_info=lambda pid: self.table.get(pid).start if self.table.get(pid) else None, providers={'third': ('read', {'read'})})
-        self.provider = Provider(lambda p: p == '/provider', lambda s: s in ('one', 'two'), lambda p, ancestors: ('tui',))
+        self.provider = Provider(lambda p: p == '/provider', lambda s, record: s in ('one', 'two'), lambda p, ancestors: ('tui',))
         self.broker = IdentityBroker(self.registry, {'third': self.provider}, {('third', 'tui'): ['/provider']}, self.table)
 
     def test_start_hook_wake_lease(self):
@@ -277,7 +277,7 @@ class PlatformAndClassifierTests(unittest.TestCase):
             desktop = Process(4, 0, 's', '/Applications/' + name.title() + '.app/Contents/MacOS/app', (), '/work')
             self.assertEqual(classifier(p, (desktop,)), {'desktop'})
         self.assertFalse(VERIFIED_LAUNCH_PATHS)
-        self.assertEqual(set(default_providers({'claude': lambda s: True, 'codex': lambda s: True})), {'claude', 'codex'})
+        self.assertEqual(set(default_providers({'claude': lambda s, record: True, 'codex': lambda s, record: True})), {'claude', 'codex'})
 
     def test_broker_detects_configured_third_provider_ancestor(self):
         from agent_bridge.session_messaging.providers import claude_modes
@@ -286,8 +286,8 @@ class PlatformAndClassifierTests(unittest.TestCase):
             table.rows[1] = Process(1, 4, 'a', '/claude', ('claude',), '/work')
             table.rows[4] = Process(4, 0, 'd', '/third', ('third',), '/work')
             registry = Registry(Path(d) / 'db', Audit(Path(d) / 'audit'))
-            providers = {'claude': Provider(lambda p: p == '/claude', lambda s: True, claude_modes),
-                         'third': Provider(lambda p: p == '/third', lambda s: True, lambda p, a: {'tui'})}
+            providers = {'claude': Provider(lambda p: p == '/claude', lambda s, record: True, claude_modes),
+                         'third': Provider(lambda p: p == '/third', lambda s, record: True, lambda p, a: {'tui'})}
             broker = IdentityBroker(registry, providers, {('claude', 'nested'): ['/claude']}, table)
             self.assertTrue(broker.start_hook(2, 'one'))
 
