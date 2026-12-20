@@ -50,9 +50,9 @@ class MessageStore:
         """S1R-3/S1R-36: a wake marks its message delivered only right before
         launch. Returns the stamp, or None if it was read meanwhile, held,
         or expired, so a manual delivery is never undone."""
-        stamp = self.clock()
         with sqlite3.connect(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
+            stamp = self.clock()  # sampled after the write lock is held
             # One write with every condition, inside the transaction: not
             # read, not held, body present, and not past its 24-hour life.
             if db.execute('UPDATE messages SET delivered=?, wake_mark=? WHERE id=? AND target=? AND delivered IS NULL AND body IS NOT NULL AND held IS NULL AND created>?',

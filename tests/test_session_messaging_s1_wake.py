@@ -159,6 +159,76 @@ class WakeTests(unittest.TestCase):
         self.assertIsNone(result.reply_id)
         self.assertFalse(pending())
 
+    def test_launch_gate_reads_switch_after_cancel_and_always_consumes(self):
+        """S1R-3 round 2 of the new approach."""
+        request, pending = self._cancel_store()
+        take = self.coordinator._cancel_pending
+        def switch_off_during_read(session):
+            result = take(session)
+            self.switches.set_session('target', False, 'yes')
+            return result
+        calls = []
+        def cancel_pending(session):
+            calls.append(1)
+            return switch_off_during_read(session) if len(calls) == 1 else take(session)
+        self.coordinator._cancel_pending = cancel_pending
+        self.assertEqual(self.deliver().outcome, 'cancelled')
+        self.assertIsNone(self.adapter.prompt)
+        self.coordinator._cancel_pending = take
+        self.switches.set_session('target', True, 'yes')
+        # Switch already off when the gate runs: the request is still consumed.
+        request()
+        mid = self.messages.submit(self.sender, 'target', 'again', 'internal', {'kind': 'message'}, thread='thread', kind='request')
+        consume = self.coordinator.caps.check_and_consume
+        def caps_then_switch_off(*a):
+            self.switches.set_session('target', False, 'yes')
+            return consume(*a)
+        self.coordinator.caps.check_and_consume = caps_then_switch_off
+        self.assertIn(self.coordinator.deliver(mid, 'target').outcome, ('cancelled', 'deferred'))
+        self.assertFalse(pending())
+
+    def test_cancel_written_during_busy_cleanup_is_consumed(self):
+        for busy_call in (1, 2):
+            with self.subTest(busy_call=busy_call):
+                request, pending = self._cancel_store()
+                finish = self.lifecycle.finish
+                injected = []
+                def finish_with_request(*a, **k):
+                    # A human start during cleanup, while the lease is still held.
+                    if not injected:
+                        injected.append(1)
+                        request()
+                    return finish(*a, **k)
+                self.lifecycle.finish = finish_with_request
+                calls = []
+                def ownership(target):
+                    calls.append(1)
+                    return 'open' if len(calls) == busy_call else 'closed'
+                self.coordinator.ownership = ownership
+                try:
+                    self.assertEqual(self.deliver().outcome, 'deferred')
+                finally:
+                    self.lifecycle.finish = finish
+                self.assertFalse(pending())
+
+    def test_mark_cutoff_uses_time_after_write_lock(self):
+        with sqlite3.connect(self.messages.path) as db:
+            created = db.execute('SELECT created FROM messages WHERE id=?', (self.mid,)).fetchone()[0]
+        seen = []
+        def clock():
+            # Records whether the write lock was already held when time was read.
+            probe = sqlite3.connect(self.messages.path, timeout=0)
+            try:
+                probe.execute('BEGIN IMMEDIATE'); probe.rollback(); seen.append(False)
+            except sqlite3.OperationalError:
+                seen.append(True)
+            finally:
+                probe.close()
+            return created + 86400.1
+        self.messages.clock = clock
+        self.assertIsNone(self.messages.mark_delivered(self.mid, 'target'))
+        self.assertEqual(seen, [True])
+
     def test_unmark_never_erases_a_manual_read(self):
         stamp = self.messages.mark_delivered(self.mid, 'target')
         self.assertIsNotNone(stamp)

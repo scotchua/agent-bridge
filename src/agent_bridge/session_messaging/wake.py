@@ -134,9 +134,12 @@ class WakeCoordinator:
                 self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'session_busy')
             except ValueError:
                 self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'invalid')
-            self._cancel_pending(target_session_id)  # S1R-3: never leave a stale request
             try:
-                return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
+                released = self.lifecycle.finish(wake_id)
+                # S1R-3: drain after the lease is released; the broker writes
+                # no new request once no wake is active.
+                self._cancel_pending(target_session_id)
+                return WakeResult('deferred', released, wake_id)
             finally:
                 self._retire(wake_id, delivering=True)
         outcome, reply_id = 'reply_failed', None
@@ -157,8 +160,9 @@ class WakeCoordinator:
                 except Exception:
                     owned = 'unknown'
                 if owned != 'closed':
+                    released = self.lifecycle.finish(wake_id)
                     self._cancel_pending(target_session_id)
-                    return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
+                    return WakeResult('deferred', released, wake_id)
                 wrapped = self.messages.read(message_id, target_session_id, mark=False)
                 if not wrapped or wrapped == WITHHELD:
                     raise ValueError('Message unavailable')
@@ -207,8 +211,9 @@ class WakeCoordinator:
                 # S1R-3 (new approach): the single launch gate. Under the wake
                 # lock, immediately before the provider starts, it consumes any
                 # durable cancel request together with the other stop signals.
-                if (wake_id in self._cancelled or not self.switches.is_enabled(target_session_id)
-                        or self._cancel_pending(target_session_id)
+                cancel_requested = self._cancel_pending(target_session_id)  # always consumed
+                if (cancel_requested or wake_id in self._cancelled
+                        or not self.switches.is_enabled(target_session_id)
                         or not self.lifecycle.launching(wake_id, target.provider)):
                     # Not launched: the message goes back, held if stopped.
                     self.messages.unmark(message_id, target_session_id, stamp)
