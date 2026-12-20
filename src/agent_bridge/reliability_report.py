@@ -52,6 +52,8 @@ _SAFE_EXECUTION_CODES = frozenset({
     # job_source_integrity:<reason> and a missing manifest.
     "job_source_integrity", "job_source_manifest_missing", "job_source_refused",
     "active_session_conflict", "active_session_guard_unavailable",
+    "aider_classification_or_kind_refused", "aider_harness_unavailable",
+    "aider_requires_explicit_tests",
     "brief_changed_after_admission", "brief_invalid", "brief_not_utf8",
     "brief_size_invalid", "classification_not_eligible",
     "claude_config_dir_unavailable", "claude_verification_required",
@@ -234,7 +236,7 @@ def _execution(root: Path | None, since: float) -> dict[str, Any]:
             continue
         if submitted < since:
             continue
-        buckets["provider"].append(_fixed(receipt.get("provider"), frozenset({"claude", "codex", "local"})))
+        buckets["provider"].append(_fixed(receipt.get("provider"), frozenset({"claude", "codex", "local", "aider"})))
         buckets["state"].append(_fixed(receipt.get("state"), frozenset({"queued", "running", "complete", "failed", "blocked"})))
         # Queued, running, blocked and refused jobs have no harness outcome.
         # They are absent from the harness buckets rather than "unrecognized".
