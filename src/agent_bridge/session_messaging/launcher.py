@@ -113,12 +113,12 @@ def build_broker(cfg, local_first_min_bytes):
     # JSON configuration expresses provider and mode as nested keys.
     verified = {(provider, mode): paths for provider, modes in verified.items()
                 for mode, paths in modes.items()}
-    from .lifecycle import session_has_active_wake, request_cancel
-    # S1R-3: a real lease (any unreleased wake for the session) and a durable
-    # cancel request the coordinator consumes.
+    from .lifecycle import cancel_active_wake
+    # S1R-3: the lease probe writes the wake-bound cancel request in the same
+    # locked step, so no request can outlive the wake it was meant for.
     broker = IdentityBroker(registry, providers, verified, process_table=processes,
-                            wake_lease=lambda session_id: session_has_active_wake(root / 'lifecycle.db', session_id))
-    broker.cancel_sink = lambda session_id: request_cancel(root / 'cancel.db', session_id)
+                            wake_lease=lambda session_id: cancel_active_wake(root / 'cancel.db', root / 'lifecycle.db', session_id))
+    broker.cancel_sink = lambda session_id: None  # written by the lease probe
     broker.switches = switches
     broker.provider_routes = routes
     broker.messages = MessageStore(root / 'messages.db', registry, audit, local_first_min_bytes=local_first_min_bytes)

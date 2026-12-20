@@ -67,22 +67,34 @@ class WakeCoordinator:
         with self._locks_guard:
             return self._launch_locks.setdefault(wake, threading.RLock())
 
-    def _cancel_pending(self, session):
+    def _cancel_pending(self, session, wake=None):
         if self.cancel_path is None:
             return False
         from .lifecycle import take_cancel_request
         try:
-            return take_cancel_request(self.cancel_path, session)
+            return take_cancel_request(self.cancel_path, session, wake, self.lifecycle.created(wake) if wake else None)
         except Exception:
             return True  # fail closed: an unreadable request store cancels
+
+    def _launch_gate(self, session, wake, decide):
+        """Run decide(cancel_requested) under the cancel store's write lock."""
+        if self.cancel_path is None:
+            return decide(False)
+        from .lifecycle import CancelGate
+        try:
+            gate = CancelGate(self.cancel_path, session, wake, self.lifecycle.created(wake))
+            with gate as requested:
+                return decide(requested)
+        except Exception:
+            return decide(True)  # fail closed
 
     def _watch_cancel(self, wake_id, session, done):
         # S1R-3: a human start reported by the broker cancels the running wake.
         # S1R-42: interrupt the run only. The delivery thread records the
         # run's usage and then finishes the wake, so valid counts are never
         # pre-empted by missing-usage recovery.
-        while not done.wait(self.cancel_poll):
-            if self._cancel_pending(session):
+        while True:  # first check at once, then every poll
+            if self._cancel_pending(session, wake_id):
                 with self._wake_lock(wake_id):
                     self._cancelled.add(wake_id)
                 try:
@@ -90,6 +102,8 @@ class WakeCoordinator:
                     processes.terminate(wake_id, processes.find(wake_id))
                 except Exception:
                     pass  # the delivery thread's finish still terminates and confirms
+                return
+            if done.wait(self.cancel_poll):
                 return
 
     def _recover_accounting(self, wake, session, provider):
@@ -138,7 +152,7 @@ class WakeCoordinator:
                 released = self.lifecycle.finish(wake_id)
                 # S1R-3: drain after the lease is released; the broker writes
                 # no new request once no wake is active.
-                self._cancel_pending(target_session_id)
+                self._cancel_pending(target_session_id, wake_id)
                 return WakeResult('deferred', released, wake_id)
             finally:
                 self._retire(wake_id, delivering=True)
@@ -161,7 +175,7 @@ class WakeCoordinator:
                     owned = 'unknown'
                 if owned != 'closed':
                     released = self.lifecycle.finish(wake_id)
-                    self._cancel_pending(target_session_id)
+                    self._cancel_pending(target_session_id, wake_id)
                     return WakeResult('deferred', released, wake_id)
                 wrapped = self.messages.read(message_id, target_session_id, mark=False)
                 if not wrapped or wrapped == WITHHELD:
@@ -196,7 +210,7 @@ class WakeCoordinator:
                 except Exception:
                     owned = 'unknown'
                 # Consume the cancel request first so it is never left behind.
-                cancel = self._cancel_pending(target_session_id)
+                cancel = self._cancel_pending(target_session_id, wake_id)
                 if owned != 'closed' or cancel:
                     return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
                 # Mark delivered only now; a person who read it meanwhile wins.
@@ -211,10 +225,12 @@ class WakeCoordinator:
                 # S1R-3 (new approach): the single launch gate. Under the wake
                 # lock, immediately before the provider starts, it consumes any
                 # durable cancel request together with the other stop signals.
-                cancel_requested = self._cancel_pending(target_session_id)  # always consumed
-                if (cancel_requested or wake_id in self._cancelled
+                # The whole decision, including the launching transition, is
+                # made while the gate holds the cancel store's write lock.
+                if self._launch_gate(target_session_id, wake_id, lambda requested: (
+                        requested or wake_id in self._cancelled
                         or not self.switches.is_enabled(target_session_id)
-                        or not self.lifecycle.launching(wake_id, target.provider)):
+                        or not self.lifecycle.launching(wake_id, target.provider))):
                     # Not launched: the message goes back, held if stopped.
                     self.messages.unmark(message_id, target_session_id, stamp)
                     if not self.switches.is_enabled(target_session_id):
@@ -251,7 +267,7 @@ class WakeCoordinator:
                 # S1R-3: a final synchronous check after the run, so a cancel
                 # requested between the last poll and the end of the wait
                 # still suppresses the reply and its request row is consumed.
-                if self._cancel_pending(target_session_id):
+                if self._cancel_pending(target_session_id, wake_id):
                     with self._wake_lock(wake_id):
                         self._cancelled.add(wake_id)
             # U5-2: a wake that ran but reports no calls has missing usage.
@@ -263,7 +279,7 @@ class WakeCoordinator:
             with self._wake_lock(wake_id):
                 # S1R-3 (new approach): the single reply gate, after usage is
                 # recorded and immediately before the reply is posted.
-                if self._cancel_pending(target_session_id):
+                if self._cancel_pending(target_session_id, wake_id):
                     self._cancelled.add(wake_id)
                 if wake_id in self._cancelled:
                     adapter_outcome = 'cancelled'

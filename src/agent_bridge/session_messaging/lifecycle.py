@@ -50,23 +50,89 @@ def _cancel_db(path):
         # S1R-41: private like the other state stores.
         os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
     os.chmod(path, 0o600)
-    db = sqlite3.connect(path)
-    db.execute('CREATE TABLE IF NOT EXISTS cancel_requests (session TEXT PRIMARY KEY, requested REAL NOT NULL)')
+    db = sqlite3.connect(path, timeout=30)
+    # S1R-3: a request names the wake it was meant for (NULL only when the
+    # broker could not read which wake was active).
+    db.execute('CREATE TABLE IF NOT EXISTS cancel_requests_v2 (session TEXT NOT NULL, wake TEXT, requested REAL NOT NULL)')
     return db
 
 
-def request_cancel(path, session, clock=time.time):
-    """Durable cancel request written by the broker for the coordinator."""
+def request_cancel(path, session, clock=time.time, wake=None):
+    """Durable cancel request for the coordinator."""
     with _cancel_db(path) as db:
-        db.execute('INSERT OR REPLACE INTO cancel_requests VALUES (?, ?)', (session, clock()))
+        db.execute('INSERT INTO cancel_requests_v2 VALUES (?, ?, ?)', (session, wake, clock()))
 
 
-def take_cancel_request(path, session):
-    """Consume one session's cancel request; True if one was pending."""
+def _active_wake(lifecycle_path, session):
+    path = Path(lifecycle_path)
+    if not path.exists():
+        return None
+    with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) as db:
+        row = db.execute("SELECT wake FROM wakes WHERE session=? AND state NOT IN ('released', 'released with possible child')", (session,)).fetchone()
+    return row[0] if row else None
+
+
+def cancel_active_wake(cancel_path, lifecycle_path, session, clock=time.time):
+    """S1R-3: the broker's lease probe and cancel write as one step under
+    the cancel store's write lock. The request names the wake that was
+    active, so it can never cancel a later wake. Returns True when a wake was
+    active (or the lifecycle store was unreadable, which fails toward the
+    person with a request any wake started before it honours)."""
+    with _cancel_db(cancel_path) as db:
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            wake = _active_wake(lifecycle_path, session)
+        except sqlite3.Error:
+            db.execute('INSERT INTO cancel_requests_v2 VALUES (?, NULL, ?)', (session, clock()))
+            return True
+        if wake is None:
+            return False
+        db.execute('INSERT INTO cancel_requests_v2 VALUES (?, ?, ?)', (session, wake, clock()))
+        return True
+
+
+def _take(db, session, wake, created):
+    if wake is None:
+        honoured = bool(db.execute('SELECT 1 FROM cancel_requests_v2 WHERE session=?', (session,)).fetchone())
+    else:
+        honoured = bool(db.execute('SELECT 1 FROM cancel_requests_v2 WHERE session=? AND (wake=? OR (wake IS NULL AND requested>=?))',
+                                   (session, wake, created if created is not None else 0)).fetchone())
+    # Only one wake per session can be active, so every other row is stale.
+    db.execute('DELETE FROM cancel_requests_v2 WHERE session=?', (session,))
+    return honoured
+
+
+def take_cancel_request(path, session, wake=None, created=None):
+    """Consume the session's requests; True if one applies to this wake."""
     if not Path(path).exists():
         return False
     with _cancel_db(path) as db:
-        return db.execute('DELETE FROM cancel_requests WHERE session=?', (session,)).rowcount == 1
+        db.execute('BEGIN IMMEDIATE')
+        return _take(db, session, wake, created)
+
+
+class CancelGate:
+    """S1R-3: holds the cancel store's write lock while the launch decision
+    is made. A broker request committed before the gate is seen here; one
+    the broker tries to write meanwhile waits for the gate and is then seen
+    by the run's watcher."""
+    def __init__(self, path, session, wake, created):
+        self.args, self.path, self.db = (session, wake, created), path, None
+
+    def __enter__(self):
+        self.db = _cancel_db(self.path)
+        self.db.execute('BEGIN IMMEDIATE')
+        return _take(self.db, *self.args)
+
+    def __exit__(self, kind, value, tb):
+        try:
+            if kind is None:
+                self.db.commit()
+            else:
+                self.db.rollback()
+        finally:
+            self.db.close()
+        return False
 
 
 class Lifecycle:
@@ -133,6 +199,11 @@ class Lifecycle:
             self.finish(wake)
             return False
         return True
+
+    def created(self, wake):
+        with sqlite3.connect(self.path) as db:
+            row = db.execute('SELECT created FROM wakes WHERE wake=?', (wake,)).fetchone()
+        return row[0] if row else None
 
     def active_wakes(self, session=None):
         with sqlite3.connect(self.path) as db:

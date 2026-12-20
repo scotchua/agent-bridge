@@ -72,9 +72,56 @@ class WakeTests(unittest.TestCase):
     def test_broker_cancel_request_before_start_defers(self):
         from agent_bridge.session_messaging.lifecycle import request_cancel
         self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
-        request_cancel(self.coordinator.cancel_path, 'target')
+        # A person opens the session after the wake took its lease.
+        calls = []
+        def ownership(target):
+            calls.append(1)
+            if len(calls) == 1:
+                request_cancel(self.coordinator.cancel_path, 'target')
+            return 'closed'
+        self.coordinator.ownership = ownership
         self.assertEqual(self.deliver().outcome, 'deferred')
         self.assertIsNone(self.adapter.prompt)
+
+    def test_request_for_an_earlier_wake_never_cancels_a_later_one(self):
+        """S1R-3: requests name their wake; a late write for a released wake is stale."""
+        from agent_bridge.session_messaging.lifecycle import request_cancel, cancel_active_wake, take_cancel_request
+        self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
+        request_cancel(self.coordinator.cancel_path, 'target', wake='released-wake')
+        request_cancel(self.coordinator.cancel_path, 'target', clock=lambda: 0)  # unattributed, older than any wake
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+        self.assertFalse(take_cancel_request(self.coordinator.cancel_path, 'target'))
+        # With no active wake the broker writes nothing at all.
+        self.assertFalse(cancel_active_wake(self.coordinator.cancel_path, self.lifecycle.path, 'target'))
+        self.assertFalse(take_cancel_request(self.coordinator.cancel_path, 'target'))
+
+    def test_broker_write_waits_for_the_launch_gate(self):
+        """S1R-3: a request the broker writes while the gate decides is seen by the watcher."""
+        from agent_bridge.session_messaging.lifecycle import cancel_active_wake
+        self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
+        self.coordinator.cancel_poll = 0.02
+        coordinator = self.coordinator
+        broker_done = threading.Event()
+        launching = self.lifecycle.launching
+        def launching_while_broker_writes(wake, provider):
+            def broker():
+                cancel_active_wake(coordinator.cancel_path, self.lifecycle.path, 'target')
+                broker_done.set()
+            threading.Thread(target=broker, daemon=True).start()
+            self.assertFalse(broker_done.wait(0.3))  # blocked by the gate's lock
+            return launching(wake, provider)
+        self.lifecycle.launching = launching_while_broker_writes
+        def wait(handle, timeout):
+            self.assertTrue(broker_done.wait(5))
+            for _ in range(200):
+                if coordinator._cancelled:
+                    return 'reply_posted', 'late', [(1, 1)]
+                threading.Event().wait(0.02)
+            raise AssertionError('watcher did not cancel')
+        self.adapter.wait = wait
+        result = self.deliver()
+        self.assertEqual(result.outcome, 'cancelled')
+        self.assertIsNone(result.reply_id)
 
     def test_broker_cancel_request_during_wait_cancels_wake(self):
         """S1R-3: the coordinator consumes the broker's cancel request and stops the active wake."""
@@ -163,14 +210,14 @@ class WakeTests(unittest.TestCase):
         """S1R-3 round 2 of the new approach."""
         request, pending = self._cancel_store()
         take = self.coordinator._cancel_pending
-        def switch_off_during_read(session):
-            result = take(session)
+        def switch_off_during_read(*a):
+            result = take(*a)
             self.switches.set_session('target', False, 'yes')
             return result
         calls = []
-        def cancel_pending(session):
+        def cancel_pending(*a):
             calls.append(1)
-            return switch_off_during_read(session) if len(calls) == 1 else take(session)
+            return switch_off_during_read(*a) if len(calls) == 1 else take(*a)
         self.coordinator._cancel_pending = cancel_pending
         self.assertEqual(self.deliver().outcome, 'cancelled')
         self.assertIsNone(self.adapter.prompt)
