@@ -144,7 +144,7 @@ print(json.dumps({"event": "init", "conversation_id": out_cid}))
 print(json.dumps({"event": "result", "result": {
     "conversation_id": out_cid,
     "status": "SUCCESS",
-    "response": "Edited app.py successfully.",
+    "response": "Edited app.py successfully.\\nBRIDGE-STATUS: complete",
     "num_turns": 2 if conv_id else 1,
     "usage": {"total_input_tokens": 120, "total_output_tokens": 40},
 }}))
@@ -1626,6 +1626,101 @@ class GeminiEffortAndModelRejectionTests(unittest.TestCase):
                 self.assertNotEqual(cprinted["error"], "ModelUnavailable")
                 self.assertNotIn("model_rejection", cprinted)
                 self.assertNotIn("gemini-4-hydrogen", model_rejection_memory.active(str(state_root), "gemini"))
+
+
+
+class GeminiContinuationTests(unittest.TestCase):
+    def run_scenario(self, expression, limit=6, timeout=60, expire=False, behavior=None):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base = _init_repo(root)
+            brief = root / "brief.md"
+            brief.write_text("Update app.py")
+            log = root / "calls.jsonl"
+            script = FAKE_AGY_SCRIPT.replace("__LOG_PATH__", str(log))
+            script = script.replace('workspace_line = message.splitlines()[0]', 'workspace_line = "Current execution worktree: " + os.path.realpath(os.getcwd())')
+            script = script.replace('"response": "Edited app.py successfully.\\nBRIDGE-STATUS: complete",', '"response": ' + expression + ',')
+            agy = root / "fake-agy"
+            agy.write_text(script)
+            agy.chmod(0o700)
+            real_release = gemini_task.claude_task._release_send
+            real_run = gemini_task.claude_task._run
+            def run(argv, **kwargs):
+                if str(argv[0]) == str(agy) and '--print-timeout' in argv:
+                    print_timeout = int(argv[argv.index('--print-timeout') + 1][:-1])
+                    self.assertGreater(kwargs['timeout'] - print_timeout, 13)
+                    self.assertLessEqual(kwargs['timeout'] - print_timeout, 15)
+                    if any(arg.startswith('--conversation=') for arg in argv):
+                        if behavior == 'timeout':
+                            (kwargs['cwd'] / 'app.py').write_text('partial round')
+                            raise gemini_task.TaskError('command timed out after 1s')
+                        result = real_run(argv, **kwargs)
+                        if behavior == 'mismatch':
+                            result.stdout = result.stdout.replace(b'gem-sess-001', b'gem-sess-002')
+                        return result
+                return real_run(argv, **kwargs)
+            real_clock = gemini_task.time.monotonic
+            offset = [0]
+            def release(*args, **kwargs):
+                real_release(*args, **kwargs)
+                if expire and len(release_mock.call_args_list) == 2:
+                    offset[0] += timeout + 1
+            with mock.patch.object(gemini_task.time, "monotonic", side_effect=lambda: real_clock() + offset[0]), \
+                 mock.patch.object(gemini_task.claude_task, "_release_send", side_effect=release) as release_mock, \
+                 mock.patch.object(gemini_task.claude_task, "_run", side_effect=run), \
+                 mock.patch.object(send_binding, "guard", wraps=send_binding.guard) as guard:
+                gemini_task.run_task(brief=brief, repo=repo, base=base, task_root=root / "tasks", gemini_bin=agy, classification="synthetic", verify_argv=[], max_continuations=limit, timeout=timeout)
+            receipt = json.loads(next((root / "tasks").glob("*/receipt.json")).read_text())
+            if behavior == "timeout":
+                self.assertNotIn("partial round", next((root / "tasks").glob("*/changes.patch")).read_text())
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            return receipt, calls, release_mock.call_args_list, guard.call_args_list
+
+    def test_incomplete_then_complete(self):
+        receipt, calls, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete' if not conv_id else 'BRIDGE-STATUS: complete'")
+        self.assertEqual(receipt["round_status"], ["incomplete", "complete"])
+        self.assertEqual(receipt["stop_reason"], "complete")
+        self.assertIn("--conversation=gem-sess-001", calls[1]["argv"])
+        self.assertTrue(receipt["token_usage_per_round"][1]["resumed"])
+
+    def test_missing_status_continues(self):
+        receipt, _, _, _ = self.run_scenario("'no status' if not conv_id else 'BRIDGE-STATUS: complete'")
+        self.assertEqual(receipt["round_status"], ["missing", "complete"])
+
+    def test_blocked_stops(self):
+        receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: blocked: waiting'")
+        self.assertEqual((receipt["rounds"], receipt["stop_reason"]), (1, "blocked"))
+
+    def test_max_continuations(self):
+        receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'", limit=0)
+        self.assertEqual((receipt["rounds"], receipt["stop_reason"]), (1, "max_continuations"))
+
+    def test_flat_diff_guard(self):
+        receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'")
+        self.assertEqual((receipt["rounds"], receipt["stop_reason"]), (4, "no_progress"))
+
+    def test_timeout_before_continuation(self):
+        receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'", timeout=1, expire=True)
+        self.assertEqual((receipt["rounds"], receipt["stop_reason"]), (1, "timeout"))
+
+    def test_continuation_timeout_keeps_patch(self):
+        receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'", behavior='timeout')
+        self.assertEqual((receipt['rounds'], receipt['stop_reason']), (1, 'timeout'))
+
+    def test_continuation_session_mismatch(self):
+        with self.assertRaisesRegex(gemini_task.TaskError, 'different session id'):
+            self.run_scenario("'BRIDGE-STATUS: incomplete'", behavior='mismatch')
+
+    def test_release_check_each_round(self):
+        receipt, _, releases, _ = self.run_scenario("'BRIDGE-STATUS: incomplete' if not conv_id else 'BRIDGE-STATUS: complete'")
+        self.assertEqual(len(releases), receipt["rounds"])
+        self.assertNotEqual(releases[0].args[0], releases[1].args[0])
+
+    def test_send_gate_check_each_round(self):
+        receipt, _, releases, guards = self.run_scenario("'BRIDGE-STATUS: incomplete' if not conv_id else 'BRIDGE-STATUS: complete'")
+        self.assertEqual(len(guards), receipt["rounds"])
+        self.assertEqual([call.args[0] for call in guards], [call.args[0] for call in releases])
 
 
 if __name__ == "__main__":

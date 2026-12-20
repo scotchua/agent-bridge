@@ -112,8 +112,21 @@ def flag(name):
     return argv[argv.index(name) + 1] if name in argv else None
 
 
+if argv[:2] == ["exec", "resume"] and (len(argv) < 4 or argv[2:4] != ["fake-thread-1", "-"]):
+    sys.stderr.write("invalid resume invocation\\n")
+    sys.exit(2)
+
 last_message = flag("--output-last-message")
-workspace = flag("-C")
+workspace = flag("-C") or (os.getcwd() if argv[:2] == ["exec", "resume"] else None)
+round_file = os.path.join(os.path.dirname(last_message), "fake-round") if last_message else None
+round_no = 0
+if round_file:
+    if os.path.exists(round_file):
+        with open(round_file, encoding="utf-8") as handle:
+            round_no = int(handle.read())
+    round_no += 1
+    with open(round_file, "w", encoding="utf-8") as handle:
+        handle.write(str(round_no))
 
 
 def event(obj):
@@ -133,7 +146,7 @@ if MODE == "ignored" and workspace:
     with open(os.path.join(workspace, "ignored.tmp"), "w", encoding="utf-8") as handle:
         handle.write("hidden\\n")
 
-if MODE not in ("nochange",) and workspace:
+if MODE not in ("nochange",) and workspace and not (MODE == "flat" and round_no > 1):
     with open(os.path.join(workspace, "VERIFICATION.md"), "a", encoding="utf-8") as handle:
         handle.write("agent-bridge synthetic verification ok\\n")
 
@@ -153,10 +166,14 @@ if MODE == "corrupt_config_noevent" and CORRUPT_TARGET:
 
 if MODE != "nomessage" and last_message:
     with open(last_message, "w", encoding="utf-8") as handle:
-        handle.write("codex done\\n")
+        status = ("incomplete" if MODE in ("flat", "cap", "timeout") else
+                  "blocked: needs input" if MODE == "blocked" else
+                  "incomplete" if MODE == "incomplete" and round_no == 1 else
+                  None if MODE == "missing" and round_no == 1 else "complete")
+        handle.write("codex done\\n" + ("BRIDGE-STATUS: " + status + "\\n" if status else ""))
 
 usage = ({{"input_tokens": 10, "cached_input_tokens": 4, "output_tokens": 3}}
-         if MODE == "usage" else None)
+         if MODE in ("usage", "incomplete") else None)
 completed = {{"type": "turn.completed"}}
 if usage is not None:
     completed["usage"] = usage
@@ -396,7 +413,7 @@ class CodexTaskTests(unittest.TestCase):
         self.assertEqual(receipt["error_detail"],
                          "provider reported success but produced no patch")
         self.assertEqual(receipt["last_message_sha256"],
-                         hashlib.sha256(b"codex done\n").hexdigest())
+                         hashlib.sha256(b"codex done\nBRIDGE-STATUS: complete\n").hexdigest())
         self.assertNotEqual(receipt["status"], "complete")
 
     def test_an_empty_fresh_replay_of_a_nonempty_patch_fails_integrity(self):
@@ -413,6 +430,7 @@ class CodexTaskTests(unittest.TestCase):
         with mock.patch.object(module, "_patch", side_effect=patch_once_then_empty), \
              self.assertRaises(TaskError) as caught:
             self.run_default()
+        self.assertEqual(len(calls), 2)
         self.assertNotIsInstance(caught.exception, module.NoPatchError)
         self.assertEqual(str(caught.exception), "fresh patch differs from generated patch")
         receipt_path = next((self.root / "tasks").glob("*/receipt.json"))

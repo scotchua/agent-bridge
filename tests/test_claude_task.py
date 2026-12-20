@@ -144,6 +144,17 @@ class ClaudeTaskTests(unittest.TestCase):
         self.assertTrue(usage["usage_present"])
         self.assertEqual(usage["usage"]["models"][0]["usage"]["total_reported"], 37)
 
+    def test_receipt_reports_single_round_status(self):
+        requires_confinement(self)
+        for text, status, reason in [("BRIDGE-STATUS: complete", "complete", "complete"),
+                                     ("BRIDGE-STATUS: blocked: waiting", "blocked: waiting", "blocked"),
+                                     ("done", "missing", "single_run")]:
+            with self.subTest(status=status):
+                self.fake.write_text("#!/bin/sh\ncase \"$*\" in *\"auth status\"*) printf '%s\\n' '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"team\"}'; exit;; esac\nprintf 'after\\n' > value.txt\nprintf '%s\\n' '" + json.dumps({"result": text, "is_error": False}) + "'\n")
+                result = run_task(brief=self.brief, repo=self.repo, task_root=self.root / "tasks", claude_bin=self.fake, claude_config_dir=self.store, classification="synthetic", model="fake", effort="low", verify_argv=[["git", "diff", "--check"]])
+                receipt = json.loads((Path(result["job_dir"]) / "receipt.json").read_text())
+                self.assertEqual((receipt["rounds"], receipt["round_status"], receipt["stop_reason"]), (1, [status], reason))
+
     def test_a_bom_prefixed_brief_is_not_rejected(self):
         # A Windows editor or PowerShell's default encoding can prepend a
         # UTF-8 BOM to a brief file this project never wrote itself.
