@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 
+@unittest.skipUnless(hasattr(os, 'geteuid') and hasattr(socket, 'AF_UNIX'), 'session messaging is macOS and Linux only')
 class SecurityPassTests(unittest.TestCase):
     def test_store_check_without_the_process_fails_closed(self):
         from agent_bridge.session_messaging.broker import Provider

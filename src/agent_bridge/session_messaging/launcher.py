@@ -92,6 +92,9 @@ def trusted_state_dir(root, resolve=True):
     and root-owned, like /tmp), and every existing entry must be a regular
     file or directory owned by this account, never a symlink."""
     import stat as st
+    if not hasattr(os, 'geteuid'):
+        # Session messaging needs POSIX ownership checks; fail closed elsewhere.
+        raise ValueError('session messaging state requires macOS or Linux')
     uid = os.geteuid()
     # Resolve once and use only the resolved path afterwards, so a symlink in
     # the configured path cannot redirect later opens. Validate the real
