@@ -44,7 +44,12 @@ class HarnessReadinessProbe:
         # Native POSIX harness readiness says nothing about the WSL lane.
         executables = {}
         if os.name == "posix":
-            for provider in ("claude", "codex", "gemini"):
+            for provider in ("claude", "codex", "gemini", "aider"):
+                if provider == "aider":
+                    binary = shutil.which("aider")
+                    if binary:
+                        executables[provider] = Path(binary).resolve()
+                    continue
                 if provider == "gemini":
                     configured_harness = getattr(cfg, "gemini_task_executable", None)
                     configured_bin = getattr(cfg, "gemini_executable", None)
@@ -77,6 +82,11 @@ class HarnessReadinessProbe:
         if (binary is None or not binary.is_absolute() or not binary.is_file()
                 or not os.access(binary, os.X_OK)):
             return False
+        if provider == "aider":
+            # No inference or credential read here. The lane checks Keychain and
+            # the regional guardrail immediately before each generation.
+            import platform
+            return platform.system() == "Darwin"
         env = dict(self.env)
         if provider == "codex":
             directory = self.home / ".agent-bridge" / "codex-home"

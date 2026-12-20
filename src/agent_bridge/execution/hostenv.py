@@ -61,6 +61,9 @@ LINUX_USERNS = "linux-userns-write-confined"
 #: Carried only under an explicit operator opt-in on a fully isolated backend.
 CLIENT_DERIVED = "client_derived"
 
+# Hard cap, mirrored in autoroute and execution_queue; opt-ins cannot widen it.
+AIDER_CLASSIFICATIONS = frozenset({"synthetic", "public", "internal_nonclient"})
+
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 UNSHARE = "/usr/bin/unshare"
 

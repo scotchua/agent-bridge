@@ -57,6 +57,9 @@ READINESS_UNAVAILABLE = "provider_readiness_unavailable"
 def _provider_executable(provider: str) -> str | None:
     """Resolve the CLI used for readiness and dispatch."""
 
+    if provider == "aider":
+        import shutil
+        return shutil.which("aider")
     try:
         cfg = bridge_config.load()
     except (OSError, ValueError):
@@ -371,6 +374,8 @@ def select_executor(cfg, *, os_name: str | None = None):
         python=cfg.python_executable,
         claude_config_dir=cfg.claude_config_dir,
         codex_review=exec_dir / "codex_review.py",
+        aider=exec_dir / "aider_task.py",
+        aider_config=getattr(cfg, "aider_config", None),
         gemini=gemini_task,
         gemini_review=gemini_review,
         gemini_allowed_account_domains=getattr(cfg, "gemini_allowed_account_domains", ()),

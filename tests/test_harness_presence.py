@@ -379,8 +379,8 @@ class ProbeCommandTests(unittest.TestCase):
                 mock.patch("agent_bridge.orchestration.harness_probe.Path.home",
                            return_value=self.home):
             probe = HarnessReadinessProbe.for_config(cfg)
-        self.assertEqual(resolve.call_args_list, [mock.call(p) for p in PROVIDERS])
-        self.assertEqual(probe.executables, dict.fromkeys(PROVIDERS, self.bin.resolve()))
+        self.assertEqual(resolve.call_args_list, [mock.call(p) for p in (*PROVIDERS, "aider")])
+        self.assertEqual(probe.executables, dict.fromkeys((*PROVIDERS, "aider"), self.bin.resolve()))
         probe.run = self.response
         with mock.patch("agent_bridge.orchestration.harness_probe.shutil.which",
                         side_effect=AssertionError("must use pinned path")):

@@ -74,6 +74,20 @@ class ReliabilityReportTests(unittest.TestCase):
         self.assertNotIn("RELIABILITY_REPORT_SECRET_SENTINEL", rendered)
         self.assertNotIn("pytest is not on PATH", rendered)
 
+    def test_aider_admission_codes_and_provider_are_reportable(self):
+        codes = ("aider_requires_explicit_tests",
+                 "aider_classification_or_kind_refused", "aider_harness_unavailable")
+        for code in codes:
+            job = self.execution / code
+            job.mkdir()
+            (job / "receipt.json").write_text(json.dumps({
+                "submitted_at": NOW - 1, "provider": "aider", "state": "failed",
+                "error": "ExecutionAdmissionError", "error_detail": code,
+            }))
+        report = self._report()["execution"]
+        self.assertEqual(report["by_provider"], {"aider": 3})
+        self.assertEqual(report["by_error_detail"], dict.fromkeys(codes, 1))
+
     def test_empty_state_is_reported_without_crashing(self):
         report = self._report()
         self.assertEqual(report["execution"]["by_state"], {})

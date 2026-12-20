@@ -49,6 +49,7 @@ from . import windows_privacy as wpv
 
 ALLOWED_CLASSIFICATIONS = frozenset({"synthetic", "public", "internal_nonclient"})
 CLIENT_DERIVED = "client_derived"
+AIDER_CLASSIFICATIONS = frozenset({"synthetic", "public", "internal_nonclient"})
 PROVIDER_FOR_CALLER = {"claude": "codex", "codex": "claude"}
 PROVIDERS_FOR_CALLER = {
     "claude": ("codex", "gemini"),
@@ -107,6 +108,8 @@ class Harnesses:
     # installation a named refusal rather than an implementation fallback.
     codex_review: Path | None = None
     provider_executable: Callable[[str], str | None] | None = None
+    aider: Path | None = None
+    aider_config: Path | None = None
     gemini: Path | None = None
     gemini_review: Path | None = None
     gemini_allowed_account_domains: tuple[str, ...] = ()
@@ -400,6 +403,11 @@ class SubprocessHarnessExecutor:
         is_review = request.get("kind") == "review"
         if is_review and provider not in {"codex", "gemini"}:
             raise ExecutionAdmissionError("review_provider_unsupported")
+        if provider == "aider":
+            if request["classification"] not in AIDER_CLASSIFICATIONS or is_review:
+                raise ExecutionAdmissionError("aider_classification_or_kind_refused")
+            if self.harnesses.aider is None:
+                raise ExecutionAdmissionError("aider_harness_unavailable")
         if provider == "gemini":
             req_harness = self.harnesses.gemini_review if is_review else self.harnesses.gemini
             if req_harness is None or not req_harness.is_absolute() or not req_harness.is_file():
@@ -457,6 +465,11 @@ class SubprocessHarnessExecutor:
                 argv += ["--classification", request["classification"],
                          "--model", request["model"], "--reasoning-effort", request["effort"],
                          "--tasks-dir", str(job_dir / "harness")]
+        elif provider == "aider":
+            argv += ["--classification", request["classification"], "--model", request["model"],
+                     "--task-root", str(job_dir / "harness")]
+            if self.harnesses.aider_config is not None:
+                argv += ["--config", str(self.harnesses.aider_config)]
         elif provider == "gemini":
             if not is_review:
                 argv += ["--classification", request["classification"],
@@ -479,7 +492,7 @@ class SubprocessHarnessExecutor:
         if provider == "gemini":
             for domain in self.harnesses.gemini_allowed_account_domains:
                 argv += ["--allowed-account-domain", domain]
-        if "execution" in self.client_derived_routes and not is_review:
+        if "execution" in self.client_derived_routes and not is_review and provider != "aider":
             argv += ["--client-derived-routes", "execution"]
         if request.get("exception_id") is not None and not is_review:
             argv += ["--exception-id", request["exception_id"]]
@@ -1303,8 +1316,10 @@ class ExecutionQueue:
         if exception_id is not None and (kind != "execution"
                                          or not send_binding.valid_exception_id(exception_id)):
             raise ExecutionAdmissionError("exception_id_invalid")
-        if caller not in PROVIDERS_FOR_CALLER or provider not in PROVIDERS_FOR_CALLER[caller]:
+        if caller not in PROVIDERS_FOR_CALLER or (provider != "aider" and provider not in PROVIDERS_FOR_CALLER[caller]):
             raise ExecutionAdmissionError("provider_not_eligible_for_caller")
+        if provider == "aider" and (classification not in AIDER_CLASSIFICATIONS or kind != "execution"):
+            raise ExecutionAdmissionError("aider_classification_or_kind_refused")
         if paid_fallback:
             raise ExecutionAdmissionError("paid_fallback_forbidden")
         if kind not in {"execution", "review"}:
@@ -1352,6 +1367,19 @@ class ExecutionQueue:
             brief_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ExecutionAdmissionError("brief_not_utf8") from exc
+        if provider == "aider":
+            from ..execution.aider_task import declared_files, settings, TaskError
+            try:
+                declared_files(brief_bytes)
+                config = getattr(getattr(self.executor, "harnesses", None), "aider_config", None)
+                cfg = settings(config if config is not None else (
+                    Path.home()/".agent-bridge"/"aider.json" if (Path.home()/".agent-bridge"/"aider.json").exists() else None))
+                if model not in cfg["models"]:
+                    raise TaskError("aider model not allowlisted")
+            except TaskError as exc:
+                raise ExecutionAdmissionError(str(exc)) from None
+            if not verify_argv:
+                raise ExecutionAdmissionError("aider_requires_explicit_tests")
         base = self._clean_text(base, "base")
         if kind == "review":
             head = self._clean_text(head, "head")
@@ -1850,7 +1878,7 @@ class ExecutionQueue:
                 if receipt is None or receipt.get("state") != "queued":
                     continue
                 provider = receipt.get("provider")
-                if provider in {"claude", "codex", "gemini"}:
+                if provider in {"claude", "codex", "gemini", "aider"}:
                     providers.add(provider)
         return providers
 

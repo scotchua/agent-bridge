@@ -25,8 +25,8 @@ Four things decide a route, in this order, and the order is the point:
 
 Anything that survives all four is dispatched. Anything that does not is
 retained by the assistant that asked, which is itself a decision with a
-reason, recorded like any other. There is no paid fallback here and no way to
-express one: ``ROUTES`` is the complete set.
+reason, recorded like any other. One paid route, ``aider``, exists for explicit implementation dispatch only;
+it never carries client_derived or unclassified work and is never auto-selected.
 """
 
 from __future__ import annotations
@@ -50,9 +50,8 @@ from ..localq.spool import QueueCaps
 #: back would cycle -- so both read the same ``QueueCaps`` default instead.
 MIN_LOCAL_IDLE_RATIO = QueueCaps().min_cpu_idle_ratio
 
-#: Every route that exists. A paid API route is not absent by configuration,
-#: it is absent from the vocabulary.
-ROUTES = ("claude", "codex", "gemini", "local")
+#: One paid route exists: aider, explicit implementation only, never client data.
+ROUTES = ("claude", "codex", "gemini", "local", "aider")
 PROVIDER_ROUTES = ("claude", "codex", "gemini")
 #: Not a route: the outcome where the asking assistant keeps the work.
 RETAIN = "retain"
@@ -70,6 +69,7 @@ CLASSIFICATIONS = ("synthetic", "public", "internal_nonclient",
                    "client_derived", "unclassified")
 #: What the two provider lanes accept, matching ``execution_queue`` exactly.
 PEER_CLASSIFICATIONS = frozenset({"synthetic", "public", "internal_nonclient"})
+AIDER_CLASSIFICATIONS = frozenset({"synthetic", "public", "internal_nonclient"})
 CLIENT_DERIVED_ROUTES = frozenset({"peer", "execution"})
 #: What the local worker accepts, matching ``localq.spool`` exactly. Wider
 #: than the peers' set: the local model runs on this machine, so client-derived
