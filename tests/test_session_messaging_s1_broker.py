@@ -89,8 +89,12 @@ class BrokerTests(unittest.TestCase):
         self.assertTrue(lifecycle.acquire('one', 'w'))
         self.assertTrue(broker.wake_lease('one'))
         self.assertFalse(broker.wake_lease('two'))
-        broker.cancel_sink('one')
-        self.assertTrue(take_cancel_request(root / 'cancel.db', 'one'))
+        broker.cancel_sink('one')  # written off the hook's reply path
+        import threading, time
+        for t in threading.enumerate():
+            if t.name == 'session-cancel-write':
+                t.join(5)
+        self.assertTrue(take_cancel_request(root / 'cancel.db', 'one', 'w', 0))
         self.assertFalse(take_cancel_request(root / 'cancel.db', 'one'))
 
     def test_hook_client_surfaces_wake_running(self):

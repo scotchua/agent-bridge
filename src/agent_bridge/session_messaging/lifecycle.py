@@ -91,24 +91,34 @@ def cancel_active_wake(cancel_path, lifecycle_path, session, clock=time.time):
         return True
 
 
-def _take(db, session, wake, created):
+def _take(db, session, wake, created, own_only=False):
     if wake is None:
         honoured = bool(db.execute('SELECT 1 FROM cancel_requests_v2 WHERE session=?', (session,)).fetchone())
-    else:
-        honoured = bool(db.execute('SELECT 1 FROM cancel_requests_v2 WHERE session=? AND (wake=? OR (wake IS NULL AND requested>=?))',
-                                   (session, wake, created if created is not None else 0)).fetchone())
-    # Only one wake per session can be active, so every other row is stale.
-    db.execute('DELETE FROM cancel_requests_v2 WHERE session=?', (session,))
+        db.execute('DELETE FROM cancel_requests_v2 WHERE session=?', (session,))
+        return honoured
+    if own_only:
+        # S1R-3: a wake that already released its lease removes only rows
+        # naming it. Unattributed rows may belong to a successor wake.
+        return db.execute('DELETE FROM cancel_requests_v2 WHERE session=? AND wake=?', (session, wake)).rowcount > 0
+    created = created if created is not None else 0
+    match = 'session=? AND (wake=? OR (wake IS NULL AND requested>=?))'
+    honoured = bool(db.execute('SELECT 1 FROM cancel_requests_v2 WHERE ' + match, (session, wake, created)).fetchone())
+    db.execute('DELETE FROM cancel_requests_v2 WHERE ' + match, (session, wake, created))
+    # While this wake holds the lease it is the session's only active wake, so
+    # rows naming another wake, and unattributed rows older than this wake,
+    # are stale for every later wake too.
+    db.execute('DELETE FROM cancel_requests_v2 WHERE session=? AND ((wake IS NOT NULL AND wake<>?) OR (wake IS NULL AND requested<?))',
+               (session, wake, created))
     return honoured
 
 
-def take_cancel_request(path, session, wake=None, created=None):
+def take_cancel_request(path, session, wake=None, created=None, own_only=False):
     """Consume the session's requests; True if one applies to this wake."""
     if not Path(path).exists():
         return False
     with _cancel_db(path) as db:
         db.execute('BEGIN IMMEDIATE')
-        return _take(db, session, wake, created)
+        return _take(db, session, wake, created, own_only)
 
 
 class CancelGate:

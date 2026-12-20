@@ -67,12 +67,12 @@ class WakeCoordinator:
         with self._locks_guard:
             return self._launch_locks.setdefault(wake, threading.RLock())
 
-    def _cancel_pending(self, session, wake=None):
+    def _cancel_pending(self, session, wake=None, own_only=False):
         if self.cancel_path is None:
             return False
         from .lifecycle import take_cancel_request
         try:
-            return take_cancel_request(self.cancel_path, session, wake, self.lifecycle.created(wake) if wake else None)
+            return take_cancel_request(self.cancel_path, session, wake, self.lifecycle.created(wake) if wake else None, own_only)
         except Exception:
             return True  # fail closed: an unreadable request store cancels
 
@@ -150,9 +150,9 @@ class WakeCoordinator:
                 self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'invalid')
             try:
                 released = self.lifecycle.finish(wake_id)
-                # S1R-3: drain after the lease is released; the broker writes
-                # no new request once no wake is active.
-                self._cancel_pending(target_session_id, wake_id)
+                # S1R-3: drain only this wake's own rows after release; a
+                # successor wake's requests are left for it.
+                self._cancel_pending(target_session_id, wake_id, own_only=True)
                 return WakeResult('deferred', released, wake_id)
             finally:
                 self._retire(wake_id, delivering=True)
@@ -175,7 +175,7 @@ class WakeCoordinator:
                     owned = 'unknown'
                 if owned != 'closed':
                     released = self.lifecycle.finish(wake_id)
-                    self._cancel_pending(target_session_id, wake_id)
+                    self._cancel_pending(target_session_id, wake_id, own_only=True)
                     return WakeResult('deferred', released, wake_id)
                 wrapped = self.messages.read(message_id, target_session_id, mark=False)
                 if not wrapped or wrapped == WITHHELD:
@@ -227,10 +227,14 @@ class WakeCoordinator:
                 # durable cancel request together with the other stop signals.
                 # The whole decision, including the launching transition, is
                 # made while the gate holds the cancel store's write lock.
+                # The cancel decision is committed under the gate before the
+                # launching transition, so a failed commit never leaves a
+                # launch record. A request written after the gate names this
+                # wake and the watcher, which checks at once, stops the run.
                 if self._launch_gate(target_session_id, wake_id, lambda requested: (
                         requested or wake_id in self._cancelled
-                        or not self.switches.is_enabled(target_session_id)
-                        or not self.lifecycle.launching(wake_id, target.provider))):
+                        or not self.switches.is_enabled(target_session_id))) \
+                        or not self.lifecycle.launching(wake_id, target.provider):
                     # Not launched: the message goes back, held if stopped.
                     self.messages.unmark(message_id, target_session_id, stamp)
                     if not self.switches.is_enabled(target_session_id):

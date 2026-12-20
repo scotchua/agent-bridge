@@ -102,15 +102,18 @@ class WakeTests(unittest.TestCase):
         self.coordinator.cancel_poll = 0.02
         coordinator = self.coordinator
         broker_done = threading.Event()
-        launching = self.lifecycle.launching
-        def launching_while_broker_writes(wake, provider):
-            def broker():
-                cancel_active_wake(coordinator.cancel_path, self.lifecycle.path, 'target')
-                broker_done.set()
-            threading.Thread(target=broker, daemon=True).start()
-            self.assertFalse(broker_done.wait(0.3))  # blocked by the gate's lock
-            return launching(wake, provider)
-        self.lifecycle.launching = launching_while_broker_writes
+        blocked = []
+        gate = coordinator._launch_gate
+        def broker_writes_inside_gate(session, wake, decide):
+            def decide_while_broker_writes(requested):
+                def broker():
+                    cancel_active_wake(coordinator.cancel_path, self.lifecycle.path, 'target')
+                    broker_done.set()
+                threading.Thread(target=broker, daemon=True).start()
+                blocked.append(not broker_done.wait(0.3))  # held by the gate's lock
+                return decide(requested)
+            return gate(session, wake, decide_while_broker_writes)
+        coordinator._launch_gate = broker_writes_inside_gate
         def wait(handle, timeout):
             self.assertTrue(broker_done.wait(5))
             for _ in range(200):
@@ -120,8 +123,38 @@ class WakeTests(unittest.TestCase):
             raise AssertionError('watcher did not cancel')
         self.adapter.wait = wait
         result = self.deliver()
+        self.assertEqual(blocked, [True])     # not the fail-closed path
+        self.assertTrue(self.adapter.prompt)  # the run started; the watcher stopped it
         self.assertEqual(result.outcome, 'cancelled')
         self.assertIsNone(result.reply_id)
+
+    def test_released_wake_never_drains_a_successors_request(self):
+        """S1R-3: a busy-exit drain removes only its own wake's rows."""
+        from agent_bridge.session_messaging.lifecycle import request_cancel, take_cancel_request
+        path = Path(self.lifecycle.path).parent/'cancel2.db'
+        request_cancel(path, 's', clock=lambda: 50, wake='B')
+        request_cancel(path, 's', clock=lambda: 60)
+        self.assertFalse(take_cancel_request(path, 's', 'A', 10, own_only=True))
+        self.assertTrue(take_cancel_request(path, 's', 'B', 40))
+        self.assertFalse(take_cancel_request(path, 's', 'B', 40))
+
+    def test_failed_gate_commit_leaves_no_launch_record(self):
+        """S1R-3: the launching transition happens only after the gate commits."""
+        import sqlite3
+        from unittest.mock import patch as mpatch
+        from agent_bridge.session_messaging import lifecycle as lc
+        self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
+        calls = []
+        launching = self.lifecycle.launching
+        self.lifecycle.launching = lambda *a: calls.append(a) or launching(*a)
+        def bad_exit(gate, kind, value, tb):
+            gate.db.close()
+            raise sqlite3.OperationalError('disk I/O error')
+        with mpatch.object(lc.CancelGate, '__exit__', bad_exit):
+            result = self.deliver()
+        self.assertEqual(calls, [])
+        self.assertIn(result.outcome, ('cancelled', 'deferred'))
+        self.assertIsNone(self.adapter.prompt)
 
     def test_broker_cancel_request_during_wait_cancels_wake(self):
         """S1R-3: the coordinator consumes the broker's cancel request and stops the active wake."""
@@ -169,10 +202,11 @@ class WakeTests(unittest.TestCase):
         self.assertFalse(gate.route_enabled('codex_resume', 'codex', '/elsewhere'))
 
     def _cancel_store(self):
-        from agent_bridge.session_messaging.lifecycle import request_cancel, take_cancel_request
+        from agent_bridge.session_messaging.lifecycle import cancel_active_wake, take_cancel_request
         self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
         self.coordinator.cancel_poll = 3600
-        return (lambda: request_cancel(self.coordinator.cancel_path, 'target')), (lambda: take_cancel_request(self.coordinator.cancel_path, 'target'))
+        # The broker's real write: a request bound to whichever wake is active.
+        return (lambda: cancel_active_wake(self.coordinator.cancel_path, self.lifecycle.path, 'target')), (lambda: take_cancel_request(self.coordinator.cancel_path, 'target'))
 
     def test_launch_gate_catches_cancel_during_cap_reservation(self):
         """S1R-3 new approach: one locked check right before start."""
