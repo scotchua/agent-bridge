@@ -8,6 +8,7 @@ merges, or injects work into a desktop conversation.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import functools
 import json
@@ -42,7 +43,8 @@ from agent_bridge.bounded_capture import capture_process
 from ..execution import claude_config, gemini_sessions, verify_policy
 from . import autoroute
 from ..execution import job_source
-from .. import claude_token, send_binding, model_resolver, model_rejection_memory
+from .. import claude_token, config as bridge_config, send_binding, model_resolver, model_rejection_memory
+from ..rulebook import attach as rulebook_attach
 from ..capacity_router import RoutingError, StageRouter
 from . import windows_privacy as wpv
 
@@ -532,11 +534,25 @@ class SubprocessHarnessExecutor:
         if self.state_root:
             env["AGENT_BRIDGE_STATE_ROOT"] = self.state_root
         env.update(claude_token.disable_child_env())
-        _append_step(job_dir, STEP_PROVIDER_SPAWNED, "begin", time.time(), _attempt_of(job_dir))
-        process = subprocess.Popen(argv, cwd=job_dir if pinned_job_source else request["repo"], env=env,
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, start_new_session=True,
-                                   shell=False)
+        # Only the worker selects the rulebook. Keep the admitted file and
+        # request unchanged, and pass a snapshot so later edits cannot race
+        # the scan or leak rule text through argv or the environment.
+        try:
+            section, evidence = rulebook_attach.build(bridge_config.load().rulebook)
+        except (OSError, ValueError):
+            section, evidence = "", rulebook_attach.skipped("configuration unavailable")
+        evidence['offered'] = evidence.pop('attached')
+        with (tempfile.TemporaryFile(dir=job_dir) if section else nullcontext(subprocess.DEVNULL)) as stream:
+            if section:
+                data = section.encode("utf-8")
+                stream.write(data)
+                stream.seek(0)
+                env[rulebook_attach.DISPATCH_DIGEST] = rulebook_attach.dispatch_digest(request["brief_sha256"], data)
+            _append_step(job_dir, STEP_PROVIDER_SPAWNED, "begin", time.time(), _attempt_of(job_dir))
+            process = subprocess.Popen(argv, cwd=job_dir if pinned_job_source else request["repo"], env=env,
+                                       stdin=stream, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, start_new_session=True,
+                                       shell=False)
         _record_harness_process(job_dir, process.pid)
         _append_step(job_dir, STEP_PROVIDER_SPAWNED, "commit", time.time(), _attempt_of(job_dir))
         # ``total_timeout_seconds`` is admitted from the complete phase
@@ -596,7 +612,7 @@ class SubprocessHarnessExecutor:
                 "stdout_sha256": capture.stdout.sha256,
                 "stderr_sha256": capture.stderr.sha256,
                 "stdout_bytes": capture.stdout.bytes, "stderr_bytes": capture.stderr.bytes,
-                **summary}
+                "rulebook": evidence, **summary}
 
 
 #: The only harness status that means the work is done and verified. Every
@@ -2039,6 +2055,9 @@ class ExecutionQueue:
             outcome = self.executor(request, selected)
             _append_step(selected, "provider_exited", "commit", self.clock(), attempt)
             validate_outcome(outcome)
+            if "rulebook" in outcome:
+                outcome = dict(outcome)
+                receipt["rulebook"] = outcome.pop("rulebook")
             receipt.update(
                 state="complete" if outcome_is_success(outcome) else "failed",
                 harness=outcome, finished_at=self.clock())

@@ -81,6 +81,22 @@ class Config:
         # become permissive merely because a particular process has not yet
         # asked about classifications.
         self.client_derived_routes
+        self.rulebook
+
+    @property
+    def rulebook(self) -> dict[str, Any]:
+        value = self.raw.get("rulebook", {})
+        if not isinstance(value, dict) or set(value) - {"path", "brief_files", "max_brief_bytes"}:
+            raise ValueError("rulebook must be an object with supported keys")
+        if "path" in value and (not isinstance(value["path"], str) or not value["path"].strip()):
+            raise ValueError("rulebook.path must be a nonempty string")
+        if "brief_files" in value and (not isinstance(value["brief_files"], list) or
+                any(not isinstance(name, str) or not name for name in value["brief_files"])):
+            raise ValueError("rulebook.brief_files must be a list of nonempty strings")
+        cap = value.get("max_brief_bytes", 24000)
+        if not isinstance(cap, int) or isinstance(cap, bool) or cap < 75:
+            raise ValueError("rulebook.max_brief_bytes must be an integer of at least 75")
+        return dict(value)
 
     # ---- scalars -------------------------------------------------------
     @property

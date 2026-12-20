@@ -232,7 +232,8 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
     except codex_task.wpv.PrivacyError as exc:
         raise TaskError(f"review job directory could not be protected [{exc.reason}]") from exc
     worktree = job / "worktree"
-    prompt = build_prompt(brief_text, review)
+    rules = codex_task.rulebook_attach.read_dispatch(raw_brief)
+    prompt = rules + build_prompt(brief_text, review)
     receipt: dict[str, Any] = {
         "schema": 1, "status": "running", "repo": str(repo.resolve()),
         **{key: review[key] for key in ("base", "head", "merge_base", "tree", "paths", "diff_sha256")},
@@ -243,6 +244,8 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
         "reviewer_provider": reviewer_provider, "classification": classification,
         "started_at": time.time(),
     }
+    if rules:
+        receipt['rulebook'] = {'attached': True}
     codex_task._atomic_json(job / "receipt.json", receipt)
     cleanup = False
     try:

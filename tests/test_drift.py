@@ -98,6 +98,31 @@ class IsolatedDriftTests(unittest.TestCase):
             return completed()
         return run
 
+    def test_doctor_reports_rulebook_without_holding_work(self):
+        from agent_bridge.rulebook import cli, init
+        root = self.home / "rules"
+        init.initialize(root)
+        bridge = self.bridge(self.home / "codex")
+        bridge.rulebook = {}
+
+        def check_line(expected):
+            report = drift.doctor(str(self.config), home=str(self.home), bridge=bridge,
+                                  runner=self.runner([]), live_components=set())
+            self.assertFalse(any("rulebook" in item.lower() for item in report["needs_you"]))
+            with mock.patch.object(drift, "doctor", return_value=report), mock.patch("builtins.print") as output:
+                drift.main([])
+            lines = [call.args[0] for call in output.call_args_list if call.args[0].startswith("Rulebook:")]
+            self.assertEqual(lines, [expected])
+
+        check_line("Rulebook: unset")
+        bridge.rulebook = {"path": str(root)}
+        check_line("Rulebook: ok (version 1)")
+        policy = root / "TEAM-POLICY.md"
+        policy.write_text("Version: 1\nuser@example.com\n")
+        check_line("Rulebook: broken (manifest hash mismatch)")
+        cli.refresh(root)
+        check_line("Rulebook: flagged (scan_flagged)")
+
     def test_ollama_version_is_stable_when_server_stops(self) -> None:
         executable = str(self.bin / "ollama")
         server_up = mock.Mock(return_value=completed("ollama version is 0.40.18\n"))

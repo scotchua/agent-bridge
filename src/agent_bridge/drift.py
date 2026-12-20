@@ -1421,7 +1421,11 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     _quick_cache.clear()
     _clear_version_probe_failures(home, current, baseline)
     needs.extend(_quality_attention(current.get("config_path")))
+    from .rulebook import attach as rulebook_attach
+    settings = getattr(bridge, "rulebook", {})
+    _, rulebook = rulebook_attach.build(settings if isinstance(settings, dict) else {})
     return {"ok": not needs, "inventory": current, "consumers": current.get("consumers", []), "changed": changed, "moved": _moved(current, baseline), "requalified": sorted(passed), "needs_you": needs, "checks": checked,
+            "rulebook": {key: rulebook[key] for key in ("rulebook_status", "manifest_version", "scan_result")},
             "launcher_python": launcher_python, "runtime_revisions": runtime,
             "changed_during_checks": sorted(changed_during_checks)}
 
@@ -2273,6 +2277,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.json: print(json.dumps(report, sort_keys=True))
     elif not args.quiet:
         for line in report["needs_you"]: print(line)
+        rulebook = report.get("rulebook", {})
+        status = rulebook.get("rulebook_status", "unset")
+        if status == "ok":
+            print(f"Rulebook: ok (version {rulebook.get('manifest_version')})")
+        elif status == "scan_flagged":
+            print("Rulebook: flagged (scan_flagged)")
+        elif status == "unset":
+            print("Rulebook: unset")
+        else:
+            print(f"Rulebook: broken ({status})")
         runtime = report.get("launcher_python", {})
         issue = runtime.get("recorded_issue") if isinstance(runtime, dict) else None
         if issue:

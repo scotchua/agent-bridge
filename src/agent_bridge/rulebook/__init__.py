@@ -1,0 +1,1 @@
+"""Portable shared rulebook utilities."""

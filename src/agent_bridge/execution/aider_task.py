@@ -325,7 +325,11 @@ def run_task(*,brief:Path,repo:Path,task_root:Path,aider_bin:Path,
         key = keychain_key()
         redact = lambda data: data.replace(key.encode(), b"[REDACTED]")
         preflight(key, model)
-        message = home/"brief.txt"; message.write_bytes(raw)
+        message = home/"brief.txt"
+        rules = common.rulebook_attach.read_dispatch(raw)
+        if rules:
+            receipt['rulebook'] = {'attached': True}
+        message.write_bytes(rules + raw)
         model_settings = home/"models.json"
         model_settings.write_text(json.dumps([{
             "name": m, "edit_format": "diff", "extra_params": {"extra_body": {

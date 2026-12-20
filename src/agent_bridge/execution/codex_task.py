@@ -66,6 +66,8 @@ except ImportError:  # The orchestration worker invokes this file directly.
     from agent_bridge.errors import BrokerError
     from agent_bridge.execution import codex_promotion, hostenv, job_source, verification_diagnostics, verify_policy
 
+from agent_bridge.rulebook import attach as rulebook_attach
+
 class TaskError(RuntimeError): pass
 class ModelUnavailable(TaskError):
     def __init__(self, detail, rejection):
@@ -857,6 +859,9 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
         last_message_file=job/"codex-last-message.txt"
         codex_env={**codex_runtime_env,"CODEX_HOME":str(codex_home)}
         outbound=("TASK BRIEF\n\n"+brief_text+STATUS_INSTRUCTION).encode()
+        rules = rulebook_attach.read_dispatch(raw)
+        if rules:
+            receipt['rulebook'] = {'attached': True}
         deadline=time.monotonic()+timeout
         thread_id=None
         previous_hash=None
@@ -873,7 +878,10 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
             argv=(_resume_command(codex_bin,model,reasoning_effort,gen,last_message_file,thread_id)
                   if resumed else _command(codex_bin,model,reasoning_effort,gen,last_message_file))
             if last_message_file.exists(): last_message_file.unlink()
-            _release_send(outbound,"codex",classification,job,client_derived_routes,exception_id)
+            outbound = rulebook_attach.release_payload(
+                outbound, rules, _release_send, "codex", classification, job,
+                client_derived_routes, exception_id=exception_id)
+            rules = b""
             remaining=deadline-time.monotonic()
             if remaining <= 0:
                 receipt["stop_reason"]="timeout"
