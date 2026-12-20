@@ -131,6 +131,10 @@ class BrokerTests(unittest.TestCase):
         request_cancel(path, 'one', clock=lambda: 91, wake='b')
         self.assertFalse(take_cancel_request(path, 'one', 'a', created=100))
         self.assertTrue(take_cancel_request(path, 'one', 'b', created=90))
+        # Any clock gap at all: a's drain never removes b's row.
+        request_cancel(path, 'one', clock=lambda: 0, wake='b')
+        self.assertFalse(take_cancel_request(path, 'one', 'a', created=10 ** 9))
+        self.assertTrue(take_cancel_request(path, 'one', 'b', created=0))
 
     def test_negative_probe_keeps_no_cache_entry(self):
         from agent_bridge.session_messaging.launcher import build_broker

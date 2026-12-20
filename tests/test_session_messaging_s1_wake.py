@@ -90,7 +90,9 @@ class WakeTests(unittest.TestCase):
         request_cancel(self.coordinator.cancel_path, 'target', clock=lambda: 0, wake='released-wake')
         request_cancel(self.coordinator.cancel_path, 'target', clock=lambda: 0)  # unattributed, older than any wake
         self.assertEqual(self.deliver().outcome, 'reply_posted')
-        self.assertFalse(take_cancel_request(self.coordinator.cancel_path, 'target'))
+        # The stale row names the released wake, so it matches no other wake.
+        self.assertFalse(take_cancel_request(self.coordinator.cancel_path, 'target', 'another-wake', 0))
+        self.assertTrue(take_cancel_request(self.coordinator.cancel_path, 'target', 'released-wake', 0))
         # With no active wake the broker writes nothing at all.
         self.assertFalse(cancel_active_wake(self.coordinator.cancel_path, self.lifecycle.path, 'target'))
         self.assertFalse(take_cancel_request(self.coordinator.cancel_path, 'target'))

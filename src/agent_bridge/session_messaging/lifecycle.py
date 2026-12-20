@@ -29,7 +29,6 @@ class WakeState(str, Enum):
 
 
 FAILED_PROBE = object()
-STALE_NAMED_ROW_SECONDS = 86400
 
 
 def probe_active_wake(path, session):
@@ -130,13 +129,14 @@ def _take(db, session, wake, created, own_only=False):
     match = 'session=? AND (wake=? OR (wake IS NULL AND requested>=?))'
     honoured = bool(db.execute('SELECT 1 FROM cancel_requests_v2 WHERE ' + match, (session, wake, created)).fetchone())
     db.execute('DELETE FROM cancel_requests_v2 WHERE ' + match, (session, wake, created))
-    # A row naming another wake can only ever match that wake, so it is never
-    # purged by this one (a wall-clock comparison could misjudge a successor's
-    # row). Such rows are dropped only once they are a day older than this
-    # wake, a backstop against growth. Unattributed rows older than this wake
-    # belong to earlier wakes and are stale.
-    db.execute('DELETE FROM cancel_requests_v2 WHERE session=? AND ((wake IS NULL AND requested<?) OR (wake<>? AND requested<?))',
-               (session, created, wake, created - STALE_NAMED_ROW_SECONDS))
+    # A row naming another wake can only ever match that wake, so this wake
+    # never deletes it: no clock comparison can tell a successor's row from a
+    # predecessor's. Each wake removes its own rows when it drains, so the
+    # only rows left behind are late writes for an already released wake, one
+    # per such race, which match nothing. Unattributed rows older than this
+    # wake belong to earlier wakes and are stale.
+    db.execute('DELETE FROM cancel_requests_v2 WHERE session=? AND wake IS NULL AND requested<?',
+               (session, created))
     return honoured
 
 
