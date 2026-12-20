@@ -1,0 +1,104 @@
+"""Offline launch descriptions. These adapters do not enable a wake route."""
+from dataclasses import dataclass
+import os
+
+
+# Launch.env is the COMPLETE wake environment. Only these names pass through
+# from the parent; everything else (tokens, API keys, CLAUDE_CONFIG_DIR, host
+# origin/entrypoint stamps) is dropped. U4-1, Claude review of u4.
+INHERITED_ENV = ('PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'TMPDIR')
+ORIGIN_ENV = ('CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CONFIG_DIR')
+
+
+def launch_env(overrides=None, parent=None, *, allowed_overrides=(*INHERITED_ENV, 'CODEX_HOME')):
+    parent = os.environ if parent is None else parent
+    env = {key: parent[key] for key in INHERITED_ENV if key in parent}
+    env.update({key: value for key, value in (overrides or {}).items() if key in allowed_overrides})
+    for key in ORIGIN_ENV:
+        env.pop(key, None)
+    return env
+
+
+@dataclass(frozen=True)
+class Launch:
+    argv: tuple[str, ...]
+    env: dict[str, str]
+    cwd: str
+    stdin: str
+
+
+class CodexAdapter:
+    def __init__(self, home, model, *, runner=None):
+        self.home, self.model, self.runner = str(home), model, runner
+
+    def build(self, session_record, prompt, ceiling):
+        if session_record.provider != 'codex' or ceiling != 'read-only' or not self.model:
+            raise ValueError('unsupported Codex wake')
+        return Launch(('codex', 'exec', 'resume', session_record.session_id,
+                       '-m', self.model, '-c', 'sandbox_mode="danger-full-access"',
+                       '-c', 'approval_policy="never"', '--json', '-'),
+                      launch_env({'CODEX_HOME': self.home}, allowed_overrides=('CODEX_HOME',)), session_record.cwd, prompt)
+
+    def start(self, wake_id, session_record, prompt, ceiling):
+        launch = self.build(session_record, prompt, ceiling)
+        if self.runner is None or not hasattr(self.runner, 'start'):
+            raise RuntimeError('wakes unavailable: launch not verified')
+        return self.runner.start(launch)
+
+    def wait(self, handle, timeout):
+        outcome, reply = self.runner.wait(handle, timeout)
+        return outcome, reply, [None]
+
+    def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
+        # Launch verification, hook checks, R16 accounting and lifecycle tracking
+        # are not implemented. A runner here is an offline test double only.
+        if self.runner is None:
+            raise RuntimeError('Codex wakes unavailable: launch not verified')
+        outcome, reply = self.runner(self.build(session_record, prompt, ceiling), timeout)
+        return outcome, reply, [None]
+
+
+# Spec r11 R11-1 (Scott 2026-12-17): Claude wakes run on the real Claude
+# configuration and login. No CLAUDE_CONFIG_DIR override, no copied or second
+# login. Files the wake profile must deny reading; the build adds any other
+# file it measures as holding login state.
+CLAUDE_CREDENTIAL_READ_DENY = ('~/.claude/.credentials.json',)
+
+
+class ClaudeAdapter:
+    def __init__(self, wake_dir, *, real_config_verified=False, runner=None):
+        # wake_dir: the unique wake-owned cwd (R11-1a); the fork lands in the
+        # projects subdirectory that path maps to.
+        self.wake_dir, self.real_config_verified, self.runner = (
+            str(wake_dir), real_config_verified, runner)
+
+    def build(self, session_record, prompt, ceiling):
+        if not self.real_config_verified:
+            # Stays False until R11-1 (a)-(e) are measured and reviewed; the
+            # flag is not evidence.
+            raise RuntimeError('Claude wakes unavailable: real config unverified')
+        if session_record.provider != 'claude' or ceiling != 'read':
+            raise ValueError('unsupported Claude wake')
+        return Launch(('claude', '-p', '--resume', session_record.session_id,
+                       '--fork-session', '--add-dir', session_record.cwd,
+                       '--allowedTools', 'Read,Grep,Glob',
+                       '--disallowedTools', 'Bash,Edit,Write,NotebookEdit,Agent,Task',
+                       '--output-format', 'stream-json', '--', prompt),
+                      launch_env(allowed_overrides=()), self.wake_dir, '')
+
+    def start(self, wake_id, session_record, prompt, ceiling):
+        launch = self.build(session_record, prompt, ceiling)
+        if self.runner is None or not hasattr(self.runner, 'start'):
+            raise RuntimeError('wakes unavailable: launch not verified')
+        return self.runner.start(launch)
+
+    def wait(self, handle, timeout):
+        outcome, reply = self.runner.wait(handle, timeout)
+        return outcome, reply, [None]
+
+    def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
+        launch = self.build(session_record, prompt, ceiling)
+        if self.runner is None:
+            raise RuntimeError('Claude wakes unavailable: launch not verified')
+        outcome, reply = self.runner(launch, timeout)
+        return outcome, reply, [None]

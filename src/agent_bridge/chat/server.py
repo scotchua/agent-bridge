@@ -1,6 +1,7 @@
 """Loopback-only authenticated JSON API and explicit static asset allowlist."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 from pathlib import Path
 import secrets
 import threading
@@ -8,12 +9,16 @@ import time
 from urllib.parse import urlsplit
 from .storage import PARTICIPANTS
 from .policy import RoomPolicy
+from .session_view import render as render_sessions
 
 ASSETS = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'), '/pending.js': ('pending.js', 'text/javascript'), '/style.css': ('style.css', 'text/css')}
 ASSETS.update({'/peer-rounds': ('peer-rounds.html', 'text/html'), '/peer-rounds.js': ('peer-rounds.js', 'text/javascript')})
 
 
-def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rounds=None, rounds_token=None) -> ThreadingHTTPServer:
+def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rounds=None, rounds_token=None, *, session_messaging_enabled=False, session_coordinator=None, session_coordinator_factory=None) -> ThreadingHTTPServer:
+    if session_messaging_enabled is True and session_coordinator is None and session_coordinator_factory is not None:
+        session_coordinator = session_coordinator_factory()
+    session_ui = session_messaging_enabled is True and session_coordinator is not None
     policy = policy or RoomPolicy(False)
     participant_ids = tuple(getattr(rounds, 'participants', None) or getattr(store, 'participants', PARTICIPANTS))
     cache, cache_lock = {}, threading.Lock()
@@ -64,6 +69,10 @@ def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rou
             # foreign Origin is still refused, and POST below remains strict.
             if path.startswith('/api/') and self.headers.get('Origin') not in (None, origin):
                 return self.send(403, {'error': 'Local origin required'})
+            if self.command == 'GET' and session_ui and path in ('/sessions', '/sessions.js'):
+                name = 'sessions.html' if path == '/sessions' else 'sessions.js'
+                mime = 'text/html' if path == '/sessions' else 'text/javascript'
+                return self.send(200, (Path(__file__).parent / 'static' / name).read_bytes(), mime)
             if self.command == 'GET' and path in ASSETS:
                 name, mime = ASSETS[path]
                 return self.send(200, (Path(__file__).parent / 'static' / name).read_bytes(), mime)
@@ -91,7 +100,20 @@ def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rou
                     if not isinstance(body, dict):
                         raise ValueError('JSON object required')
                 parts = path.strip('/').split('/')
-                if rounds is not None and parts[:2] == ['api', 'peer-rounds']:
+                if session_ui and path == '/api/sessions' and self.command == 'GET':
+                    return self.send(200, render_sessions(session_coordinator), 'text/html')
+                elif session_ui and len(parts) == 5 and parts[:3] == ['api', 'sessions', 'threads'] and parts[4] == 'continue' and self.command == 'POST':
+                    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', parts[3]) or session_coordinator.caps is None:
+                        raise ValueError('Invalid thread')
+                    session_coordinator.caps.continue_thread(parts[3])
+                    result = {'ok': True}
+                elif session_ui and path == '/api/sessions/stop' and self.command == 'POST':
+                    result = {'ok': session_coordinator.stop_all()}
+                elif session_ui and len(parts) == 4 and parts[:2] == ['api', 'sessions'] and parts[3] == 'stop' and self.command == 'POST':
+                    if session_coordinator.registry.lookup_session(parts[2]) is None:
+                        raise ValueError('Unknown session')
+                    result = {'ok': session_coordinator.stop_session(parts[2])}
+                elif rounds is not None and parts[:2] == ['api', 'peer-rounds']:
                     if len(parts) != 4 or parts[2] not in participant_ids:
                         return self.send(404, {'error': 'Not found'})
                     caller, action = parts[2:]
@@ -172,5 +194,6 @@ def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rou
         do_POST = handle_request
 
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    server.session_coordinator = session_coordinator
     server.daemon_threads = True
     return server

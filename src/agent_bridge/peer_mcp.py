@@ -67,8 +67,22 @@ def schema(properties, required):
     return {'type': 'object', 'additionalProperties': False, 'properties': properties, 'required': required}
 
 
+def broker_resolver(socket_path, registry):
+    def resolve():
+        try:
+            from .session_messaging.launcher import request
+            result = request(socket_path, {'action': 'identity'})
+            if not isinstance(result, dict) or result.get('ok') is not True:
+                return None
+            record = registry.lookup_session(result.get('session_id'))
+            return record if record and record.provider == result.get('provider') else None
+        except Exception:
+            return None
+    return resolve
+
+
 class PeerServer(Server):
-    def __init__(self, caller, client):
+    def __init__(self, caller, client, *, session_messaging_enabled=False, registry=None, messages=None, resolver=None, session_forward=None):
         registered = client.registered_participants() if hasattr(client, 'registered_participants') else getattr(client, 'participants', PARTICIPANTS)
         if caller not in registered: raise ValueError('Unknown caller')
         self.caller, self.client = caller, client
@@ -92,6 +106,10 @@ class PeerServer(Server):
                 'description': 'Inspect existing adapter readiness without sending a question.',
                 'inputSchema': schema({}, []), 'handler': client.status},
         }
+
+        if session_messaging_enabled is True:
+            from .session_messaging.mcp_tools import tools, unavailable_resolver
+            self.tools.update(tools(registry, messages, resolver or unavailable_resolver, forward=session_forward))
 
     def handle(self, message):
         # The original initialize response assumes exactly two callers. Keep its
@@ -129,7 +147,16 @@ def main(argv=None):
     parser.add_argument('action', nargs='?', choices=['mcp', 'prepare', 'read', 'status'], default='mcp')
     parser.add_argument('--round-id')
     args = parser.parse_args(argv)
-    server = PeerServer(args.caller, RoomClient(args.caller, args.state_dir))
+    from . import config
+    messaging = config.load().raw.get('session_messaging', {})
+    enabled = isinstance(messaging, dict) and messaging.get('enabled') is True
+    forward = None
+    if enabled:
+        from .session_messaging.launcher import request
+        def forward(name, arguments):
+            return request(messaging.get('socket'), {'action': name, 'arguments': arguments})
+    server = PeerServer(args.caller, RoomClient(args.caller, args.state_dir),
+                        session_messaging_enabled=enabled, session_forward=forward)
     if args.action == 'mcp': return server.serve()
     try:
         if args.action == 'prepare':

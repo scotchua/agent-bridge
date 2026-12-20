@@ -1,0 +1,293 @@
+"""Opt-in launcher helpers for session messaging (internal_nonclient)."""
+
+import argparse
+import json
+import os
+import select
+import socket
+import sys
+import time
+import threading
+import sqlite3
+from pathlib import Path
+
+from .. import config
+
+
+def settings():
+    value = config.load().raw.get('session_messaging', {})
+    return value if isinstance(value, dict) else {}
+
+
+def request(path, payload, timeout=0.5):
+    deadline = time.monotonic() + timeout
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(os.fspath(path))
+        # Security: send nothing until the listener is proven to run as this
+        # account, so a substituted socket cannot receive message data.
+        from .broker import PeerCredentials
+        try:
+            if PeerCredentials().uid(sock) != os.geteuid():
+                return None
+        except OSError:
+            return None
+        sock.sendall(json.dumps(payload).encode('utf-8') + b'\n')
+        data = b''
+        while b'\n' not in data and len(data) <= 65536:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            sock.settimeout(remaining)
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > 65536 or b'\n' not in data:
+            return None
+        return json.loads(data.split(b'\n', 1)[0])
+
+
+def start_hook():
+    try:
+        cfg = settings()
+        if cfg.get('enabled') is not True or not isinstance(cfg.get('socket'), str):
+            return 0
+        deadline = time.monotonic() + 0.5
+        data = b''
+        while len(data) <= 65536:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([sys.stdin], [], [], remaining)[0]:
+                return 0
+            chunk = os.read(sys.stdin.fileno(), 4096)
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > 65536:
+            return 0
+        payload = json.loads(data)
+        session_id = payload.get('session_id') if isinstance(payload, dict) else None
+        if isinstance(session_id, str) and session_id:
+            response = request(cfg['socket'], {'action': 'start_hook', 'session_id': session_id})
+            # S1R-3: tell the person (hook stdout reaches the session) that an
+            # automatic wake was running for this session and is being cancelled.
+            if isinstance(response, dict) and response.get('wake_running') is True:
+                print('agent-bridge: an automatic wake was running for this session; it is being cancelled. '
+                      'Wait for it to stop before working here.')
+    except Exception:
+        pass
+    return 0
+
+
+HOOKS = {
+    'codex': {'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'agent-bridge session-hook start', 'timeout': 10}]}]}},
+    'claude': {'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'agent-bridge session-hook start'}]}]}},
+}
+
+
+def trusted_state_dir(root, resolve=True):
+    """Security: refuse state another account could redirect. The directory
+    must be a real directory owned by this account, every ancestor must be
+    owned by this account or root and not writable by others (unless sticky
+    and root-owned, like /tmp), and every existing entry must be a regular
+    file or directory owned by this account, never a symlink."""
+    import stat as st
+    if not hasattr(os, 'geteuid'):
+        # Session messaging needs POSIX ownership checks; fail closed elsewhere.
+        raise ValueError('session messaging state requires macOS or Linux')
+    uid = os.geteuid()
+    # Resolve once and use only the resolved path afterwards, so a symlink in
+    # the configured path cannot redirect later opens. Validate the real
+    # ancestors, which the resolved path reaches without any symlink.
+    # With resolve=False the path is taken as given (an already validated
+    # path); the lstat walk below then refuses it if any component has since
+    # become a symlink.
+    root = Path(os.path.realpath(root)) if resolve else Path(root)
+    if not root.is_absolute():
+        raise ValueError('session messaging state directory must be absolute')
+    # Check every directory entry on the resolved path itself with lstat,
+    # from the top down: none may be a symlink (a change since realpath), and
+    # every ancestor must be one no other account can modify, so no component
+    # can be replaced after this check.
+    for ancestor in reversed(root.parents):
+        a = os.lstat(ancestor)
+        writable = a.st_mode & (st.S_IWGRP | st.S_IWOTH)
+        if (st.S_ISLNK(a.st_mode) or not st.S_ISDIR(a.st_mode) or a.st_uid not in (uid, 0)
+                or (writable and not (a.st_mode & st.S_ISVTX and a.st_uid == 0))):
+            raise ValueError('session messaging state directory has an untrusted ancestor')
+    info = os.lstat(root)
+    if st.S_ISLNK(info.st_mode) or not st.S_ISDIR(info.st_mode) or info.st_uid != uid:
+        raise ValueError('session messaging state directory is not a private directory')
+    # Lock the directory before scanning it, so no other account can add or
+    # replace an entry after the scan.
+    os.chmod(root, 0o700)
+    for entry in os.scandir(root):
+        e = entry.stat(follow_symlinks=False)
+        if entry.is_symlink() or e.st_uid != uid or not (st.S_ISREG(e.st_mode) or st.S_ISDIR(e.st_mode)):
+            raise ValueError('session messaging state directory holds an untrusted entry')
+    return root
+
+
+_RESOLVED_STATE = {}
+
+
+def _state(cfg):
+    from .audit import Audit
+    from .switches import Switches
+    configured = os.fspath(cfg.get('state_dir', Path.home() / '.agent-bridge' / 'session-messaging'))
+    # Security: resolve the configured path once per process, so the switch
+    # check, the broker and the coordinator always use the same directory even
+    # if a symlink in the configured path changes between calls.
+    cached = _RESOLVED_STATE.get(configured)
+    if cached is None:
+        Path(configured).mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Cache only a path that passed validation; later calls re-check that
+        # exact path without following symlinks again.
+        root = _RESOLVED_STATE.setdefault(configured, trusted_state_dir(configured))
+    root = trusted_state_dir(_RESOLVED_STATE[configured], resolve=False)
+    audit = Audit(root / 'audit.db')
+    os.chmod(root / 'audit.db', 0o600)
+    switches = Switches(root / 'switches.db', audit)
+    os.chmod(root / 'switches.db', 0o600)
+    return root, audit, switches
+
+
+def build_broker(cfg, local_first_min_bytes):
+    from .broker import IdentityBroker, ProcessTable
+    from .registry import Registry
+    root, audit, switches = _state(cfg)
+    processes = ProcessTable()
+    from .providers import PROVIDER_CONFIG, configured_providers
+    from .messages import MessageStore
+    table = cfg.get('providers', PROVIDER_CONFIG)
+    from .broker import Provider
+    if table and all(isinstance(value, Provider) for value in table.values()):
+        providers = dict(table)
+        ceilings = {name: ('read', {'read'}) for name in table}
+        routes = {}
+    else:
+        table = {name: (PROVIDER_CONFIG[name] if not entry and name in PROVIDER_CONFIG else entry)
+                 for name, entry in table.items() if entry or name in PROVIDER_CONFIG}
+        providers, ceilings, routes = configured_providers(table, cfg.get('store_checks', {}))
+    registry = Registry(root / 'registry.db', audit, providers=ceilings, process_info=lambda pid: (p.start if (p := processes.get(pid)) else None))
+    os.chmod(root / 'registry.db', 0o600)
+    verified = cfg.get('verified_launch_paths', {})
+    # JSON configuration expresses provider and mode as nested keys.
+    verified = {(provider, mode): paths for provider, modes in verified.items()
+                for mode, paths in modes.items()}
+    from .lifecycle import FAILED_PROBE, cancel_probed_wake, probe_active_wake
+    import threading
+    # S1R-3: the hook's warning comes from a fast read-only probe, and the
+    # request names the wake that probe saw. The broker calls the lease and
+    # the sink in turn under its own lock, so the probed id is handed across.
+    probed = {}
+    def lease(session_id):
+        wake = probe_active_wake(root / 'lifecycle.db', session_id)
+        if wake is None:
+            probed.pop(session_id, None)  # no sink call follows; keep nothing
+            return False
+        probed[session_id] = wake
+        return True
+    def write_cancel(session_id):
+        wake = probed.pop(session_id, FAILED_PROBE)
+        threading.Thread(target=cancel_probed_wake, args=(root / 'cancel.db', root / 'lifecycle.db', session_id, wake),
+                         daemon=True, name='session-cancel-write').start()
+    broker = IdentityBroker(registry, providers, verified, process_table=processes, wake_lease=lease)
+    broker.cancel_sink = write_cancel
+    broker.switches = switches
+    broker.provider_routes = routes
+    broker.messages = MessageStore(root / 'messages.db', registry, audit, local_first_min_bytes=local_first_min_bytes)
+    os.chmod(root / 'messages.db', 0o600)
+    return broker
+
+
+def build_coordinator(cfg, local_first_min_bytes):
+    from .messages import MessageStore
+    from .caps import Caps
+    from .lifecycle import Lifecycle
+    from .wake import WakeCoordinator
+    broker = build_broker(cfg, local_first_min_bytes)
+    root, audit, switches = _state(cfg)
+    # No verified process/branch implementation is configured by default.
+    # Recovery and wake acquisition fail closed until one is supplied.
+    class Unavailable:
+        def find(self, wake): raise RuntimeError('process tracking unavailable')
+        def create(self, wake): raise RuntimeError('branch storage unavailable')
+    lifecycle = Lifecycle(root / 'lifecycle.db', audit, Unavailable(), Unavailable())
+    os.chmod(root / 'lifecycle.db', 0o600)
+    messages = broker.messages
+    caps = Caps(root / 'caps.db', audit)
+    os.chmod(root / 'caps.db', 0o600)
+    coordinator = WakeCoordinator(broker.registry, messages, lifecycle, caps, switches, None, audit)
+    coordinator.provider_routes = broker.provider_routes
+    coordinator.cancel_path = root / 'cancel.db'
+    return coordinator
+
+
+def _allowed(cfg):
+    if cfg.get('enabled') is not True:
+        return False
+    return _state(cfg)[2].global_enabled()
+
+
+def deliver_once(coordinator, stop_event=None):
+    for message_id, target in coordinator.messages.pending_wakes():
+        # S1R-33: a shutdown stops between messages, never mid-delivery.
+        if stop_event is not None and stop_event.is_set():
+            return
+        # S1R-36: a message for a stopped session is held, not retried later.
+        if not coordinator.switches.is_enabled(target):
+            coordinator.messages.hold(message_id=message_id)
+            continue
+        coordinator.deliver(message_id, target)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='agent-bridge')
+    commands = parser.add_subparsers(dest='command', required=True)
+    hook = commands.add_parser('session-hook').add_subparsers(dest='action', required=True)
+    hook.add_parser('start')
+    messaging = commands.add_parser('session-messaging').add_subparsers(dest='action', required=True)
+    messaging.add_parser('deliver-once')
+    broker_command = commands.add_parser('session-broker').add_subparsers(dest='action', required=True)
+    broker_command.add_parser('serve')
+    snippet = messaging.add_parser('hook-config')
+    snippet.add_argument('--provider', required=True, choices=tuple(HOOKS))
+    args = parser.parse_args(argv)
+    if args.command == 'session-hook':
+        return start_hook()
+    if args.command == 'session-broker' or args.action == 'deliver-once':
+        effective_config = config.load()
+        cfg = effective_config.raw.get('session_messaging', {})
+        if not isinstance(cfg, dict):
+            cfg = {}
+        if not _allowed(cfg):
+            print('session messaging is disabled', file=sys.stderr)
+            return 2
+        if args.command == 'session-broker':
+            broker = build_broker(cfg, effective_config.local_first_min_bytes())
+            # S1R-1: any socket_group key, even null, is refused as obsolete.
+            group = None
+            if 'socket_group' in cfg:
+                group = cfg['socket_group'] if cfg['socket_group'] is not None else ''
+            with broker.bind(cfg['socket'], group) as sock:
+                broker.serve_forever(sock, threading.Event())
+        else:
+            try:
+                coordinator = build_coordinator(cfg, effective_config.local_first_min_bytes())
+            except RuntimeError as exc:
+                if str(exc) != 'Lifecycle database already owned':
+                    raise
+                print('session delivery is already owned by the room or another worker', file=sys.stderr)
+                return 2
+            try:
+                deliver_once(coordinator)
+            finally:
+                coordinator.lifecycle.close()
+        return 0
+    print(json.dumps(HOOKS[args.provider], indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -75,7 +75,65 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
     round_adapters = {p: adapters[p] for p in peer_participants}
     rounds = PeerRounds(room_store, round_adapters, policy)
     rounds_token = {caller: secrets.token_urlsafe(32) for caller in peer_participants}
-    server = create_server(room_store, dispatcher, token, policy=policy, rounds=rounds, rounds_token=rounds_token)
+    messaging = cfg.raw.get('session_messaging', {})
+    messaging = messaging if isinstance(messaging, dict) else {}
+    enabled = messaging.get('enabled') is True
+    from ..session_messaging.launcher import build_coordinator, deliver_once
+    server = create_server(room_store, dispatcher, token, policy=policy, rounds=rounds, rounds_token=rounds_token,
+                           session_messaging_enabled=enabled,
+                           session_coordinator_factory=lambda: build_coordinator(messaging, cfg.local_first_min_bytes()))
+    coordinator = getattr(server, 'session_coordinator', None)
+    if coordinator is not None:
+        session_closed = threading.Event()
+        def session_loop():
+            while not session_closed.wait(1):
+                try:
+                    deliver_once(coordinator, session_closed)
+                except Exception:
+                    continue
+        session_thread = threading.Thread(target=session_loop, daemon=True)
+        session_thread.start()
+        original_close = server.server_close
+        stoppers = []
+
+        def close():
+            # S1R-33: delivery stops between messages; a wake still running is
+            # cancelled and reconciled (terminated, accounted) before the
+            # lifecycle lock is released. If it cannot be reconciled in time,
+            # ownership is kept so no other worker can race it.
+            try:
+                session_closed.set()
+                session_thread.join(timeout=2)
+                if session_thread.is_alive():
+                    def stop_wakes():
+                        try:
+                            wakes = coordinator.lifecycle.active_wakes()
+                        except Exception:
+                            wakes = []  # S1R-40: still close the server below
+                        for wake in wakes:
+                            try:
+                                coordinator.stop(wake)
+                            except Exception:
+                                pass
+                    # S1R-33 round 2: a stop blocked on a stalled launch can
+                    # never hold the server open; both waits are bounded.
+                    stopper = threading.Thread(target=stop_wakes, daemon=True)
+                    stoppers.append(stopper)
+                    stopper.start()
+                    stopper.join(timeout=30)
+                    session_thread.join(timeout=30)
+            finally:
+                close_server()
+
+        def close_server():
+            try:
+                original_close()
+            finally:
+                # S1R-33/40: ownership is released only when no thread can
+                # still change wake state, the stopper included.
+                if not session_thread.is_alive() and not any(t.is_alive() for t in stoppers):
+                    coordinator.lifecycle.close()
+        server.server_close = close
     server.peer_rounds, server.rounds_token = rounds, rounds_token
     return server, room_store, dispatcher, token
 
