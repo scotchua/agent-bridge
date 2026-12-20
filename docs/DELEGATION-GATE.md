@@ -208,9 +208,13 @@ and the order is the point:
 
 Anything that survives all four is dispatched. Anything that does not is
 retained by the assistant that asked, which is itself a decision with a
-reason, recorded like any other. `ROUTES` is `("claude", "codex", "local")`:
-a paid API route is not absent by configuration, it is absent from the
-vocabulary, and `parse_policy` refuses a policy that names one.
+reason, recorded like any other. `ROUTES` is
+`("claude", "codex", "gemini", "local", "aider")`. One paid API route exists:
+`aider`. It can never receive `client_derived` or `unclassified` work, even
+when the operator enables either client-data opt-in. It accepts explicit
+implementation dispatch only, never review, and automatic routing never
+selects it. See [Aider execution](AIDER-EXECUTION.md) for the admission and
+result contracts.
 
 ### The operator's policy
 

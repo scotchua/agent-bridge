@@ -793,7 +793,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         }
     if execution is not None:
         dispatch = _schema({
-            "provider": {"type": "string", "enum": ["claude", "codex", "gemini"]},
+            "provider": {"type": "string", "enum": ["claude", "codex", "gemini", "aider"]},
             "repo": {"type": "string"}, "brief": {"type": "string"},
             "base": {"type": "string"},
             "model": {"type": "string"}, "effort": {"type": "string"},
@@ -864,7 +864,9 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 # Same rule as autoroute.decide: a per-route list is used as
                 # written; only the global set gains client_derived.
                 configured_peer_classifications = _execution_route_classifications(policy, execution)
-                if provider in policy.route_classifications:
+                if provider == "aider":
+                    peer_classifications = autoroute.AIDER_CLASSIFICATIONS
+                elif provider in policy.route_classifications:
                     peer_classifications = policy.route_classifications[provider]
                 else:
                     peer_classifications = configured_peer_classifications
@@ -989,7 +991,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 "handler": discover_gemini,
             },
             "execution_dispatch": {
-                "description": "Queue implementation on the opposite provider's bounded subscription harness. "
+                "description": "Queue implementation on a bounded subscription harness or explicitly on paid aider (non-client only). "
                                "No paid fallback, apply, commit, push or merge. The classification dispatched "
                                "is always the operator's routing-policy.json entry for this repository, never "
                                "a caller-supplied value; a repository or route the policy does not admit is "

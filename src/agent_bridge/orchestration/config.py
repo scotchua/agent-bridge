@@ -28,6 +28,7 @@ class OrchestrationConfig:
     execution_queue_root: Path | None = None
     codex_task_executable: Path | None = None
     claude_task_executable: Path | None = None
+    aider_config: Path | None = None
     gemini_task_executable: Path | None = None
     gemini_review_executable: Path | None = None
     gemini_executable: Path | None = None
@@ -76,7 +77,7 @@ _KEYS = frozenset({
     "config_version", "state_root", "local_queue_root", "capacity_db",
     "worker_executable", "worker_state", "interval_seconds",
     "execution_queue_root", "codex_task_executable", "claude_task_executable",
-    "gemini_task_executable", "gemini_review_executable", "gemini_executable",
+    "aider_config", "gemini_task_executable", "gemini_review_executable", "gemini_executable",
     "gemini_allowed_account_domains",
     "python_executable", "claude_config_dir", "windows_wsl_runtime_root", "windows_wsl_rootfs_path",
     "windows_wsl_manifest_path", "windows_wsl_sidecar_path",
@@ -328,6 +329,7 @@ def load(path: str | Path) -> OrchestrationConfig:
         worker_state=worker_state, interval_seconds=float(interval),
         execution_queue_root=execution_paths[0], codex_task_executable=execution_paths[1],
         claude_task_executable=execution_paths[2],
+        aider_config=None if raw.get("aider_config") is None else _absolute_path(raw["aider_config"], "aider_config"),
         gemini_task_executable=gemini_task_executable,
         gemini_review_executable=gemini_review_executable,
         gemini_executable=gemini_executable,

@@ -36,7 +36,7 @@ from .orchestration import ceiling_override
 from .orchestration.ceiling_override import OVERRIDE_LEAD_SECONDS
 
 
-ROUTES = frozenset({"claude", "codex", "gemini", "local"})
+ROUTES = frozenset({"claude", "codex", "gemini", "local", "aider"})
 TERMINAL_STATES = frozenset({"complete", "blocked"})
 
 #: The longest window one capacity observation may claim.  Matched to the
@@ -483,7 +483,7 @@ class StageRouter:
         if self._harness_probe is None:
             return failures
         for route in dict.fromkeys(routes):
-            if route not in {"claude", "codex", "gemini"}:
+            if route not in {"claude", "codex", "gemini", "aider"}:
                 continue
             now = self.clock()
             with self._db() as db:

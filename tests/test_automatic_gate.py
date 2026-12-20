@@ -2494,11 +2494,14 @@ class PolicyParsing(unittest.TestCase):
             autoroute.parse_policy({"version": 1, "repos": {
                 "/tmp": {"classification": "totally_fine"}}})
 
-    def test_a_paid_route_cannot_be_expressed(self):
+    def test_only_aider_paid_route_can_be_expressed(self):
         with self.assertRaises(autoroute.PolicyError):
             autoroute.parse_policy({"version": 1, "repos": {
                 "/tmp": {"allowed_routes": ["anthropic_api"]}}})
-        self.assertEqual(autoroute.ROUTES, ("claude", "codex", "gemini", "local"))
+        self.assertEqual(autoroute.ROUTES, ("claude", "codex", "gemini", "local", "aider"))
+        policy = autoroute.parse_policy({"version": 1, "repos": {
+            "/tmp": {"classification": "synthetic", "allowed_routes": ["aider"]}}})
+        self.assertEqual(policy.for_repo("/tmp").allowed_routes, ("aider",))
 
     def test_reserved_models_is_empty_by_default(self):
         """A policy written before the field existed reserves nothing."""
