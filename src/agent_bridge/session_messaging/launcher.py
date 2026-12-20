@@ -97,14 +97,19 @@ def trusted_state_dir(root):
     # the configured path cannot redirect later opens. Validate the real
     # ancestors, which the resolved path reaches without any symlink.
     root = Path(os.path.realpath(root))
+    # Check every directory entry on the resolved path itself with lstat,
+    # from the top down: none may be a symlink (a change since realpath), and
+    # every ancestor must be one no other account can modify, so no component
+    # can be replaced after this check.
+    for ancestor in reversed(root.parents):
+        a = os.lstat(ancestor)
+        writable = a.st_mode & (st.S_IWGRP | st.S_IWOTH)
+        if (st.S_ISLNK(a.st_mode) or not st.S_ISDIR(a.st_mode) or a.st_uid not in (uid, 0)
+                or (writable and not (a.st_mode & st.S_ISVTX and a.st_uid == 0))):
+            raise ValueError('session messaging state directory has an untrusted ancestor')
     info = os.lstat(root)
     if st.S_ISLNK(info.st_mode) or not st.S_ISDIR(info.st_mode) or info.st_uid != uid:
         raise ValueError('session messaging state directory is not a private directory')
-    for ancestor in root.parents:
-        a = os.stat(ancestor)
-        writable = a.st_mode & (st.S_IWGRP | st.S_IWOTH)
-        if a.st_uid not in (uid, 0) or (writable and not (a.st_mode & st.S_ISVTX and a.st_uid == 0)):
-            raise ValueError('session messaging state directory has an untrusted ancestor')
     # Lock the directory before scanning it, so no other account can add or
     # replace an entry after the scan.
     os.chmod(root, 0o700)
@@ -115,11 +120,20 @@ def trusted_state_dir(root):
     return root
 
 
+_RESOLVED_STATE = {}
+
+
 def _state(cfg):
     from .audit import Audit
     from .switches import Switches
-    root = Path(cfg.get('state_dir', Path.home() / '.agent-bridge' / 'session-messaging'))
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    configured = os.fspath(cfg.get('state_dir', Path.home() / '.agent-bridge' / 'session-messaging'))
+    # Security: resolve the configured path once per process, so the switch
+    # check, the broker and the coordinator always use the same directory even
+    # if a symlink in the configured path changes between calls.
+    root = _RESOLVED_STATE.get(configured)
+    if root is None:
+        Path(configured).mkdir(mode=0o700, parents=True, exist_ok=True)
+        root = _RESOLVED_STATE.setdefault(configured, Path(os.path.realpath(configured)))
     root = trusted_state_dir(root)
     audit = Audit(root / 'audit.db')
     os.chmod(root / 'audit.db', 0o600)

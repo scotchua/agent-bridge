@@ -57,8 +57,37 @@ class SecurityPassTests(unittest.TestCase):
             os.chmod(d, 0o700)
             state = Path(d) / 's'; state.mkdir(mode=0o777)
             os.chmod(state, 0o777)
-            trusted_state_dir(state)
-            self.assertEqual(state.stat().st_mode & 0o777, 0o700)
+            modes = []
+            real_scandir = os.scandir
+            def scandir(path):
+                modes.append(os.stat(path).st_mode & 0o777)
+                return real_scandir(path)
+            with patch('agent_bridge.session_messaging.launcher.os.scandir', side_effect=scandir):
+                trusted_state_dir(state)
+            self.assertEqual(modes, [0o700])  # already locked when the scan starts
+
+    def test_state_is_resolved_once_per_process(self):
+        from agent_bridge.session_messaging import launcher
+        with tempfile.TemporaryDirectory() as d:
+            os.chmod(d, 0o700)
+            a = Path(d) / 'a'; b = Path(d) / 'b'
+            a.mkdir(mode=0o700); b.mkdir(mode=0o700)
+            link = Path(d) / 'link'; link.symlink_to(a)
+            cfg = {'state_dir': str(link)}
+            first = launcher._state(cfg)[0]
+            link.unlink(); link.symlink_to(b)
+            self.assertEqual(launcher._state(cfg)[0], first)
+            launcher._RESOLVED_STATE.pop(str(link), None)
+
+    def test_symlink_ancestor_on_resolved_path_is_refused(self):
+        from agent_bridge.session_messaging.launcher import trusted_state_dir
+        with tempfile.TemporaryDirectory() as d:
+            os.chmod(d, 0o700)
+            real = Path(d) / 'real'; (real / 's').mkdir(parents=True, mode=0o700)
+            link = Path(d) / 'link'; link.symlink_to(real)
+            with patch('agent_bridge.session_messaging.launcher.os.path.realpath', return_value=str(link / 's')):
+                with self.assertRaises(ValueError):
+                    trusted_state_dir(link / 's')
 
     def test_stored_identity_is_rechecked_on_use(self):
         from agent_bridge.session_messaging.broker import IdentityBroker, Provider
