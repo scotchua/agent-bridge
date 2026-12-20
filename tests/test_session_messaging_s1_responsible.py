@@ -178,6 +178,8 @@ class Tests(unittest.TestCase):
             self.assertEqual(lifecycle.active_wakes(), [])
 
     @unittest.skipUnless(sys.platform == 'darwin' or sys.platform.startswith('linux'), 'requires macOS or Linux')
+    @unittest.skipUnless(os.environ.get('AGENT_BRIDGE_LIVE_PROCESS_TEST') == '1',
+                         'live process test: inspects new same-account shell and python processes; opt in with AGENT_BRIDGE_LIVE_PROCESS_TEST=1')
     def test_spawn_and_track_real(self):
         table = ProcessTable()
         env = launch_env({'PATH': '/usr/bin:/bin'}, new_marker())
@@ -199,6 +201,7 @@ class Tests(unittest.TestCase):
             return found
         pid = spawn_wake(['/bin/sh', '-c', script], env, '/')
         known = {}
+        proven = set()  # (pid, start) the marker source confirmed while the root lived
         with tempfile.TemporaryDirectory() as d:
             tree = WakeProcessTree(table, own_pids, read_env, os.kill, store=Path(d)/'db',
                                    clock=time.monotonic, sleep=time.sleep, grace=.2, interval=.05)
@@ -226,6 +229,9 @@ class Tests(unittest.TestCase):
                 while time.monotonic() < deadline:
                     matches = tree.find('w')
                     known.update({(m.pid, m.start): m.reason for m in matches})
+                    for m in matches:
+                        if m.reason == 'marker_only' and tree.marker_source.matches(m.pid, tree.markers['w']) is True:
+                            proven.add((m.pid, m.start))
                     # While /bin/sh re-execs, the root can read inconsistently;
                     # S1R-7 then reports detached children as unknown (safe).
                     # Wait for a settled scan before asserting marker_only.
@@ -242,8 +248,10 @@ class Tests(unittest.TestCase):
                     tree.terminate('w', [])
                 for (child_pid, start), reason in known.items():
                     current = table.get(child_pid)
-                    # Only a process carrying this test's marker is provably ours.
-                    if reason == 'marker_only' and current and str(current.start) == start:
+                    # Kill only what the marker source positively confirmed as
+                    # this launch's (same pid and start time), never a process
+                    # known only by a remembered or unknown label.
+                    if (child_pid, start) in proven and current and str(current.start) == start:
                         try: os.kill(child_pid, signal.SIGKILL)
                         except ProcessLookupError: pass
                 try: os.kill(pid, signal.SIGKILL)

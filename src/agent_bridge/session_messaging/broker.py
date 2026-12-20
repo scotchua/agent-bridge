@@ -89,7 +89,7 @@ class PeerCredentials:
 
     def uid(self, sock):
         if sys.platform.startswith('linux'):
-            return struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))[1]
+            return struct.unpack('iII', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('iII')))[1]
         if sys.platform == 'darwin':
             # SOL_LOCAL, LOCAL_PEERCRED: struct xucred {u_int cr_version; uid_t cr_uid; ...}
             return struct.unpack('II', sock.getsockopt(0, 1, 76)[:8])[1]
@@ -225,7 +225,14 @@ class IdentityBroker:
                 return None
             if name:
                 record = self.registry.lookup_caller(process.pid)
-                return record if record and record.provider == name and record.provider_start == process.start else None
+                if not (record and record.provider == name and record.provider_start == process.start):
+                    return None
+                # Security: re-confirm the process binding on every use, so a
+                # record stored under an older or weaker check is not trusted.
+                try:
+                    return record if self.providers[name].store(record.session_id, record) else None
+                except Exception:
+                    return None
         return None
 
     def dispatch(self, pid, request):

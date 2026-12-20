@@ -93,18 +93,26 @@ def trusted_state_dir(root):
     file or directory owned by this account, never a symlink."""
     import stat as st
     uid = os.geteuid()
+    # Resolve once and use only the resolved path afterwards, so a symlink in
+    # the configured path cannot redirect later opens. Validate the real
+    # ancestors, which the resolved path reaches without any symlink.
+    root = Path(os.path.realpath(root))
     info = os.lstat(root)
     if st.S_ISLNK(info.st_mode) or not st.S_ISDIR(info.st_mode) or info.st_uid != uid:
         raise ValueError('session messaging state directory is not a private directory')
-    for ancestor in Path(os.path.abspath(root)).parents:
+    for ancestor in root.parents:
         a = os.stat(ancestor)
         writable = a.st_mode & (st.S_IWGRP | st.S_IWOTH)
         if a.st_uid not in (uid, 0) or (writable and not (a.st_mode & st.S_ISVTX and a.st_uid == 0)):
             raise ValueError('session messaging state directory has an untrusted ancestor')
+    # Lock the directory before scanning it, so no other account can add or
+    # replace an entry after the scan.
+    os.chmod(root, 0o700)
     for entry in os.scandir(root):
         e = entry.stat(follow_symlinks=False)
         if entry.is_symlink() or e.st_uid != uid or not (st.S_ISREG(e.st_mode) or st.S_ISDIR(e.st_mode)):
             raise ValueError('session messaging state directory holds an untrusted entry')
+    return root
 
 
 def _state(cfg):
@@ -112,8 +120,7 @@ def _state(cfg):
     from .switches import Switches
     root = Path(cfg.get('state_dir', Path.home() / '.agent-bridge' / 'session-messaging'))
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    trusted_state_dir(root)
-    os.chmod(root, 0o700)
+    root = trusted_state_dir(root)
     audit = Audit(root / 'audit.db')
     os.chmod(root / 'audit.db', 0o600)
     switches = Switches(root / 'switches.db', audit)
