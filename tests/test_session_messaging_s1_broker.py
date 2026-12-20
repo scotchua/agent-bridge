@@ -97,6 +97,37 @@ class BrokerTests(unittest.TestCase):
         self.assertTrue(take_cancel_request(root / 'cancel.db', 'one', 'w', 0))
         self.assertFalse(take_cancel_request(root / 'cancel.db', 'one'))
 
+    def test_delayed_cancel_write_names_the_wake_the_hook_saw(self):
+        """S1R-3 r9: a delayed write never retargets a successor wake."""
+        import sqlite3, threading
+        from agent_bridge.session_messaging.launcher import build_broker
+        from agent_bridge.session_messaging.lifecycle import Lifecycle, take_cancel_request
+        from types import SimpleNamespace
+        root = Path(self.tmp.name) / 'state'
+        broker = build_broker({'state_dir': str(root)}, local_first_min_bytes=2048)
+        ok = SimpleNamespace(create=lambda wake: None)
+        lifecycle = Lifecycle(root / 'lifecycle.db', self.audit, ok, ok)
+        self.addCleanup(lifecycle.close)
+        self.assertTrue(lifecycle.acquire('one', 'a'))
+        self.assertTrue(broker.wake_lease('one'))  # the hook is told about wake a
+        with sqlite3.connect(root / 'lifecycle.db') as db:  # a releases before the writer runs
+            db.execute("UPDATE wakes SET state='released' WHERE wake='a'")
+        self.assertTrue(lifecycle.acquire('one', 'b'))
+        broker.cancel_sink('one')
+        for t in threading.enumerate():
+            if t.name == 'session-cancel-write':
+                t.join(5)
+        self.assertFalse(take_cancel_request(root / 'cancel.db', 'one', 'b', 0))
+        self.assertTrue(take_cancel_request(root / 'cancel.db', 'one', 'a', 0))
+
+    def test_stopped_wake_never_purges_a_successors_request(self):
+        """S1R-3 r9: a wake's watcher or reply check leaves a later wake's row."""
+        from agent_bridge.session_messaging.lifecycle import request_cancel, take_cancel_request
+        path = Path(self.tmp.name) / 'cancel.db'
+        request_cancel(path, 'one', clock=lambda: 10, wake='b')
+        self.assertFalse(take_cancel_request(path, 'one', 'a', created=5))
+        self.assertTrue(take_cancel_request(path, 'one', 'b', created=8))
+
     def test_hook_client_surfaces_wake_running(self):
         """S1R-3: the hook prints a notice the session shows when a wake was running."""
         import io, os, sys

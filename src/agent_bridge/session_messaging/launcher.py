@@ -113,16 +113,21 @@ def build_broker(cfg, local_first_min_bytes):
     # JSON configuration expresses provider and mode as nested keys.
     verified = {(provider, mode): paths for provider, modes in verified.items()
                 for mode, paths in modes.items()}
-    from .lifecycle import cancel_active_wake, session_has_active_wake
+    from .lifecycle import FAILED_PROBE, cancel_probed_wake, probe_active_wake
     import threading
-    # S1R-3: the hook's warning comes from a fast read-only lease probe. The
-    # wake-bound request is written by cancel_active_wake, which may wait for
-    # the launch gate, so it runs off the hook's reply path.
+    # S1R-3: the hook's warning comes from a fast read-only probe, and the
+    # request names the wake that probe saw. The broker calls the lease and
+    # the sink in turn under its own lock, so the probed id is handed across.
+    probed = {}
+    def lease(session_id):
+        wake = probe_active_wake(root / 'lifecycle.db', session_id)
+        probed[session_id] = wake
+        return wake is not None
     def write_cancel(session_id):
-        threading.Thread(target=cancel_active_wake, args=(root / 'cancel.db', root / 'lifecycle.db', session_id),
+        wake = probed.pop(session_id, FAILED_PROBE)
+        threading.Thread(target=cancel_probed_wake, args=(root / 'cancel.db', root / 'lifecycle.db', session_id, wake),
                          daemon=True, name='session-cancel-write').start()
-    broker = IdentityBroker(registry, providers, verified, process_table=processes,
-                            wake_lease=lambda session_id: session_has_active_wake(root / 'lifecycle.db', session_id))
+    broker = IdentityBroker(registry, providers, verified, process_table=processes, wake_lease=lease)
     broker.cancel_sink = write_cancel
     broker.switches = switches
     broker.provider_routes = routes

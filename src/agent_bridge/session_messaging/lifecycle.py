@@ -28,6 +28,31 @@ class WakeState(str, Enum):
     RELEASED_POSSIBLE = 'released with possible child'
 
 
+FAILED_PROBE = object()
+
+
+def probe_active_wake(path, session):
+    """S1R-3: read-only probe returning the active wake id, None when no wake
+    is active, or FAILED_PROBE when the store exists but cannot be read."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    try:
+        return _active_wake(path, session)
+    except sqlite3.Error:
+        return FAILED_PROBE
+
+
+def cancel_probed_wake(cancel_path, lifecycle_path, session, wake, clock=time.time):
+    """S1R-3: write the request for exactly the wake the hook was told about.
+    Without a probed wake id it falls back to cancel_active_wake."""
+    if not isinstance(wake, str):
+        return cancel_active_wake(cancel_path, lifecycle_path, session, clock)
+    with _cancel_db(cancel_path) as db:
+        db.execute('INSERT INTO cancel_requests_v2 VALUES (?, ?, ?)', (session, wake, clock()))
+    return True
+
+
 def session_has_active_wake(path, session):
     """S1R-3: read-only lease probe for the broker, which runs in another
     process and never takes lifecycle ownership. Fails closed to True when
@@ -104,11 +129,11 @@ def _take(db, session, wake, created, own_only=False):
     match = 'session=? AND (wake=? OR (wake IS NULL AND requested>=?))'
     honoured = bool(db.execute('SELECT 1 FROM cancel_requests_v2 WHERE ' + match, (session, wake, created)).fetchone())
     db.execute('DELETE FROM cancel_requests_v2 WHERE ' + match, (session, wake, created))
-    # While this wake holds the lease it is the session's only active wake, so
-    # rows naming another wake, and unattributed rows older than this wake,
-    # are stale for every later wake too.
-    db.execute('DELETE FROM cancel_requests_v2 WHERE session=? AND ((wake IS NOT NULL AND wake<>?) OR (wake IS NULL AND requested<?))',
-               (session, wake, created))
+    # Rows older than this wake belong to earlier wakes and are stale. Rows
+    # written after it was created may belong to a successor (this wake may
+    # already have released its lease), so they are never purged here.
+    db.execute('DELETE FROM cancel_requests_v2 WHERE session=? AND requested<? AND (wake IS NULL OR wake<>?)',
+               (session, created, wake))
     return honoured
 
 
