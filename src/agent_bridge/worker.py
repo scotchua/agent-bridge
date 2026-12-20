@@ -27,6 +27,7 @@ import traceback
 from typing import Any
 
 from . import broker, envelope, preflight, provenance, receipts, registry, runner, schema_validate, send_binding, store
+from .rulebook import attach as rulebook_attach
 from .backends import claude_backend, codex_backend, gemini_backend
 from .backends.base import PeerOutcome, argv_shape
 from .config import Config, load as load_config
@@ -234,6 +235,7 @@ def execute(job_dir: str) -> int:
     violations: list[str] = []
     effective_codex_model = None
     model_source = "configured"
+    rulebook_evidence = None
 
     try:
         if peer == "codex":
@@ -361,8 +363,10 @@ def execute(job_dir: str) -> int:
             try:
                 # U3: bind this attempt's exact bytes and release them just
                 # before the backend starts. Client-derived only.
-                send_binding.guard(
-                    send_prompt, route="peer", provider=peer,
+                section, rulebook_evidence = rulebook_attach.build(cfg.rulebook)
+                send_prompt = rulebook_attach.release_payload(
+                    send_prompt, section.encode() if isinstance(send_prompt, bytes) else section,
+                    send_binding.guard, route="peer", provider=peer,
                     classification=request["source_classification"],
                     exception_id=request.get("exception_id"),
                     log_path=cfg.state("send-decisions.jsonl"),
@@ -624,6 +628,8 @@ def execute(job_dir: str) -> int:
     }
     if published.get("redaction_handoff"):
         record["redaction_handoff"] = published["redaction_handoff"]
+    if rulebook_evidence is not None:
+        record["rulebook"] = rulebook_evidence
     receipt = None
     if category in receipts.CATEGORIES:
         receipt = receipts.build(cfg, peer, request["prompt"], category,

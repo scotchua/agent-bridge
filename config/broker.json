@@ -30,6 +30,10 @@
     "client_derived"
   ],
   "client_derived_routes": [],
+  "rulebook": {
+    "max_brief_bytes": 24000
+  },
+  "_note_rulebook": "Optional: set rulebook.path to a rulebook directory and rulebook.brief_files to a list of manifest file names. The default attachment cap is 24000 UTF-8 bytes.",
   "peers": {
     "claude": {
       "executable": null,

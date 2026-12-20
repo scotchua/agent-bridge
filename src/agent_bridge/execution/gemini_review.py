@@ -204,7 +204,8 @@ def run_review(
         raise TaskError(f"review job directory could not be protected [{exc.reason}]") from exc
 
     worktree = job / "worktree"
-    prompt_bytes = codex_review.build_prompt(brief_text, review)
+    rules = claude_task.rulebook_attach.read_dispatch(raw_brief)
+    prompt_bytes = rules + codex_review.build_prompt(brief_text, review)
     receipt: dict[str, Any] = {
         "schema": 1,
         "status": "running",
@@ -223,6 +224,8 @@ def run_review(
         "classification": classification,
         "started_at": time.time(),
     }
+    if rules:
+        receipt['rulebook'] = {'attached': True}
     claude_task._atomic_json(job / "receipt.json", receipt)
 
     cleanup = False

@@ -756,10 +756,12 @@ def run_task(
             resume_session_id=resolved_resume_id,
         )
         gen_env = runner.env_with_script_runtime(str(gemini_bin), _env(gen, readonly=False))
-        outbound_text = (
+        workspace = (
             f"Current execution worktree: {gen.resolve()}\n"
             "This is the allowed root for this turn, including a resumed conversation. "
             "Use this path instead of any workspace path from earlier turns.\n\n"
+        )
+        outbound_text = (
             "TASK BRIEF\n\n"
             f"{brief_text}\n\n"
             "Instructions: Read, edit, delete, list and search only inside the current worktree "
@@ -767,6 +769,9 @@ def run_task(
             "tool cannot guarantee the required confinement. "
             "Do not use shell commands, web search, or subagents." + codex_task.STATUS_INSTRUCTION
         )
+        rules = claude_task.rulebook_attach.read_dispatch(raw).decode("utf-8")
+        if rules:
+            receipt['rulebook'] = {'attached': True}
         deadline = time.monotonic() + timeout
         session_id = resolved_resume_id
         previous_hash = None
@@ -782,11 +787,14 @@ def run_task(
             gen_command = _command(gemini_bin, settings_file=settings_file, agent_name=agent_name,
                                    model=resolved_model, effort=resolved_effort, timeout=remaining,
                                    resume_session_id=session_id)
-            outbound = outbound_text.encode("utf-8")
-            stdin_payload = gemini_backend.stdin_message(outbound_text).encode("utf-8")
+            outbound = (workspace + rules + outbound_text).encode("utf-8")
+            stdin_payload = claude_task.rulebook_attach.release_payload(
+                outbound_text, rules, claude_task._release_send, "gemini", classification,
+                job, client_derived_routes, exception_id=exception_id,
+                encode=lambda text: gemini_backend.stdin_message(workspace + text).encode("utf-8"))
             receipt["outbound_text_sha256"] = hashlib.sha256(outbound).hexdigest()
             receipt["stdin_payload_sha256"] = hashlib.sha256(stdin_payload).hexdigest()
-            claude_task._release_send(stdin_payload, "gemini", classification, job, client_derived_routes, exception_id)
+            workspace = rules = ""
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
