@@ -179,7 +179,7 @@ class Tests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'darwin' or sys.platform.startswith('linux'), 'requires macOS or Linux')
     @unittest.skipUnless(os.environ.get('AGENT_BRIDGE_LIVE_PROCESS_TEST') == '1',
-                         'live process test: reads the arguments of processes started while it runs, and the environment of new shell and python processes; opt in with AGENT_BRIDGE_LIVE_PROCESS_TEST=1')
+                         'live process test: reads the argument and environment data of same-account processes started while it runs; opt in with AGENT_BRIDGE_LIVE_PROCESS_TEST=1')
     def test_spawn_and_track_real(self):
         table = ProcessTable()
         env = launch_env({'PATH': '/usr/bin:/bin'}, new_marker())

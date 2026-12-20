@@ -77,6 +77,11 @@ class SecurityPassTests(unittest.TestCase):
             first = launcher._state(cfg)[0]
             link.unlink(); link.symlink_to(b)
             self.assertEqual(launcher._state(cfg)[0], first)
+            # The cached path is re-checked without following symlinks: if a
+            # component of it becomes a symlink, startup refuses.
+            moved = Path(d) / 'moved'; a.rename(moved); a.symlink_to(moved)
+            with self.assertRaises(ValueError):
+                launcher._state(cfg)
             launcher._RESOLVED_STATE.pop(str(link), None)
 
     def test_symlink_ancestor_on_resolved_path_is_refused(self):

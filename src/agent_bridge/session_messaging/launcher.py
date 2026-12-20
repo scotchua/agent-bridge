@@ -85,7 +85,7 @@ HOOKS = {
 }
 
 
-def trusted_state_dir(root):
+def trusted_state_dir(root, resolve=True):
     """Security: refuse state another account could redirect. The directory
     must be a real directory owned by this account, every ancestor must be
     owned by this account or root and not writable by others (unless sticky
@@ -96,7 +96,12 @@ def trusted_state_dir(root):
     # Resolve once and use only the resolved path afterwards, so a symlink in
     # the configured path cannot redirect later opens. Validate the real
     # ancestors, which the resolved path reaches without any symlink.
-    root = Path(os.path.realpath(root))
+    # With resolve=False the path is taken as given (an already validated
+    # path); the lstat walk below then refuses it if any component has since
+    # become a symlink.
+    root = Path(os.path.realpath(root)) if resolve else Path(root)
+    if not root.is_absolute():
+        raise ValueError('session messaging state directory must be absolute')
     # Check every directory entry on the resolved path itself with lstat,
     # from the top down: none may be a symlink (a change since realpath), and
     # every ancestor must be one no other account can modify, so no component
@@ -130,11 +135,13 @@ def _state(cfg):
     # Security: resolve the configured path once per process, so the switch
     # check, the broker and the coordinator always use the same directory even
     # if a symlink in the configured path changes between calls.
-    root = _RESOLVED_STATE.get(configured)
-    if root is None:
+    cached = _RESOLVED_STATE.get(configured)
+    if cached is None:
         Path(configured).mkdir(mode=0o700, parents=True, exist_ok=True)
-        root = _RESOLVED_STATE.setdefault(configured, Path(os.path.realpath(configured)))
-    root = trusted_state_dir(root)
+        # Cache only a path that passed validation; later calls re-check that
+        # exact path without following symlinks again.
+        root = _RESOLVED_STATE.setdefault(configured, trusted_state_dir(configured))
+    root = trusted_state_dir(_RESOLVED_STATE[configured], resolve=False)
     audit = Audit(root / 'audit.db')
     os.chmod(root / 'audit.db', 0o600)
     switches = Switches(root / 'switches.db', audit)
