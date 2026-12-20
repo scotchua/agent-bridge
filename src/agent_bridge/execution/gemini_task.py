@@ -770,6 +770,8 @@ def run_task(
         deadline = time.monotonic() + timeout
         session_id = resolved_resume_id
         previous_hash = None
+        previous_patch = None
+        timed_out_patch = None
         flat_rounds = 0
         receipt.update(rounds=0, round_status=[], stop_reason=None, token_usage_per_round=[])
         while True:
@@ -791,10 +793,13 @@ def run_task(
                 receipt["stop_reason"] = "timeout"
                 break
             try:
-                r = claude_task._run(gen_command, cwd=gen, env=gen_env, timeout=remaining, input_bytes=stdin_payload)
+                r = claude_task._run(gen_command, cwd=gen, env=gen_env, timeout=remaining + 15, input_bytes=stdin_payload)
             except TaskError as exc:
                 if str(exc).startswith("command timed out after "):
                     receipt["stop_reason"] = "timeout"
+                    if receipt["rounds"] > 0:
+                        timed_out_patch = previous_patch
+                        break
                 raise
             receipt["rounds"] += 1
             for name, data in (("gemini.stdout", r.stdout), ("gemini.stderr", r.stderr)):
@@ -860,13 +865,25 @@ def run_task(
                 claude_task._worktree_checkpoint(gen, pinned_git_dir, base_sha, "generation_round", source_checks, env, marker_bytes=marker)
             elif (gen / ".git").read_bytes() != marker:
                 raise TaskError("Gemini altered git metadata")
-            _verify_modified_paths(gen, gate_log, gate_nonce, env, guard_state)
+            round_paths = _verify_modified_paths(gen, gate_log, gate_nonce, env, guard_state)
             status = receipt["round_status"][-1]
             if status == "complete" or status.startswith("blocked: "):
                 receipt["stop_reason"] = "blocked" if status.startswith("blocked:") else "complete"
                 break
             if not session_id:
                 raise TaskError("Gemini did not report a session id")
+            snapshot_env = {**env, "GIT_INDEX_FILE": str(job / "snapshot-index")}
+            claude_task._git(gen, "read-tree", base_sha, env=snapshot_env)
+            previous_patch = b""
+            if round_paths:
+                pathspecs = [":(literal)" + path for path in round_paths]
+                added = claude_task._run(claude_task._git_argv("add", "-N", "--", *pathspecs), cwd=gen, env=snapshot_env, timeout=30)
+                if added.returncode:
+                    raise TaskError("could not stage intent-to-add entries")
+                captured = claude_task._run(claude_task._git_argv("diff", "--binary", "--no-ext-diff", "--no-textconv", base_sha, "--", *pathspecs), cwd=gen, env=snapshot_env, timeout=60)
+                if captured.returncode:
+                    raise TaskError("could not capture patch")
+                previous_patch = captured.stdout
             digest = claude_task._content_snapshot(gen, env)["sha256"]
             flat_rounds = flat_rounds + 1 if digest == previous_hash else 0
             previous_hash = digest
@@ -890,7 +907,9 @@ def run_task(
             raise TaskError("Gemini altered git metadata")
 
         receipt["modified_paths"] = _verify_modified_paths(gen, gate_log, gate_nonce, env)
-        patch = _redact_output(claude_task._patch(gen, base_sha, env), env)
+        if timed_out_patch is not None and not timed_out_patch:
+            raise NoPatchError("provider reported success but produced no patch")
+        patch = _redact_output(timed_out_patch if timed_out_patch is not None else claude_task._patch(gen, base_sha, env), env)
         if patch and gate_count == 0:
             raise TaskError("Gemini PreToolUse gate recorded zero invocations for edited worktree")
         pp = job / "changes.patch"

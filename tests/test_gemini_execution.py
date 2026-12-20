@@ -1630,7 +1630,7 @@ class GeminiEffortAndModelRejectionTests(unittest.TestCase):
 
 
 class GeminiContinuationTests(unittest.TestCase):
-    def run_scenario(self, expression, limit=6, timeout=60, expire=False):
+    def run_scenario(self, expression, limit=6, timeout=60, expire=False, behavior=None):
         from unittest import mock
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1645,6 +1645,21 @@ class GeminiContinuationTests(unittest.TestCase):
             agy.write_text(script)
             agy.chmod(0o700)
             real_release = gemini_task.claude_task._release_send
+            real_run = gemini_task.claude_task._run
+            def run(argv, **kwargs):
+                if str(argv[0]) == str(agy) and '--print-timeout' in argv:
+                    print_timeout = int(argv[argv.index('--print-timeout') + 1][:-1])
+                    self.assertGreater(kwargs['timeout'] - print_timeout, 13)
+                    self.assertLessEqual(kwargs['timeout'] - print_timeout, 15)
+                    if any(arg.startswith('--conversation=') for arg in argv):
+                        if behavior == 'timeout':
+                            (kwargs['cwd'] / 'app.py').write_text('partial round')
+                            raise gemini_task.TaskError('command timed out after 1s')
+                        result = real_run(argv, **kwargs)
+                        if behavior == 'mismatch':
+                            result.stdout = result.stdout.replace(b'gem-sess-001', b'gem-sess-002')
+                        return result
+                return real_run(argv, **kwargs)
             real_clock = gemini_task.time.monotonic
             offset = [0]
             def release(*args, **kwargs):
@@ -1653,9 +1668,12 @@ class GeminiContinuationTests(unittest.TestCase):
                     offset[0] += timeout + 1
             with mock.patch.object(gemini_task.time, "monotonic", side_effect=lambda: real_clock() + offset[0]), \
                  mock.patch.object(gemini_task.claude_task, "_release_send", side_effect=release) as release_mock, \
+                 mock.patch.object(gemini_task.claude_task, "_run", side_effect=run), \
                  mock.patch.object(send_binding, "guard", wraps=send_binding.guard) as guard:
                 gemini_task.run_task(brief=brief, repo=repo, base=base, task_root=root / "tasks", gemini_bin=agy, classification="synthetic", verify_argv=[], max_continuations=limit, timeout=timeout)
             receipt = json.loads(next((root / "tasks").glob("*/receipt.json")).read_text())
+            if behavior == "timeout":
+                self.assertNotIn("partial round", next((root / "tasks").glob("*/changes.patch")).read_text())
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             return receipt, calls, release_mock.call_args_list, guard.call_args_list
 
@@ -1685,6 +1703,14 @@ class GeminiContinuationTests(unittest.TestCase):
     def test_timeout_before_continuation(self):
         receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'", timeout=1, expire=True)
         self.assertEqual((receipt["rounds"], receipt["stop_reason"]), (1, "timeout"))
+
+    def test_continuation_timeout_keeps_patch(self):
+        receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'", behavior='timeout')
+        self.assertEqual((receipt['rounds'], receipt['stop_reason']), (1, 'timeout'))
+
+    def test_continuation_session_mismatch(self):
+        with self.assertRaisesRegex(gemini_task.TaskError, 'different session id'):
+            self.run_scenario("'BRIDGE-STATUS: incomplete'", behavior='mismatch')
 
     def test_release_check_each_round(self):
         receipt, _, releases, _ = self.run_scenario("'BRIDGE-STATUS: incomplete' if not conv_id else 'BRIDGE-STATUS: complete'")

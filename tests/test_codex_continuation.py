@@ -73,6 +73,56 @@ class CodexContinuationTests(unittest.TestCase):
         self.assertEqual(result['rounds'], 3)
         self.assertEqual(result['stop_reason'], 'max_continuations')
 
+    def test_continuation_timeout_keeps_completed_patch(self):
+        self._write_fake(mode='incomplete')
+        real_run = module._run
+        def run(argv, **kwargs):
+            if argv[1:3] == ['exec', 'resume']:
+                (kwargs['cwd'] / 'VERIFICATION.md').write_text('partial round')
+                raise module.TaskError('command timed out after 1s')
+            return real_run(argv, **kwargs)
+        with mock.patch.object(module, '_run', side_effect=run):
+            result = self.run_default()
+        self.assertEqual(result['stop_reason'], 'timeout')
+        self.assertNotIn('partial round', Path(result['patch']).read_text())
+
+    def test_nonfatal_error_event(self):
+        self._write_fake(mode='blocked')
+        real_run = module._run
+        def run(argv, **kwargs):
+            result = real_run(argv, **kwargs)
+            if argv[1:2] == ['exec']:
+                result.stdout += b'{"type":"error","message":"notice"}\n'
+            return result
+        with mock.patch.object(module, '_run', side_effect=run):
+            self.assertEqual(self.run_default()['stop_reason'], 'blocked')
+
+    def test_default_model_rejection_argument(self):
+        self._write_fake(mode='fail')
+        with mock.patch.object(module.model_rejection, 'codex', return_value=None) as rejection:
+            with self.assertRaises(module.TaskError):
+                self.run_default()
+        self.assertIsNone(rejection.call_args.args[3])
+
+    def test_continuation_security_checks(self):
+        for scenario in ('marker', 'thread', 'failed'):
+            with self.subTest(scenario=scenario):
+                self._write_fake(mode='incomplete')
+                real_run = module._run
+                def run(argv, **kwargs):
+                    result = real_run(argv, **kwargs)
+                    if argv[1:3] == ['exec', 'resume']:
+                        if scenario == 'marker':
+                            (kwargs['cwd'] / '.git').write_text('tampered')
+                        elif scenario == 'thread':
+                            result.stdout = result.stdout.replace(b'fake-thread-1', b'other-thread')
+                        else:
+                            result.stdout += b'{"type":"turn.failed"}\n'
+                    return result
+                with mock.patch.object(module, '_run', side_effect=run):
+                    with self.assertRaises(module.TaskError):
+                        self.run_default()
+
     def test_total_timeout_stops_before_next_round(self):
         self._write_fake(mode='timeout')
         real_release = module._release_send

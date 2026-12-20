@@ -860,6 +860,8 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
         deadline=time.monotonic()+timeout
         thread_id=None
         previous_hash=None
+        previous_patch=None
+        timed_out_patch=None
         flat_rounds=0
         receipt.update(rounds=0,round_status=[],stop_reason=None,token_usage_per_round=[])
         while True:
@@ -881,6 +883,9 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
             except TaskError as exc:
                 if str(exc).startswith("command timed out after "):
                     receipt["stop_reason"]="timeout"
+                    if resumed:
+                        timed_out_patch=previous_patch
+                        break
                 raise
             receipt["rounds"]+=1
             if manifest is not None:
@@ -900,9 +905,9 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
                 "error_event_count":len(error_messages),"token_usage":usage}
             last_message=last_message_file.read_bytes() if last_message_file.is_file() else b""
             receipt["round_status"].append(_round_status(last_message))
-            failed=r.returncode not in (0,None) or any(e.get("type") in ("turn.failed","error") for e in events)
+            failed=r.returncode not in (0,None) or any(e.get("type")=="turn.failed" for e in events)
             if failed:
-                rejection=model_rejection.codex(r.stdout,r.stderr,r.returncode,model)
+                rejection=model_rejection.codex(r.stdout,r.stderr,r.returncode,None if model=="default" else model)
                 receipt["stop_reason"]="model_rejection" if rejection else "failed_turn"
                 if rejection:
                     receipt["model_rejection"]=rejection
@@ -920,6 +925,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
                 break
             try: diff=_patch(gen,base_sha,env)
             except NoPatchError: diff=b""
+            previous_patch=diff
             digest=hashlib.sha256(diff).digest()
             flat_rounds=flat_rounds+1 if digest==previous_hash else 0
             previous_hash=digest
@@ -930,7 +936,12 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
                 receipt["stop_reason"]="max_continuations"
                 break
             outbound=CONTINUATION_PROMPT
-        patch=_patch(gen,base_sha,env); pp=job/"changes.patch"; pp.write_bytes(patch); os.chmod(pp,0o600)
+        if timed_out_patch is not None:
+            if manifest is not None:
+                _worktree_checkpoint(gen,pinned_git_dir,base_sha,"generation_worktree_before_patch",source_checks,env,marker_bytes=marker)
+            elif (gen/".git").read_bytes()!=marker: raise TaskError("Codex altered git metadata")
+            if not timed_out_patch: raise NoPatchError("provider reported success but produced no patch")
+        patch=timed_out_patch if timed_out_patch is not None else _patch(gen,base_sha,env); pp=job/"changes.patch"; pp.write_bytes(patch); os.chmod(pp,0o600)
         _remove(repo,gen,env,cleanup_timeout,git_dir=pinned_git_dir if manifest is not None else None)
         if manifest is not None:
             _source_checkpoint(job_source,manifest,"before_verification_worktree",source_checks)
