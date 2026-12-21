@@ -51,6 +51,12 @@ def generate_profile(*, cwd, branch, temp, read_files=(), read_dirs=(), port,
              '(deny file-write* (regex #"/([.]git|[.]codex|[.]claude|hooks|plugins|skills|agents)(/|$)" '
              '#"/(settings[^/]*[.]json|hooks[.]json|config[.]toml|auth[.]json|CLAUDE[.]md|[.]mcp[.]json)$"))',
              f'(allow network-outbound (remote tcp "localhost:{port}"))']
+    # Loaders resolve each allowed file's real path, which needs a stat of
+    # every parent directory (metadata only: no contents, no listing).
+    parents = sorted({str(q) for kind, p in reads if kind == 'literal' for q in Path(p).parents} - {'/'})
+    if parents:
+        rules.insert(rules.index('(allow file-write* ' + ' '.join(f'(subpath "{p}")' for p in writes) + ')'),
+                     '(allow file-read-metadata ' + ' '.join(f'(literal "{d}")' for d in parents) + ')')
     if provider == 'claude':
         rules.append('(allow mach-lookup (global-name "com.apple.SecurityServer"))')
     if deny_reads:

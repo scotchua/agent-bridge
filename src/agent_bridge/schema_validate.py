@@ -42,11 +42,11 @@ def assert_supported(schema: Any, path: str = "$") -> None:
         raise SchemaSupportError(f"{path}: unsupported schema keywords {unknown}")
     if "type" in schema:
         t = schema["type"]
-        # A list names alternative scalar types, such as ["string", "null"].
+        # A list names alternative types, such as ["string", "null"]. Each
+        # keyword still applies only to instances of its own kind.
         names = t if isinstance(t, list) and t and len(set(map(str, t))) == len(t) else [t]
         for name in names:
-            if (not isinstance(name, str) or name not in _TYPE_MAP and name not in ("number", "integer")
-                    or isinstance(t, list) and name in ("object", "array")):
+            if not isinstance(name, str) or name not in _TYPE_MAP and name not in ("number", "integer"):
                 raise SchemaSupportError(f"{path}: unsupported type {t!r}")
     for name, sub in (schema.get("properties") or {}).items():
         assert_supported(sub, f"{path}.{name}")

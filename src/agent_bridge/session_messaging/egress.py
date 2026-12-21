@@ -101,7 +101,8 @@ def _closed_schema(schema, *, root=False, client_tool=False):
     kind = schema.get('type')
     if kind is None:
         raise Refused('Every schema node needs a type')
-    if kind == 'object':
+    kinds = kind if isinstance(kind, list) else [kind]
+    if 'object' in kinds:
         if schema.get('additionalProperties') is not False:
             raise Refused('Object schema must reject unknown fields')
         for name, child in schema.get('properties', {}).items():
@@ -115,7 +116,7 @@ def _closed_schema(schema, *, root=False, client_tool=False):
                 # A tool's input description is data. JSON parsing still checks the whole body.
                 continue
             _closed_schema(child)
-    elif kind == 'array':
+    if 'array' in kinds:
         _closed_schema(schema.get('items', {}))
 
 
