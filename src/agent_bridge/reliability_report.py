@@ -54,6 +54,8 @@ _SAFE_EXECUTION_CODES = frozenset({
     "active_session_conflict", "active_session_guard_unavailable",
     "aider_classification_or_kind_refused", "aider_harness_unavailable",
     "aider_requires_explicit_tests",
+    # Automatic model and effort selection.
+    "auto_model_unavailable", "dispatch_config_invalid", "work_profile_invalid",
     "brief_changed_after_admission", "brief_invalid", "brief_not_utf8",
     "brief_size_invalid", "classification_not_eligible",
     "claude_config_dir_unavailable", "claude_verification_required",
