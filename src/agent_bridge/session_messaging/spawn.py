@@ -3,11 +3,21 @@ import ctypes
 import os
 import subprocess
 import sys
+import threading
 
 
-def spawn_wake(argv, env, cwd):
+_linux_children = {}
+_linux_children_lock = threading.Lock()
+
+
+def spawn_wake(argv, env, cwd, *, stdin=None, stdout=None, stderr=None):
     if sys.platform.startswith('linux'):
-        return subprocess.Popen(argv, env=env, cwd=cwd, start_new_session=True, shell=False).pid
+        child = subprocess.Popen(argv, env=env, cwd=cwd, stdin=stdin, stdout=stdout,
+                                 stderr=stderr, start_new_session=True, shell=False)
+        # Keep Popen alive until reap owns the exit status.
+        with _linux_children_lock:
+            _linux_children[child.pid] = child
+        return child.pid
     if sys.platform != 'darwin':
         raise NotImplementedError('wake spawning unavailable on this platform')
     lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
@@ -27,6 +37,8 @@ def spawn_wake(argv, env, cwd):
     lib.posix_spawn_file_actions_init.restype = ctypes.c_int
     lib.posix_spawn_file_actions_destroy.argtypes = [pointer]
     lib.posix_spawn_file_actions_destroy.restype = ctypes.c_int
+    lib.posix_spawn_file_actions_adddup2.argtypes = [pointer, ctypes.c_int, ctypes.c_int]
+    lib.posix_spawn_file_actions_adddup2.restype = ctypes.c_int
     chdir.argtypes = [pointer, ctypes.c_char_p]
     chdir.restype = ctypes.c_int
     lib.posix_spawnp.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, pointer, pointer,
@@ -43,6 +55,10 @@ def spawn_wake(argv, env, cwd):
         try:
             if cwd is not None:
                 check(chdir(ctypes.byref(actions), os.fsencode(cwd)), 'posix_spawn_file_actions_addchdir_np')
+            for target, source in enumerate((stdin, stdout, stderr)):
+                if source is not None:
+                    check(lib.posix_spawn_file_actions_adddup2(ctypes.byref(actions), source, target),
+                          'posix_spawn_file_actions_adddup2')
             args = (ctypes.c_char_p * (len(argv) + 1))(*(os.fsencode(a) for a in argv), None)
             entries = [os.fsencode(k) + b'=' + os.fsencode(v) for k, v in env.items()]
             envp = (ctypes.c_char_p * (len(entries) + 1))(*entries, None)
@@ -55,5 +71,15 @@ def spawn_wake(argv, env, cwd):
         lib.posix_spawnattr_destroy(ctypes.byref(attr))
 
 
-def reap(pid):
-    return os.waitpid(pid, 0)
+def reap(pid, *, block=True):
+    with _linux_children_lock:
+        child = _linux_children.get(pid)
+    if child is None:
+        return os.waitpid(pid, 0 if block else os.WNOHANG)
+    code = child.wait() if block else child.poll()
+    if code is None:
+        return 0, 0
+    with _linux_children_lock:
+        if _linux_children.get(pid) is child:
+            del _linux_children[pid]
+    return pid, code << 8 if code >= 0 else -code

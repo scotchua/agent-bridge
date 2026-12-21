@@ -126,6 +126,94 @@ def openai(body, streamed=False):
 PARSERS = {'claude': anthropic, 'anthropic': anthropic, 'codex': openai, 'openai': openai}
 
 
+def _cli_events(body):
+    # The CLI stream formats are JSON Lines. The API streamed parsers above
+    # consume SSE and have different event boundaries.
+    for line in body.decode('utf-8').split('\n'):
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        if not isinstance(event, dict) or not isinstance(event.get('type'), str):
+            raise ValueError('Invalid CLI event')
+        yield event
+
+
+def _claude_cli(events):
+    usages = {}
+    reply = None
+    finished = False
+    for event in events:
+        kind = event['type']
+        if finished:
+            raise ValueError('Event after Claude result')
+        if kind == 'assistant':
+            message = event['message']
+            call = message['id']
+            if not isinstance(call, str) or not call or not isinstance(message['content'], list):
+                raise ValueError('Invalid Claude assistant message')
+            usage = anthropic(message)
+            # Multiple blocks can be emitted as separate envelopes for the
+            # same call. A conflicting report leaves its usage unknown.
+            usages[call] = usage if usages.get(call, usage) == usage else None
+            for block in message['content']:
+                if block['type'] == 'text' and not isinstance(block['text'], str):
+                    raise ValueError('Invalid Claude text')
+        elif kind == 'result':
+            if event.get('subtype') != 'success' or event.get('is_error') is not False:
+                raise ValueError('Claude wake failed')
+            reply = event['result']
+            if not isinstance(reply, str):
+                raise ValueError('Invalid Claude result')
+            finished = True
+        elif kind not in ('system', 'user', 'stream_event', 'tool_progress', 'tool_use_summary', 'rate_limit_event'):
+            raise ValueError('Unknown Claude event')
+    if not finished:
+        raise ValueError('Missing Claude result')
+    return reply, list(usages.values()) or [None]
+
+
+def _codex_cli(events):
+    state = 'new'
+    reply = None
+    usages = []
+    for event in events:
+        kind = event['type']
+        if kind == 'thread.started' and state == 'new':
+            state = 'ready'
+        elif kind == 'turn.started' and state == 'ready':
+            state, reply = 'turn', None
+        elif kind == 'turn.completed' and state == 'turn':
+            usages.append(openai(event))
+            state = 'ready'
+        elif kind in ('item.started', 'item.updated', 'item.completed') and state == 'turn':
+            item = event['item']
+            if not isinstance(item['type'], str):
+                raise ValueError('Invalid Codex item')
+            if kind == 'item.completed' and item['type'] == 'agent_message':
+                reply = item['text']
+                if not isinstance(reply, str):
+                    raise ValueError('Invalid Codex reply')
+        else:
+            raise ValueError('Unknown or out-of-order Codex event')
+    if state != 'ready' or not usages:
+        raise ValueError('Incomplete Codex turn')
+    return reply, usages
+
+
+CLI_PARSERS = {'claude': _claude_cli, 'codex': _codex_cli}
+
+
+def parse_cli_stream(provider, body):
+    try:
+        reply, usages = CLI_PARSERS[provider](_cli_events(body))
+        # The ledger stores and sums signed SQLite integers.
+        if sum(sum(usage) for usage in usages if usage is not None) >= 2**63:
+            return None, [None]
+        return reply or None, usages
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None, [None]
+
+
 def bound_input(parts, framing_allowance, tokenizer_byte_level):
     if tokenizer_byte_level is not True or not _number(framing_allowance):
         return None
@@ -138,8 +226,12 @@ def bound_input(parts, framing_allowance, tokenizer_byte_level):
         return None
 
 
+DEFAULT_USAGE_CAP = 300_000
+DEFAULT_INPUT_CAP = 150_000
+
+
 class UsageLedger:
-    def __init__(self, store, cap_tokens=300_000, input_cap=150_000, *, switches=None, audit=None, parsers=None):
+    def __init__(self, store, cap_tokens=DEFAULT_USAGE_CAP, input_cap=DEFAULT_INPUT_CAP, *, switches=None, audit=None, parsers=None):
         self.path = Path(store)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.cap_tokens, self.input_cap = cap_tokens, input_cap

@@ -1,4 +1,4 @@
-"""Offline launch descriptions. These adapters do not enable a wake route."""
+"""Provider launch descriptions for verified wake routes."""
 from dataclasses import dataclass
 import os
 
@@ -25,6 +25,7 @@ class Launch:
     env: dict[str, str]
     cwd: str
     stdin: str
+    provider: str | None = None
 
 
 class CodexAdapter:
@@ -37,21 +38,19 @@ class CodexAdapter:
         return Launch(('codex', 'exec', 'resume', session_record.session_id,
                        '-m', self.model, '-c', 'sandbox_mode="danger-full-access"',
                        '-c', 'approval_policy="never"', '--json', '-'),
-                      launch_env({'CODEX_HOME': self.home}, allowed_overrides=('CODEX_HOME',)), session_record.cwd, prompt)
+                      launch_env({'CODEX_HOME': self.home}, allowed_overrides=('CODEX_HOME',)), session_record.cwd, prompt, 'codex')
 
     def start(self, wake_id, session_record, prompt, ceiling):
         launch = self.build(session_record, prompt, ceiling)
         if self.runner is None or not hasattr(self.runner, 'start'):
             raise RuntimeError('wakes unavailable: launch not verified')
-        return self.runner.start(launch)
+        return self.runner.start(launch, wake_id)
 
     def wait(self, handle, timeout):
-        outcome, reply = self.runner.wait(handle, timeout)
-        return outcome, reply, [None]
+        return self.runner.wait(handle, timeout)
 
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
-        # Launch verification, hook checks, R16 accounting and lifecycle tracking
-        # are not implemented. A runner here is an offline test double only.
+        # Legacy callable contract for offline tests.
         if self.runner is None:
             raise RuntimeError('Codex wakes unavailable: launch not verified')
         outcome, reply = self.runner(self.build(session_record, prompt, ceiling), timeout)
@@ -83,18 +82,17 @@ class ClaudeAdapter:
                        '--fork-session', '--add-dir', session_record.cwd,
                        '--allowedTools', 'Read,Grep,Glob',
                        '--disallowedTools', 'Bash,Edit,Write,NotebookEdit,Agent,Task',
-                       '--output-format', 'stream-json', '--', prompt),
-                      launch_env(allowed_overrides=()), self.wake_dir, '')
+                       '--output-format', 'stream-json', '--verbose', '--', prompt),
+                      launch_env(allowed_overrides=()), self.wake_dir, '', 'claude')
 
     def start(self, wake_id, session_record, prompt, ceiling):
         launch = self.build(session_record, prompt, ceiling)
         if self.runner is None or not hasattr(self.runner, 'start'):
             raise RuntimeError('wakes unavailable: launch not verified')
-        return self.runner.start(launch)
+        return self.runner.start(launch, wake_id)
 
     def wait(self, handle, timeout):
-        outcome, reply = self.runner.wait(handle, timeout)
-        return outcome, reply, [None]
+        return self.runner.wait(handle, timeout)
 
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         launch = self.build(session_record, prompt, ceiling)
@@ -102,3 +100,17 @@ class ClaudeAdapter:
             raise RuntimeError('Claude wakes unavailable: launch not verified')
         outcome, reply = self.runner(launch, timeout)
         return outcome, reply, [None]
+
+
+class ProviderAdapters:
+    def __init__(self, adapters, runner):
+        self.adapters, self.runner = adapters, runner
+
+    def build(self, session_record, prompt, ceiling):
+        return self.adapters[session_record.provider].build(session_record, prompt, ceiling)
+
+    def start(self, wake_id, session_record, prompt, ceiling):
+        return self.adapters[session_record.provider].start(wake_id, session_record, prompt, ceiling)
+
+    def wait(self, handle, timeout):
+        return self.runner.wait(handle, timeout)

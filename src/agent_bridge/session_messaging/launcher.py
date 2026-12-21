@@ -152,7 +152,7 @@ def _state(cfg):
     return root, audit, switches
 
 
-def build_broker(cfg, local_first_min_bytes):
+def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
     from .broker import IdentityBroker, ProcessTable
     from .registry import Registry
     root, audit, switches = _state(cfg)
@@ -176,7 +176,6 @@ def build_broker(cfg, local_first_min_bytes):
     verified = {(provider, mode): paths for provider, modes in verified.items()
                 for mode, paths in modes.items()}
     from .lifecycle import FAILED_PROBE, cancel_probed_wake, probe_active_wake
-    import threading
     # S1R-3: the hook's warning comes from a fast read-only probe, and the
     # request names the wake that probe saw. The broker calls the lease and
     # the sink in turn under its own lock, so the probed id is handed across.
@@ -198,30 +197,101 @@ def build_broker(cfg, local_first_min_bytes):
     broker.provider_routes = routes
     broker.messages = MessageStore(root / 'messages.db', registry, audit, local_first_min_bytes=local_first_min_bytes)
     os.chmod(root / 'messages.db', 0o600)
+    broker.wake_coordinator = None
+    if include_wakes and cfg.get('enabled') is True:
+        wakes = cfg.get('wakes', {})
+        if not isinstance(wakes, dict):
+            raise ValueError('Invalid wake configuration')
+        enabled = {name: entry for name, entry in wakes.items()
+                   if isinstance(entry, dict) and entry.get('enabled') is True}
+        if enabled:
+            broker.wake_coordinator = _coordinator(broker, root, cfg, enabled)
     return broker
 
 
-def build_coordinator(cfg, local_first_min_bytes):
-    from .messages import MessageStore
+def _coordinator(broker, root, cfg, enabled):
+    from .adapters import ClaudeAdapter, CodexAdapter, ProviderAdapters
     from .caps import Caps
     from .lifecycle import Lifecycle
+    from .provenance import ProvenanceGate
+    from .runner import ProcessRunner
+    from .tracker import WakeProcessTree, enumerate_pids, read_env
+    from .usage import DEFAULT_INPUT_CAP, DEFAULT_USAGE_CAP, UsageLedger
     from .wake import WakeCoordinator
-    broker = build_broker(cfg, local_first_min_bytes)
-    root, audit, switches = _state(cfg)
-    # No verified process/branch implementation is configured by default.
-    # Recovery and wake acquisition fail closed until one is supplied.
+    audit, switches = broker.registry.audit, broker.switches
+
     class Unavailable:
         def find(self, wake): raise RuntimeError('process tracking unavailable')
         def create(self, wake): raise RuntimeError('branch storage unavailable')
-    lifecycle = Lifecycle(root / 'lifecycle.db', audit, Unavailable(), Unavailable())
-    os.chmod(root / 'lifecycle.db', 0o600)
-    messages = broker.messages
-    caps = Caps(root / 'caps.db', audit)
-    os.chmod(root / 'caps.db', 0o600)
-    coordinator = WakeCoordinator(broker.registry, messages, lifecycle, caps, switches, None, audit)
+
+    processes = Unavailable()
+    adapter = provenance = bind = None
+    usage_cap = cfg.get('usage_cap', DEFAULT_USAGE_CAP)
+    input_cap = cfg.get('input_cap', DEFAULT_INPUT_CAP)
+    if any(type(cap) is not int or cap < 0 for cap in (usage_cap, input_cap)):
+        raise ValueError('Invalid wake token cap')
+    if enabled:
+        tracker_path = root / 'tracker.db'
+        processes = WakeProcessTree(broker.processes, enumerate_pids, read_env, os.kill,
+                                    store=tracker_path, clock=time.monotonic, sleep=time.sleep)
+        os.chmod(tracker_path, 0o600)
+        runner = ProcessRunner(processes, wake_root=root / 'wakes')
+        adapters, routes, versions, executables = {}, {}, {}, {}
+        for name, entry in enabled.items():
+            route = broker.provider_routes.get(name)
+            if name not in ('claude', 'codex') or route != f'{name}_resume':
+                raise ValueError('Unsupported wake provider route')
+            routes[name] = route
+            versions[route] = entry.get('provider_version')
+            executables[route] = entry.get('executable')
+            if name == 'codex':
+                home, model = entry.get('codex_home'), entry.get('model')
+                if not isinstance(home, str) or not Path(home).is_absolute() or not isinstance(model, str) or not model.strip():
+                    raise ValueError('Codex wakes require codex_home and model')
+                adapters[name] = CodexAdapter(home, model, runner=runner)
+            else:
+                wake_dir = entry.get('wake_dir')
+                if not isinstance(wake_dir, str) or not Path(wake_dir).is_absolute():
+                    raise ValueError('Claude wakes require wake_dir')
+                adapters[name] = ClaudeAdapter(wake_dir, real_config_verified=entry.get('real_config_verified') is True,
+                                               runner=runner)
+        adapter = ProviderAdapters(adapters, runner)
+        provenance = ProvenanceGate(root / 'provenance.db', adapter, versions, provider_routes=routes,
+                                    executable_paths=executables,
+                                    default_ceilings={name: broker.registry.providers[name][0] for name in routes})
+        os.chmod(root / 'provenance.db', 0o600)
+
+        def bind(wake_id, handle):
+            # ProcessRunner has already durably bound the PID before returning.
+            if handle.wake_id != wake_id:
+                raise ValueError('Wake binding mismatch')
+
+    # Branch provisioning and ownership checks require separate verification.
+    # In particular, the bare Codex command requires its outer sandbox.
+    lifecycle = Lifecycle(root / 'lifecycle.db', audit, processes, Unavailable())
+    try:
+        os.chmod(root / 'lifecycle.db', 0o600)
+        caps = Caps(root / 'caps.db', audit)
+        os.chmod(root / 'caps.db', 0o600)
+        usage_path = root / 'lifecycle.db.usage'
+        ledger = UsageLedger(usage_path, cap_tokens=usage_cap, input_cap=input_cap, switches=switches, audit=audit)
+        os.chmod(usage_path, 0o600)
+        coordinator = WakeCoordinator(broker.registry, broker.messages, lifecycle, caps, switches, adapter, audit,
+                                      ledger=ledger, provenance=provenance, bind=bind)
+    except BaseException:
+        lifecycle.close()
+        raise
     coordinator.provider_routes = broker.provider_routes
     coordinator.cancel_path = root / 'cancel.db'
     return coordinator
+
+
+def build_coordinator(cfg, local_first_min_bytes):
+    broker = build_broker(cfg, local_first_min_bytes)
+    if broker.wake_coordinator is not None:
+        return broker.wake_coordinator
+    # The room still needs its switches and message UI with all wakes off.
+    return _coordinator(broker, _state(cfg)[0], cfg, {})
 
 
 def _allowed(cfg):
@@ -265,7 +335,8 @@ def main(argv=None):
             print('session messaging is disabled', file=sys.stderr)
             return 2
         if args.command == 'session-broker':
-            broker = build_broker(cfg, effective_config.local_first_min_bytes())
+            # The identity listener and delivery worker use separate lifetimes.
+            broker = build_broker(cfg, effective_config.local_first_min_bytes(), include_wakes=False)
             # S1R-1: any socket_group key, even null, is refused as obsolete.
             group = None
             if 'socket_group' in cfg:
