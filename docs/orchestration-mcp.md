@@ -442,6 +442,54 @@ The isolated `CODEX_HOME` defaults to the same path
 harness never copies credentials into it and never falls back to the shared
 desktop `~/.codex` home.
 
+## Dispatch model and effort
+
+For subscription jobs, omit `model` and `effort` on `execution_dispatch` or
+`review_dispatch` to let the bridge choose both. Omission and `"auto"` mean
+the same thing for each field. Keep the provider and stage binding as usual.
+To describe a harder review, include this fragment in the dispatch arguments.
+
+```json
+{"work_profile": {"kind": "review", "difficulty": "hard"}}
+```
+
+If supplied, the profile must contain exactly `kind` and `difficulty`.
+Execution defaults to `production.routine` and review to `review.routine`.
+The profile affects only model and effort selection. The dispatch tool
+determines whether the job can implement changes or only review them.
+
+| Kind | routine | hard | named_risk |
+| --- | --- | --- | --- |
+| lookup | light / low | light / low | top / high |
+| production | standard / medium | standard / high | top / high |
+| visual | standard / medium | standard / medium | top / high |
+| design | top / high | top / high | top / high |
+| review | standard / medium | standard / high | top / high |
+
+An explicit model pins the choice and keeps all existing admission checks.
+An explicit effort constrains automatic model selection. With automatic
+effort, a pinned Gemini slug that encodes effort supplies that value.
+A pinned model without effort control uses `default`. Paid Aider execution
+still requires an explicit allowlisted model.
+
+For an automatic model, the bridge tries the provider's
+[ordered candidates](../INSTALL.md#automatic-dispatch-settings) for the
+selected tier. Codex and Gemini require a readable CLI catalog. Claude
+uses CLI aliases. Reserved, excluded, recently rejected and incompatible
+models are skipped. A Gemini effort suffix satisfies the matching effort,
+and orchestrator models are never chosen automatically. If necessary,
+selection descends from top to standard to light, keeping the effort.
+Exhaustion returns `auto_model_unavailable` before a job is created.
+There is no switch to another provider, paid lane or API key.
+
+The request, receipt, `execution_status` and `execution_result` include
+`model_selection` (`auto` or `caller_pinned`), `work_profile`, `tier`,
+`model_requested`, `model_resolved`, `model`, `effort` and `step_down_reason`
+(null without a downgrade). For pins, the tier is null.
+For automatic choices it identifies the tier that supplied the model.
+Design work and named-risk work never step below standard; if neither top nor
+standard has an eligible candidate, admission fails with `auto_model_unavailable`.
+
 ## Read-only Codex & Gemini review
 
 `review_dispatch` queues an independent review (`provider="codex"` or
