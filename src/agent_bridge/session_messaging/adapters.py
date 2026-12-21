@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 import os
 
+from .wake_hook_client import CLAUDE_READ_TOOLS
+
 
 # Launch.env is the COMPLETE wake environment. Only these names pass through
 # from the parent; everything else (tokens, API keys, CLAUDE_CONFIG_DIR, host
@@ -80,6 +82,8 @@ class ClaudeAdapter:
             raise ValueError('unsupported Claude wake')
         return Launch(('claude', '-p', '--resume', session_record.session_id,
                        '--fork-session', '--add-dir', session_record.cwd,
+                       '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+                       '--tools', ','.join(sorted(CLAUDE_READ_TOOLS)),
                        '--allowedTools', 'Read,Grep,Glob',
                        '--disallowedTools', 'Bash,Edit,Write,NotebookEdit,Agent,Task',
                        '--output-format', 'stream-json', '--verbose', '--', prompt),

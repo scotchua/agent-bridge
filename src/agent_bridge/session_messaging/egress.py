@@ -1,8 +1,7 @@
 """Wake-only HTTPS request inspection. There is no opaque tunnel mode."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
-import hashlib
+from dataclasses import dataclass, field
 import http.client
 import ipaddress
 import json
@@ -14,6 +13,7 @@ import select
 import socket
 import ssl
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -33,6 +33,12 @@ ENDPOINTS = {
     'claude': {'api.anthropic.com': {'/v1/messages'}},
     'codex': {'api.openai.com': {'/v1/responses'}, 'chatgpt.com': {'/backend-api/codex/responses'}},
 }
+UPSTREAM_HEADERS = {
+    'api.anthropic.com': frozenset({b'authorization', b'x-api-key', b'anthropic-version'}),
+    'api.openai.com': frozenset({b'authorization', b'openai-organization', b'openai-project'}),
+    'chatgpt.com': frozenset({b'authorization', b'chatgpt-account-id'}),
+}
+CLIENT_HEADERS = {b'host', b'content-type', b'content-length', b'accept', b'connection', b'user-agent'}
 SERVER_FIELDS = {
     'tools', 'tool_choice', 'tool_resources', 'mcp_servers', 'connectors',
     'web_search', 'web_fetch', 'file_search', 'code_execution', 'container',
@@ -136,6 +142,7 @@ class Request:
     def __init__(self, sock):
         self.sock, self.data = sock, bytearray()
         self.deadline = time.monotonic() + TIMEOUT
+        self.header_lines = {}
 
     def _read(self, size):
         remaining = self.deadline - time.monotonic()
@@ -167,6 +174,7 @@ class Request:
                     or any(c < 32 or c >= 127 for c in value)):
                 raise Refused('Invalid or duplicate request header')
             headers[key] = value
+            self.header_lines[key] = line
         return method, target, headers
 
     def body(self, size):
@@ -177,7 +185,7 @@ class Request:
         return bytes(self.data)
 
 
-def _forward(host, path, body, context, usage):
+def _forward(host, path, body, headers, context, usage, authorize):
     family, kind, proto, address = resolve_upstream(host)
     reply = None
     media = b''
@@ -187,10 +195,11 @@ def _forward(host, path, body, context, usage):
             connection.settimeout(TIMEOUT)
             connection.connect(address)
             with context.wrap_socket(connection, server_hostname=host) as tls:
+                authorize()
                 tls.sendall(
                     f'POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n'
-                    f'Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n'.encode()
-                    + body)
+                    f'Content-Type: application/json\r\nContent-Length: {len(body)}\r\n'.encode()
+                    + b''.join(line + b'\r\n' for line in headers) + b'\r\n' + body)
                 with http.client.HTTPResponse(tls) as response:
                     response.begin()
                     media = response.headers.get('Content-Type', '').split(';', 1)[0].encode('ascii')
@@ -208,12 +217,14 @@ def _forward(host, path, body, context, usage):
 
 
 class Inspection:
-    def __init__(self, policy, downstream, upstream, audit, usage, *, forward=_forward):
+    def __init__(self, policy, downstream, upstream, audit, usage, *, forward=_forward, failed=None):
         self.policy, self.downstream, self.upstream = policy, downstream, upstream
         self.audit, self.usage, self.forward = audit, usage, forward
+        self.failed = failed or threading.Event()
 
     def handle(self, connection):
         accepted = False
+        host = audit_path = size = None
         try:
             request = Request(connection)
             method, target, headers = request.headers()
@@ -229,41 +240,49 @@ class Inspection:
                         raise Refused('Missing or mismatched TLS server name')
                     request = Request(tls)
                     method, path, headers = request.headers()
+                    if (host, path) in self.policy.schemas:
+                        audit_path = path
                     length = headers.get(b'content-length', b'')
                     if (not TARGET.fullmatch(path) or headers.get(b'host') not in
                             (host.encode(), target.encode()) or headers.get(b'content-type') != b'application/json'
                             or not re.fullmatch(rb'[1-9][0-9]{0,7}', length) or int(length) > MAX_BODY
-                            or set(headers) - {b'host', b'content-type', b'content-length', b'accept',
-                                               b'connection', b'user-agent'}):
+                            or set(headers) - CLIENT_HEADERS - UPSTREAM_HEADERS[host]):
                         raise Refused('Unsupported request framing or headers')
-                    body = self.policy.inspect(host, method, path, request.body(int(length)))
-                    # Audit durability is a prerequisite to any upstream I/O.
-                    self.audit(True)
-                    response = self.forward(host, path, body, self.upstream, self.usage)
+                    raw = request.body(int(length))
+                    size = len(raw)
+                    body = self.policy.inspect(host, method, path, raw)
+                    forwarded = tuple(line for key, line in request.header_lines.items()
+                                      if key in UPSTREAM_HEADERS[host])
+                    try:
+                        response = self.forward(host, path, body, forwarded, self.upstream, self.usage,
+                                                lambda: self.audit(host, audit_path, size, True))
+                    except Exception:
+                        self.failed.set()
+                        raise
                     accepted = True
                     tls.sendall(response)
                 except (OSError, ValueError, http.client.HTTPException, RecursionError):
                     tls.sendall(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+        except ssl.SSLError:
+            self.failed.set()
         except (OSError, ValueError, RecursionError):
             pass
         finally:
             if not accepted:
-                self.audit(False)
+                self.audit(host, audit_path, size, False)
 
 
-def _tls_contexts(directory, hosts):
-    tls_root = directory / 'tls'
-    tls_root.mkdir(mode=0o700)
-    key, cert, csr, leaf_key, leaf, extensions = (
-        tls_root / name for name in ('ca.key', 'ca.pem', 'leaf.csr', 'leaf.key', 'leaf.pem', 'openssl.cnf'))
-    names = ','.join(f'DNS:{host}' for host in sorted(hosts))
-    extensions.write_text(
+def _tls_contexts(tls_root, hosts):
+    if not hosts or not hosts <= UPSTREAM_HEADERS.keys():
+        raise Refused('Invalid wake certificate hosts')
+    key, cert, extensions = (tls_root / name for name in ('ca.key', 'ca.pem', 'openssl.cnf'))
+    config = (
         '[req]\ndistinguished_name=dn\n[dn]\n'
         '[wake_ca]\nbasicConstraints=critical,CA:TRUE,pathlen:0\n'
         'keyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n'
         '[wake_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n'
-        'extendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n'
-        f'subjectAltName={names}\n', encoding='ascii')
+        'extendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n')
+    extensions.write_text(config, encoding='ascii')
 
     def openssl(*args):
         subprocess.run(('/usr/bin/openssl', *map(os.fspath, args)), env={'PATH': '/usr/bin:/bin'},
@@ -273,14 +292,33 @@ def _tls_contexts(directory, hosts):
     openssl('req', '-new', '-x509', '-nodes', '-newkey', 'rsa:2048', '-days', '1',
             '-config', extensions, '-extensions', 'wake_ca',
             '-subj', '/CN=Agent Bridge Wake CA', '-keyout', key, '-out', cert)
-    openssl('req', '-new', '-nodes', '-newkey', 'rsa:2048', '-config', extensions, '-subj', '/CN=Agent Bridge Wake',
-            '-keyout', leaf_key, '-out', csr)
-    openssl('x509', '-req', '-in', csr, '-CA', cert, '-CAkey', key, '-CAcreateserial',
-            '-days', '1', '-extfile', extensions, '-extensions', 'wake_leaf', '-out', leaf)
+    leaves = {}
+    for host in sorted(hosts):
+        csr, leaf_key, leaf = (tls_root / (host + suffix) for suffix in ('.csr', '.key', '.pem'))
+        extensions.write_text(config + f'subjectAltName=DNS:{host}\n', encoding='ascii')
+        openssl('req', '-new', '-nodes', '-newkey', 'rsa:2048', '-config', extensions,
+                '-subj', '/CN=Agent Bridge Wake', '-keyout', leaf_key, '-out', csr)
+        openssl('x509', '-req', '-in', csr, '-CA', cert, '-CAkey', key, '-CAcreateserial',
+                '-days', '1', '-extfile', extensions, '-extensions', 'wake_leaf', '-out', leaf)
+        leaf_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        leaf_context.load_cert_chain(leaf, leaf_key)
+        leaves[host] = leaf_context
+
+    def select_leaf(sock, name, _):
+        if name not in leaves:
+            return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+        sock.context = leaves[name]
+        sock.wake_sni = name
+        return None
+
     downstream = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    downstream.load_cert_chain(leaf, leaf_key)
-    downstream.set_servername_callback(lambda sock, name, _: setattr(sock, 'wake_sni', name))
-    upstream = ssl.create_default_context()
+    downstream.set_servername_callback(select_leaf)
+    # A directly constructed context avoids SSLKEYLOGFILE, including when
+    # the bridge itself was launched with that variable set.
+    upstream = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    upstream.load_default_certs()
+    if not upstream.get_ca_certs():
+        raise Refused('No upstream TLS trust roots')
     return cert, downstream, upstream
 
 
@@ -288,16 +326,22 @@ def _tls_contexts(directory, hosts):
 class ProxyEndpoint:
     port: int
     certificate: Path
+    failed: threading.Event = field(default_factory=threading.Event)
 
 
 @contextmanager
-def proxy(directory, policy, wake, audit, usage, *, tls_contexts=_tls_contexts):
-    digest = hashlib.sha256(wake.encode()).hexdigest()
-    cert, downstream, upstream = tls_contexts(directory, {host for host, _ in policy.schemas})
-    inspection = Inspection(policy, downstream, upstream, lambda allowed: audit.append(
-        'wake_egress', digest, 'connect_allowed' if allowed else 'connect_denied'), usage)
+def proxy(directory, policy, audit, usage, *, tls_contexts=_tls_contexts):
+    with tempfile.TemporaryDirectory(prefix='tls-', dir=directory) as temp:
+        cert, downstream, upstream = tls_contexts(Path(temp), {host for host, _ in policy.schemas})
+        with _listen(cert, policy, downstream, upstream, audit.egress, usage) as endpoint:
+            yield endpoint
+
+
+@contextmanager
+def _listen(cert, policy, downstream, upstream, audit, usage):
     stop = threading.Event()
     failed = threading.Event()
+    inspection = Inspection(policy, downstream, upstream, audit, usage, failed=failed)
     active = None
     lock = threading.Lock()
     # sandbox-exec names the loopback exception "localhost". Own that port
@@ -329,9 +373,11 @@ def proxy(directory, policy, wake, audit, usage, *, tls_contexts=_tls_contexts):
                                 stopped = stop.is_set()
                             try:
                                 if stopped:
-                                    inspection.audit(False)
+                                    inspection.audit(None, None, None, False)
                                     return
                                 inspection.handle(conn)
+                                if failed.is_set():
+                                    return
                             finally:
                                 with lock:
                                     active = None
@@ -345,7 +391,7 @@ def proxy(directory, policy, wake, audit, usage, *, tls_contexts=_tls_contexts):
         try:
             if failed.is_set() or not thread.is_alive():
                 raise RuntimeError('Wake egress listener failed to start')
-            yield ProxyEndpoint(port, cert)
+            yield ProxyEndpoint(port, cert, failed)
         finally:
             with lock:
                 stop.set()

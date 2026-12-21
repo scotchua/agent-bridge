@@ -6,7 +6,7 @@ from pathlib import Path
 _EVENTS = {'registration_accept', 'registration_refuse', 'message_submit', 'wake_egress',
            'message_refuse', 'message_deliver', 'wake_failure', 'wake_release', 'wake_enable', 'cap_refuse', 'thread_continue', 'switch_change', 'wake_refuse'}
 _REASONS = {'', 'unverified_path', 'unverified_launch_mode', 'suspected_forgery', 'unknown_session', 'duplicate', 'invalid', 'classification',
-            'connect_allowed', 'connect_denied', 'original_changed', 'safety_unavailable',
+            'connect_allowed', 'connect_denied', 'original_changed', 'safety_unavailable', 'hook_report_missing',
             'marker', 'termination_unconfirmed', 'deletion_unconfirmed', 'size', 'metadata', 'identifier', 'secret', 'screen error', 'thread', 'session_hour', 'global_day', 'on', 'off', 'switch_off', 'provenance_unverified', 'usage_cap', 'usage_missing', 'input_bound', 'session_busy'}
 
 
@@ -16,8 +16,16 @@ class Audit:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS audit (event TEXT, digest TEXT, reason TEXT, created REAL, provenance TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS wake_egress (host TEXT, path TEXT, size INTEGER, decision TEXT)')
             db.executescript('''CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'append only'); END;
-                CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'append only'); END;''')
+                CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'append only'); END;
+                CREATE TRIGGER IF NOT EXISTS wake_egress_no_update BEFORE UPDATE ON wake_egress BEGIN SELECT RAISE(ABORT, 'append only'); END;
+                CREATE TRIGGER IF NOT EXISTS wake_egress_no_delete BEFORE DELETE ON wake_egress BEGIN SELECT RAISE(ABORT, 'append only'); END;''')
+
+    def egress(self, host, path, size, allowed):
+        with sqlite3.connect(self.path) as db:
+            db.execute('INSERT INTO wake_egress VALUES (?, ?, ?, ?)',
+                       (host, path, size, 'allow' if allowed else 'deny'))
 
     def append(self, event, digest='', reason=''):
         if event not in _EVENTS or reason not in _REASONS or (digest and (len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest))):

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import sysconfig
 from types import MappingProxyType
 import time
 
@@ -15,8 +16,8 @@ from .branches import private_directory
 from .claude_config import verify_real_config
 from .profile import SYSTEM_READ_DIRS, sandbox_command
 from .spawn import reap, spawn_wake
-from .usage import parse_cli_stream
-from .wake_hooks import hook_socket
+from .usage import cli_event, parse_cli_stream
+from .wake_hooks import HookReports, hook_socket
 
 
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024  # per stream
@@ -31,6 +32,8 @@ class WakeHandle:
     directory: Path
     resources: ExitStack
     streams: tuple
+    tool_checks: object
+    proxy: object
 
 
 @dataclass(frozen=True, eq=False)
@@ -42,12 +45,69 @@ class PreparedWake:
     env: MappingProxyType
     cwd: Path
     stdin: str
+    tool_checks: object
+    proxy: object
+
+
+class UnreportedTool(ValueError):
+    pass
+
+
+class ToolChecks:
+    def __init__(self, tree, wake, provider):
+        self.root_pid = None
+        self.provider = provider
+        self.reports = HookReports(lambda pid: tree.proves_descendant(wake, pid, self.root_pid))
+        self.buffer = bytearray()
+        self.tools = {}
+
+    def _complete(self, call, tool):
+        if not isinstance(call, str) or not isinstance(tool, str) or not self.reports.complete(call, tool):
+            raise UnreportedTool
+
+    def _observe(self, event):
+        if self.provider == 'codex':
+            if event['type'] == 'item.completed':
+                item = event.get('item')
+                if not isinstance(item, dict):
+                    raise UnreportedTool
+                if item.get('type') not in ('agent_message', 'reasoning', 'todo_list'):
+                    self._complete(item.get('call_id'), item.get('tool_name'))
+            return
+        message = event.get('message')
+        if event['type'] not in ('assistant', 'user') or not isinstance(message, dict):
+            return
+        content = message.get('content')
+        if not isinstance(content, list):
+            return
+        for block in content:
+            if not isinstance(block, dict):
+                raise UnreportedTool
+            if event['type'] == 'assistant' and block.get('type') == 'tool_use':
+                call, tool = block.get('id'), block.get('name')
+                if not isinstance(call, str) or not isinstance(tool, str) or self.tools.setdefault(call, tool) != tool:
+                    raise UnreportedTool
+            elif event['type'] == 'user' and block.get('type') == 'tool_result':
+                call = block.get('tool_use_id')
+                if not isinstance(call, str):
+                    raise UnreportedTool
+                self._complete(call, self.tools.pop(call, None))
+
+    def feed(self, chunk, *, eof=False):
+        self.buffer.extend(chunk)
+        *lines, remainder = self.buffer.split(b'\n')
+        self.buffer = remainder
+        if eof and remainder:
+            lines.append(remainder)
+        for line in lines:
+            if line.strip():
+                self._observe(cli_event(line))
 
 
 class ProcessRunner:
     def __init__(self, tree, *, spawn=spawn_wake, reap=reap, clock=time.monotonic,
                  branches, transcripts, executables, egress, home,
-                 hooks=hook_socket, sleep=time.sleep, filter_accounts_usage=False, policy_identity=''):
+                 hooks=hook_socket, sleep=time.sleep, filter_accounts_usage=False, policy_identity='', audit=None):
         self.tree, self.spawn, self.reap = tree, spawn, reap
         self.clock, self.sleep = clock, sleep
         self.branches, self.transcripts = branches, transcripts
@@ -55,6 +115,7 @@ class ProcessRunner:
         self.home = Path(home).resolve()
         self.filter_accounts_usage = filter_accounts_usage
         self.policy_identity = policy_identity
+        self.audit = audit
         self._prepared = set()
 
     def _protected_paths(self):
@@ -81,8 +142,9 @@ class ProcessRunner:
         digest.update(f'{sys.platform}:{system_transport}'.encode('utf-8'))
         digest.update(str(self.filter_accounts_usage).encode('ascii'))
         digest.update(self.policy_identity.encode('utf-8'))
-        for name in ('runner.py', 'spawn.py', 'tracker.py', 'usage.py', 'profile.py',
-                     'branches.py', 'claude_config.py', 'egress.py', 'wake_hooks.py', 'launcher.py'):
+        for name in ('runner.py', 'adapters.py', 'spawn.py', 'tracker.py', 'usage.py', 'profile.py',
+                     'branches.py', 'claude_config.py', 'egress.py', 'wake_hooks.py',
+                     'wake_hook_client.py', 'launcher.py'):
             with Path(__file__).with_name(name).open('rb') as source:
                 digest.update(hashlib.file_digest(source, 'sha256').digest())
         return digest.hexdigest()
@@ -123,20 +185,25 @@ class ProcessRunner:
             read_files.append(home / '.claude.json')
             denied.remove(home / '.claude.json')
         with ExitStack() as resources:
-            hook_path = resources.enter_context(self.hooks(launch, wake_id, directory))
+            checks = ToolChecks(self.tree, wake_id, provider)
+            hook_path, hook_args = resources.enter_context(self.hooks(launch, directory, checks.reports))
             proxy = resources.enter_context(self.egress(provider, wake_id, directory))
             endpoint = f'http://127.0.0.1:{proxy.port}'
             env.update(HTTPS_PROXY=endpoint, HTTP_PROXY=endpoint, https_proxy=endpoint,
                        http_proxy=endpoint, SSL_CERT_FILE=str(proxy.certificate),
                        NODE_EXTRA_CA_CERTS=str(proxy.certificate))
+            if hook_args:
+                env['SHELL'] = '/bin/sh'
+                read_files.extend((sys.executable, '/bin/sh'))
             argv = sandbox_command(
-                (str(executable), *launch.argv[1:]), cwd=cwd, branch=branch, temp=temp,
-                read_files=[*read_files, proxy.certificate], read_dirs=SYSTEM_READ_DIRS,
+                (str(executable), *hook_args, *launch.argv[1:]), cwd=cwd, branch=branch, temp=temp,
+                read_files=[*read_files, proxy.certificate],
+                read_dirs=(*SYSTEM_READ_DIRS, sysconfig.get_path('stdlib')) if hook_args else SYSTEM_READ_DIRS,
                 port=proxy.port, hook_socket=hook_path, deny_reads=denied,
                 record_dir=branch / 'sessions' if provider == 'codex' else None)
             env = tracker.launch_env(env, tracker.new_marker())
             prepared = PreparedWake(wake_id, provider, capture, argv, MappingProxyType(env),
-                                    cwd if provider == 'codex' else branch, launch.stdin)
+                                    cwd if provider == 'codex' else branch, launch.stdin, checks, proxy)
             self._prepared.add(prepared)
             try:
                 yield prepared
@@ -173,12 +240,14 @@ class ProcessRunner:
                              stdout=writers[0], stderr=writers[1])
             try:
                 self.tree.bind_launch(wake_id, pid)
+                prepared.tool_checks.root_pid = pid
             except Exception:
                 # A failed bind cannot establish ancestry. The coordinator
                 # holds the lease for recovery in that case.
                 self.reap(pid, block=False)
                 raise
-            return WakeHandle(wake_id, pid, provider, directory, resources.pop_all(), tuple(streams))
+            return WakeHandle(wake_id, pid, provider, directory, resources.pop_all(), tuple(streams),
+                              prepared.tool_checks, prepared.proxy)
 
     def _stop(self, handle, outcome, status):
         wake_id = handle.wake_id
@@ -205,6 +274,8 @@ class ProcessRunner:
             status = None
             try:
                 while streams or status is None:
+                    if handle.tool_checks.reports.failed.is_set() or handle.proxy.failed.is_set():
+                        return self._safety_stop(handle, status, 'safety_unavailable')
                     remaining = deadline - self.clock()
                     if remaining <= 0:
                         break
@@ -217,10 +288,14 @@ class ProcessRunner:
                         if output.tell() + len(chunk) > MAX_OUTPUT_BYTES:
                             raise ValueError('Wake output exceeds limit')
                         if chunk:
+                            if reader == handle.streams[0][0]:
+                                handle.tool_checks.feed(chunk)
                             if output.write(chunk) != len(chunk):
                                 raise OSError('Incomplete wake output write')
                             read_data = True
                         else:
+                            if reader == handle.streams[0][0]:
+                                handle.tool_checks.feed(b'', eof=True)
                             del streams[reader]
                     if status is None:
                         pid, result = self.reap(handle.pid, block=False)
@@ -229,12 +304,22 @@ class ProcessRunner:
                     if (streams or status is None) and not read_data:
                         self.sleep(min(POLL_INTERVAL, remaining))
                 else:
+                    if handle.tool_checks.reports.failed.is_set() or handle.proxy.failed.is_set():
+                        return self._safety_stop(handle, status, 'safety_unavailable')
                     stdout = handle.streams[0][1]
                     stdout.seek(0)
                     reply, usages = parse_cli_stream(handle.provider, stdout.read(MAX_OUTPUT_BYTES))
                     if status != 0:
                         return 'reply_failed', None, usages
                     return ('reply_posted' if reply else 'reply_failed'), reply, usages
-            except (OSError, ValueError):
+            except UnreportedTool:
+                return self._safety_stop(handle, status, 'hook_report_missing')
+            except (OSError, ValueError, RecursionError):
                 return self._stop(handle, 'reply_failed', status)
             return self._stop(handle, 'timed_out', status)
+
+    def _safety_stop(self, handle, status, reason):
+        result = self._stop(handle, 'reply_failed', status)
+        if self.audit is not None:
+            self.audit.append('wake_failure', hashlib.sha256(handle.wake_id.encode()).hexdigest(), reason)
+        return result

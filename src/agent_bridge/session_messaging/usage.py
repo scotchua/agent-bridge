@@ -126,16 +126,20 @@ def openai(body, streamed=False):
 PARSERS = {'claude': anthropic, 'anthropic': anthropic, 'codex': openai, 'openai': openai}
 
 
+def cli_event(line):
+    event = json.loads(line)
+    if not isinstance(event, dict) or not isinstance(event.get('type'), str):
+        raise ValueError('Invalid CLI event')
+    return event
+
+
 def _cli_events(body):
     # The CLI stream formats are JSON Lines. The API streamed parsers above
     # consume SSE and have different event boundaries.
     for line in body.decode('utf-8').split('\n'):
         if not line.strip():
             continue
-        event = json.loads(line)
-        if not isinstance(event, dict) or not isinstance(event.get('type'), str):
-            raise ValueError('Invalid CLI event')
-        yield event
+        yield cli_event(line)
 
 
 def _claude_cli(events):

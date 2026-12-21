@@ -267,12 +267,12 @@ def _coordinator(broker, root, cfg, enabled):
         def egress(provider, wake, directory):
             if provider not in policies:
                 raise RuntimeError('Wake egress policy unavailable')
-            return proxy(directory, policies[provider], wake, audit,
+            return proxy(directory, policies[provider], audit,
                          lambda body, streamed: ledger.feed(wake, provider, body, streamed=streamed))
 
         runner = ProcessRunner(processes, branches=branches, transcripts=transcripts,
                                executables={name: entry.get('executable') for name, entry in enabled.items()},
-                               egress=egress, home=home, filter_accounts_usage=True,
+                               egress=egress, home=home, filter_accounts_usage=True, audit=audit,
                                policy_identity=json.dumps(
                                    {name: entry.get('egress') for name, entry in enabled.items()}, sort_keys=True))
         for name, entry in enabled.items():

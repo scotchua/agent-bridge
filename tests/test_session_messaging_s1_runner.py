@@ -16,6 +16,7 @@ from agent_bridge.session_messaging.egress import ProxyEndpoint
 from agent_bridge.session_messaging.registry import SessionRecord
 from agent_bridge.session_messaging.tracker import MARKER_VAR
 from agent_bridge.session_messaging.usage import parse_cli_stream
+from agent_bridge.session_messaging.wake_hooks import install
 
 ProcessRunner = runner.ProcessRunner
 
@@ -30,9 +31,11 @@ class FakeChild:
         self.done = True
         self.now = 0
         self.launches = []
+        self.report_tools = True
         self.tree = Mock()
         self.tree.find.return_value = ['synthetic-process']
         self.tree.confirm_none_survive.return_value = True
+        self.audit = Mock()
 
     def spawn(self, argv, env, cwd, *, stdin, stdout, stderr):
         self.launches.append((argv, env, cwd, os.read(stdin, 4096)))
@@ -50,15 +53,20 @@ class FakeChild:
 
     def runner(self, **kwargs):
         @contextmanager
-        def hooks(launch, wake, directory):
-            yield directory / 'hook.sock'
+        def hooks(launch, directory, reports):
+            if launch.provider == 'claude' and self.report_tools:
+                for hook in ('delegation_gate', 'approval_receipt'):
+                    reports.dispatch(42, os.geteuid(), {'hook': hook, 'call': 'synthetic-tool',
+                                                        'tool': 'Read', 'decision': 'allow'})
+            path = directory / 'hook.sock'
+            yield path, install(launch.provider, directory / 'branch', path)
 
         @contextmanager
         def egress(provider, wake, directory):
             yield ProxyEndpoint(12345, directory / 'public.pem')
 
         return ProcessRunner(self.tree, spawn=self.spawn, reap=self.reap, clock=lambda: self.now,
-                             sleep=self.sleep, **{**kwargs, 'egress': egress, 'hooks': hooks,
+                             sleep=self.sleep, **{'audit': self.audit, **kwargs, 'egress': egress, 'hooks': hooks,
                                                   'filter_accounts_usage': False})
 
 
@@ -148,6 +156,7 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual(cwd, str(handle.directory.parent / 'branch'))
                     self.assertTrue((Path(cwd) / 'synthetic-session.jsonl').is_file())
                     self.assertIn('--verbose', argv)
+                    self.assertEqual(argv[4:6], ('--settings', str(Path(cwd) / 'settings.json')))
                 self.assertEqual(adapter.wait(handle, 1), ('reply_posted', reply, usages))
                 adapter.runner.branches.delete(handle.wake_id)
                 self.assertFalse(handle.directory.exists())
@@ -162,6 +171,26 @@ class RunnerTests(unittest.TestCase):
         child.tree.confirm_none_survive.assert_called_once_with('synthetic-wake')
         adapter.runner.branches.delete(handle.wake_id)
         self.assertFalse(handle.directory.exists())
+
+    def test_tool_result_without_reports_stops_before_provider_exits(self):
+        child = FakeChild(fixture('claude'))
+        child.report_tools = False
+        child.done = False
+        adapter, handle = self.launch('claude', child)
+        self.assertEqual(adapter.wait(handle, 1), ('reply_failed', None, [None]))
+        self.assertEqual(child.now, 0)
+        child.tree.terminate.assert_called_once()
+        child.tree.confirm_none_survive.assert_called_once()
+        self.assertEqual(child.audit.append.call_args.args[::2], ('wake_failure', 'hook_report_missing'))
+
+    def test_failed_proxy_stops_a_running_wake(self):
+        child = FakeChild(fixture('codex'))
+        child.done = False
+        adapter, handle = self.launch('codex', child)
+        handle.proxy.failed.set()
+        self.assertEqual(adapter.wait(handle, 1), ('reply_failed', None, [None]))
+        child.tree.terminate.assert_called_once()
+        self.assertEqual(child.audit.append.call_args.args[::2], ('wake_failure', 'safety_unavailable'))
 
     def test_output_limit_fails_on_either_stream(self):
         for stdout, stderr in ((b'x' * 65, b''), (b'', b'x' * 65)):

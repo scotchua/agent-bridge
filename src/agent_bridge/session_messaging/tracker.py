@@ -278,6 +278,33 @@ class WakeProcessTree:
             raise MarkerUnavailable('wake marker unavailable')
         return self.scan(wake, self.markers[wake])
 
+    def proves_descendant(self, wake, pid, root_pid):
+        """Resolve a live parent chain to the wake's durable launch pair."""
+        if type(pid) is not int or type(root_pid) is not int or pid <= 0 or pid == root_pid:
+            return False
+        bound = self.bound.get(wake, ())
+        if not bound:
+            return False
+        chain = []
+        seen = set()
+        while pid > 0 and pid not in seen and len(chain) < 128:
+            process = self.table.get(pid)
+            if process is None or process.pid != pid:
+                return False
+            if chain and not _started_after(chain[-1].start, process.start):
+                return False
+            chain.append(process)
+            if pid == root_pid:
+                # Require the original pair and recheck the chain to reject
+                # exited, reused or reparented processes during this lookup.
+                return ((pid, str(process.start)) in bound
+                        and all((current := self.table.get(entry.pid)) is not None
+                                and (current.pid, current.ppid, str(current.start)) ==
+                                (entry.pid, entry.ppid, str(entry.start)) for entry in chain))
+            seen.add(pid)
+            pid = process.ppid
+        return False
+
     def _signal(self, match, sig):
         current = self.table.get(match.pid)
         if current is not None and str(current.start) == match.start and current.pid == match.pid:

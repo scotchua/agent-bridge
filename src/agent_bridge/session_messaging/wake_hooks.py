@@ -1,42 +1,58 @@
-"""A wake-scoped Unix receiver for mandatory hooks (R19)."""
+"""Wake-scoped, ancestry-authenticated PreToolUse reports (R19)."""
 
 from contextlib import contextmanager
-import hmac
 import json
 import os
 from pathlib import Path
-import secrets
+import re
+import shlex
 import socket
+import sys
+import tempfile
 import threading
 import time
-from types import MappingProxyType
 
 from .broker import PeerCredentials
 from .branches import private_directory
+from .wake_hook_client import HOOKS
+
+_TOKEN = re.compile(r'[A-Za-z0-9_.:-]{1,128}')
 
 
 class HookReports:
-    def __init__(self, wake, record, authenticate_peer):
-        self.wake, self.record, self.authenticate_peer = wake, record, authenticate_peer
-        self.credentials = {hook: secrets.token_hex(32) for hook in ('delegation_gate', 'approval_receipt')}
+    def __init__(self, authenticate_peer):
+        self.authenticate_peer = authenticate_peer
+        self.failed = threading.Event()
+        self._lock = threading.Lock()
+        self._pending = {}
+        self._completed = set()
 
     def dispatch(self, pid, uid, report):
         if uid != os.geteuid() or not isinstance(report, dict):
             return False
-        if set(report) != {'hook', 'credential', 'decision'}:
+        if set(report) != {'hook', 'call', 'tool', 'decision'}:
             return False
-        hook, credential, decision = (report[key] for key in ('hook', 'credential', 'decision'))
-        if not all(isinstance(value, str) for value in (hook, credential, decision)):
+        hook, call, tool, decision = (report[key] for key in ('hook', 'call', 'tool', 'decision'))
+        if (hook not in HOOKS or decision not in ('allow', 'deny')
+                or not all(isinstance(value, str) and _TOKEN.fullmatch(value) for value in (call, tool))
+                or not self.authenticate_peer(pid)):
             return False
-        expected = self.credentials.get(hook)
-        if (expected is None or decision not in ('allow', 'deny') or not credential.isascii()
-                or not hmac.compare_digest(expected, credential)):
-            return False
-        if not self.authenticate_peer(pid, self.wake, hook):
-            return False
-        # The report concerns only this wake. The receiver exposes no approval,
-        # relay, general broker dispatch or caller-selected state path.
-        return self.record(self.wake, hook, decision) is True
+        with self._lock:
+            if call in self._completed or (len(self._pending) >= 4096 and call not in self._pending):
+                return False
+            reports = self._pending.setdefault(call, {})
+            if hook in reports:
+                return False
+            reports[hook] = (tool, decision)
+            return True
+
+    def complete(self, call, tool):
+        with self._lock:
+            if call in self._completed or len(self._completed) >= 4096:
+                return False
+            self._completed.add(call)
+            reports = self._pending.pop(call, {})
+            return all(reports.get(hook) == (tool, 'allow') for hook in HOOKS)
 
     def serve(self, conn, peers):
         with conn:
@@ -54,13 +70,12 @@ class HookReports:
                 ok = len(data) <= 1024 and data.endswith(b'\n') and data.count(b'\n') == 1 and self.dispatch(
                     peers.pid(conn), peers.uid(conn), json.loads(data))
                 conn.sendall(b'{"ok":true}\n' if ok else b'{"ok":false}\n')
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError, RecursionError):
                 return
 
 
 @contextmanager
 def listen(path, reports, *, peers=None):
-    """The caller supplies a private parent and handles hook-only delivery."""
     path = Path(path)
     private_directory(path.parent)
     peers = peers or PeerCredentials()
@@ -73,34 +88,56 @@ def listen(path, reports, *, peers=None):
             listener.settimeout(0.2)
 
             def accept_reports():
-                while not stopped.is_set():
-                    try:
-                        conn, _ = listener.accept()
-                    except TimeoutError:
-                        continue
-                    except OSError:
-                        return
-                    reports.serve(conn, peers)
+                try:
+                    while not stopped.is_set():
+                        try:
+                            conn, _ = listener.accept()
+                        except TimeoutError:
+                            continue
+                        reports.serve(conn, peers)
+                except Exception:
+                    reports.failed.set()
 
             thread = threading.Thread(target=accept_reports, daemon=True)
             thread.start()
             try:
+                if reports.failed.is_set() or not thread.is_alive():
+                    raise RuntimeError('Wake hook receiver failed to start')
                 yield path
             finally:
                 stopped.set()
                 thread.join()
+                if reports.failed.is_set():
+                    raise RuntimeError('Wake hook receiver failed')
         finally:
             path.unlink(missing_ok=True)
 
 
+def install(provider, branch, path):
+    branch = private_directory(branch)
+    script = branch / 'wake-hook.py'
+    command = shlex.join((str(Path(sys.executable).resolve()), '-I', '-S', str(script), provider, str(path)))
+    config = {'hooks': {'PreToolUse': [{'matcher': '*', 'hooks': [
+        {'type': 'command', 'command': command, 'timeout': 5}]}]}}
+    name = 'settings.json' if provider == 'claude' else 'hooks.json'
+    files = {script: Path(__file__).with_name('wake_hook_client.py').read_bytes(),
+             branch / name: json.dumps(config).encode('utf-8')}
+    if provider == 'codex':
+        files[branch / 'config.toml'] = b'[features]\nhooks = true\n'
+    for target, contents in files.items():
+        with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as output:
+            output.write(contents)
+    return ('--settings', str(branch / name)) if provider == 'claude' else ()
+
+
 @contextmanager
-def hook_socket(launch, wake, directory, transport=None):
-    # Only a trusted host integration can supply this transport. In
-    # particular, neither provider can receive the secrets through Launch.env.
-    if transport is None:
-        raise RuntimeError('R19 hook-only credential delivery is unavailable')
-    with transport.bind(launch, wake) as binding:
-        reports = HookReports(wake, binding.record, binding.authenticate_peer)
-        with listen(directory / 'h', reports) as path, binding.install(
-                path, MappingProxyType(reports.credentials)):
-            yield path
+def hook_socket(launch, directory, reports):
+    # Keep the AF_UNIX path short even when the state root is deeply nested.
+    with tempfile.TemporaryDirectory(prefix='bridge-hook-', dir='/tmp') as temp:
+        with listen(Path(temp).resolve() / 'h', reports) as path:
+            args = install(launch.provider, directory / 'branch', path)
+            if launch.provider == 'codex':
+                # Codex trusts each new definition at its canonical hooks.json
+                # path. A fresh wake home has no provider-issued trust record.
+                raise RuntimeError('R19 Codex wake hook trust is unavailable')
+            yield path, args

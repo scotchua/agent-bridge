@@ -1,5 +1,7 @@
 from contextlib import nullcontext
 import io
+import json
+import sqlite3
 import os
 from pathlib import Path
 import socket
@@ -7,14 +9,18 @@ import ssl
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from agent_bridge.session_messaging import egress
 from agent_bridge.session_messaging.audit import Audit
 from agent_bridge.session_messaging.branches import WakeBranchStore
+from agent_bridge.session_messaging.broker import PeerCredentials
 from agent_bridge.session_messaging.claude_config import verify_real_config
 from agent_bridge.session_messaging.lifecycle import Lifecycle
-from agent_bridge.session_messaging.wake_hooks import HookReports, hook_socket
+from agent_bridge.session_messaging.tracker import WakeProcessTree
+from agent_bridge.session_messaging.wake_hook_client import run
+from agent_bridge.session_messaging.wake_hooks import HookReports, hook_socket, install
 
 
 @unittest.skipUnless(os.name == 'posix', 'wake state requires POSIX')
@@ -133,10 +139,14 @@ class InspectionTests(unittest.TestCase):
                        'properties': {'model': {'type': 'string'}, 'input': {'type': 'object',
                                       'additionalProperties': False, 'properties': {'text': {'type': 'string'}}}}}
         self.policy = egress.Policy('claude', {self.host: {'/v1/messages': self.schema}}, ['synthetic-model'])
-        self.audit, self.usage, self.forward = Mock(), Mock(), Mock(return_value=b'filtered response')
+        self.audit, self.usage, self.forward = Mock(), Mock(), Mock(side_effect=self.forward_synthetic)
         self.server = Mock()
         self.inspection = egress.Inspection(self.policy, self.server, object(), self.audit,
                                              self.usage, forward=self.forward)
+
+    def forward_synthetic(self, host, path, body, headers, context, usage, authorize):
+        authorize()
+        return b'filtered response'
 
     def inspect(self, body=None, *, host=None, sni=None, path='/v1/messages', extra=b''):
         body = b'{ "input": {"text":"synthetic"}, "model":"synthetic-model" }' if body is None else body
@@ -151,8 +161,8 @@ class InspectionTests(unittest.TestCase):
 
     def test_inspected_request_is_reserialized(self):
         self.assertEqual(self.inspect(sni=self.host), [b'filtered response'])
-        self.audit.assert_called_once_with(True)
-        host, path, body, _, _ = self.forward.call_args.args
+        self.audit.assert_called_once_with(self.host, '/v1/messages', 60, True)
+        host, path, body, _, _, _, _ = self.forward.call_args.args
         self.assertEqual((host, path), (self.host, '/v1/messages'))
         self.assertEqual(body, b'{"input":{"text":"synthetic"},"model":"synthetic-model"}')
 
@@ -167,7 +177,8 @@ class InspectionTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 self.audit.reset_mock()
                 self.inspect(**kwargs)
-                self.audit.assert_called_once_with(False)
+                self.audit.assert_called_once()
+                self.assertIs(self.audit.call_args.args[-1], False)
         self.forward.assert_not_called()
 
     def test_nested_unknown_keys_model_and_ambiguous_json_are_refused(self):
@@ -179,7 +190,8 @@ class InspectionTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.audit.reset_mock()
                 self.inspect(body, sni=self.host)
-                self.audit.assert_called_once_with(False)
+                self.audit.assert_called_once()
+                self.assertIs(self.audit.call_args.args[-1], False)
         self.forward.assert_not_called()
 
     def test_resolution_refuses_every_answer_if_one_is_non_public(self):
@@ -192,20 +204,96 @@ class InspectionTests(unittest.TestCase):
         with self.assertRaises(egress.Refused):
             egress.resolve_upstream(self.host, lookup)
 
-    def test_listener_bind_failure_never_yields_endpoint(self):
-        with patch.object(egress.socket, 'socket') as create:
+    def test_listener_bind_failure_removes_certificate(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(egress.socket, 'socket') as create:
             create.return_value.__enter__.return_value.bind.side_effect = OSError('bind refused')
             with self.assertRaises(OSError), egress.proxy(
-                Path('/synthetic'), self.policy, 'wake', self.audit, self.usage,
-                tls_contexts=lambda *_: (Path('/synthetic/public.pem'), Mock(), Mock()),
+                Path(tmp), self.policy, self.audit, self.usage, tls_contexts=self.fake_ca,
             ):
                 self.fail('Unavailable listener yielded a proxy endpoint')
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def fake_ca(self, directory, hosts):
+        cert = directory / 'public.pem'
+        cert.write_bytes(b'synthetic')
+        (directory / 'private.key').write_bytes(b'synthetic key')
+        return cert, Mock(), Mock()
+
+    def test_wake_exit_removes_ca_and_leaf_material(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(egress, '_listen') as listen:
+            listen.side_effect = lambda cert, *_: nullcontext(egress.ProxyEndpoint(12345, cert))
+            with egress.proxy(Path(tmp), self.policy, self.audit, self.usage,
+                              tls_contexts=self.fake_ca) as endpoint:
+                self.assertTrue(endpoint.certificate.is_file())
+                self.assertEqual(endpoint.certificate.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_ca_failure_never_opens_listener_and_removes_partial_material(self):
+        def failing_ca(directory, hosts):
+            self.fake_ca(directory, hosts)
+            raise OSError('synthetic CA failure')
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(egress, '_listen') as listen:
+            with self.assertRaises(OSError), egress.proxy(Path(tmp), self.policy, self.audit,
+                                                          self.usage, tls_contexts=failing_ca):
+                self.fail('Failed CA yielded a proxy endpoint')
+            listen.assert_not_called()
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_auth_values_pass_unchanged_and_are_absent_from_audit(self):
+        auth = b'Authorization: Bearer synthetic-value'
+        key = b'x-api-key:\tsynthetic-key  '
+        with tempfile.TemporaryDirectory() as tmp:
+            audit = Audit(Path(tmp) / 'audit.db')
+            self.inspection.audit = audit.egress
+            self.assertEqual(self.inspect(sni=self.host, extra=auth + b'\r\n' + key + b'\r\n'),
+                             [b'filtered response'])
+            self.assertEqual(self.forward.call_args.args[3], (auth, key))
+            self.inspect(sni=self.host, path='/synthetic-value', extra=auth + b'\r\n')
+            with sqlite3.connect(audit.path) as db:
+                rows = db.execute('SELECT * FROM wake_egress ORDER BY rowid').fetchall()
+            self.assertEqual(rows, [(self.host, '/v1/messages', 60, 'allow'),
+                                    (self.host, None, 60, 'deny')])
+            self.assertNotIn(b'synthetic-value', audit.path.read_bytes())
+            self.assertNotIn(b'synthetic-key', audit.path.read_bytes())
+            self.assertNotIn(b'"text"', audit.path.read_bytes())
+
+    def test_upstream_tls_failure_marks_proxy_failed(self):
+        self.forward.side_effect = ssl.SSLCertVerificationError('synthetic verification failure')
+        self.assertTrue(self.inspect(sni=self.host)[0].startswith(b'HTTP/1.1 403'))
+        self.assertTrue(self.inspection.failed.is_set())
+        self.audit.assert_called_once_with(self.host, '/v1/messages', 60, False)
+
+    def test_forward_sends_original_auth_header_only_after_tls_verification(self):
+        response = Mock(status=200, length=0, headers={'Content-Type': 'application/json'})
+        response.read.return_value = b'{}'
+        tls = FakeConnection(b'')
+        upstream = Mock()
+        upstream.wrap_socket.return_value = tls
+        auth = b'Authorization: Bearer synthetic-value'
+        authorize = Mock(side_effect=lambda: self.assertEqual(tls.sent, []))
+        address = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, ('93.184.216.34', 443))
+        with patch.object(egress, 'resolve_upstream', return_value=address), \
+             patch.object(egress.socket, 'socket'), \
+             patch.object(egress.http.client, 'HTTPResponse', return_value=nullcontext(response)):
+            egress._forward(self.host, '/v1/messages', b'{}', (auth,), upstream, self.usage, authorize)
+            authorize.assert_called_once()
+            self.assertIn(b'\r\n' + auth + b'\r\n\r\n{}', tls.sent[0])
+            self.assertEqual(upstream.wrap_socket.call_args.kwargs, {'server_hostname': self.host})
+            upstream.wrap_socket.side_effect = ssl.SSLCertVerificationError('synthetic')
+            authorize.reset_mock()
+            tls.sent.clear()
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                egress._forward(self.host, '/v1/messages', b'{}', (auth,), upstream, self.usage, authorize)
+            authorize.assert_not_called()
+            self.assertEqual(tls.sent, [])
 
     @unittest.skipUnless(sys.platform == 'darwin' and os.access('/usr/bin/openssl', os.X_OK),
                          'requires the macOS certificate generator')
     def test_generated_ca_passes_strict_tls_and_hostname_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
-            certificate, server_context, _ = egress._tls_contexts(Path(tmp), {self.host})
+            other_host = 'api.openai.com'
+            certificate, server_context, _ = egress._tls_contexts(Path(tmp), {self.host, other_host})
             client_context = ssl.create_default_context(cafile=str(certificate))
             client_context.verify_flags |= ssl.VERIFY_X509_STRICT
 
@@ -231,46 +319,87 @@ class InspectionTests(unittest.TestCase):
                 self.fail('In-memory TLS handshake did not complete')
 
             self.assertEqual(handshake(self.host), self.host)
-            with self.assertRaises(ssl.SSLCertVerificationError):
+            self.assertEqual(handshake(other_host), other_host)
+            with self.assertRaises(ssl.SSLError):
                 handshake('unlisted.example')
 
 
 @unittest.skipUnless(os.name == 'posix', 'hook credentials require POSIX')
 class HookTests(unittest.TestCase):
-    def test_only_verified_hook_peer_can_record_a_wake_decision(self):
-        record = Mock(return_value=True)
-        authenticate = Mock(side_effect=lambda pid, wake, hook: pid == 42)
-        reports = HookReports('wake', record, authenticate)
-        report = {'hook': 'delegation_gate', 'credential': reports.credentials['delegation_gate'],
-                  'decision': 'deny'}
-        uid = os.geteuid()
-        self.assertFalse(reports.dispatch(43, uid, report))
-        self.assertFalse(reports.dispatch(42, uid + 1, report))
-        self.assertFalse(reports.dispatch(42, uid, {**report, 'credential': 'invalid'}))
-        self.assertFalse(reports.dispatch(42, uid, {**report, 'action': 'relay'}))
-        self.assertFalse(reports.dispatch(42, uid, {**report, 'decision': 'approval_candidate'}))
-        record.assert_not_called()
-        self.assertTrue(reports.dispatch(42, uid, report))
-        record.assert_called_once_with('wake', 'delegation_gate', 'deny')
+    @unittest.skipUnless(sys.platform == 'darwin' or sys.platform.startswith('linux'), 'requires kernel peer credentials')
+    def test_socket_report_uses_kernel_pid(self):
+        reports = HookReports(Mock(return_value=False))
+        forged = {'hook': 'delegation_gate', 'call': 'synthetic-call', 'tool': 'Read', 'decision': 'allow'}
+        try:
+            sender, receiver = socket.socketpair()
+        except PermissionError:
+            self.skipTest('local socket pair unavailable')
+        with sender:
+            sender.settimeout(1)
+            sender.sendall(json.dumps(forged).encode('ascii') + b'\n')
+            reports.serve(receiver, PeerCredentials())
+            self.assertEqual(sender.recv(64), b'{"ok":false}\n')
+        reports.authenticate_peer.assert_called_once_with(os.getpid())
 
-    def test_production_hook_credential_delivery_refuses(self):
-        with self.assertRaisesRegex(RuntimeError, 'R19'), hook_socket(None, 'wake', Path('/synthetic')):
-            self.fail('Unverified credential delivery yielded a hook socket')
+    def test_only_proven_descendant_can_record_wake_decisions(self):
+        def process(pid, parent, start):
+            return SimpleNamespace(pid=pid, ppid=parent, start=start)
 
-    def test_hook_socket_passes_credentials_through_host_transport(self):
-        transport = Mock()
-        binding = Mock()
-        transport.bind.return_value = nullcontext(binding)
-        binding.install.return_value = nullcontext()
-        launch, directory = Mock(), Path('/synthetic')
-        with patch('agent_bridge.session_messaging.wake_hooks.listen') as listener:
-            listener.side_effect = lambda path, reports: nullcontext(path)
-            with hook_socket(launch, 'wake', directory, transport) as path:
-                transport.bind.assert_called_once_with(launch, 'wake')
-                reports = listener.call_args.args[1]
-                self.assertEqual(path, directory / 'h')
-                installed_path, secrets = binding.install.call_args.args
-                self.assertEqual(installed_path, path)
-                self.assertEqual(secrets, reports.credentials)
-                self.assertEqual(len(set(secrets.values())), 2)
-                self.assertEqual(launch.mock_calls, [])
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Mock()
+            processes = {41: process(41, 1, 1), 42: process(42, 41, 2),
+                         43: process(43, 1, 3)}
+            table.get.side_effect = processes.get
+            tree = WakeProcessTree(table, lambda: [], Mock(), Mock(), store=Path(tmp) / 'tracker.db',
+                                   clock=Mock(), sleep=Mock(), marker_source=Mock(marker_for=lambda p: 'marker'))
+            tree.bind_launch('wake', 41)
+            reports = HookReports(lambda pid: tree.proves_descendant('wake', pid, 41))
+            report = {'hook': 'delegation_gate', 'call': 'synthetic-call', 'tool': 'Read', 'decision': 'allow'}
+            uid = os.geteuid()
+            self.assertFalse(reports.dispatch(43, uid, report))
+            self.assertFalse(reports.dispatch(41, uid, report))
+            self.assertFalse(reports.dispatch(42, uid + 1, report))
+            self.assertFalse(reports.dispatch(42, uid, {**report, 'credential': 'legacy'}))
+            self.assertTrue(reports.dispatch(42, uid, report))
+            processes[41] = process(41, 1, 4)
+            approval = {**report, 'hook': 'approval_receipt'}
+            self.assertFalse(reports.dispatch(42, uid, approval))
+            processes[41] = process(41, 1, 1)
+            self.assertTrue(reports.dispatch(42, uid, approval))
+            self.assertTrue(reports.complete('synthetic-call', 'Read'))
+            self.assertFalse(reports.complete('synthetic-call', 'Read'))
+
+    def test_hook_denies_locally_even_when_receiver_acknowledges(self):
+        payload = {'hook_event_name': 'PreToolUse', 'tool_use_id': 'synthetic-call', 'tool_name': 'Bash'}
+        with patch('agent_bridge.session_messaging.wake_hook_client.report', return_value=True) as send:
+            self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode())), 2)
+            self.assertEqual([call.args[1]['decision'] for call in send.call_args_list], ['deny', 'deny'])
+            payload['tool_name'] = 'Read'
+            self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode())), 0)
+            send.return_value = False
+            self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode())), 2)
+
+    def test_wake_owned_hook_configs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for provider in ('claude', 'codex'):
+                with self.subTest(provider=provider):
+                    branch = root / provider
+                    branch.mkdir(mode=0o700)
+                    socket_path = root / 'sock'
+                    args = install(provider, branch, socket_path)
+                    config = branch / ('settings.json' if provider == 'claude' else 'hooks.json')
+                    command = json.loads(config.read_text())['hooks']['PreToolUse'][0]['hooks'][0]['command']
+                    self.assertIn(str(socket_path), command)
+                    self.assertEqual(args, ('--settings', str(config)) if provider == 'claude' else ())
+                    if provider == 'codex':
+                        self.assertEqual((branch / 'config.toml').read_text(), '[features]\nhooks = true\n')
+
+    def test_codex_without_provider_issued_trust_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp, patch(
+                'agent_bridge.session_messaging.wake_hooks.listen', side_effect=lambda path, _: nullcontext(path)):
+            directory = Path(tmp)
+            (directory / 'branch').mkdir(mode=0o700)
+            with self.assertRaisesRegex(RuntimeError, 'R19 Codex wake hook trust'), hook_socket(
+                    SimpleNamespace(provider='codex'), directory, HookReports(Mock())):
+                self.fail('Untrusted Codex hooks yielded a launch configuration')
