@@ -680,8 +680,7 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
                 Path("/etc"),Path("/var/db"),Path("/var/select"),Path("/var/run"),Path("/private/etc"),
                 Path("/private/var/db"),Path("/private/var/select"),Path("/private/var/run"),
                 tree,tree.resolve(),scratch,scratch.resolve()]
-    if developer_dir:=verify_policy.macos_developer_dir():
-        read_roots.append(developer_dir)
+    env=verify_policy.macos_verification_env(env,scratch,read_roots)
     if command[0]!="git":
         executable=Path(shutil.which(command[0],path=env.get("PATH")) or command[0]).resolve()
         read_roots.append(executable.parent.parent if str(executable).startswith("/Users/") else executable.parent)
@@ -708,7 +707,8 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
         if exec_path:=verify_policy.git_exec_path(git_path, tree, env, source_repo=source_repo):
             read_roots.append(exec_path)
     read_rules=" ".join(f'(subpath "{quoted(path)}")' for path in read_roots)
-    read_rules += "".join(f' (literal "{quoted(path)}")' for path in sorted(git_paths))
+    read_rules += "".join(f' (literal "{quoted(path)}")'
+                          for path in [*sorted(git_paths), verify_policy.XCODE_LICENSE_PLIST])
     ancestors=set()
     for path in [*read_roots,*git_paths]:
         ancestors.update(path.resolve().parents)

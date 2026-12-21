@@ -22,12 +22,23 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable
 
 
+APPLE_PRIVATE_FRAMEWORKS = Path("/Library/Apple/System/Library/PrivateFrameworks")
+# The /usr/bin shims check the system-wide license agreement.
+XCODE_LICENSE_PLIST = PurePosixPath("/Library/Preferences/com.apple.dt.Xcode.plist")
+
+
+def _developer_app(path: Path) -> Path | None:
+    app = path.parent.parent
+    if (app.parent == Path("/Applications") and app.suffix == ".app"
+            and path == app / "Contents" / "Developer"):
+        return app
+    return None
+
+
 def _developer_directory(path: Path) -> Path | None:
     """Check the path spelling and the target before granting recursive reads."""
     library = Path("/Library/Developer")
-    app = path.parent.parent
-    in_app = (app.parent == Path("/Applications") and app.suffix == ".app"
-              and path == app / "Contents" / "Developer")
+    in_app = _developer_app(path) is not None
     if not in_app and library not in path.parents:
         return None
     try:
@@ -56,14 +67,75 @@ def macos_developer_dir() -> Path | None:
     return _developer_directory(Path("/Library/Developer/CommandLineTools"))
 
 
+def sandbox_developer_tools(developer: Path, scratch: Path) -> Path | None:
+    """Resolve selected developer tools before entering the sandbox."""
+    targets = {}
+    for tool in ("git", "python3"):
+        try:
+            result = subprocess.run(["/usr/bin/xcrun", "--find", tool],
+                                    env={"PATH": "/usr/bin:/bin", "DEVELOPER_DIR": str(developer)},
+                                    cwd="/", capture_output=True, text=True, timeout=5, check=False,
+                                    shell=False)
+            raw = result.stdout.rstrip("\n")
+            if result.returncode or not raw.isprintable() or not Path(raw).is_absolute():
+                continue
+            target = Path(raw).resolve(strict=True)
+            if target.is_relative_to(developer) and target.is_file() and os.access(target, os.X_OK):
+                targets[tool] = target
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            continue
+    if not targets:
+        return None
+    bindir = scratch / "bin"
+    bindir.mkdir(mode=0o700)
+    for tool, target in targets.items():
+        (bindir / tool).symlink_to(target)
+    # Apple Git locates helpers and templates relative to argv[0], even
+    # through a symlink. Mirror just those directories under the new prefix.
+    if git := targets.get("git"):
+        for relative in ("libexec/git-core", "share/git-core/templates"):
+            source = (git.parent.parent / relative).resolve()
+            if source.is_relative_to(developer) and source.is_dir():
+                link = scratch / relative
+                link.parent.mkdir(mode=0o700, parents=True)
+                link.symlink_to(source, target_is_directory=True)
+    return bindir
+
+
+def macos_verification_env(env: dict[str, str], scratch: Path, read_roots: list[Path]) -> dict[str, str]:
+    """Prepare developer tools and their read grants before entering sandbox-exec."""
+    # /System/Library/PrivateFrameworks entries can be symlinks into this directory.
+    try:
+        frameworks = APPLE_PRIVATE_FRAMEWORKS
+        if frameworks.resolve(strict=True) == frameworks and frameworks.is_dir():
+            read_roots.append(frameworks)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    # Absolute /usr/bin shims use this database even when they ignore TMPDIR.
+    cache = scratch / "xcrun"
+    cache.mkdir(mode=0o700)
+    result = {**env, "xcrun_db": str(cache.resolve() / "xcrun_db")}
+    result.pop("DEVELOPER_DIR", None)
+    if developer := macos_developer_dir():
+        result["DEVELOPER_DIR"] = str(developer)
+        read_roots.append(developer)
+        # xcodebuild loads frameworks and plug-ins alongside Contents/Developer.
+        if app := _developer_app(developer):
+            read_roots.append(app)
+        if bindir := sandbox_developer_tools(developer, scratch):
+            path = env.get("PATH", os.defpath)
+            result["PATH"] = str(bindir.resolve()) + (os.pathsep + path if path else "")
+    return result
+
+
 def git_exec_path(git: Path, repo: Path, env: dict[str, str], *,
                   source_repo: Path | None = None) -> Path | None:
     """Find Git helpers without granting reads over a home or either checkout."""
-    clean_env = env.copy()
-    clean_env.pop("GIT_EXEC_PATH", None)
+    clean_env = {key: env[key] for key in ("LANG", "LC_ALL") if key in env}
+    clean_env.update(PATH="/usr/bin:/bin", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     try:
         result = subprocess.run([str(git), "--exec-path"], env=clean_env, capture_output=True,
-                                text=True, timeout=5, check=False, shell=False)
+                                text=True, timeout=5, check=False, shell=False, cwd="/")
         raw = result.stdout.rstrip("\n")
         if result.returncode != 0 or not raw.isprintable() or not Path(raw).is_absolute():
             return None
@@ -76,7 +148,14 @@ def git_exec_path(git: Path, repo: Path, env: dict[str, str], *,
                 or str(path.parent).casefold() in {"/users", "/home"}):
             return None
         for protected in (repo, source_repo, Path.home(), Path(env["HOME"]) if env.get("HOME") else None):
-            if protected is not None and Path(str(protected.resolve()).casefold()).is_relative_to(key):
+            if protected is None:
+                continue
+            boundary = Path(str(protected.resolve()).casefold())
+            if boundary.is_relative_to(key) or Path(key).is_relative_to(boundary):
+                return None
+        if path.name != "git-core":
+            developer = macos_developer_dir()
+            if developer is None or developer not in path.parents:
                 return None
         return path
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
