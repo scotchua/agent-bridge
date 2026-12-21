@@ -14,6 +14,101 @@ from agent_bridge.execution import claude_task, codex_task, verify_policy
 from agent_bridge.execution.verify_policy import VerifyPolicyError, check_verify_argv
 
 
+class MacOSVerificationProfileTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verification launcher")
+    def test_broker_fakes_run_without_python_or_provider_on_path(self):
+        from harness import Sandbox
+        from agent_bridge import preflight
+        from agent_bridge.execution.verification_diagnostics import JOB_VERIFICATION_MARKER
+
+        with mock.patch.dict(os.environ, {JOB_VERIFICATION_MARKER: "1", "PATH": ""}):
+            sandbox = Sandbox()
+            try:
+                for peer in ("codex", "claude"):
+                    self.assertTrue(preflight.check_peer(sandbox.cfg, peer)["version_pinned"])
+            finally:
+                sandbox.cleanup()
+
+    def test_developer_selection_allowlist_and_environment(self):
+        fallback = Path("/Library/Developer/CommandLineTools")
+        xcode = Path("/Applications/Xcode.app/Contents/Developer")
+        custom = Path("/Library/Developer/Tools")
+        escape = Path("/Applications/Escape.app/Contents/Developer")
+        targets = {escape: Path("/Users"), custom: custom, xcode: xcode, fallback: fallback}
+
+        def resolve(path, *, strict=False):
+            return targets.get(path, path)
+
+        with mock.patch.dict(os.environ, {"DEVELOPER_DIR": "/Users"}), \
+             mock.patch.object(Path, "resolve", resolve), mock.patch.object(Path, "is_dir", return_value=True):
+            for output in ("/", "/Users", "/private", "/Applications", str(escape),
+                           "/Applications/A.app/B.app/Contents/Developer", str(xcode), str(custom)):
+                with self.subTest(output=output), mock.patch.object(
+                        verify_policy.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=output+"\n")) as run:
+                    self.assertEqual(verify_policy.macos_developer_dir(),
+                                     Path(output) if Path(output) in (xcode, custom) else fallback)
+                    self.assertNotIn("DEVELOPER_DIR", run.call_args.kwargs["env"])
+            for failure in (OSError(), mock.Mock(returncode=1, stdout=str(xcode))):
+                with mock.patch.object(verify_policy.subprocess, "run", side_effect=[failure]):
+                    self.assertEqual(verify_policy.macos_developer_dir(), fallback)
+            targets[custom] = targets[fallback] = Path("/Users")
+            with mock.patch.object(verify_policy.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=str(custom))):
+                self.assertIsNone(verify_policy.macos_developer_dir())
+
+    def test_missing_developer_tools_add_no_grant(self):
+        with mock.patch.object(verify_policy.subprocess, "run", side_effect=OSError), \
+             mock.patch.object(Path, "resolve", side_effect=FileNotFoundError):
+            self.assertIsNone(verify_policy.macos_developer_dir())
+
+    def test_git_exec_path_sanitizes_environment_and_rejects_broad_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            helpers = root / "tools" / "libexec" / "git-core"
+            helpers.mkdir(parents=True)
+            repo, source, home = root / "tree", root / "source" / "repo", root / "home"
+            for directory in (repo, source, home):
+                directory.mkdir(parents=True)
+            env = {"GIT_EXEC_PATH": "/Users", "HOME": str(home)}
+            git = root / "tools" / "git"
+            git.touch()
+            for output in (helpers, root, source.parent, home, Path.home(), git, root / "missing",
+                           "relative", "/Users", "/private", "/Volumes", "/"):
+                with self.subTest(output=output), mock.patch.object(
+                        verify_policy.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=str(output))) as run:
+                    self.assertEqual(verify_policy.git_exec_path(git, repo, env, source_repo=source),
+                                     helpers if output == helpers else None)
+                    self.assertEqual(run.call_args.args[0], [str(git), "--exec-path"])
+                    self.assertNotIn("GIT_EXEC_PATH", run.call_args.kwargs["env"])
+            self.assertEqual(env["GIT_EXEC_PATH"], "/Users")
+
+    def test_developer_directory_is_read_only(self):
+        for lane in (claude_task, codex_task):
+            with self.subTest(lane=lane.__name__), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tree = root / "tree"
+                tree.mkdir()
+                developer = Path("/Applications/DeveloperTest.app/Contents/Developer")
+                git = root / "tools" / "git"
+                with mock.patch.object(verify_policy, "macos_developer_dir", return_value=developer), \
+                     mock.patch.object(verify_policy, "git_exec_path", return_value=root / "git-core"), \
+                     mock.patch.object(lane, "_git_bin", return_value=git), mock.patch.object(lane, "_run"):
+                    lane._sandbox_exec_confined([sys.executable], tree, root / "scratch", dict(os.environ),
+                                                1, lane.hostenv.MACOS_CONFINEMENT)
+                profile = (root / "scratch" / "verify.sb").read_text()
+                read_rule = next(line for line in profile.splitlines() if line.startswith("(allow file-read-data"))
+                write_rule = next(line for line in profile.splitlines() if line.startswith("(allow file-write"))
+                def quoted(path):
+                    return json.dumps(str(path), ensure_ascii=False)
+                self.assertIn(f'(subpath {quoted(developer)})', read_rule)
+                self.assertNotIn(f'(subpath {quoted(developer.parent)})', read_rule)
+                self.assertIn(f'(literal {quoted(git.resolve())})', read_rule)
+                self.assertIn(f'(subpath {quoted(root / "git-core")})', read_rule)
+                self.assertNotIn(quoted(root / "git-core"), write_rule)
+                self.assertNotIn(quoted(developer), write_rule)
+                self.assertNotIn(quoted(git.resolve()), write_rule)
+                self.assertIn("(deny network*)", profile)
+
+
 class BareNameTests(unittest.TestCase):
     def test_paths_are_not_bare_names_on_either_platform(self):
         for program in ("tools/pytest", "tools\\pytest"):

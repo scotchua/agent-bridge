@@ -961,6 +961,8 @@ def test_output_cap() -> None:
 
 
 def test_version_mismatch_and_missing_executable() -> None:
+    from unittest.mock import patch
+
     print("\n[preflight]")
     sb = Sandbox()
     try:
@@ -976,9 +978,11 @@ def test_version_mismatch_and_missing_executable() -> None:
 
     sb = Sandbox(**{"claude.executable": "/nonexistent/claude"})
     try:
-        out = sb.mcp("codex", [{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                "params": {"name": "claude_start", "arguments": {
-                                    "prompt": "hi", "source_classification": "internal"}}}])
+        # A missing pin also triggers PATH discovery. Keep installed CLIs out of this case.
+        with patch.dict(os.environ, {"PATH": sb.root}):
+            out = sb.mcp("codex", [{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                    "params": {"name": "claude_start", "arguments": {
+                                        "prompt": "hi", "source_classification": "internal"}}}])
         r = out[0]["result"]["structuredContent"]
         check("missing executable is refused before dispatch",
               r["error_category"] == ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING.value)

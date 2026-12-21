@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import operator_isolation  # noqa: E402,F401
 
 from agent_bridge import broker, config, registry, store  # noqa: E402
+from agent_bridge.execution.verification_diagnostics import JOB_VERIFICATION_MARKER  # noqa: E402
 import platform_support  # noqa: E402,F401  (drops ACL-bypass privileges on import)
 
 FAKES = os.path.join(REPO, "tests", "fakes")
@@ -97,6 +99,14 @@ class Sandbox:
 
     def _executable_for(self, script: str) -> str:
         """A path this OS can actually execute for a Python test fake."""
+        if sys.platform == "darwin" and os.environ.get(JOB_VERIFICATION_MARKER) == "1":
+            # The fake's env-python3 shebang can select an inaccessible runtime.
+            # Use the interpreter already admitted for this verification command.
+            shim = os.path.join(self.root, os.path.basename(script) + ".sh")
+            with open(shim, "x", encoding="utf-8") as handle:
+                handle.write(f'#!/bin/sh\nexec {shlex.join([sys.executable, script])} "$@"\n')
+            os.chmod(shim, 0o500)
+            return shim
         if os.name != "nt":
             return script
         shim = os.path.join(self.root, os.path.basename(script) + ".cmd")

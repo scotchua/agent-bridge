@@ -479,6 +479,8 @@ class SubprocessHarnessExecutor:
                          "--task-root", str(job_dir / "harness")]
                 if request.get("resume_session_id"):
                     argv += ["--resume-session-id", str(request["resume_session_id"])]
+                    if "resume_binding" in request:
+                        argv += ["--resume-binding-json", json.dumps(request["resume_binding"])]
         else:
             # Fail closed rather than let the harness fall back to the shared
             # default store; an unisolated lane is the recurring login-loss
@@ -582,7 +584,8 @@ class SubprocessHarnessExecutor:
         if capture.failure is not None:
             raise ExecutionAdmissionError("execution_harness_capture_failed")
         summary = _harness_summary_file(job_dir / "harness.stdout",
-                                        limit=self.capture_limit_bytes)
+                                        limit=self.capture_limit_bytes,
+                                        expected_binding=request.get("resume_binding"))
         if request.get("verification_default") == "repo" and summary.get("harness_ok"):
             observed = [row["argv"] for row in summary.get("verification", [])]
             if observed != request["verify_argv"]:
@@ -733,7 +736,7 @@ def _check_patch(job_dir: Path, printed: object, reported_sha256: object) -> dic
     return {"patch_path": str(patch), "patch_bytes": size, "patch_sha256": sha256}
 
 
-def _harness_summary(stdout: bytes) -> dict[str, Any]:
+def _harness_summary(stdout: bytes, *, expected_binding: object = None) -> dict[str, Any]:
     """Read the harness's own verdict out of its final JSON line.
 
     A process that exits 0 is not a task that succeeded, and treating it as
@@ -795,13 +798,23 @@ def _harness_summary(stdout: bytes) -> dict[str, Any]:
         if raw_sid is None and isinstance(parsed.get("response_metadata"), Mapping):
             raw_sid = _valid_gemini_session_id(parsed["response_metadata"].get("session_id"))
         session_info = {"gemini_session_id": raw_sid} if raw_sid is not None else {}
+        binding = parsed.get("resume_binding")
+        if isinstance(binding, dict):
+            source = binding.get("source")
+            verified = (binding.get("verified") is True
+                        and source in ("parent_job_id", "session_registry")
+                        and isinstance(expected_binding, Mapping)
+                        and source == expected_binding.get("source"))
+            session_info["resume_binding"] = {"source": source if verified else "unverified",
+                                              "verified": verified}
         return {"harness_ok": parsed.get("ok") is True and status == HARNESS_COMPLETE,
                 "harness_status": status, "harness_verdict": "read", **diagnostics,
                 **review_receipt, **patch_info, **verification, **session_info}
     return _unreadable("receipt_absent")
 
 
-def _harness_summary_file(path: Path, *, limit: int = HARNESS_CAPTURE_MAX_BYTES) -> dict[str, Any]:
+def _harness_summary_file(path: Path, *, limit: int = HARNESS_CAPTURE_MAX_BYTES,
+                          expected_binding: object = None) -> dict[str, Any]:
     """Read the complete final receipt line without loading an unbounded file.
 
     The capture limit is also the largest permissible receipt line.  Search
@@ -833,7 +846,7 @@ def _harness_summary_file(path: Path, *, limit: int = HARNESS_CAPTURE_MAX_BYTES)
             except OSError:
                 return _unreadable("receipt_unparseable")
         line_start = -1
-    return _harness_summary(suffix[line_start + 1:final_end])
+    return _harness_summary(suffix[line_start + 1:final_end], expected_binding=expected_binding)
 
 
 #: Longest diagnostic text copied from a harness line into a receipt.
@@ -1527,6 +1540,13 @@ class ExecutionQueue:
             rec_cls = recorded.get("classification")
             if rec_repo_real != str(repo_path.resolve()) or rec_cls != classification:
                 raise ExecutionAdmissionError("resume_session_mismatch")
+        # Keep the checked facts separate from the caller's idempotency identity.
+        resume_metadata = {}
+        if resume_session_id is not None:
+            resume_metadata["resume_binding"] = {
+                "source": "parent_job_id" if inherited_from_parent else "session_registry",
+                "session_id": resume_session_id, "repo": str(repo_path), "classification": classification,
+            }
         try:
             # The harness's own policy, applied at admission. A command the
             # harness would refuse is refused here, now, with the harness's
@@ -1641,7 +1661,7 @@ class ExecutionQueue:
                 # Keep the queue lock free while Git packs the source.  A
                 # directory without request.json is deliberately not a job.
                 manifest = job_source.prepare_job_source(repo_path, base, directory)
-                request = {"schema": 1, "job_id": job_id, **identity,
+                request = {"schema": 1, "job_id": job_id, **identity, **resume_metadata,
                            "base_commit": manifest["commit"],
                            "job_source_manifest_sha256": manifest["manifest_sha256"],
                            "check_active_sessions": bool(check_active_sessions),
@@ -1693,7 +1713,7 @@ class ExecutionQueue:
             # readable by other accounts would have leaked them already.
             require_private_queue(directory, platform=self._platform,
                                   root=self.root)
-            request = {"schema": 1, "job_id": job_id, **identity,
+            request = {"schema": 1, "job_id": job_id, **identity, **resume_metadata,
                        "check_active_sessions": bool(check_active_sessions),
                        "paid_fallback": False, "idempotency_key": key,
                        "submitted_at": self.clock()}
