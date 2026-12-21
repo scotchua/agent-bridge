@@ -1514,12 +1514,17 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
         if model_check.get("status") == "needs_you":
             attention.append(model_check["reason"])
     local_blocking = [name for name in ("gemma_model", "gemma_delegate", "gemma_validator") if name in names]
+    if "gemma_model" in names:
+        attention.append("Gemma model changed. Local work is held until the Gemma check passes.")
     # Ollama itself never holds local work: neither a runtime update nor the
     # runtime being down (Scott, 2026-12-13). A job sent while Ollama is down
     # fails at the worker with its own error instead of waiting here.
     ollama = current.get("ollama", {})
+    updates = []
     if baseline is not None and "ollama" in names:
-        attention.append("Ollama runtime identity changed; local work can continue if the runtime is available.")
+        if (baseline.get("ollama") or {}).get("path") and not ollama.get("path"):
+            attention.append("Ollama is no longer on PATH. Restore it to run local jobs.")
+        updates.append("Ollama runtime identity changed; local work can continue if the runtime is available.")
         # Preserve the certified model identity until its own check passes.
         if ollama.get("path") and ollama.get("client_version") and ollama.get("running"):
             updated = json.loads(json.dumps(baseline))
@@ -1542,7 +1547,7 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
             blocking.append(name)
     result = {"ok": not names, "changed": sorted(set(names)), "moved": _moved(current, baseline), "blocking_changed": blocking, "local_blocking_changed": local_blocking, "inventory": current,
               "baseline": "missing" if baseline is None else "recorded",
-              "attention": attention, "checked_at": time.time()}
+              "attention": attention, "updates": updates, "checked_at": time.time()}
     # A bounded Node probe can fail transiently. Keep the hold for this check,
     # but let the next loop retry if missing native proof is the only difference
     # for a same-path executable. Moves still require proof and remain cached.
@@ -2182,9 +2187,12 @@ def report_attention(home: str | None, report: dict[str, Any]) -> None:
         with store.file_lock(locations["attention_lock"], timeout=2.0):
             old = store.read_json_or_none(locations["attention"])
             previous = old.get("signature") if isinstance(old, dict) else None
-            if previous != signature:
+            if (previous != signature or not isinstance(old, dict)
+                    or old.get("ok") is not (not bool(attention))
+                    or "drift_detected" not in old):
                 store.atomic_write_json(locations["attention"],
-                                        {**report, "signature": signature,
+                                        {**report, "drift_detected": not report.get("ok", True),
+                                         "ok": not bool(attention), "signature": signature,
                                          "signature_since": time.time()})
             # A version change the bridge absorbed on its own is recorded
             # above for the doctor's probe, but only a line that needs the
@@ -2223,7 +2231,7 @@ def append_attention(home: str | None, item: str) -> None:
         items.append(item)
         changed = report.get("changed", [])
         changed = changed if isinstance(changed, list) else []
-        report.update(attention=items, changed=changed,
+        report.update(attention=items, changed=changed, ok=False,
                       signature=json.dumps({"changed": sorted(changed), "needs_you": sorted(items)}, sort_keys=True),
                       signature_since=time.time())
         store.atomic_write_json(locations["attention"], report)

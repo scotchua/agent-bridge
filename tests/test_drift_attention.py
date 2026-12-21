@@ -74,6 +74,8 @@ class AttentionTests(unittest.TestCase):
             drift.report_attention(self.home, {**ABSORBED, "changed": changed})
         self.assertEqual(self.alerts(), 0)
         self.assertEqual(self.state()["changed"], ["claude", "codex", "ollama"])
+        self.assertTrue(self.state()["ok"])
+        self.assertTrue(self.state()["drift_detected"])
 
     def test_alert_memory_survives_a_brief_recovery(self) -> None:
         for report in (DRIFTED, CLEAR, DRIFTED, CLEAR, DRIFTED):
