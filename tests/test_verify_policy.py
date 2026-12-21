@@ -2,6 +2,7 @@
 
 import os
 import json
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -59,27 +60,167 @@ class MacOSVerificationProfileTests(unittest.TestCase):
         with mock.patch.object(verify_policy.subprocess, "run", side_effect=OSError), \
              mock.patch.object(Path, "resolve", side_effect=FileNotFoundError):
             self.assertIsNone(verify_policy.macos_developer_dir())
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(verify_policy, "macos_developer_dir", return_value=None), \
+             mock.patch.object(verify_policy, "APPLE_PRIVATE_FRAMEWORKS", Path(tmp) / "missing"):
+            roots = []
+            env = verify_policy.macos_verification_env(
+                {"PATH": "/usr/bin", "DEVELOPER_DIR": "/Users"}, Path(tmp), roots)
+            self.assertEqual(roots, [])
+            self.assertNotIn("DEVELOPER_DIR", env)
+            self.assertEqual(env["PATH"], "/usr/bin")
 
     def test_git_exec_path_sanitizes_environment_and_rejects_broad_paths(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.dict(os.environ, {"HOME": str(Path(tmp) / "home")}),
+              mock.patch.object(Path, "home", return_value=Path(tmp) / "home")):
             root = Path(tmp).resolve()
             helpers = root / "tools" / "libexec" / "git-core"
             helpers.mkdir(parents=True)
             repo, source, home = root / "tree", root / "source" / "repo", root / "home"
-            for directory in (repo, source, home):
+            developer = root / "developer"
+            child = developer / "child"
+            protected = [path / "git-core" for path in (repo, source, home)]
+            for directory in [child, root / "opt", *protected]:
                 directory.mkdir(parents=True)
-            env = {"GIT_EXEC_PATH": "/Users", "HOME": str(home)}
+            env = {"GIT_EXEC_PATH": "/Users", "GIT_DIR": "bad", "HOME": str(home),
+                   "PATH": "bad", "LANG": "C", "LC_ALL": "C"}
             git = root / "tools" / "git"
             git.touch()
-            for output in (helpers, root, source.parent, home, Path.home(), git, root / "missing",
-                           "relative", "/Users", "/private", "/Volumes", "/"):
-                with self.subTest(output=output), mock.patch.object(
-                        verify_policy.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=str(output))) as run:
+            for output in (helpers, child, *protected, root / "opt", root, source.parent, home,
+                           Path.home(), git, root / "missing", "relative", "/Users", "/private",
+                           "/Volumes", "/opt", "/"):
+                with (self.subTest(output=output),
+                      mock.patch.object(verify_policy, "macos_developer_dir", return_value=developer),
+                      mock.patch.object(verify_policy.subprocess, "run",
+                                        return_value=mock.Mock(returncode=0, stdout=str(output))) as run):
                     self.assertEqual(verify_policy.git_exec_path(git, repo, env, source_repo=source),
-                                     helpers if output == helpers else None)
+                                     output if output in (helpers, child) else None)
                     self.assertEqual(run.call_args.args[0], [str(git), "--exec-path"])
-                    self.assertNotIn("GIT_EXEC_PATH", run.call_args.kwargs["env"])
+                    self.assertEqual(run.call_args.kwargs["cwd"], "/")
+                    self.assertEqual(run.call_args.kwargs["timeout"], 5)
+                    self.assertEqual(run.call_args.kwargs["env"], {
+                        "PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C",
+                        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                    })
             self.assertEqual(env["GIT_EXEC_PATH"], "/Users")
+
+    def test_tool_selection_and_sandbox_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            developer = root / "developer"
+            tools = developer / "usr" / "bin"
+            tools.mkdir(parents=True)
+            for name in ("git", "python3"):
+                (tools / name).touch(mode=0o755)
+            for relative in ("libexec/git-core", "share/git-core/templates"):
+                (tools.parent / relative).mkdir(parents=True)
+
+            def find(argv, **kwargs):
+                self.assertEqual(argv[:2], ["/usr/bin/xcrun", "--find"])
+                self.assertEqual(kwargs["cwd"], "/")
+                self.assertEqual(kwargs["timeout"], 5)
+                self.assertEqual(kwargs["env"], {"PATH": "/usr/bin:/bin", "DEVELOPER_DIR": str(developer)})
+                return mock.Mock(returncode=0, stdout=str(tools / argv[-1]) + "\n")
+
+            original = {"PATH": "/usr/bin", "DEVELOPER_DIR": "/Users", "xcrun_db": "/outside"}
+            for lane in (claude_task, codex_task):
+                tree = root / "tree"
+                tree.mkdir(exist_ok=True)
+                scratch = root / lane.__name__
+                with (self.subTest(lane=lane.__name__),
+                      mock.patch.object(verify_policy, "macos_developer_dir", return_value=developer),
+                      mock.patch.object(verify_policy.subprocess, "run", side_effect=find),
+                      mock.patch.object(verify_policy, "git_exec_path", return_value=None),
+                      mock.patch.object(lane, "_git_bin", return_value=tools / "git"),
+                      mock.patch.object(lane, "_run") as run):
+                    lane._sandbox_exec_confined([sys.executable], tree, scratch, original, 1,
+                                                lane.hostenv.MACOS_CONFINEMENT)
+                    self.assertEqual(run.call_args.args[0][-1], sys.executable)
+                    env = run.call_args.kwargs["env"]
+                    self.assertEqual(env["DEVELOPER_DIR"], str(developer))
+                    self.assertEqual(env["PATH"].split(os.pathsep), [str(scratch / "bin"), "/usr/bin"])
+                    self.assertEqual(Path(env["xcrun_db"]), scratch / "xcrun" / "xcrun_db")
+                    self.assertTrue(Path(env["xcrun_db"]).parent.is_dir())
+                    for name in ("git", "python3"):
+                        self.assertEqual((scratch / "bin" / name).resolve(), tools / name)
+                    for relative in ("libexec/git-core", "share/git-core/templates"):
+                        self.assertEqual((scratch / relative).resolve(), tools.parent / relative)
+            self.assertEqual(original["xcrun_db"], "/outside")
+
+    def test_developer_tool_lookup_rejects_escape_and_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            developer = root / "developer"
+            developer.mkdir()
+            outside = root / "git"
+            outside.touch(mode=0o755)
+            link = developer / "git"
+            link.symlink_to(outside)
+            with mock.patch.object(verify_policy.subprocess, "run", side_effect=[
+                    mock.Mock(returncode=0, stdout=str(link)), subprocess.TimeoutExpired("xcrun", 5)]):
+                self.assertIsNone(verify_policy.sandbox_developer_tools(developer, root))
+            self.assertFalse((root / "bin").exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS sandbox required")
+    def test_nested_sandbox_runs_developer_tools(self):
+        sandbox = codex_task.hostenv.SANDBOX_EXEC
+        if not Path(sandbox).is_file():
+            self.skipTest("sandbox-exec unavailable")
+        probe = subprocess.run([sandbox, "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                               capture_output=True, text=True, timeout=5)
+        if probe.returncode and ("Operation not permitted" in probe.stderr or "Permission denied" in probe.stderr):
+            self.skipTest("nested sandbox-exec unavailable: " + probe.stderr.strip())
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        script = """
+import subprocess
+for prefix in ("", "/usr/bin/"):
+    subprocess.run([prefix + "git", "init", "-q"], check=True)
+    subprocess.run([prefix + "python3", "-c", "pass"], check=True)
+"""
+        for lane in (claude_task, codex_task):
+            with self.subTest(lane=lane.__name__), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                tree = root / "tree"
+                tree.mkdir()
+                result = lane._sandbox_exec_confined(
+                    [sys.executable, "-c", script], tree, root / "scratch", {"PATH": "/usr/bin:/bin"},
+                    60, lane.hostenv.MACOS_CONFINEMENT)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(b"couldn't create cache file", result.stderr)
+
+    def test_apple_frameworks_symlink_is_not_granted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target = root / "target"
+            target.mkdir()
+            link = root / "link"
+            link.symlink_to(target, target_is_directory=True)
+            with mock.patch.object(verify_policy, "APPLE_PRIVATE_FRAMEWORKS", link), \
+                 mock.patch.object(verify_policy, "macos_developer_dir", return_value=None):
+                roots = []
+                verify_policy.macos_verification_env({}, root, roots)
+            self.assertEqual(roots, [])
+
+    def test_apple_frameworks_profile_grant(self):
+        for lane in (claude_task, codex_task):
+            with self.subTest(lane=lane.__name__), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                tree = root / "tree"
+                tree.mkdir()
+                frameworks = root / "frameworks"
+                frameworks.mkdir()
+                with mock.patch.object(verify_policy, "APPLE_PRIVATE_FRAMEWORKS", frameworks), \
+                     mock.patch.object(verify_policy, "macos_developer_dir", return_value=None), \
+                     mock.patch.object(verify_policy, "git_exec_path", return_value=None), \
+                     mock.patch.object(lane, "_run"):
+                    lane._sandbox_exec_confined([sys.executable], tree, root / "scratch", {},
+                                                1, lane.hostenv.MACOS_CONFINEMENT)
+                profile = (root / "scratch" / "verify.sb").read_text()
+                read = next(line for line in profile.splitlines() if line.startswith("(allow file-read-data"))
+                write = next(line for line in profile.splitlines() if line.startswith("(allow file-write"))
+                self.assertIn(f'(subpath {json.dumps(str(frameworks))})', read)
+                self.assertNotIn(json.dumps(str(frameworks)), write)
 
     def test_developer_directory_is_read_only(self):
         for lane in (claude_task, codex_task):
@@ -90,6 +231,7 @@ class MacOSVerificationProfileTests(unittest.TestCase):
                 developer = Path("/Applications/DeveloperTest.app/Contents/Developer")
                 git = root / "tools" / "git"
                 with mock.patch.object(verify_policy, "macos_developer_dir", return_value=developer), \
+                     mock.patch.object(verify_policy, "sandbox_developer_tools", return_value=None), \
                      mock.patch.object(verify_policy, "git_exec_path", return_value=root / "git-core"), \
                      mock.patch.object(lane, "_git_bin", return_value=git), mock.patch.object(lane, "_run"):
                     lane._sandbox_exec_confined([sys.executable], tree, root / "scratch", dict(os.environ),
@@ -100,11 +242,18 @@ class MacOSVerificationProfileTests(unittest.TestCase):
                 def quoted(path):
                     return json.dumps(str(path), ensure_ascii=False)
                 self.assertIn(f'(subpath {quoted(developer)})', read_rule)
+                self.assertIn(f'(subpath {quoted(developer.parent.parent)})', read_rule)
                 self.assertNotIn(f'(subpath {quoted(developer.parent)})', read_rule)
+                self.assertIn('(literal "/Library/Preferences/com.apple.dt.Xcode.plist")', read_rule)
+                self.assertNotIn('(subpath "/Library/Preferences")', read_rule)
+                self.assertNotIn('(literal "/Library/Preferences/com.apple.dt.Xcode.plist")', write_rule)
                 self.assertIn(f'(literal {quoted(git.resolve())})', read_rule)
                 self.assertIn(f'(subpath {quoted(root / "git-core")})', read_rule)
                 self.assertNotIn(quoted(root / "git-core"), write_rule)
                 self.assertNotIn(quoted(developer), write_rule)
+                self.assertNotIn(quoted(developer.parent.parent), write_rule)
+                self.assertNotIn('(subpath "/Applications")', read_rule)
+                self.assertNotIn("xcrun_db", write_rule)
                 self.assertNotIn(quoted(git.resolve()), write_rule)
                 self.assertIn("(deny network*)", profile)
 
@@ -284,7 +433,6 @@ class VerificationDefaultsTests(unittest.TestCase):
         env = codex_task._verification_env({"PATH": "synthetic", "PYTEST_ADDOPTS": "--override", "PYTHONPATH": "outside"})
         self.assertEqual(env["PYTHONPATH"], os.pathsep.join(("src", "tests")))
         self.assertNotIn("PYTEST_ADDOPTS", env)
-
 
 if __name__ == "__main__":
     unittest.main()

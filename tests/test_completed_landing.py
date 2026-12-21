@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import subprocess
+from unittest import mock
 
 from git_fixture import git_env, make_git_repo
 
@@ -13,11 +14,13 @@ from agent_bridge.orchestration import gate, landing
 
 
 class CompletedLandingTests(GateCase):
+    COMPLETE_ID = "a" * 32
+
     def setUp(self):
         super().setUp()
         make_git_repo(self.repo)
         self.receipt(owner_route="codex")
-        self.job = self.state / "execution-queue" / ("a" * 32)
+        self.job = self.state / "execution-queue" / self.COMPLETE_ID
         self.patch = self.job / "harness" / ("b" * 32) / "changes.patch"
         self.patch.parent.mkdir(parents=True)
         (self.repo / "tracked.txt").write_text("landed\n")
@@ -43,17 +46,65 @@ class CompletedLandingTests(GateCase):
         self.git("add", "tracked.txt")
         self.git("commit", "-m", "land result")
 
-    def save(self):
+    def save(self, finished_at=1):
         capture = json.dumps(self.harness).encode() + b"\n"
         (self.job / "harness.stdout").write_bytes(capture)
         self.outcome["stdout_sha256"] = hashlib.sha256(capture).hexdigest()
         (self.job / "request.json").write_text(json.dumps(self.request))
         (self.job / "receipt.json").write_text(json.dumps(dict(
-            job_id=self.job.name, state=self.state_value, harness=self.outcome)))
+            job_id=self.job.name, state=self.state_value, finished_at=finished_at, harness=self.outcome)))
 
     def shell(self, command, cwd=None):
         return gate.judge("claude", "Bash", {"command": command}, str(cwd or self.repo),
                           state_root=str(self.state), clock=self.clock, protected=(str(self.state),))
+
+    def matching_job(self, job_id, submitted_at):
+        job = self.state / "execution-queue" / job_id
+        job.mkdir()
+        request = dict(self.request, job_id=job_id, submitted_at=submitted_at)
+        (job / "request.json").write_text(json.dumps(request))
+        return job
+
+    def test_newer_job_supersedes_only_when_terminal_and_not_cancelled(self):
+        newer = self.matching_job("c" * 32, submitted_at=2)
+        self.assertEqual(self.shell(f"git apply {self.patch}").code, "execution_job_landing")
+        for state, finished, supersedes in (
+                ("failed", 3, True), ("blocked", 3, True), ("cancelled", 3, False),
+                ("queued", 3, False), ("running", 3, False), ("failed", 0, False)):
+            with self.subTest(state=state, finished=finished):
+                receipt = dict(job_id=newer.name, state=state, finished_at=finished)
+                (newer / "receipt.json").write_text(json.dumps(receipt))
+                decision = self.shell(f"git apply {self.patch}")
+                if supersedes:
+                    self.assertEqual(decision.code, "routed_elsewhere")
+                    self.assertIn(newer.name, decision.reason)
+                else:
+                    self.assertEqual(decision.code, "execution_job_landing")
+
+    def test_tied_finish_times_choose_descending_job_id(self):
+        lower, higher = "9" * 32, "b" * 32
+        self.assertLess(lower, self.COMPLETE_ID)
+        self.assertLess(self.COMPLETE_ID, higher)
+        for job_id, winner in ((lower, self.COMPLETE_ID), (higher, higher)):
+            with self.subTest(job_id=job_id):
+                other = self.matching_job(job_id, submitted_at=0)
+                receipt = dict(job_id=job_id, state="failed", finished_at=1)
+                (other / "receipt.json").write_text(json.dumps(receipt))
+                decision = self.shell(f"git apply {self.patch}")
+                if winner == self.COMPLETE_ID:
+                    self.assertEqual(decision.code, "execution_job_landing")
+                else:
+                    self.assertEqual(decision.code, "routed_elsewhere")
+                    self.assertIn(winner, decision.reason)
+
+    def test_digest_cache_and_same_size_rewrite(self):
+        landing._DIGEST_CACHE.clear()
+        original = landing._patch_digest(str(self.patch))
+        with mock.patch.object(landing.hashlib, "sha256", side_effect=AssertionError("rehash")):
+            self.assertEqual(landing._patch_digest(str(self.patch)), original)
+        data = self.patch.read_bytes()
+        self.patch.write_bytes(b"x" * len(data))
+        self.assertEqual(landing._patch_digest(str(self.patch)), hashlib.sha256(b"x" * len(data)).hexdigest())
 
     def test_completed_job_landing_verbs_and_compound_command(self):
         prefix = f"git -C {shlex.quote(str(self.repo))}"
@@ -186,7 +237,7 @@ class CompletedLandingTests(GateCase):
         self.request.update(job_id=self.job.name, stage_revision=2, owner_id="second-session")
         self.harness.update(patch=str(self.patch),
                             patch_sha256=hashlib.sha256(self.patch.read_bytes()).hexdigest())
-        self.save()
+        self.save(finished_at=2)
         self.receipt(owner_route="codex", revision=2, owner_id="second-session")
         decision = self.shell(f"git apply {first_patch}")
         self.assertEqual(decision.code, "routed_elsewhere")
@@ -207,11 +258,7 @@ class CompletedLandingTests(GateCase):
             self.request["job_id"] = self.job.name
             self.harness.update(patch=str(self.patch),
                                 patch_sha256=hashlib.sha256(self.patch.read_bytes()).hexdigest())
-            self.save()
-            receipt_path = self.job / "receipt.json"
-            receipt = json.loads(receipt_path.read_text())
-            receipt["finished_at"] = finished
-            receipt_path.write_text(json.dumps(receipt))
+            self.save(finished_at=finished)
             paths.append(self.patch)
         return paths
 
@@ -235,6 +282,56 @@ class CompletedLandingTests(GateCase):
         receipt_path.write_text(json.dumps(receipt))
         self.assertEqual(self.shell(f"git apply {newest}").code, "routed_elsewhere")
         self.assertEqual(self.shell(f"git apply {second}").code, "execution_job_landing")
+
+    def test_corrupt_newer_receipt_blocks_older_completion(self):
+        self.request["submitted_at"] = 1
+        self.save(finished_at=10)
+        newer = self.matching_job("9" * 32, submitted_at=5)
+        (newer / "receipt.json").write_text("{")
+        decision = self.shell(f"git apply {self.patch}")
+        self.assertEqual(decision.code, "routed_elsewhere")
+        self.assertIn(newer.name, decision.reason)
+        self.assertIn("evidence is invalid", decision.reason)
+        (newer / "request.json").write_text(json.dumps(dict(self.request, job_id=newer.name, submitted_at=0)))
+        self.assertEqual(self.shell(f"git apply {self.patch}").code, "execution_job_landing")
+        request = dict(self.request, job_id=newer.name)
+        del request["submitted_at"]
+        (newer / "request.json").write_text(json.dumps(request))
+        decision = self.shell(f"git apply {self.patch}")
+        self.assertEqual(decision.code, "routed_elsewhere")
+        self.assertIn(newer.name, decision.reason)
+        (newer / "request.json").write_text(json.dumps(dict(self.request, job_id=newer.name, submitted_at=0)))
+        del self.request["submitted_at"]
+        self.save(finished_at=10)
+        decision = self.shell(f"git apply {self.patch}")
+        self.assertEqual(decision.code, "routed_elsewhere")
+        self.assertIn(newer.name, decision.reason)
+
+    def test_malformed_newer_receipt_blocks_older_completion(self):
+        _, older, newest = self.three_completions()
+        self.request["submitted_at"] = 25
+        self.save(finished_at=30)
+        path = self.job / "receipt.json"
+        complete = json.loads(path.read_text())
+        del complete["finished_at"]
+        for receipt in ([], {}, dict(complete, state=[], finished_at=30), complete,
+                        dict(complete, finished_at=True, submitted_at=float("nan")),
+                        dict(complete, job_id=self.COMPLETE_ID, finished_at=30)):
+            with self.subTest(receipt=receipt):
+                path.write_text(json.dumps(receipt))
+                for patch in (older, newest):
+                    decision = self.shell(f"git apply {patch}")
+                    self.assertEqual(decision.code, "routed_elsewhere")
+                    self.assertIn(self.job.name, decision.reason)
+                    self.assertIn("evidence is invalid", decision.reason)
+
+    def test_damaged_newer_completion_names_invalid_evidence(self):
+        _, old, _ = self.three_completions()
+        (self.job / "harness.stdout").write_text("damaged")
+        decision = self.shell(f"git apply {old}")
+        self.assertEqual(decision.code, "routed_elsewhere")
+        self.assertIn(self.job.name, decision.reason)
+        self.assertIn("evidence is invalid", decision.reason)
 
     def test_landing_in_new_then_registered_worktree(self):
         _, old, newest = self.three_completions()
@@ -314,7 +411,7 @@ class CompletedLandingTests(GateCase):
     def test_unqualified_receipts_do_not_authorize_landing(self):
         cases = [(self.request, "stage", "other"), (self.request, "repo", str(self.other)),
                  (self.request, "caller", "codex"), (self.request, "provider", "claude"),
-                 (self.outcome, "returncode", 1),
+                 (self.outcome, "returncode", 1), (self.outcome, "returncode", False),
                  (self.request, "item_id", "other"), (self.outcome, "harness_ok", False),
                  (self.outcome, "verification", [dict(returncode=1)]),
                  (self.harness, "verification", [dict(returncode=1)]),

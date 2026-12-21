@@ -1699,10 +1699,14 @@ class GeminiContinuationTests(unittest.TestCase):
             agy.chmod(0o700)
             real_release = gemini_task.claude_task._release_send
             real_run = gemini_task.claude_task._run
+            last_cleanup = 0
             def run(argv, **kwargs):
-                if "diff" in argv and "--binary" in argv and "GIT_INDEX_FILE" in kwargs.get("env", {}):
-                    self.assertGreater(cache_cleanup.call_count, 0)
+                nonlocal last_cleanup
+                if "diff" in argv and "--binary" in argv:
+                    self.assertGreater(cache_cleanup.call_count, last_cleanup)
+                    last_cleanup = cache_cleanup.call_count
                 if str(argv[0]) == str(agy) and '--print-timeout' in argv:
+                    last_cleanup = cache_cleanup.call_count
                     print_timeout = int(argv[argv.index('--print-timeout') + 1][:-1])
                     self.assertGreater(kwargs['timeout'] - print_timeout, 13)
                     self.assertLessEqual(kwargs['timeout'] - print_timeout, 15)

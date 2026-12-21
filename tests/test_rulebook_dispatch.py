@@ -179,7 +179,7 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(receipt["prompt_sha256"], hashlib.sha256(wire).hexdigest())
             if not settings:
                 review = codex_review.compute_range(self.repo, self.base, self.head)
-                with patch.object(codex_review.secrets, "token_hex", return_value="ab" * 16):
+                with patch.object(codex_review.secrets, "token_hex", return_value="ab" * codex_review.DIFF_TOKEN_BYTES):
                     self.assertEqual(wire, codex_review.build_prompt(self.raw.decode(), review))
             return wire, result["rulebook"]
         if self.provider != "gemini":
@@ -193,7 +193,7 @@ class DispatchTests(unittest.TestCase):
         self.assertIn(self.raw.decode(), prompt)
         if not settings:
             if kind == "review":
-                token = re.search(r"UNTRUSTED_DIFF_([0-9a-f]{32})", prompt)[1]
+                token = re.search(rf"UNTRUSTED_DIFF_([0-9a-f]{{{2 * codex_review.DIFF_TOKEN_BYTES}}})", prompt)[1]
                 review = codex_review.compute_range(self.repo, self.base, self.head)
                 with patch.object(codex_review.secrets, "token_hex", return_value=token):
                     original = codex_review.build_prompt(self.raw.decode(), review).decode()

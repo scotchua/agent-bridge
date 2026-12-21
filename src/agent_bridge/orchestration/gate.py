@@ -3520,7 +3520,8 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
             if receipt["owner_route"] != client:
                 route = receipt["owner_route"]
                 from . import landing
-                completed = landing.completed_jobs(state_root, repo, receipt, client)
+                latest = landing.newest_terminal(state_root, repo, receipt, client)
+                completed = landing.completed_patches(latest)
                 if completed and kind == "shell" and landing.permits(
                         command, cwd, repo, completed, protected=(*protected, state_root)):
                     if capacity_db is not None:
@@ -3530,14 +3531,15 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                     governing[repo] = receipt
                     landing_jobs[repo] = [job for job, _ in completed]
                     continue
-                if not completed:
-                    completed = landing.completed_jobs(state_root, repo, receipt, client, verify_patch=False)
+                if not completed and latest:
+                    completed = landing.completed_patches(latest, verify_patch=False)
                 if completed:
                     job, patch = completed[0]
                     patch_hash = landing.patch_hash(job, patch)
                     if patch_hash is None or landing._patch_digest(patch) != patch_hash:
                         return Decision("deny", "routed_elsewhere",
-                                        f"delegation-first gate: completed job {job} patch failed verification.",
+                                        f"delegation-first gate: completed job {job} evidence is invalid. "
+                                        "The patch failed verification.",
                                         repos, receipt)
                     return Decision(
                         "deny", "routed_elsewhere",
@@ -3546,6 +3548,13 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                         f"and run git apply {shlex.quote(patch)} or apply a copy outside protected "
                         f"state after verifying SHA-256 {patch_hash}. Then add/commit/push in that repository. "
                         "Other implementation writes remain routed to the assigned provider.", repos, receipt)
+                outcome = ""
+                if latest:
+                    directory, job_receipt = latest
+                    if job_receipt["state"] in ("complete", "invalid"):
+                        outcome = f" Latest job {directory.name} evidence is invalid."
+                    else:
+                        outcome = f" Latest job {directory.name} ended {job_receipt['state']}."
                 call = "work_route_local" if route == "local" else "execution_dispatch"
                 automatic = ((" The routing decision was made automatically: "
                               + str(receipt.get("code", "")) + ".")
@@ -3554,7 +3563,7 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                     "deny", "routed_elsewhere",
                     f"delegation-first gate: stage {receipt.get('item_id')}/{receipt.get('stage')} "
                     f"in {repo} is routed to {route}; this client does not implement it."
-                    f"{automatic} Reason: {receipt.get('reason')}. Call {call} with "
+                    f"{outcome}{automatic} Reason: {receipt.get('reason')}. Call {call} with "
                     f"item_id={receipt.get('item_id')!r}, stage={receipt.get('stage')!r}, "
                     f"owner_id={receipt.get('owner_id')!r}, "
                     f"stage_revision={receipt.get('stage_revision')} and your brief; the stage is "

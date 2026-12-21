@@ -10,10 +10,18 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 MAX_PATCH_BYTES = 64 * 1024 * 1024
+_DIGEST_CACHE: OrderedDict[tuple[int, ...], str] = OrderedDict()
+_DIGEST_LOCK = threading.Lock()
+
+
+def _digest_key(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _patch_digest(path: str) -> str | None:
@@ -27,6 +35,11 @@ def _patch_digest(path: str) -> str | None:
             info = os.fstat(handle.fileno())
             if not os.path.samestat(before, info) or info.st_size > MAX_PATCH_BYTES:
                 return None
+            key = _digest_key(info)
+            with _DIGEST_LOCK:
+                if key in _DIGEST_CACHE:
+                    _DIGEST_CACHE.move_to_end(key)
+                    return _DIGEST_CACHE[key]
             digest = hashlib.sha256()
             remaining = info.st_size
             while remaining:
@@ -35,7 +48,14 @@ def _patch_digest(path: str) -> str | None:
                     return None
                 remaining -= len(chunk)
                 digest.update(chunk)
-            return None if handle.read(1) else digest.hexdigest()
+            if handle.read(1) or key != _digest_key(os.fstat(handle.fileno())):
+                return None
+            result = digest.hexdigest()
+            with _DIGEST_LOCK:
+                _DIGEST_CACHE[key] = result
+                if len(_DIGEST_CACHE) > 64:
+                    _DIGEST_CACHE.popitem(last=False)
+            return result
     except (OSError, ValueError):
         return None
 
@@ -89,57 +109,94 @@ def patch_hash(job: str, patch: str) -> str | None:
     return None
 
 
-def completed_jobs(state_root: str, repo: str, route: dict[str, Any],
-                   client: str, *, verify_patch: bool = True) -> list[tuple[str, str]]:
-    """Trust only the queue's durable identity, outcome and captured receipt.
+def _timestamp(*values: Any) -> int | float | None:
+    for value in values:
+        if type(value) is int or (type(value) is float and math.isfinite(value)):
+            return value
+    return None
 
-    No command or patch content can declare completion. Symlinks escaping
-    the private queue/harness are never a source of landing authority.
-    """
+
+def newest_terminal(state_root: str, repo: str, route: dict[str, Any],
+                    client: str) -> tuple[Path, dict[str, Any]] | None:
+    """Order matching terminal or damaged receipts before checking patch evidence."""
+    from .execution_queue import TERMINAL
+
     owner = route.get("owner_route")
     if owner not in {"claude", "codex", "gemini"} or client == owner:
-        return []
+        return None
     root = Path(state_root).resolve() / "execution-queue"
     try:
         directories = list(root.iterdir())
     except OSError:
-        return []
+        return None
     newest = None
+    damaged = []
     for directory in directories:
         try:
             directory.resolve().relative_to(root)
             request = _json(directory / "request.json")
-            receipt = _json(directory / "receipt.json")
-            if (request.get("job_id") != directory.name or receipt.get("job_id") != directory.name
+            if (request.get("job_id") != directory.name
                     or request.get("caller") != client or request.get("provider") != owner
                     or any(request.get(key) != route.get(key) for key in ("item_id", "stage"))
-                    or os.path.realpath(request["repo"]) != os.path.realpath(repo)
-                    or receipt.get("state") != "complete"):
+                    or os.path.realpath(request["repo"]) != os.path.realpath(repo)):
                 continue
-            times = (receipt.get("finished_at"), receipt.get("submitted_at"),
-                     request.get("submitted_at"))
-            timestamp = next((t for t in times if type(t) is int
-                              or (isinstance(t, float) and math.isfinite(t))), float("-inf"))
-            key = (timestamp, directory.name)
-            if newest is None or key > newest[0]:
-                newest = key, directory, receipt
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
             continue
 
-    # Select before validating the evidence. A damaged completion must
-    # never reinstate an older patch for the same stage.
-    if newest is None:
+        path = directory / "receipt.json"
+        try:
+            receipt = _json(path) if stat.S_ISREG(path.lstat().st_mode) else {}
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError):
+            receipt = {}
+
+        state = receipt.get("state")
+        matches = receipt.get("job_id") == directory.name
+        if matches and state in ("queued", "running", "cancelled"):
+            continue
+        timestamp = _timestamp(receipt.get("finished_at"), receipt.get("submitted_at"))
+        submitted = _timestamp(request.get("submitted_at"))
+        if not matches or not isinstance(state, str) or state not in TERMINAL or timestamp is None:
+            damaged.append((directory, submitted))
+            continue
+        key = (timestamp, directory.name)
+        if newest is None or key > newest[0]:
+            newest = key, directory, receipt, submitted
+
+    candidate_submitted = newest[3] if newest is not None else None
+    blockers = [(directory, submitted) for directory, submitted in damaged
+                if candidate_submitted is None or submitted is None
+                or submitted > candidate_submitted]
+    if blockers:
+        directory, _ = max(blockers, key=lambda item: (
+            item[1] if item[1] is not None else math.inf, item[0].name))
+        return directory, {"state": "invalid"}
+    return (newest[1], newest[2]) if newest is not None else None
+
+
+def completed_jobs(state_root: str, repo: str, route: dict[str, Any],
+                   client: str, *, verify_patch: bool = True) -> list[tuple[str, str]]:
+    return completed_patches(newest_terminal(state_root, repo, route, client),
+                             verify_patch=verify_patch)
+
+
+def completed_patches(newest: tuple[Path, dict[str, Any]] | None, *,
+                      verify_patch: bool = True) -> list[tuple[str, str]]:
+    """A damaged completion must never reinstate an older patch for the same stage."""
+    if newest is None or newest[1]["state"] != "complete":
         return []
-    _, directory, receipt = newest
+    directory, receipt = newest
     try:
         outcome = receipt["harness"]
-        if (outcome.get("harness_ok") is not True or outcome.get("returncode") != 0
+        if (outcome.get("harness_ok") is not True or type(outcome.get("returncode")) is not int
+                or outcome["returncode"] != 0
                 or not _passing(outcome.get("verification"))):
             return []
         patch, expected = _captured_patch(directory, outcome)
         patch.relative_to((directory / "harness").resolve())
         patch.relative_to(directory.resolve())
-        patch.relative_to(root.resolve())
+        patch.relative_to(directory.parent.resolve())
         if patch.name != "changes.patch":
             return []
         if verify_patch and _patch_digest(str(patch)) != expected:
