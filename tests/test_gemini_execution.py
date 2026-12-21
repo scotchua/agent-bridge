@@ -479,10 +479,10 @@ class ToolGateTests(unittest.TestCase):
                 for detail in ("agy 1.6.1", "no listing or search tool", "run_command",
                                "refused until command confinement is verified"):
                     self.assertIn(detail, gap["reason"])
-            gemini_task.run_task(brief=brief, repo=repo, base=base,
-                                 task_root=root / "tasks", gemini_bin=agy,
-                                 classification="synthetic", verify_argv=[],
-                                 resume_session_id=session_id)
+            resumed = gemini_task.run_task(
+                brief=brief, repo=repo, base=base, task_root=root / "tasks", gemini_bin=agy,
+                classification="synthetic", verify_argv=[], resume_session_id=session_id)
+            self.assertEqual(resumed["resume_binding"], {"source": "unverified", "verified": False})
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual(len(calls), 2)
             self.assertNotEqual(calls[0]["cwd"], calls[1]["cwd"])
@@ -604,6 +604,60 @@ class SessionDiscoveryAndConflictTests(unittest.TestCase):
 
 
 class GeminiTaskAndQueueE2ETests(unittest.TestCase):
+    def test_mismatched_binding_source_is_unverified(self):
+        expected = {"source": "parent_job_id"}
+        for source, binding in (("session_registry", expected), ("parent_job_id", None),
+                                ("unknown", expected)):
+            with self.subTest(source=source, expected=binding):
+                receipt = {"ok": True, "status": "complete",
+                           "resume_binding": {"source": source, "verified": True}}
+                summary = execution_queue._harness_summary(json.dumps(receipt).encode(),
+                                                           expected_binding=binding)
+                self.assertEqual(summary["resume_binding"], {"source": "unverified", "verified": False})
+
+    def test_parent_resume_carries_checked_binding_to_harness_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base = _init_repo(root)
+            brief = root / "brief.md"
+            brief.write_text("Update app.py")
+            agy = root / "fake-agy"
+            agy.write_text(FAKE_AGY_SCRIPT)
+            agy.chmod(0o700)
+            harnesses = execution_queue.Harnesses(
+                codex=agy, claude=agy, python=Path(sys.executable),
+                gemini=Path(gemini_task.__file__).resolve(), provider_executable=lambda _: str(agy))
+            queue = execution_queue.ExecutionQueue(
+                root / "jobs", execution_queue.SubprocessHarnessExecutor(harnesses),
+                state_root=str(root / "state"), model_reserved=lambda _: None)
+            args = dict(caller="codex", provider="gemini", repo=str(repo), brief=str(brief),
+                        base=base, classification="synthetic", model="pro", effort="medium",
+                        item_id="example", stage="build", owner_id="worker", stage_revision=0,
+                        verify_argv=[], check_active_sessions=False)
+            parent = queue.submit(**args)
+            queue.run_once("worker")
+            child = queue.submit(**args, parent_job_id=parent["job_id"])
+            queue.run_once("worker")
+            result = queue.result(child["job_id"])
+            self.assertEqual(result["state"], "complete", result)
+            expected = {"source": "parent_job_id", "verified": True}
+            self.assertEqual(result["harness"]["resume_binding"], expected)
+            receipt, = (queue.root / child["job_id"] / "harness").glob("*/receipt.json")
+            self.assertEqual(json.loads(receipt.read_text())["resume_binding"], expected)
+
+            explicit = queue.submit(**args, resume_session_id=result["gemini_session_id"])
+            queue.run_once("worker")
+            registered = queue.result(explicit["job_id"])
+            self.assertEqual(registered["harness"]["resume_binding"],
+                             {"source": "session_registry", "verified": True})
+
+            with self.assertRaisesRegex(gemini_task.TaskError, "resume_session_mismatch"):
+                gemini_task.run_task(
+                    brief=brief, repo=repo, base=base, task_root=root / "tasks", gemini_bin=agy,
+                    classification="synthetic", verify_argv=[], resume_session_id="another-session",
+                    resume_binding={"repo": str(repo), "classification": "synthetic",
+                                    "session_id": result["gemini_session_id"]})
+
     def _dummy_harness(self, path: Path) -> Path:
         path.write_text("#!/usr/bin/env python3\nprint('{}')\n", encoding="utf-8")
         path.chmod(0o755)

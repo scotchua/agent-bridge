@@ -17,8 +17,70 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable
+
+
+def _developer_directory(path: Path) -> Path | None:
+    """Check the path spelling and the target before granting recursive reads."""
+    library = Path("/Library/Developer")
+    app = path.parent.parent
+    in_app = (app.parent == Path("/Applications") and app.suffix == ".app"
+              and path == app / "Contents" / "Developer")
+    if not in_app and library not in path.parents:
+        return None
+    try:
+        resolved = path.resolve(strict=True)
+        if resolved.is_dir() and (resolved == path if in_app else library in resolved.parents):
+            return resolved
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def macos_developer_dir() -> Path | None:
+    """Use the system selection, falling back to installed command line tools."""
+    env = os.environ.copy()
+    env.pop("DEVELOPER_DIR", None)
+    try:
+        result = subprocess.run(["/usr/bin/xcode-select", "-p"], capture_output=True,
+                                text=True, timeout=5, check=False, shell=False, env=env)
+        selected = result.stdout.rstrip("\n")
+        if result.returncode == 0 and selected.isprintable():
+            directory = _developer_directory(Path(selected))
+            if directory is not None:
+                return directory
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return _developer_directory(Path("/Library/Developer/CommandLineTools"))
+
+
+def git_exec_path(git: Path, repo: Path, env: dict[str, str], *,
+                  source_repo: Path | None = None) -> Path | None:
+    """Find Git helpers without granting reads over a home or either checkout."""
+    clean_env = env.copy()
+    clean_env.pop("GIT_EXEC_PATH", None)
+    try:
+        result = subprocess.run([str(git), "--exec-path"], env=clean_env, capture_output=True,
+                                text=True, timeout=5, check=False, shell=False)
+        raw = result.stdout.rstrip("\n")
+        if result.returncode != 0 or not raw.isprintable() or not Path(raw).is_absolute():
+            return None
+        path = Path(raw).resolve(strict=True)
+        if not path.is_dir():
+            return None
+        # macOS volumes can be case-insensitive even though PosixPath is not.
+        key = str(path).casefold()
+        if (key in {"/", "/users", "/private", "/volumes", "/home", "/var/root", "/private/var/root"}
+                or str(path.parent).casefold() in {"/users", "/home"}):
+            return None
+        for protected in (repo, source_repo, Path.home(), Path(env["HOME"]) if env.get("HOME") else None):
+            if protected is not None and Path(str(protected.resolve()).casefold()).is_relative_to(key):
+                return None
+        return path
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 class VerifyPolicyError(ValueError):

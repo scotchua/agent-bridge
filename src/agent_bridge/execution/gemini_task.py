@@ -618,7 +618,9 @@ def run_task(
     if resolved_resume_id and resume_binding is not None:
         bound_repo = resume_binding.get("repo")
         bound_repo_real = os.path.realpath(str(bound_repo)) if isinstance(bound_repo, str) and os.path.exists(bound_repo) else bound_repo
-        if bound_repo_real != os.path.realpath(str(repo)) or resume_binding.get("classification") != classification:
+        if (bound_repo_real != os.path.realpath(str(repo))
+                or resume_binding.get("classification") != classification
+                or resume_binding.get("session_id", resolved_resume_id) != resolved_resume_id):
             raise TaskError("resume_session_mismatch")
 
     raw = brief.read_bytes()
@@ -1110,10 +1112,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--verification-default", default="explicit")
     p.add_argument("--max-continuations", type=int, default=6)
     p.add_argument("--resume-session-id", default=None)
+    p.add_argument("--resume-binding-json", default=None, help=argparse.SUPPRESS)
     p.add_argument("--allowed-account-domain", action="append", default=[], dest="allowed_account_domains")
     p.add_argument("--verify-json", action="append", default=[])
     a = p.parse_args(argv)
     try:
+        binding_json = vars(a).pop("resume_binding_json")
+        if binding_json is not None:
+            binding = json.loads(binding_json)
+            if (not isinstance(binding, dict) or not a.resume_session_id
+                    or binding.get("session_id") != a.resume_session_id
+                    or binding.get("source") not in ("parent_job_id", "session_registry")):
+                raise TaskError("resume_session_mismatch")
+            a.resume_binding = binding
         checks = [json.loads(item) for item in a.verify_json]
         del a.verify_json
         result = run_task(**vars(a), verify_argv=checks)

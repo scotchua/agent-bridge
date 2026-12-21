@@ -584,12 +584,15 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
     scratch.mkdir(mode=0o700)
     profile=scratch/"verify.sb"
     def quoted(value:Path): return str(value).replace('\\','\\\\').replace('"','\\"')
-    executable=Path(_git_bin() if command[0]=="git" else (shutil.which(command[0],path=env.get("PATH")) or command[0])).resolve()
-    runtime_root=executable.parent.parent if str(executable).startswith("/Users/") else executable.parent
     read_roots=[Path("/System"),Path("/usr"),Path("/bin"),Path("/sbin"),Path("/Library/Frameworks"),Path("/Library/Developer"),
                 Path("/etc"),Path("/var/db"),Path("/var/select"),Path("/var/run"),Path("/private/etc"),
                 Path("/private/var/db"),Path("/private/var/select"),Path("/private/var/run"),
-                tree,tree.resolve(),scratch,scratch.resolve(),runtime_root]
+                tree,tree.resolve(),scratch,scratch.resolve()]
+    if developer_dir:=verify_policy.macos_developer_dir():
+        read_roots.append(developer_dir)
+    if command[0]!="git":
+        executable=Path(shutil.which(command[0],path=env.get("PATH")) or command[0]).resolve()
+        read_roots.append(executable.parent.parent if str(executable).startswith("/Users/") else executable.parent)
     # A pinned interpreter running inside a virtual environment reads its
     # packages from that environment, not from the resolved base binary.
     if command and command[0]==sys.executable and sys.prefix!=sys.base_prefix:
@@ -598,14 +601,24 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
     # repository's git directory. Permit only those git internals, never the
     # source working tree or its local config.
     git_marker=tree/".git"
+    source_repo=None
     marker=git_marker.read_text().strip() if git_marker.exists() else ""
     if marker.startswith("gitdir: "):
         gitdir=Path(marker[8:]).resolve()
         commondir=(gitdir/(gitdir/"commondir").read_text().strip()).resolve()
+        source_repo=commondir.parent
         read_roots.extend([gitdir,commondir/"objects",commondir/"refs",commondir/"HEAD",commondir/"packed-refs",commondir/"config"])
+    # Direct Git checks use the lane's binary. Tests may find another on PATH.
+    git_paths={Path(_git_bin()).resolve()}
+    if command[0]!="git" and (found:=shutil.which("git",path=env.get("PATH"))):
+        git_paths.add(Path(found).resolve())
+    for git_path in git_paths:
+        if exec_path:=verify_policy.git_exec_path(git_path, tree, env, source_repo=source_repo):
+            read_roots.append(exec_path)
     read_rules=" ".join(f'(subpath "{quoted(path)}")' for path in read_roots)
+    read_rules += "".join(f' (literal "{quoted(path)}")' for path in sorted(git_paths))
     ancestors=set()
-    for path in read_roots:
+    for path in [*read_roots,*git_paths]:
         ancestors.update(path.resolve().parents)
     ancestor_rules=" ".join(f'(literal "{quoted(path)}")' for path in ancestors)
     profile.write_text('(version 1)\n(allow default)\n(deny network*)\n(deny file-read-data)\n(deny file-write*)\n'
