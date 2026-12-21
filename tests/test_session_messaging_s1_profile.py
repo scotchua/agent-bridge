@@ -18,6 +18,19 @@ class ProfileTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             generate_profile(cwd='/tmp/session', branch='/tmp/session/.git', temp='/tmp/private', port=1234)
 
+    def test_only_claude_profile_allows_the_keychain_service_lookup(self):
+        args = dict(cwd='/tmp/session', branch='/tmp/branch', temp='/tmp/private', port=1234,
+                    deny_reads=['/tmp/synthetic-home/.claude'])
+        baseline = generate_profile(**args)
+        codex = generate_profile(**args, provider='codex')
+        claude = generate_profile(**args, provider='claude')
+        lookup = '(allow mach-lookup (global-name "com.apple.SecurityServer"))\n'
+        self.assertEqual(codex, baseline)
+        self.assertIn('(deny mach-lookup)', codex)
+        self.assertNotIn('(allow mach-lookup', codex)
+        self.assertEqual(claude.count(lookup), 1)
+        self.assertEqual(claude.replace(lookup, ''), baseline)
+
     @unittest.skipUnless(os.environ.get('SESSION_MESSAGING_PROFILE_TESTS') == '1' and os.path.isfile('/usr/bin/sandbox-exec'), 'requires sandbox-exec and SESSION_MESSAGING_PROFILE_TESTS=1')
     def test_adversarial_writes_and_reads(self):
         with tempfile.TemporaryDirectory() as d:

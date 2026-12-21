@@ -53,6 +53,10 @@ class UnreportedTool(ValueError):
     pass
 
 
+class DeniedTool(ValueError):
+    pass
+
+
 class ToolChecks:
     def __init__(self, tree, wake, provider):
         self.root_pid = None
@@ -62,7 +66,12 @@ class ToolChecks:
         self.tools = {}
 
     def _complete(self, call, tool):
-        if not isinstance(call, str) or not isinstance(tool, str) or not self.reports.complete(call, tool):
+        if not isinstance(call, str) or not isinstance(tool, str):
+            raise UnreportedTool
+        decision = self.reports.complete(call, tool)
+        if decision == 'deny':
+            raise DeniedTool
+        if decision != 'allow':
             raise UnreportedTool
 
     def _observe(self, event):
@@ -180,6 +189,8 @@ class ProcessRunner:
         if provider == 'codex':
             env['CODEX_HOME'] = str(branch)
         else:
+            # The live check must confirm Claude starts with ~/.claude unreadable.
+            # If Claude needs that read, stop and report "blocked: Claude needs ~/.claude read access".
             if not verify_real_config(home):
                 raise ValueError('Claude real config metadata is unverified')
             read_files.append(home / '.claude.json')
@@ -199,7 +210,7 @@ class ProcessRunner:
                 (str(executable), *hook_args, *launch.argv[1:]), cwd=cwd, branch=branch, temp=temp,
                 read_files=[*read_files, proxy.certificate],
                 read_dirs=(*SYSTEM_READ_DIRS, sysconfig.get_path('stdlib')) if hook_args else SYSTEM_READ_DIRS,
-                port=proxy.port, hook_socket=hook_path, deny_reads=denied,
+                port=proxy.port, hook_socket=hook_path, deny_reads=denied, provider=provider,
                 record_dir=branch / 'sessions' if provider == 'codex' else None)
             env = tracker.launch_env(env, tracker.new_marker())
             prepared = PreparedWake(wake_id, provider, capture, argv, MappingProxyType(env),
@@ -312,14 +323,16 @@ class ProcessRunner:
                     if status != 0:
                         return 'reply_failed', None, usages
                     return ('reply_posted' if reply else 'reply_failed'), reply, usages
+            except DeniedTool:
+                return self._safety_stop(handle, status, 'tool_denied', outcome='tool_denied')
             except UnreportedTool:
                 return self._safety_stop(handle, status, 'hook_report_missing')
             except (OSError, ValueError, RecursionError):
                 return self._stop(handle, 'reply_failed', status)
             return self._stop(handle, 'timed_out', status)
 
-    def _safety_stop(self, handle, status, reason):
-        result = self._stop(handle, 'reply_failed', status)
+    def _safety_stop(self, handle, status, reason, *, outcome='reply_failed'):
+        result = self._stop(handle, outcome, status)
         if self.audit is not None:
             self.audit.append('wake_failure', hashlib.sha256(handle.wake_id.encode()).hexdigest(), reason)
         return result

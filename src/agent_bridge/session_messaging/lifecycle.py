@@ -294,7 +294,7 @@ class Lifecycle:
     def finish(self, wake, outcome=None):
         if self._lock.closed:
             raise RuntimeError('Lifecycle is closed')
-        if outcome not in (None, 'reply_posted', 'reply_failed', 'cancelled', 'timed_out'):
+        if outcome not in (None, 'reply_posted', 'reply_failed', 'cancelled', 'timed_out', 'tool_denied'):
             raise ValueError('Invalid outcome')
         with sqlite3.connect(self.path) as db:
             row = db.execute('SELECT session,state FROM wakes WHERE wake=?', (wake,)).fetchone()

@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from agent_bridge.session_messaging import launcher, profile, runner
 from agent_bridge.session_messaging.adapters import ClaudeAdapter, CodexAdapter
+from agent_bridge.session_messaging.audit import Audit
 from agent_bridge.session_messaging.branches import WakeBranchStore
 from agent_bridge.session_messaging.egress import ProxyEndpoint
 from agent_bridge.session_messaging.registry import SessionRecord
@@ -31,7 +32,7 @@ class FakeChild:
         self.done = True
         self.now = 0
         self.launches = []
-        self.report_tools = True
+        self.tool_decision = 'allow'
         self.tree = Mock()
         self.tree.find.return_value = ['synthetic-process']
         self.tree.confirm_none_survive.return_value = True
@@ -54,10 +55,10 @@ class FakeChild:
     def runner(self, **kwargs):
         @contextmanager
         def hooks(launch, directory, reports):
-            if launch.provider == 'claude' and self.report_tools:
+            if launch.provider == 'claude' and self.tool_decision:
                 for hook in ('delegation_gate', 'approval_receipt'):
                     reports.dispatch(42, os.geteuid(), {'hook': hook, 'call': 'synthetic-tool',
-                                                        'tool': 'Read', 'decision': 'allow'})
+                                                        'tool': 'Read', 'decision': self.tool_decision})
             path = directory / 'hook.sock'
             yield path, install(launch.provider, directory / 'branch', path)
 
@@ -148,10 +149,15 @@ class RunnerTests(unittest.TestCase):
                 self.assertNotIn('CLAUDE_CONFIG_DIR', env)
                 self.assertNotIn('OPENAI_API_KEY', env)
                 if provider == 'codex':
+                    self.assertNotIn('(allow mach-lookup', argv[2])
                     self.assertEqual(env['CODEX_HOME'], str(handle.directory.parent / 'branch'))
                     self.assertEqual(cwd, str(self.project))
                     self.assertEqual(len(list(Path(env['CODEX_HOME']).glob('sessions/*/*/*/*.jsonl'))), 1)
                 else:
+                    self.assertIn('(allow mach-lookup (global-name "com.apple.SecurityServer"))', argv[2])
+                    deny_reads = next(line for line in argv[2].splitlines() if line.startswith('(deny file-read* '))
+                    self.assertIn(f'(subpath "{self.home / ".claude"}")', deny_reads)
+                    self.assertIn(f'(subpath "{self.home / "Library/Keychains"}")', deny_reads)
                     self.assertNotIn('CODEX_HOME', env)
                     self.assertEqual(cwd, str(handle.directory.parent / 'branch'))
                     self.assertTrue((Path(cwd) / 'synthetic-session.jsonl').is_file())
@@ -174,7 +180,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_tool_result_without_reports_stops_before_provider_exits(self):
         child = FakeChild(fixture('claude'))
-        child.report_tools = False
+        child.tool_decision = None
         child.done = False
         adapter, handle = self.launch('claude', child)
         self.assertEqual(adapter.wait(handle, 1), ('reply_failed', None, [None]))
@@ -182,6 +188,19 @@ class RunnerTests(unittest.TestCase):
         child.tree.terminate.assert_called_once()
         child.tree.confirm_none_survive.assert_called_once()
         self.assertEqual(child.audit.append.call_args.args[::2], ('wake_failure', 'hook_report_missing'))
+
+    def test_denied_read_stops_the_wake_and_records_its_own_outcome(self):
+        child = FakeChild(fixture('claude'))
+        child.tool_decision = 'deny'
+        child.done = False
+        child.audit = Audit(self.root / 'audit.db')
+        adapter, handle = self.launch('claude', child)
+        self.assertEqual(adapter.wait(handle, 1), ('tool_denied', None, [None]))
+        self.assertEqual(child.now, 0)
+        child.tree.terminate.assert_called_once()
+        child.tree.confirm_none_survive.assert_called_once()
+        self.assertEqual([(record['event'], record['reason']) for record in child.audit.records()],
+                         [('wake_failure', 'tool_denied')])
 
     def test_failed_proxy_stops_a_running_wake(self):
         child = FakeChild(fixture('codex'))

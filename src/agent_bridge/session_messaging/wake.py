@@ -319,7 +319,7 @@ class WakeCoordinator:
                         result = self.messages.submit(target, sender, WITHHELD, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
                     if isinstance(result, int):
                         reply_id, outcome = result, 'reply_posted'
-                elif adapter_outcome in ('reply_failed', 'cancelled', 'timed_out'):
+                elif adapter_outcome in ('reply_failed', 'cancelled', 'timed_out', 'tool_denied'):
                     outcome = adapter_outcome
         except TimeoutError:
             outcome = 'timed_out'

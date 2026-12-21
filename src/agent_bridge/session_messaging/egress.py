@@ -50,7 +50,26 @@ class Refused(ValueError):
     pass
 
 
-def _closed_schema(schema):
+def _string_enum(schema):
+    values = schema.get('enum')
+    if (schema.get('type') != 'string' or not isinstance(values, list) or not values
+            or not all(isinstance(value, str) for value in values)):
+        raise Refused('Client tool names and types must have string enums')
+    return set(values)
+
+
+def _client_tools(schema):
+    item = schema.get('items', {})
+    if schema.get('type') != 'array' or item.get('type') != 'object':
+        raise Refused('Client tools must be an array of objects')
+    _closed_schema(item, client_tool=True)
+    properties = item.get('properties', {})
+    _string_enum(properties.get('name', {}))
+    if 'type' in properties and _string_enum(properties['type']) - {'function', 'custom'}:
+        raise Refused('Provider-side tool types are excluded')
+
+
+def _closed_schema(schema, *, root=False, client_tool=False):
     kind = schema.get('type')
     if kind is None:
         raise Refused('Every schema node needs a type')
@@ -58,8 +77,15 @@ def _closed_schema(schema):
         if schema.get('additionalProperties') is not False:
             raise Refused('Object schema must reject unknown fields')
         for name, child in schema.get('properties', {}).items():
-            if name in SERVER_FIELDS:
+            if root and name == 'tools':
+                _client_tools(child)
+                continue
+            if name in SERVER_FIELDS and not (root and name == 'tool_choice'):
                 raise Refused('Provider-side capabilities are excluded')
+            if (client_tool and name in {'input_schema', 'parameters'} and child.get('type') == 'object'
+                    and child.get('additionalProperties') is not False):
+                # A tool's input description is data. JSON parsing still checks the whole body.
+                continue
             _closed_schema(child)
     elif kind == 'array':
         _closed_schema(schema.get('items', {}))
@@ -120,7 +146,7 @@ class Policy:
                 if path not in ENDPOINTS[provider][host]:
                     raise Refused('Invalid model endpoint policy')
                 assert_supported(schema)
-                _closed_schema(schema)
+                _closed_schema(schema, root=True)
                 if schema.get('type') != 'object':
                     raise Refused('Model request must be an object')
                 self.schemas[host, path] = schema
@@ -134,6 +160,8 @@ class Policy:
         if (validate(value, schema) or not isinstance(value.get('model'), str)
                 or value['model'] not in self.models):
             raise Refused('Request does not meet endpoint policy')
+        if any('name' not in tool for tool in value.get('tools', ())):
+            raise Refused('Client tool name is required')
         return json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode()
 
 
@@ -187,9 +215,7 @@ class Request:
 
 def _forward(host, path, body, headers, context, usage, authorize):
     family, kind, proto, address = resolve_upstream(host)
-    reply = None
     media = b''
-    status = 502
     try:
         with socket.socket(family, kind, proto) as connection:
             connection.settimeout(TIMEOUT)
@@ -210,8 +236,14 @@ def _forward(host, path, body, headers, context, usage, authorize):
                     if len(payload) > MAX_BODY or response.length not in (None, 0):
                         raise Refused('Incomplete or oversized upstream response')
                     status, reply = response.status, payload
-    finally:
-        usage(reply if 200 <= status < 300 else None, media == b'text/event-stream')
+    except BaseException:
+        try:
+            usage(None, media == b'text/event-stream')
+        except Exception:
+            # Inspection marks the proxy failed based on the original error.
+            pass
+        raise
+    usage(reply if 200 <= status < 300 else None, media == b'text/event-stream')
     return (f'HTTP/1.1 {status} Model response\r\nContent-Length: {len(reply)}\r\n'
             'Connection: close\r\nContent-Type: '.encode() + media + b'\r\n\r\n' + reply)
 

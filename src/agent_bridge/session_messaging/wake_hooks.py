@@ -49,10 +49,14 @@ class HookReports:
     def complete(self, call, tool):
         with self._lock:
             if call in self._completed or len(self._completed) >= 4096:
-                return False
+                return None
             self._completed.add(call)
             reports = self._pending.pop(call, {})
-            return all(reports.get(hook) == (tool, 'allow') for hook in HOOKS)
+            if (tool, 'deny') in reports.values():
+                return 'deny'
+            if all(reports.get(hook) == (tool, 'allow') for hook in HOOKS):
+                return 'allow'
+            return None
 
     def serve(self, conn, peers):
         with conn:

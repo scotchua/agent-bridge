@@ -19,7 +19,7 @@ def _path(value):
 
 
 def generate_profile(*, cwd, branch, temp, read_files=(), read_dirs=(), port,
-                     record_dir=None, hook_socket=None, deny_reads=()):
+                     record_dir=None, hook_socket=None, deny_reads=(), provider=None):
     cwd, branch, temp = map(_path, (cwd, branch, temp))
     if any(Path(p) == Path(cwd) or Path(cwd) in Path(p).parents or Path(p) in Path(cwd).parents for p in (branch, temp)):
         raise ValueError('writable paths overlap session directory')
@@ -47,6 +47,8 @@ def generate_profile(*, cwd, branch, temp, read_files=(), read_dirs=(), port,
              '(deny file-write* (regex #"/([.]git|[.]codex|[.]claude|hooks|plugins|skills|agents)(/|$)" '
              '#"/(settings[^/]*[.]json|hooks[.]json|config[.]toml|auth[.]json|CLAUDE[.]md|[.]mcp[.]json)$"))',
              f'(allow network-outbound (remote tcp "localhost:{port}"))']
+    if provider == 'claude':
+        rules.append('(allow mach-lookup (global-name "com.apple.SecurityServer"))')
     if deny_reads:
         rules.append('(deny file-read* ' + ' '.join(f'(subpath "{_path(p)}")' for p in deny_reads) + ')')
     if hook_socket is not None:

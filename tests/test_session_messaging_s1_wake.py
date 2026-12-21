@@ -46,6 +46,13 @@ class WakeTests(unittest.TestCase):
 
     def deliver(self): return self.coordinator.deliver(self.mid, 'target')
 
+    def test_tool_denied_releases_the_wake_without_posting_a_reply(self):
+        self.adapter.wait = lambda handle, timeout: ('tool_denied', None, [None])
+        result = self.deliver()
+        self.assertEqual(result.outcome, 'tool_denied')
+        self.assertTrue(result.released)
+        self.assertIsNone(result.reply_id)
+
     def test_unknown_ownership_defers_without_delivery(self):
         self.coordinator.ownership = lambda target: 'unknown'
         result = self.deliver()

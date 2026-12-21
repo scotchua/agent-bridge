@@ -130,6 +130,75 @@ class FakeConnection:
         return False
 
 
+class ClientToolPolicyTests(unittest.TestCase):
+    host = 'api.anthropic.com'
+    path = '/v1/messages'
+
+    def setUp(self):
+        self.tool_properties = {'name': {'type': 'string', 'enum': ['Read', 'Grep', 'Glob']},
+                                'type': {'type': 'string', 'enum': ['function', 'custom']},
+                                'input_schema': {'type': 'object'},
+                                'parameters': {'type': 'object', 'additionalProperties': True}}
+        self.tools = {'type': 'array', 'items': {'type': 'object', 'additionalProperties': False,
+                                                 'properties': self.tool_properties}}
+        self.properties = {'model': {'type': 'string'}, 'tools': self.tools,
+                           'tool_choice': {'type': 'object', 'additionalProperties': False,
+                                           'properties': {'type': {'type': 'string', 'enum': ['auto']}}}}
+        self.schema = {'type': 'object', 'additionalProperties': False, 'properties': self.properties}
+
+    def policy(self, provider='claude', host=host, path=path):
+        return egress.Policy(provider, {host: {path: self.schema}}, ['synthetic-model'])
+
+    def test_named_client_tools_accept_opaque_input_descriptions(self):
+        description = {'type': 'object', 'properties': {'tools': {'$ref': '#/$defs/synthetic'}},
+                       '$defs': {'synthetic': {'type': 'string'}}}
+        for provider, host, path, schema_key in (
+            ('claude', self.host, self.path, 'input_schema'),
+            ('codex', 'api.openai.com', '/v1/responses', 'parameters'),
+        ):
+            with self.subTest(provider=provider):
+                tools = [{'name': name, schema_key: description} for name in ('Read', 'Grep', 'Glob')]
+                if provider == 'codex':
+                    for tool in tools:
+                        tool['type'] = 'function'
+                body = {'model': 'synthetic-model', 'tools': tools, 'tool_choice': {'type': 'auto'}}
+                self.assertEqual(json.loads(self.policy(provider, host, path).inspect(
+                    host, 'POST', path, json.dumps(body).encode())), body)
+
+    def test_provider_tools_and_unlisted_names_are_refused(self):
+        policy = self.policy()
+        for fields in ({'tools': [{'type': 'web_search_20250305', 'name': 'Read'}]},
+                       {'tools': [{'type': 'mcp', 'name': 'Read'}]},
+                       {'tools': [{'name': 'Bash'}]}, {'tools': [{}]}, {'mcp_servers': []}):
+            with self.subTest(fields=fields), self.assertRaises(egress.Refused):
+                policy.inspect(self.host, 'POST', self.path, json.dumps({'model': 'synthetic-model', **fields}).encode())
+
+    def test_opaque_input_descriptions_still_reject_ambiguous_json(self):
+        policy = self.policy()
+        for value in (b'{"duplicate":1,"duplicate":2}', b'{"value":1e999}', b'{"value":NaN}'):
+            with self.subTest(value=value), self.assertRaises(egress.Refused):
+                policy.inspect(self.host, 'POST', self.path,
+                               b'{"model":"synthetic-model","tools":[{"name":"Read","input_schema":'
+                               + value + b'}]}')
+
+    def test_operator_schema_cannot_widen_the_client_tool_exception(self):
+        for key, invalid in (
+            ('tools', {'type': 'object', 'additionalProperties': False}),
+            ('tools', {'type': 'array', 'items': {'type': 'object'}}),
+            ('tool_choice', {'type': 'object', 'additionalProperties': True}),
+            ('tool_choice', {'type': 'object', 'additionalProperties': False, 'properties': {'tools': self.tools}}),
+            ('mcp_servers', {'type': 'array', 'items': {'type': 'string'}}),
+        ):
+            with self.subTest(key=key, invalid=invalid), patch.dict(self.properties, {key: invalid}):
+                with self.assertRaises(egress.Refused):
+                    self.policy()
+        for key, invalid in (('name', {'type': 'string'}), ('type', {'type': 'string', 'enum': ['mcp']}),
+                             ('extra', {'type': 'object'})):
+            with self.subTest(key=key, invalid=invalid), patch.dict(self.tool_properties, {key: invalid}):
+                with self.assertRaises(egress.Refused):
+                    self.policy()
+
+
 class InspectionTests(unittest.TestCase):
     host = 'api.anthropic.com'
 
@@ -288,6 +357,23 @@ class InspectionTests(unittest.TestCase):
             authorize.assert_not_called()
             self.assertEqual(tls.sent, [])
 
+    def test_forward_keeps_the_transport_error_when_usage_fails(self):
+        upstream = Mock()
+        transport_error = ssl.SSLCertVerificationError('synthetic verification failure')
+        upstream.wrap_socket.side_effect = transport_error
+        self.usage.side_effect = RuntimeError('synthetic accounting failure')
+        address = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, ('93.184.216.34', 443))
+        self.inspection.upstream = upstream
+        self.inspection.forward = egress._forward
+        with patch.object(egress, 'resolve_upstream', return_value=address), patch.object(egress.socket, 'socket'):
+            with self.assertRaises(ssl.SSLCertVerificationError) as raised:
+                egress._forward(self.host, '/v1/messages', b'{}', (), upstream, self.usage, Mock())
+            self.assertIs(raised.exception, transport_error)
+            self.usage.reset_mock()
+            self.assertTrue(self.inspect(sni=self.host)[0].startswith(b'HTTP/1.1 403'))
+        self.usage.assert_called_once_with(None, False)
+        self.assertTrue(self.inspection.failed.is_set())
+
     @unittest.skipUnless(sys.platform == 'darwin' and os.access('/usr/bin/openssl', os.X_OK),
                          'requires the macOS certificate generator')
     def test_generated_ca_passes_strict_tls_and_hostname_verification(self):
@@ -366,8 +452,8 @@ class HookTests(unittest.TestCase):
             self.assertFalse(reports.dispatch(42, uid, approval))
             processes[41] = process(41, 1, 1)
             self.assertTrue(reports.dispatch(42, uid, approval))
-            self.assertTrue(reports.complete('synthetic-call', 'Read'))
-            self.assertFalse(reports.complete('synthetic-call', 'Read'))
+            self.assertEqual(reports.complete('synthetic-call', 'Read'), 'allow')
+            self.assertIsNone(reports.complete('synthetic-call', 'Read'))
 
     def test_hook_denies_locally_even_when_receiver_acknowledges(self):
         payload = {'hook_event_name': 'PreToolUse', 'tool_use_id': 'synthetic-call', 'tool_name': 'Bash'}
