@@ -3452,11 +3452,21 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
         governing: dict[str, dict[str, Any]] = {}
         overrides: list[Decision] = []
         landing_jobs: dict[str, list[str]] = {}
-        for repo in repos:
+        # Check shared owners first, still holding all locks in path order.
+        # A verified landing can supply a linked checkout's missing receipt.
+        owners = {repo: owner for repo in repos
+                  if kind == "shell" and len(repos) > 1
+                  and (owner := _worktree_shared_owner(repo)) in repo_set}
+        for repo in sorted(repos, key=owners.__contains__):
             if monotonic() >= budget_ends:
                 return out_of_time()
             try:
                 receipt, alongside = effective(repo)
+                owner = owners.get(repo)
+                if (receipt is None and owner in landing_jobs
+                        and read_receipt(state_root, repo, grace=False) is None):
+                    governing[repo] = governing[owner]
+                    continue
                 if decide is not None and capacity_db is not None and (receipt is None or receipt.get("owner_route") == client):
                     try:
                         override = _attended_ceiling_override(client, repo, task_type, state_root, capacity_db, now, local_queue_root)
@@ -3511,7 +3521,8 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                 route = receipt["owner_route"]
                 from . import landing
                 completed = landing.completed_jobs(state_root, repo, receipt, client)
-                if completed and kind == "shell" and landing.permits(command, cwd, repo, completed):
+                if completed and kind == "shell" and landing.permits(
+                        command, cwd, repo, completed, protected=(*protected, state_root)):
                     if capacity_db is not None:
                         stale = stage_binding(capacity_db, receipt, now)
                         if stale is not None:
@@ -3523,12 +3534,17 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                     completed = landing.completed_jobs(state_root, repo, receipt, client, verify_patch=False)
                 if completed:
                     job, patch = completed[0]
+                    patch_hash = landing.patch_hash(job, patch)
+                    if patch_hash is None or landing._patch_digest(patch) != patch_hash:
+                        return Decision("deny", "routed_elsewhere",
+                                        f"delegation-first gate: completed job {job} patch failed verification.",
+                                        repos, receipt)
                     return Decision(
                         "deny", "routed_elsewhere",
                         f"delegation-first gate: stage {receipt.get('item_id')}/{receipt.get('stage')} "
-                        f"in {repo} is routed to {route}. Completed job {job} is ready to land: "
-                        f"create a branch, git apply {shlex.quote(patch)}, then add/commit/push in that repository "
-                        "after the patch hash validates. "
+                        f"in {repo} is routed to {route}. For completed job {job}, create a branch "
+                        f"and run git apply {shlex.quote(patch)} or apply a copy outside protected "
+                        f"state after verifying SHA-256 {patch_hash}. Then add/commit/push in that repository. "
                         "Other implementation writes remain routed to the assigned provider.", repos, receipt)
                 call = "work_route_local" if route == "local" else "execution_dispatch"
                 automatic = ((" The routing decision was made automatically: "

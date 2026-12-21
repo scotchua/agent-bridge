@@ -749,9 +749,8 @@ class GeminiTaskAndQueueE2ETests(unittest.TestCase):
                     {"item_id": "item-1", "stage": "impl", "owner_route": "gemini"},
                     "codex",
                 )
-                self.assertEqual(len(landed), 2)
-                by_id = {jid: Path(ppath).read_text(encoding="utf-8") for jid, ppath in landed}
-                self.assertIn("resumed:gem-sess-001", by_id[d2["job_id"]])
+                self.assertEqual([jid for jid, _ in landed], [d2["job_id"]])
+                self.assertIn("resumed:gem-sess-001", Path(landed[0][1]).read_text(encoding="utf-8"))
 
                 # Bidirectional + cross-repo resume isolation (P3-02)
                 other_repo = tpath / "other-repo"

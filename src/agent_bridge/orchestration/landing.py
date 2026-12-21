@@ -3,13 +3,41 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
+
+MAX_PATCH_BYTES = 64 * 1024 * 1024
+
+
+def _patch_digest(path: str) -> str | None:
+    """Hash a bounded regular file without following a link or waiting on a pipe."""
+    try:
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_PATCH_BYTES:
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not os.path.samestat(before, info) or info.st_size > MAX_PATCH_BYTES:
+                return None
+            digest = hashlib.sha256()
+            remaining = info.st_size
+            while remaining:
+                chunk = handle.read(min(remaining, 65536))
+                if not chunk:
+                    return None
+                remaining -= len(chunk)
+                digest.update(chunk)
+            return None if handle.read(1) else digest.hexdigest()
+    except (OSError, ValueError):
+        return None
 
 
 def _json(path: Path) -> dict[str, Any]:
@@ -25,6 +53,42 @@ def _passing(rows: Any) -> bool:
         and row["returncode"] == 0 for row in rows)
 
 
+def _captured_patch(directory: Path, outcome: dict[str, Any]) -> tuple[Path, str]:
+    with (directory / "harness.stdout").open("rb") as handle:
+        capture = handle.read(MAX_PATCH_BYTES + 1)
+    if (len(capture) > MAX_PATCH_BYTES
+            or hashlib.sha256(capture).hexdigest() != outcome.get("stdout_sha256")):
+        raise ValueError("invalid harness capture")
+    harness = json.loads(capture.rstrip().split(b"\n")[-1])
+    patch = Path(harness["patch"])
+    digest = harness["patch_sha256"]
+    if (harness.get("ok") is not True or harness.get("status") != "complete"
+            or not _passing(harness.get("verification")) or patch.is_symlink()
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError("invalid patch evidence")
+    return patch.resolve(), digest
+
+
+def _job_directory(job: str, patch: str) -> Path | None:
+    return next((p for p in Path(patch).parents
+                 if p.name == job and p.parent.name == "execution-queue"), None)
+
+
+def patch_hash(job: str, patch: str) -> str | None:
+    """Bind a landing operand or a refusal message to the captured digest."""
+    directory = _job_directory(job, patch)
+    if directory is None:
+        return None
+    try:
+        receipt = _json(directory / "receipt.json")
+        recorded, digest = _captured_patch(directory, receipt["harness"])
+        if receipt["job_id"] == job and recorded == Path(patch).resolve():
+            return digest
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        pass
+    return None
+
+
 def completed_jobs(state_root: str, repo: str, route: dict[str, Any],
                    client: str, *, verify_patch: bool = True) -> list[tuple[str, str]]:
     """Trust only the queue's durable identity, outcome and captured receipt.
@@ -36,11 +100,11 @@ def completed_jobs(state_root: str, repo: str, route: dict[str, Any],
     if owner not in {"claude", "codex", "gemini"} or client == owner:
         return []
     root = Path(state_root).resolve() / "execution-queue"
-    found = []
     try:
-        directories = sorted(root.iterdir())
+        directories = list(root.iterdir())
     except OSError:
         return []
+    newest = None
     for directory in directories:
         try:
             directory.resolve().relative_to(root)
@@ -48,59 +112,72 @@ def completed_jobs(state_root: str, repo: str, route: dict[str, Any],
             receipt = _json(directory / "receipt.json")
             if (request.get("job_id") != directory.name or receipt.get("job_id") != directory.name
                     or request.get("caller") != client or request.get("provider") != owner
-                    or any(request.get(key) != route.get(key) for key in
-                           ("item_id", "stage"))
+                    or any(request.get(key) != route.get(key) for key in ("item_id", "stage"))
                     or os.path.realpath(request["repo"]) != os.path.realpath(repo)
                     or receipt.get("state") != "complete"):
                 continue
-            outcome = receipt["harness"]
-            if (outcome.get("harness_ok") is not True or outcome.get("returncode") != 0
-                    or not _passing(outcome.get("verification"))):
-                continue
-            capture_path = directory / "harness.stdout"
-            if capture_path.stat().st_size > 64 * 1024 * 1024:
-                continue
-            capture = capture_path.read_bytes()
-            if hashlib.sha256(capture).hexdigest() != outcome.get("stdout_sha256"):
-                continue
-            harness = json.loads(capture.rstrip().split(b"\n")[-1])
-            if (harness.get("ok") is not True or harness.get("status") != "complete"
-                    or not _passing(harness.get("verification"))):
-                continue
-            patch = Path(harness["patch"]).resolve()
-            patch.relative_to((directory / "harness").resolve())
-            patch.relative_to(directory.resolve())
-            patch.relative_to(root.resolve())
-            if patch.name != "changes.patch":
-                continue
-            if verify_patch:
-                with patch.open("rb") as handle:
-                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
-                if digest != harness.get("patch_sha256"):
-                    continue
-            found.append((directory.name, str(patch)))
+            times = (receipt.get("finished_at"), receipt.get("submitted_at"),
+                     request.get("submitted_at"))
+            timestamp = next((t for t in times if type(t) is int
+                              or (isinstance(t, float) and math.isfinite(t))), float("-inf"))
+            key = (timestamp, directory.name)
+            if newest is None or key > newest[0]:
+                newest = key, directory, receipt
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
             continue
-    return found
+
+    # Select before validating the evidence. A damaged completion must
+    # never reinstate an older patch for the same stage.
+    if newest is None:
+        return []
+    _, directory, receipt = newest
+    try:
+        outcome = receipt["harness"]
+        if (outcome.get("harness_ok") is not True or outcome.get("returncode") != 0
+                or not _passing(outcome.get("verification"))):
+            return []
+        patch, expected = _captured_patch(directory, outcome)
+        patch.relative_to((directory / "harness").resolve())
+        patch.relative_to(directory.resolve())
+        patch.relative_to(root.resolve())
+        if patch.name != "changes.patch":
+            return []
+        if verify_patch and _patch_digest(str(patch)) != expected:
+            return []
+        return [(directory.name, str(patch))]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        return []
+
+
+def _remote_refs(repo: str) -> Path:
+    admin = Path(repo) / ".git"
+    if admin.is_file():
+        marker = admin.read_text(encoding="utf-8").strip()
+        if not marker.startswith("gitdir: "):
+            raise ValueError("invalid gitdir")
+        admin = Path(repo) / marker[8:]
+    common = admin / "commondir"
+    if common.is_file():
+        admin = admin / common.read_text(encoding="utf-8").strip()
+    return admin / "refs" / "remotes"
 
 
 def _remote_default(repo: str, remote: str) -> str | None:
     """Read the local symbolic remote HEAD, including shared worktree refs."""
     try:
-        admin = Path(repo) / ".git"
-        if admin.is_file():
-            marker = admin.read_text(encoding="utf-8").strip()
-            if not marker.startswith("gitdir: "):
-                return None
-            admin = Path(repo) / marker[8:]
-        common = admin / "commondir"
-        if common.is_file():
-            admin = admin / common.read_text(encoding="utf-8").strip()
-        head = (admin / "refs" / "remotes" / remote / "HEAD").read_text(encoding="utf-8").strip()
+        head = (_remote_refs(repo) / remote / "HEAD").read_text(encoding="utf-8").strip()
         prefix = f"ref: refs/remotes/{remote}/"
         return head[len(prefix):] if head.startswith(prefix) else None
     except (OSError, ValueError, UnicodeError):
         return None
+
+
+def _git_env() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_SYSTEM=os.devnull, GIT_OPTIONAL_LOCKS="0")
+    return env
 
 
 def _matches_patch(repo: str, patches: set[str], branch: str | None = None) -> bool:
@@ -110,10 +187,7 @@ def _matches_patch(repo: str, patches: set[str], branch: str | None = None) -> b
     A push must name the checked-out single-parent commit. This also prevents
     a valid patch from authorizing an unrelated local branch.
     """
-    env = {key: value for key, value in os.environ.items()
-           if not key.upper().startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-               GIT_CONFIG_SYSTEM=os.devnull, GIT_OPTIONAL_LOCKS="0")
+    env = _git_env()
 
     def git(*args: str, environment: dict[str, str] = env) -> bytes:
         return subprocess.run(["git", "-C", repo, *args], env=environment,
@@ -156,40 +230,149 @@ def _matches_patch(repo: str, patches: set[str], branch: str | None = None) -> b
     return False
 
 
-def permits(command: str, cwd: str, repo: str, jobs: list[tuple[str, str]]) -> bool:
+def _excluded_branch(repo: str, branch: str) -> bool:
+    """Allow an exact local name, but never a differently cased alias."""
+    folded = branch.casefold()
+    if folded in {"main", "master"}:
+        return True
+    try:
+        result = subprocess.run(
+            ["git", "-C", repo, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/"],
+            env=_git_env(), capture_output=True, check=True, timeout=10, shell=False)
+        return any(name != branch and name.casefold() == folded
+                   for name in result.stdout.decode().split("\n"))
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return True
+
+
+def _inside_git_dir(path: str) -> bool:
+    """Bare and separate Git directories need not be named .git."""
+    target = Path(path)
+    for directory in (target, *target.parents):
+        if directory.name.casefold() == ".git":
+            return True
+        if (directory / "HEAD").is_file() and (
+                (directory / "commondir").is_file()
+                or ((directory / "objects").is_dir() and (directory / "refs").is_dir())):
+            return True
+    return False
+
+
+def _worktree_target(base: str, operands: list[str], protected: tuple[str, ...]) -> str | None:
+    """Recognize only worktree add [-b branch] path [start-point]."""
+    from . import gate
+
+    if operands[:1] != ["add"]:
+        return None
+    args = operands[1:]
+    branch = None
+    if args[:1] == ["-b"] and len(args) >= 3:
+        branch, *args = args[1:]
+        if (not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", branch)
+                or branch.startswith("refs") or branch == "HEAD"):
+            return None
+    if len(args) not in (1, 2) or any(not arg or arg.startswith("-") for arg in args):
+        return None
+    if "~" in args[0] or any(arg.startswith("~") or gate._shell_target_expands(arg) for arg in args):
+        return None
+    target = os.path.realpath(os.path.join(base, args[0]))
+    if (_inside_git_dir(target) or any(part.casefold() == ".git" for part in Path(args[0]).parts)
+            or any(gate._reaches(target, root, through_ancestors=True) for root in protected)):
+        return None
+    # Without -b Git can check out an existing branch or infer one from the path.
+    if branch is None:
+        branch = args[1] if len(args) == 2 else os.path.basename(args[0].rstrip("/"))
+        branch = branch.removeprefix("refs/heads/")
+    if _excluded_branch(base, branch):
+        return None
+    try:
+        if os.path.exists(target) and (not os.path.isdir(target) or os.listdir(target)):
+            return None
+        if any(branch.casefold() == (_remote_default(base, head.parent.name) or "").casefold()
+               for head in _remote_refs(base).glob("*/HEAD")):
+            return None
+    except (OSError, ValueError):
+        return None
+    return target
+
+
+def permits(command: str, cwd: str, repo: str, jobs: list[tuple[str, str]], *,
+            protected: tuple[str, ...] = ()) -> bool:
     # Reuse the gate's literal parser, but permit only && sequencing and no
     # redirects, wrappers, config overrides, aliases or unknown Git options.
     from . import gate
 
     separators: list[str] = []
     commands = gate._shell_commands(command, separators=separators)
-    if commands is None or any(separator != "&&" for separator in separators):
+    if (commands is None or any(separator != "&&" for separator in separators)
+            or any(token.group() in {">&", "<&"} for token in gate._SHELL_TOKEN.finditer(command))):
         return False
     current = os.path.realpath(cwd)
-    patches = {patch for _, patch in jobs}
+    repo = os.path.realpath(repo)
+    planned: set[str] = set()
+    if len(jobs) != 1:
+        return False
+    job, patch = jobs[0]
+    directory = _job_directory(job, patch)
+    if directory is not None:
+        protected = (*protected, str(directory.parent.parent))
+    if any(gate._under(current, root) for root in protected):
+        return False
+    patch = os.path.realpath(patch)
+    patches = {patch}
     writes = 0
     for words, redirects in commands:
         if redirects or not words:
             return False
         if words[0] == "cd" and len(words) == 2 and not words[1].startswith("-"):
+            if "~" in words[1] or gate._shell_target_expands(words[1]):
+                return False
             current = os.path.realpath(os.path.join(current, words[1]))
+            if any(gate._under(current, root) for root in protected):
+                return False
             continue
         if words[0] != "git":
             return False
         args = words[1:]
         base = current
         while args[:1] == ["-C"] and len(args) >= 3:
+            if "~" in args[1] or gate._shell_target_expands(args[1]):
+                return False
             base = os.path.realpath(os.path.join(base, args[1]))
+            if any(gate._under(base, root) for root in protected):
+                return False
             args = args[2:]
-        if base != os.path.realpath(repo) or not args:
+        if not args:
             return False
         verb, *operands = args
-        if verb == "apply":
-            operands = [arg for arg in operands if arg != "--check"]
+        # A preceding successful add in this && chain creates exactly this
+        # checkout. Subsequent calls must verify Git's registration on disk.
+        if base != repo and (verb not in {"apply", "add", "commit", "push"}
+                             or (base not in planned and not gate._linked_worktree_of(base, repo))):
+            return False
+        if verb != "apply" and any(gate._under(os.path.join(base, arg), root)
+                                   for arg in operands if not arg.startswith("-")
+                                   for root in protected):
+            return False
+        if verb == "worktree":
+            target = _worktree_target(base, operands, protected)
+            if target is None:
+                return False
+            planned.add(target)
+        elif verb == "apply":
+            if operands[:1] == ["--check"]:
+                operands = operands[1:]
             if operands[:1] == ["--"]:
                 operands = operands[1:]
-            if (len(operands) != 1 or operands[0].startswith("-")
-                    or os.path.realpath(os.path.join(base, operands[0])) not in patches):
+            if (len(operands) != 1 or operands[0].startswith(("-", "~"))
+                    or gate._shell_target_expands(operands[0])):
+                return False
+            operand = os.path.join(base, operands[0])
+            resolved = os.path.realpath(operand)
+            if resolved != patch and any(gate._under(resolved, root) for root in protected):
+                return False
+            digest = _patch_digest(operand)
+            if digest is None or digest != patch_hash(job, patch):
                 return False
         elif verb in {"checkout", "switch"}:
             if (len(operands) not in {2, 3} or operands[0] not in {"-b", "-c", "--create"}
@@ -218,8 +401,9 @@ def permits(command: str, cwd: str, repo: str, jobs: list[tuple[str, str]]) -> b
             if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote) is None:
                 return False
             if (re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", branch) is None
-                    or branch.startswith("refs")
-                    or branch in {"HEAD", "main", "master", _remote_default(base, remote)}):
+                    or branch.startswith("refs") or branch == "HEAD"
+                    or branch.casefold() == (_remote_default(base, remote) or "").casefold()
+                    or _excluded_branch(base, branch)):
                 return False
             if writes or not _matches_patch(base, patches, branch):
                 return False
