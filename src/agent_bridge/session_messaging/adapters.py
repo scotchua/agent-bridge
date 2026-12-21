@@ -69,8 +69,7 @@ CLAUDE_CREDENTIAL_READ_DENY = ('~/.claude/.credentials.json',)
 
 class ClaudeAdapter:
     def __init__(self, wake_dir, *, real_config_verified=False, runner=None, model=None):
-        # wake_dir: the unique wake-owned cwd (R11-1a); the fork lands in the
-        # projects subdirectory that path maps to.
+        # The runner uses the private per-wake branch under this directory.
         self.wake_dir, self.real_config_verified, self.runner = (
             str(wake_dir), real_config_verified, runner)
         self.model = model
@@ -81,15 +80,14 @@ class ClaudeAdapter:
             raise RuntimeError('Claude wakes unavailable: real config unverified')
         if session_record.provider != 'claude' or ceiling != 'read':
             raise ValueError('unsupported Claude wake')
-        return Launch(('claude', '-p', '--resume', session_record.session_id,
-                       '--fork-session', '--add-dir', session_record.cwd,
+        return Launch(('claude', '-p', '--no-session-persistence', '--add-dir', session_record.cwd,
                        '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
                        '--tools', ','.join(sorted(CLAUDE_READ_TOOLS)),
                        '--allowedTools', 'Read,Grep,Glob',
                        '--disallowedTools', 'Bash,Edit,Write,NotebookEdit,Agent,Task',
                        *(('--model', self.model) if self.model is not None else ()),
-                       '--output-format', 'stream-json', '--verbose', '--', prompt),
-                      launch_env(allowed_overrides=()), self.wake_dir, '', 'claude', session_record)
+                       '--output-format', 'stream-json', '--verbose'),
+                      launch_env(allowed_overrides=()), self.wake_dir, prompt, 'claude', session_record)
 
     def start(self, wake_id, session_record, prompt, ceiling):
         launch = self.build(session_record, prompt, ceiling)

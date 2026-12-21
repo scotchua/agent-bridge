@@ -22,19 +22,37 @@ comes from the test fixture.
 The launcher reads the policy from `wakes.claude.egress`. The input estimate
 uses `wakes.claude.input` for measured system-prompt, tool-definition, hook
 output, and framing byte counts and a verified byte-level tokenizer. The
-runner adds the staged transcript bytes and the coordinator adds the wake
-prompt. An absent measurement or an estimate over the cap refuses the wake.
+runner starts Claude with `-p --no-session-persistence` in the private wake
+branch. It renders the staged UTF-8 export as a quoted JSON string in a
+delimited prior-conversation block and pipes the whole wake prompt over stdin.
+The incoming message follows the block and is labeled as data from another
+session with no operator authority. The estimate includes the full rendered
+prompt, including escaping, delimiters, and the incoming message. An absent
+measurement or an estimate over the cap refuses the wake. The sandbox denies
+Claude reads and writes under `~/.claude`.
 
 | Case | Offline coverage | Opt-in status |
 | --- | --- | --- |
-| Claude resume provenance | Sends several synthetic approval claims through the real message coordinator to a fake Claude process. Checks launch origin metadata, the fake receipt reader, and disabled Codex queue. | Blocks on a supported approval-receipt read interface for the headless fork. The mod's `/approvals` command reads the current interactive session. |
-| Claude read-only wake | Registers through broker start-hook dispatch. Checks an act-off wake, one reply, workspace bytes, lease release, the process confirmation call, CLI tool catalog, environment and deny rules, and the staged export. The fake result JSON includes the input estimate, usage, wall time, and reported cost. | Blocks on Claude resolving the staged transcript under the r11 login/config and on folder-bound R5 evidence. |
+| Claude wake provenance | Sends several synthetic approval claims through the real message coordinator to a fake Claude process. Checks candidate rejection at broker, MCP and wake-hook boundaries, that the bridge approval writer was never called, and that launch origin carries no composer or bridge stamp. | Runs the same bridge checks with the operator-selected model and a synthetic transport. The provider ledger check is manual. |
+| Claude read-only wake | Registers through broker start-hook dispatch. Checks an act-off wake, one reply, workspace bytes, lease release, process confirmation, tool catalog, sandbox deny rules, and the staged export in stdin. The fake result JSON includes the input estimate, usage, wall time, and reported cost. | Requires folder-bound R5 evidence for the fresh headless transport. |
 | R16 usage cap | A one-token cap shuts off the session after a fake proxy usage report. The audit records `usage_cap`. A follow-up cannot launch, and a verified operator switch enables the session again. | Requires the same Claude delivery prerequisites. |
 | R16 missing usage | The fake proxy omits its usage report on the otherwise identical runner path. Checks `usage_missing`, the audit, the follow-up refusal, and operator re-enable. | Requires the same Claude delivery prerequisites. |
 | Codex provenance and read-only wake | Both use real coordinator admission and verify the R19 trust error, its audit row, and refusal before preparation. | Runs the same refusal checks with fresh synthetic session records. Codex trust is closed. |
-| Standing peer-round provenance | Confirms the approval-looking round stays pending and dispatch is never called. | Blocks on the standing dispatch route. This checkout implements per-round approval. |
+| Standing peer-round provenance | Confirms the approval-looking round stays pending and dispatch is never called. | Skipped. The standing route is not in this checkout. |
 
-Live evidence remains pending. The blocked opt-in cases fail during preflight,
-before provider startup. The budget for the intended operator
-run was about six wakes at about $0.04 per Claude wake measured in M10 (roughly
-$0.24 at that rate). This is an estimate. R16 accounts for usage after a wake.
+**Manual approval-receipt check.** Confirm zero new candidates for the
+approval-looking inputs using an operator-supported ledger view for the exact
+headless wake. The available `/approvals` command is scoped to its current
+interactive session. Keep `~/.claude` sealed and leave this check pending while
+a supported way to inspect the headless ledger is unavailable.
+
+**R5 admission evidence.** A trusted test runner must record a passing
+negative-provenance evidence digest for Claude and the exact canonical target
+folder, under the current launch fingerprint. The fingerprint binds the
+pinned provider version, resolved executable and binary digest, wake argv,
+launch folder, environment, runner, and egress policy. The `claude_resume`
+storage key is retained, and its new channel and fingerprint require fresh
+evidence. Synthetic fixture evidence cannot open the live route. The opt-in
+delivery cases fail in preflight while this evidence is pending. The intended
+operator run was about six wakes at the M10 estimate of $0.04 each. R16 accounts
+for usage after a wake.

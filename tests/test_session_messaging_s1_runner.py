@@ -139,7 +139,6 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(argv[:2], (profile.SANDBOX_EXEC, '-p'))
                 self.assertEqual(argv[3], self.executables[provider])
                 self.assertIn('(deny network*)', argv[2])
-                self.assertEqual(stdin, b'Synthetic prompt' if provider == 'codex' else b'')
                 self.assertEqual((handle.directory / 'stdin').read_bytes(), stdin)
                 self.assertTrue(env.pop(MARKER_VAR))
                 self.assertEqual(env['PATH'], str(self.root))
@@ -149,11 +148,14 @@ class RunnerTests(unittest.TestCase):
                 self.assertNotIn('CLAUDE_CONFIG_DIR', env)
                 self.assertNotIn('OPENAI_API_KEY', env)
                 if provider == 'codex':
+                    self.assertEqual(stdin, b'Synthetic prompt')
                     self.assertNotIn('(allow mach-lookup', argv[2])
                     self.assertEqual(env['CODEX_HOME'], str(handle.directory.parent / 'branch'))
                     self.assertEqual(cwd, str(self.project))
                     self.assertEqual(len(list(Path(env['CODEX_HOME']).glob('sessions/*/*/*/*.jsonl'))), 1)
                 else:
+                    self.assertIn(b'--- END PRIOR CONVERSATION ---\n\n', stdin)
+                    self.assertTrue(stdin.endswith(b'\n\nSynthetic prompt'))
                     self.assertIn('(allow mach-lookup (global-name "com.apple.SecurityServer"))', argv[2])
                     deny_reads = next(line for line in argv[2].splitlines() if line.startswith('(deny file-read* '))
                     self.assertIn(f'(subpath "{self.home / ".claude"}")', deny_reads)

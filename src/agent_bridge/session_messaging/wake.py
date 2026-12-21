@@ -8,7 +8,7 @@ from typing import Protocol
 
 from .messages import WITHHELD
 from . import screen
-from .usage import UsageLedger, bound_input, bound_measured_input
+from .usage import InputBoundExceeded, UsageLedger, bound_input, bound_measured_input
 from .wake_hooks import HookTrustUnavailable
 
 
@@ -232,17 +232,20 @@ class WakeCoordinator:
                 if prepare is not None:
                     try:
                         prepared = resources.enter_context(prepare(wake_id, target, prompt, ceiling))
+                    except InputBoundExceeded as exc:
+                        size += exc.transcript_bytes
                     except Exception:
                         self.audit.append('wake_refuse', hashlib.sha256(wake_id.encode()).hexdigest(),
                                           'safety_unavailable')
                         return WakeResult('refused', self.lifecycle.finish(wake_id), wake_id)
-                    if parts is None:
-                        size = bound_measured_input(prompt, prepared.transcript, config)
-                        if size > self.ledger.input_cap:
-                            self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(),
-                                              'input_bound')
-                            resources.close()
-                            return WakeResult('refused', self.lifecycle.finish(wake_id), wake_id, input_bound=size)
+                    if prepared is not None and parts is None:
+                        transcript = prepared.transcript if target.provider == 'codex' else None
+                        size = bound_measured_input(prepared.stdin, transcript, config)
+                    if size is None or size > self.ledger.input_cap:
+                        self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(),
+                                          'input_bound')
+                        resources.close()
+                        return WakeResult('refused', self.lifecycle.finish(wake_id), wake_id, input_bound=size)
                 # Consume the cancel request first so it is never left behind.
                 cancel = self._cancel_pending(target_session_id, wake_id)
                 if prepared is not None:

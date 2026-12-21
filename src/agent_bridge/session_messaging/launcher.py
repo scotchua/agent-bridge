@@ -278,6 +278,7 @@ def _coordinator(broker, root, cfg, enabled):
         runner = ProcessRunner(processes, branches=branches, transcripts=transcripts,
                                executables={name: entry.get('executable') for name, entry in enabled.items()},
                                egress=egress, home=home, filter_accounts_usage=True, audit=audit,
+                               input_cap=input_cap,
                                policy_identity=json.dumps(
                                    {name: entry.get('egress') for name, entry in enabled.items()}, sort_keys=True))
         for name, entry in enabled.items():

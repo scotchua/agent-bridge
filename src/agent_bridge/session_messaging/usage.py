@@ -231,7 +231,7 @@ def bound_input(parts, framing_allowance, tokenizer_byte_level):
 
 
 def bound_measured_input(prompt, transcript, config):
-    """Combine the staged history with operator measurements for this build."""
+    """Count the prompt and measured overhead, plus any separate history file."""
     counts = [config.get(key) for key in ('system_prompt_bytes', 'tool_definition_bytes',
                                           'hook_output_bytes')]
     base = bound_input([prompt], config.get('framing_allowance'), config.get('tokenizer_byte_level'))
@@ -242,6 +242,14 @@ def bound_measured_input(prompt, transcript, config):
 
 DEFAULT_USAGE_CAP = 300_000
 DEFAULT_INPUT_CAP = 150_000
+
+
+class InputBoundExceeded(ValueError):
+    """A byte count exceeds the input budget before rendering can finish."""
+
+    def __init__(self, transcript_bytes):
+        super().__init__('Wake transcript exceeds input budget')
+        self.transcript_bytes = transcript_bytes
 
 
 class UsageLedger:
