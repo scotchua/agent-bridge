@@ -503,6 +503,10 @@ class ExecutionDispatcherTests(unittest.TestCase):
         self.assertEqual(restarted.run_once("worker-1"),
                          {"job_id": valid["job_id"], "state": "complete",
                           "caller": "codex", "provider": "claude",
+                          "model_selection": "caller_pinned", "model_requested": "sonnet",
+                          "model_resolved": "sonnet", "model": "sonnet", "effort": "medium",
+                          "work_profile": {"kind": "production", "difficulty": "routine"},
+                          "tier": None, "step_down_reason": None,
                           "classification": "synthetic", "harness_status": "complete",
                           "harness_verdict": "read", "finished_at": 101.0})
         self.assertEqual([request["job_id"] for request in self.fake.requests],

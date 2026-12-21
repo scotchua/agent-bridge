@@ -59,6 +59,9 @@ PROVIDERS_FOR_CALLER = {
     "gemini": ("claude", "codex"),
 }
 TERMINAL = frozenset({"complete", "failed", "blocked"})
+_OMITTED = object()
+_SELECTION_FIELDS = ("model_selection", "work_profile", "tier", "step_down_reason",
+                     "model", "model_requested", "model_resolved", "effort")
 
 # Execution is deliberately one finite job, not a generation call followed by
 # unaccounted-for verification and cleanup.  The generation limit remains the
@@ -93,6 +96,16 @@ class ExecutionAdmissionError(ValueError):
         super().__init__(reason)
         self.suggested_model = suggested_model
         self.details = details
+
+
+def _work_profile(kind: str, value: object = _OMITTED) -> dict[str, str]:
+    if value is _OMITTED:
+        return {"kind": "review" if kind == "review" else "production", "difficulty": "routine"}
+    if (not isinstance(value, dict) or set(value) != {"kind", "difficulty"}
+            or value["kind"] not in bridge_config.WORK_KINDS
+            or value["difficulty"] not in bridge_config.DIFFICULTIES):
+        raise ExecutionAdmissionError("work_profile_invalid")
+    return dict(value)
 
 
 @dataclass(frozen=True)
@@ -1159,12 +1172,15 @@ class ExecutionQueue:
         """
         if not isinstance(model, str) or not model:
             raise ExecutionAdmissionError("model_invalid")
-        try:
-            reserved = self._model_reserved(model)
-        except Exception as exc:  # noqa: BLE001  any failure is a refusal
-            raise ExecutionAdmissionError("reservation_policy_check_failed") from exc
+        reserved = self._reservation(model)
         if reserved is not None:
             raise ExecutionAdmissionError(f"model_reserved_to_operator:{reserved}")
+
+    def _reservation(self, model: str) -> str | None:
+        try:
+            return self._model_reserved(model)
+        except Exception as exc:  # noqa: BLE001  any failure is a refusal
+            raise ExecutionAdmissionError("reservation_policy_check_failed") from exc
 
     @staticmethod
     def _idempotency_index_key(caller: str, key: str) -> str:
@@ -1283,9 +1299,15 @@ class ExecutionQueue:
         # Legacy requests have no provenance field. Preserve
         # idempotent retries when their selected checks match.
         comparison = dict(previous)
+        comparison.setdefault("effort_requested", previous.get("effort"))
         comparison.setdefault("model_requested", previous.get("model"))
         comparison.setdefault("model_resolved", previous.get("model"))
+        comparison.setdefault("model_selection", "caller_pinned")
+        comparison.setdefault("work_profile", _work_profile(previous.get("kind")))
+        comparison.setdefault("tier", identity["tier"])
         comparison.setdefault("verification_default", "explicit" if previous.get("verify_argv") else "none")
+        if comparison.get("model_selection") == "auto" and identity.get("model_selection") == "auto":
+            identity = {k: v for k, v in identity.items() if k not in {"model", "model_resolved", "tier", "step_down_reason", "effort"}}
         if any(comparison.get(name) != value for name, value in identity.items()):
             raise ExecutionAdmissionError("idempotency_conflict")
         return job_id
@@ -1326,7 +1348,8 @@ class ExecutionQueue:
 
     @_serialize_idempotent_submit
     def submit(self, *, caller: str, provider: str, repo: str, brief: str,
-               base: str, classification: str, model: str, effort: str,
+               base: str, classification: str, model: str = "auto", effort: str = "auto",
+               work_profile: object = _OMITTED, reserved_models: tuple[str, ...] = (),
                item_id: str, stage: str, owner_id: str, stage_revision: int,
                stage_assignment: int | None = None,
                verify_argv: list[list[str]] | None = None,
@@ -1396,6 +1419,8 @@ class ExecutionQueue:
             brief_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ExecutionAdmissionError("brief_not_utf8") from exc
+        if provider == "aider" and model == "auto":
+            raise ExecutionAdmissionError("auto_model_unavailable")
         if provider == "aider":
             from ..execution.aider_task import declared_files, settings, TaskError
             try:
@@ -1421,12 +1446,11 @@ class ExecutionQueue:
         # is a convention. Checked again at spawn: see run_once.
         if model.startswith("-"):
             raise ExecutionAdmissionError("model_invalid")
-        self._refuse_reserved_model(model)
+        if model != "auto":
+            self._refuse_reserved_model(model)
         effort = self._clean_text(effort, "effort")
+        profile = _work_profile(kind, work_profile)
         if provider == "gemini":
-            effort = effort.lower()
-            if effort not in {"low", "medium", "high", "xhigh", "max", "default"}:
-                raise ExecutionAdmissionError("effort_invalid")
             if self._resolver_state_root and (
                     self._require_stage_binding
                     or (Path(self._resolver_state_root) / "routing" / "routing-policy.json").is_file()):
@@ -1436,25 +1460,81 @@ class ExecutionQueue:
                     raise ExecutionAdmissionError("classification_not_eligible") from exc
                 if provider not in policy.for_repo(str(repo_path)).allowed_routes:
                     raise ExecutionAdmissionError("classification_not_eligible")
-        try:
-            catalog = self._model_catalog(provider) if self._model_catalog else None
-        except Exception:
-            catalog = None
-        remembered = model_rejection_memory.active(self._resolver_state_root, provider, self.clock())
-        rows = catalog.get("models") if isinstance(catalog, dict) else None
-        listed = isinstance(rows, list) and any(isinstance(row, dict) and row.get("slug") == model for row in rows)
-        filtered = _without_models(catalog, remembered)
-        resolved_model, outcome = model_resolver.resolve_for_lane(
-            provider, model, effort, catalog=filtered, home=self._resolver_home,
-            state_root=self._resolver_state_root)
-        if outcome.action != "requested" or (model in remembered and (catalog is None or listed)):
-            suggestion = outcome.model if outcome.action != "requested" else None
-            if suggestion:
+        requested_effort = effort
+        replay = None
+        if idempotency_key and model == "auto":
+            with self._lock:
+                self._load_idempotency_index()
+                prior_id = self._idempotency_entries.get(self._idempotency_index_key(caller, idempotency_key))
+                if prior_id and (self.root / prior_id / "request.json").is_file():
+                    prior = _read_json(self.root / prior_id / "request.json")
+                    if prior.get("model_selection") == "auto":
+                        replay = prior
+        if replay is not None:
+            requested = model
+            model = replay["model"]
+            resolved_model = replay["model_resolved"]
+            effort = replay["effort"]
+            tier = replay["tier"]
+            step_down_reason = replay.get("step_down_reason")
+        else:
+            selection = None
+            tier = None
+            profile_effort = None
+            if model == "auto" or effort == "auto" or work_profile is not _OMITTED:
                 try:
-                    self._refuse_reserved_model(suggestion)
-                except ExecutionAdmissionError:
-                    suggestion = None
-            raise ExecutionAdmissionError("model_unavailable", suggested_model=suggestion)
+                    selection = bridge_config.load().dispatch_selection
+                except (OSError, ValueError) as exc:
+                    raise ExecutionAdmissionError("dispatch_config_invalid") from exc
+                tier, profile_effort = selection["table"][f"{profile['kind']}.{profile['difficulty']}"]
+            if effort == "auto":
+                effort = model_resolver.dispatch_effort(provider, model, profile_effort)
+            if provider == "gemini":
+                effort = effort.lower()
+                if effort not in {"low", "medium", "high", "xhigh", "max", "default"}:
+                    raise ExecutionAdmissionError("effort_invalid")
+            try:
+                catalog = self._model_catalog(provider) if self._model_catalog else None
+            except Exception:
+                catalog = None
+            remembered = model_rejection_memory.active(self._resolver_state_root, provider, self.clock())
+            rows = catalog.get("models") if isinstance(catalog, dict) else None
+            filtered = _without_models(catalog, remembered)
+            requested = model
+            step_down_reason = None
+            if model == "auto":
+                try:
+                    excluded, _ = model_resolver.load_resolver_settings(home=self._resolver_home)
+                except (OSError, ValueError) as exc:
+                    raise ExecutionAdmissionError("auto_model_unavailable") from exc
+
+                def reserved(slug: str) -> str | None:
+                    return autoroute.reserved_model_match(slug, reserved_models) or self._reservation(slug)
+
+                choice = model_resolver.auto_model(
+                    provider, tier, effort, selection["candidates"][provider], catalog=filtered,
+                    excluded=excluded.union(remembered), reserved=reserved,
+                    floor="standard" if profile["kind"] == "design" or profile["difficulty"] == "named_risk" else "light")
+                if choice is None:
+                    raise ExecutionAdmissionError("auto_model_unavailable")
+                model, tier, step_down_reason = choice
+                if provider == "gemini" and effort == "default":
+                    effort = model_resolver.dispatch_effort(provider, model, effort)
+                self._refuse_reserved_model(model)
+            else:
+                tier = None
+            listed = isinstance(rows, list) and any(isinstance(row, dict) and row.get("slug") == model for row in rows)
+            resolved_model, outcome = model_resolver.resolve_for_lane(
+                provider, model, effort, catalog=filtered, home=self._resolver_home,
+                state_root=self._resolver_state_root)
+            if outcome.action != "requested" or (model in remembered and (catalog is None or listed)):
+                suggestion = outcome.model if outcome.action != "requested" else None
+                if suggestion:
+                    try:
+                        self._refuse_reserved_model(suggestion)
+                    except ExecutionAdmissionError:
+                        suggestion = None
+                raise ExecutionAdmissionError("model_unavailable", suggested_model=suggestion)
         item_id = self._clean_text(item_id, "item_id")
         stage = self._clean_text(stage, "stage")
         owner_id = self._clean_text(owner_id, "owner_id")
@@ -1578,11 +1658,14 @@ class ExecutionQueue:
                 or total_timeout_seconds > MAX_TOTAL_TIMEOUT_SECONDS):
             raise ExecutionAdmissionError("total_timeout_invalid")
         key = self._clean_text(idempotency_key, "idempotency_key") if idempotency_key else None
+        choice_fields = {"model_selection": "auto" if requested == "auto" else "caller_pinned",
+                         "work_profile": profile, "tier": tier, "step_down_reason": step_down_reason,
+                         "model": model, "model_requested": requested, "model_resolved": resolved_model,
+                         "effort": effort, "effort_requested": requested_effort}
         identity = {"caller": caller, "provider": provider, "repo": str(repo_path),
                     "brief": str(brief_path), "brief_sha256": hashlib.sha256(brief_bytes).hexdigest(),
-                    "base": base, "classification": classification, "model": model,
-                    "model_requested": model, "model_resolved": resolved_model,
-                    "effort": effort, "verify_argv": checks, "timeout_seconds": timeout_seconds,
+                    "base": base, "classification": classification, **choice_fields,
+                    "verify_argv": checks, "timeout_seconds": timeout_seconds,
                     "verify_timeout_seconds": verify_timeout_seconds,
                     "cleanup_timeout_seconds": cleanup_timeout_seconds,
                     "total_timeout_seconds": total_timeout_seconds,
@@ -1671,6 +1754,7 @@ class ExecutionQueue:
                     _atomic_json(directory / "job-source-manifest.json", manifest)
                     _atomic_json(directory / "request.json", request)
                     _atomic_json(directory / "receipt.json", {
+                        **choice_fields,
                         "schema": 1, "job_id": job_id, "state": "queued", "caller": caller,
                         "provider": provider, "classification": classification,
                         "verification_default": verification_default,
@@ -1719,6 +1803,7 @@ class ExecutionQueue:
                        "submitted_at": self.clock()}
             _atomic_json(directory / "request.json", request)
             _atomic_json(directory / "receipt.json", {
+                **choice_fields,
                 "schema": 1, "job_id": job_id, "state": "queued", "caller": caller,
                 "provider": provider, "classification": classification,
                 "verification_default": verification_default,
@@ -1776,6 +1861,7 @@ class ExecutionQueue:
         answer = {"job_id": job_id, "state": receipt["state"],
                 "caller": receipt["caller"], "provider": receipt["provider"],
                 "classification": receipt["classification"]}
+        answer.update({key: receipt[key] for key in _SELECTION_FIELDS if key in receipt})
         if receipt["provider"] == "gemini":
             acked = receipt.get("acknowledged_at", receipt.get("submitted_at"))
             if isinstance(acked, (int, float)) and not isinstance(acked, bool):

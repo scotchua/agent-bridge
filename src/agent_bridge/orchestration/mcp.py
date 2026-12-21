@@ -28,7 +28,7 @@ from ..localq.spool import (ALLOWED_CLASSIFICATIONS, FEEDBACK_REASONS, MECHANICA
 from . import autodecide, autoroute, gate, localfirst
 from .execution_queue import ExecutionAdmissionError, ExecutionQueue
 from ..execution import codex_review, gemini_sessions
-from .. import revision
+from .. import config, revision
 
 
 def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -792,11 +792,21 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             "handler": lambda args: certified_file(args, "classify"),
         }
     if execution is not None:
+        selection_fields = {
+            "model": {"type": "string", "default": "auto",
+                      "description": "Pin a model or use auto for subscription dispatch."},
+            "effort": {"type": "string", "default": "auto",
+                       "description": "Pin effort or use auto for the work profile."},
+            "work_profile": _schema({
+                "kind": {"type": "string", "enum": list(config.WORK_KINDS)},
+                "difficulty": {"type": "string", "enum": list(config.DIFFICULTIES)},
+            }, ["kind", "difficulty"]),
+        }
         dispatch = _schema({
             "provider": {"type": "string", "enum": ["claude", "codex", "gemini", "aider"]},
             "repo": {"type": "string"}, "brief": {"type": "string"},
             "base": {"type": "string"},
-            "model": {"type": "string"}, "effort": {"type": "string"},
+            **selection_fields,
             "resume_session_id": {"type": "string", "maxLength": 256,
                                   "description": "Existing Gemini session ID to resume via --conversation."},
             "parent_job_id": {"type": "string", "maxLength": 64,
@@ -814,7 +824,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             "item_id": {"type": "string"}, "stage": {"type": "string"},
             "owner_id": {"type": "string"},
             "stage_revision": {"type": "integer", "minimum": 0},
-        }, ["provider", "repo", "brief", "base", "model", "effort",
+        }, ["provider", "repo", "brief", "base",
             "item_id", "stage", "owner_id", "stage_revision"])
 
         def dispatch_execution(args: dict[str, Any]) -> dict[str, Any]:
@@ -897,7 +907,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 # convention.
                 reserved = autoroute.reserved_model_match(
                     args.get("model"), policy.reserved_models)
-                if reserved is not None:
+                if args.get("model") != "auto" and reserved is not None:
                     return {"ok": False, "error":
                             f"execution_dispatch_refused:model_reserved_to_operator:{reserved}"}
                 router.require_execution_presence(provider)
@@ -907,7 +917,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     "total_timeout_seconds": None,
                     "paid_fallback": False, "idempotency_key": None,
                     "stage_assignment": current.get("assignment"),
-                    **args, "check_active_sessions": True,
+                    **args, "check_active_sessions": True, "reserved_models": policy.reserved_models,
                     "classification": repo_policy.classification, "caller": caller,
                     "client_derived_admitted": repo_policy.classification == "client_derived"})
             except (RoutingError, TypeError, ValueError) as exc:
@@ -1014,12 +1024,12 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             "provider": {"type": "string", "enum": ["codex", "gemini"]},
             "repo": {"type": "string"}, "brief": {"type": "string"},
             "base": {"type": "string"}, "head": {"type": "string"},
-            "model": {"type": "string"}, "effort": {"type": "string"},
+            **selection_fields,
             "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200},
             "idempotency_key": {"type": "string", "maxLength": 256},
             "item_id": {"type": "string"}, "stage": {"type": "string"},
             "owner_id": {"type": "string"}, "stage_revision": {"type": "integer", "minimum": 0},
-        }, ["provider", "repo", "brief", "base", "head", "model", "effort",
+        }, ["provider", "repo", "brief", "base", "head",
             "item_id", "stage", "owner_id", "stage_revision"])
 
         def dispatch_review(args: dict[str, Any]) -> dict[str, Any]:
@@ -1061,8 +1071,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     allowed = configured_classifications
                 if provider not in repo_policy.allowed_routes or repo_policy.classification not in allowed:
                     return {"ok": False, "error": "review_dispatch_refused:classification_not_eligible_for_route"}
-                reserved = autoroute.reserved_model_match(args["model"], policy.reserved_models)
-                if reserved is not None:
+                reserved = autoroute.reserved_model_match(args.get("model"), policy.reserved_models)
+                if args.get("model") != "auto" and reserved is not None:
                     return {"ok": False, "error": f"review_dispatch_refused:model_reserved_to_operator:{reserved}"}
                 if hasattr(router, "_db") and hasattr(router, "_ceiling_enforced"):
                     with router._db() as db:
@@ -1072,7 +1082,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     "caller": caller, "classification": repo_policy.classification,
                     "verify_argv": [], "paid_fallback": False, "kind": "review",
                     "author_provider": author,
-                    "client_derived_admitted": repo_policy.classification == "client_derived", **args})
+                    "client_derived_admitted": repo_policy.classification == "client_derived", **args,
+                    "reserved_models": policy.reserved_models})
             except (RoutingError, TypeError, ValueError) as exc:
                 return {"ok": False, "error": str(exc) or type(exc).__name__}
             if result.get("error") == "model_unavailable":
