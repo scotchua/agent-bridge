@@ -6,7 +6,7 @@ A compatible Claude or Codex update is reported as drift but does not hold
 queued work. The worker holds that provider if its executable is missing, its
 version check fails, or its required isolation flags cannot be verified. Other
 readiness and admission checks still apply. An Ollama runtime version or binary
-update is recorded as non-blocking attention and does not require a Gemma check.
+update is recorded as an informational update, never needs the operator, and does not require a Gemma check.
 Ollama being missing or down does not hold local work; a local job sent then
 fails with an error the caller can see, instead of waiting. Changes to the
 certified Gemma model digest, delegate, or validator still require the Gemma

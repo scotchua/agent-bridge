@@ -682,19 +682,34 @@ class IsolatedDriftTests(unittest.TestCase):
             report = drift.quick_check(str(self.config), home=str(self.home))
             self.assertEqual(report["local_blocking_changed"], [])
             self.assertIn("ollama", report["changed"])
-            self.assertTrue(report["attention"])
+            self.assertEqual(report["attention"], [])
+            self.assertTrue(any("Ollama runtime" in update for update in report["updates"]))
+            self.assertFalse(report["ok"])
+            with mock.patch.object(drift, "_desktop_notify") as notify:
+                drift.report_attention(str(self.home), report)
+                notify.assert_not_called()
+            state = drift.store.read_json(drift.paths(str(self.home))["attention"])
+            self.assertTrue(state["ok"])
+            self.assertTrue(state["drift_detected"])
             self.assertEqual(drift._read_baseline(str(self.home))["ollama"]["version"], "2")
             model_changed = json.loads(json.dumps(current))
             model_changed["ollama"]["configured_digest"] = "different"
             with mock.patch.object(drift, "inventory", return_value=model_changed):
                 report = drift.quick_check(str(self.config), home=str(self.home), force_refresh=True)
                 self.assertIn("gemma_model", report["local_blocking_changed"])
+                self.assertTrue(any("Gemma model" in line for line in report["attention"]))
+                with mock.patch.object(drift, "_desktop_notify") as notify:
+                    drift.report_attention(str(self.home), report)
+                    notify.assert_called_once()
+                self.assertFalse(drift.store.read_json(drift.paths(str(self.home))["attention"])["ok"])
             for field, value in (("path", None), ("client_version", None), ("running", False)):
                 broken = json.loads(json.dumps(current))
                 broken["ollama"][field] = value
                 with mock.patch.object(drift, "inventory", return_value=broken):
                     report = drift.quick_check(str(self.config), home=str(self.home), force_refresh=True)
                     self.assertNotIn("ollama", report["local_blocking_changed"])
+                    if field == "path":
+                        self.assertTrue(any("Ollama" in line for line in report["attention"]))
 
     def test_machine_without_ollama_is_not_held(self) -> None:
         baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
@@ -706,6 +721,15 @@ class IsolatedDriftTests(unittest.TestCase):
             drift._quick_cache.clear()
             report = drift.quick_check(str(self.config), home=str(self.home))
         self.assertEqual(report["local_blocking_changed"], [])
+
+    def test_ollama_baseline_write_failure_needs_attention(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        baseline["ollama"] = {"path": "/ollama", "client_version": "1", "running": True}
+        current = json.loads(json.dumps(baseline))
+        current["ollama"]["client_version"] = "2"
+        with mock.patch.object(drift, "_write_baseline", side_effect=OSError("failed")):
+            report = self.quick_with_baseline(current, baseline, config=str(self.config))
+        self.assertIn("Could not record the Ollama runtime identity in the drift baseline.", report["attention"])
 
     def test_compatible_bump_and_missing_flags_control_blocking(self) -> None:
         baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
@@ -755,7 +779,7 @@ class IsolatedDriftTests(unittest.TestCase):
                 self.assertEqual(report["attention"], [])
                 self.assertEqual(drift.requalify_on_detect(None, report, home=str(self.home))["started"], False)
                 drift.report_attention(str(self.home), report)
-                state = store.read_json(drift.paths(str(self.home))["attention"])
+                state = drift.store.read_json(drift.paths(str(self.home))["attention"])
                 if first_state is None:
                     first_state = state
                 self.assertEqual(state, first_state)
