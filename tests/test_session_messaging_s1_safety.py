@@ -322,7 +322,7 @@ class InspectionTests(unittest.TestCase):
             with sqlite3.connect(audit.path) as db:
                 rows = db.execute('SELECT * FROM wake_egress ORDER BY rowid').fetchall()
             self.assertEqual(rows, [(self.host, '/v1/messages', 60, 'allow')])
-            self.assertEqual(audit.egress_refusals(), [{'reason': 'request', 'fields': []}])
+            self.assertEqual(audit.egress_refusals(), [{'reason': 'endpoint', 'fields': []}])
             self.assertNotIn(b'synthetic-value', audit.path.read_bytes())
             self.assertNotIn(b'synthetic-key', audit.path.read_bytes())
             self.assertNotIn(b'"text"', audit.path.read_bytes())

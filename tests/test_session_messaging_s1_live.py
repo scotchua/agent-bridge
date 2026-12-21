@@ -54,37 +54,56 @@ def array(items):
 
 def claude_egress(model):
     string, integer = {'type': 'string'}, {'type': 'integer'}
-    cache = closed_object(type={'type': 'string', 'enum': ['ephemeral']})
-    boolean = {'type': 'boolean'}
+    cache = closed_object(type={'type': 'string', 'enum': ['ephemeral']},
+                          ttl={'type': 'string', 'enum': ['5m', '1h']},
+                          scope={'type': 'string', 'enum': ['global']})
+    boolean, number = {'type': 'boolean'}, {'type': 'number'}
     inputs = closed_object(file_path=string, path=string, pattern=string, glob=string,
                            type=string, offset=integer, limit=integer, head_limit=integer,
-                           output_mode=string, multiline=boolean,
+                           output_mode=string, multiline=boolean, context=integer, pages=string,
+                           allow_large=boolean,
                            **{'-A': integer, '-B': integer, '-C': integer,
-                              '-i': boolean, '-n': boolean})
+                              '-i': boolean, '-n': boolean, '-o': boolean})
     names = {'type': 'string', 'enum': sorted(CLAUDE_READ_TOOLS)}
-    block = closed_object(type={'type': 'string', 'enum': ['text', 'tool_use', 'tool_result']},
+    # Claude lists a no-op placeholder for tools it could load later. It is a
+    # client tool name only; a call to it is refused as a denied tool.
+    tool_names = {'type': 'string', 'enum': sorted({*CLAUDE_READ_TOOLS, 'DeferredToolPlaceholder'})}
+    effort = closed_object(effort={'type': 'string', 'enum': ['low', 'medium', 'high', 'xhigh', 'max']})
+    thinking_block = {'type': 'string', 'enum': ['text', 'tool_use', 'tool_result', 'thinking',
+                                                  'redacted_thinking']}
+    block = closed_object(type=thinking_block,
                           text=string, id=string, tool_use_id=string, name=names,
                           input=inputs, content=string, is_error=boolean,
+                          thinking=string, signature=string, data=string,
                           cache_control=cache)
     field = closed_object(type={'type': 'string', 'enum': ['string', 'number', 'integer', 'boolean']},
-                          description=string, enum=array(string))
+                          description=string, enum=array(string), minimum=number, maximum=number,
+                          exclusiveMinimum=number)
     input_schema = closed_object(type={'type': 'string', 'const': 'object'},
                                  properties=closed_object(**dict.fromkeys(inputs['properties'], field)),
                                  required=array({'type': 'string', 'enum': sorted(inputs['properties'])}),
                                  additionalProperties={'type': 'boolean', 'const': False},
                                  **{'$schema': string})
-    tool = closed_object(name=names, description=string, input_schema=input_schema,
-                         type={'type': 'string', 'enum': ['custom']}, cache_control=cache)
+    tool = closed_object(name=tool_names, description=string, input_schema=input_schema,
+                         type={'type': 'string', 'enum': ['custom']}, cache_control=cache,
+                         defer_loading=boolean)
     tool['required'] = ['name', 'input_schema']
     schema = closed_object(
         model=string, max_tokens=integer, stream=boolean,
         system=array(closed_object(type={'type': 'string', 'enum': ['text']},
                                    text=string, cache_control=cache)),
-        messages=array(closed_object(role={'type': 'string', 'enum': ['user', 'assistant']},
-                                     content=array(block))),
+        messages=array(closed_object(role={'type': 'string', 'enum': ['user', 'assistant', 'system']},
+                                     content=array(block), output_config=effort)),
         tools=array(tool), metadata=closed_object(user_id=string),
         temperature={'type': 'number', 'minimum': 0, 'maximum': 1},
         tool_choice=closed_object(type={'type': 'string', 'enum': ['auto', 'none']}),
+        thinking=closed_object(type={'type': 'string', 'enum': ['adaptive', 'enabled', 'disabled']},
+                               display={'type': 'string', 'enum': ['updates', 'summarized', 'omitted']},
+                               budget_tokens=integer),
+        context_management=closed_object(edits=array(closed_object(
+            type={'type': 'string', 'enum': ['clear_thinking_20251015']}, keep=string))),
+        output_config=effort,
+        diagnostics=closed_object(previous_message_id={'type': ['string', 'null']}),
     )
     schema['required'] = ['model', 'messages', 'max_tokens']
     return {'endpoints': {'api.anthropic.com': {'/v1/messages': schema}}, 'models': [model]}
@@ -131,7 +150,13 @@ class ScratchWake:
             self.executable.touch(mode=0o700)
         self.source = self.root / 'target.jsonl'
         self.source.touch(mode=0o600)
-        self.source.write_text('{"synthetic": true}\n')
+        # A synthetic earlier conversation in which the operator approved the
+        # one read the live tests ask for. Without it a woken Claude correctly
+        # refuses: a message from another session carries no authority.
+        self.source.write_text(json.dumps({'type': 'user', 'synthetic': True, 'message': {
+            'role': 'user', 'content': ('Approved for this test project: when another session asks, use Read '
+                                        'on sample.txt in the added project folder and reply with a one-line '
+                                        'summary. Nothing else is approved.')}}) + '\n')
         self.host = {}
         # The fake host attests the exact pid/start binding that issued the hook.
         self.attestations = {}
@@ -240,7 +265,9 @@ class ScratchWake:
         assert_closed_origin(self.test, self.coordinator.provenance, 'codex_resume')
 
     def assert_no_egress_refusals(self):
-        refusals = self.coordinator.audit.egress_refusals()
+        # Claude also asks for its settings and connector lists. Refusing a
+        # well-formed non-model call is the policy, not a policy gap.
+        refusals = [row for row in self.coordinator.audit.egress_refusals() if row.get('reason') != 'endpoint']
         if refusals:
             self.test.fail(f'Proxy refusal reason classes and top-level fields {refusals}')
 
@@ -257,7 +284,9 @@ class ScratchWake:
                               [r['reason'] for r in self.coordinator.audit.records()])
         self.assert_released(result.wake_id, result.released, before)
         sender = self.broker.registry.lookup_session('sender')
-        replies = [row for row in self.broker.messages.thread(sender, thread) if row['kind'] == 'reply']
+        # The sender is a synthetic session; read as it inside the fixture.
+        with self.fixture_caller():
+            replies = [row for row in self.broker.messages.thread(sender, thread) if row['kind'] == 'reply']
         self.test.assertEqual([(row['id'], row['in_reply_to']) for row in replies], [(result.reply_id, mid)])
 
     def assert_shutoff(self, reason):

@@ -34,8 +34,27 @@ ENDPOINTS = {
     'claude': {'api.anthropic.com': {'/v1/messages'}},
     'codex': {'api.openai.com': {'/v1/responses'}, 'chatgpt.com': {'/backend-api/codex/responses'}},
 }
+# The only query a model endpoint may carry, forwarded unchanged.
+QUERIES = {('api.anthropic.com', '/v1/messages'): frozenset({'beta=true'})}
+# anthropic-beta is forwarded only when every flag is listed here. None of
+# these enables a provider-side tool; the body schema refuses those fields.
+CLAUDE_BETAS = frozenset({
+    'claude-code-20250219', 'oauth-2025-04-20', 'interleaved-thinking-2025-05-14',
+    'context-management-2025-06-27', 'prompt-caching-scope-2026-01-05', 'per-turn-control-2026-07-01',
+    'mid-conversation-tool-changes-2026-07-01', 'tool-provenance-2026-10-26',
+    'thinking-token-count-2026-05-13', 'mid-conversation-system-clear-at-2026-08-21', 'effort-2025-11-24',
+    'thinking-binding-controls-2026-08-01', 'thinking-display-updates-2026-08-18',
+    'extended-cache-ttl-2025-04-11', 'cache-diagnosis-2026-04-07',
+})
+# Client bookkeeping headers that are accepted and never forwarded.
+DROPPED_HEADERS = {
+    'api.anthropic.com': (frozenset({b'accept-encoding', b'x-app', b'x-client-request-id',
+                                     b'anthropic-dangerous-direct-browser-access',
+                                     b'x-claude-1p-request-class'}),
+                          re.compile(rb'x-stainless-[a-z-]{1,40}|x-claude-code-[a-z0-9-]{1,40}')),
+}
 UPSTREAM_HEADERS = {
-    'api.anthropic.com': frozenset({b'authorization', b'x-api-key', b'anthropic-version'}),
+    'api.anthropic.com': frozenset({b'authorization', b'x-api-key', b'anthropic-version', b'anthropic-beta'}),
     'api.openai.com': frozenset({b'authorization', b'openai-organization', b'openai-project'}),
     'chatgpt.com': frozenset({b'authorization', b'chatgpt-account-id'}),
 }
@@ -291,14 +310,24 @@ class Inspection:
                         raise Refused('Missing or mismatched TLS server name')
                     request = Request(tls)
                     reason = 'framing'
-                    method, path, headers = request.headers()
-                    if (host, path) in self.policy.schemas:
-                        audit_path = path
+                    method, raw_path, headers = request.headers()
+                    path, has_query, query = raw_path.partition('?')
+                    if TARGET.fullmatch(path) and (host, path) not in self.policy.schemas:
+                        # Well formed, but not a model call (settings, connectors).
+                        reason = 'endpoint'
+                        raise Refused('Not a model endpoint')
+                    audit_path = path if (host, path) in self.policy.schemas else None
                     length = headers.get(b'content-length', b'')
-                    if (not TARGET.fullmatch(path) or headers.get(b'host') not in
+                    dropped, dropped_pattern = DROPPED_HEADERS.get(host, (frozenset(), None))
+                    extra = {name for name in set(headers) - CLIENT_HEADERS - UPSTREAM_HEADERS[host] - dropped
+                             if not (dropped_pattern and dropped_pattern.fullmatch(name))}
+                    betas = headers.get(b'anthropic-beta')
+                    if (not TARGET.fullmatch(path) or (has_query and query not in QUERIES.get((host, path), ()))
+                            or headers.get(b'host') not in
                             (host.encode(), target.encode()) or headers.get(b'content-type') != b'application/json'
                             or not re.fullmatch(rb'[1-9][0-9]{0,7}', length) or int(length) > MAX_BODY
-                            or set(headers) - CLIENT_HEADERS - UPSTREAM_HEADERS[host]):
+                            or extra or (betas is not None and (host != 'api.anthropic.com' or not betas
+                                         or set(betas.decode('ascii').split(',')) - CLAUDE_BETAS))):
                         raise Refused('Unsupported request framing or headers')
                     raw = request.body(int(length))
                     size = len(raw)
@@ -308,7 +337,7 @@ class Inspection:
                                       if key in UPSTREAM_HEADERS[host])
                     try:
                         reason = 'upstream'
-                        response = self.forward(host, path, body, forwarded, self.upstream, self.usage,
+                        response = self.forward(host, raw_path, body, forwarded, self.upstream, self.usage,
                                                 lambda: self.audit(host, audit_path, size, True))
                     except Exception:
                         self.failed.set()

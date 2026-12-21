@@ -18,8 +18,12 @@ def _path(value):
     return resolved
 
 
+SECURITY_BIN = '/usr/bin/security'
+
+
 def generate_profile(*, cwd, branch, temp, read_files=(), read_dirs=(), port,
-                     record_dir=None, hook_socket=None, deny_reads=(), provider=None):
+                     record_dir=None, hook_socket=None, deny_reads=(), provider=None,
+                     keychain_dir=None):
     cwd, branch, temp = map(_path, (cwd, branch, temp))
     if any(Path(p) == Path(cwd) or Path(cwd) in Path(p).parents or Path(p) in Path(cwd).parents for p in (branch, temp)):
         raise ValueError('writable paths overlap session directory')
@@ -51,6 +55,15 @@ def generate_profile(*, cwd, branch, temp, read_files=(), read_dirs=(), port,
         rules.append('(allow mach-lookup (global-name "com.apple.SecurityServer"))')
     if deny_reads:
         rules.append('(deny file-read* ' + ' '.join(f'(subpath "{_path(p)}")' for p in deny_reads) + ')')
+    if keychain_dir is not None:
+        if provider != 'claude':
+            raise ValueError('Keychain login is Claude only')
+        # The real login (spec r11) lives in the login keychain. Only Apple's
+        # security tool may read it, read-only, after every other read denial;
+        # Claude's own Read tool runs in the Claude process and stays denied.
+        rules.append(f'(allow file-read* (literal "{SECURITY_BIN}"))')
+        rules.append(f'(allow file-read* (require-all (subpath "{_path(keychain_dir)}") '
+                     f'(process-path "{SECURITY_BIN}")))')
     if hook_socket is not None:
         rules.append(f'(allow network-outbound (remote unix-socket (literal "{_path(hook_socket)}")))')
     return '\n'.join(rules) + '\n'

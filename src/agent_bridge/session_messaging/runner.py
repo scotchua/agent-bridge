@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import shutil
 import sys
 import sysconfig
@@ -228,6 +229,10 @@ class ProcessRunner:
             env['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'] = '1'
             env['DISABLE_TELEMETRY'] = '1'
             env['DISABLE_ERROR_REPORTING'] = '1'
+            # Claude finds its keychain login by account name; without it a
+            # wake reads "Not logged in".
+            account = pwd.getpwuid(os.geteuid()).pw_name
+            env.update(USER=account, LOGNAME=account)
             stdin = _claude_prompt(transcript, stdin, self.input_cap)
         with ExitStack() as resources:
             checks = ToolChecks(self.tree, wake_id, provider)
@@ -245,7 +250,8 @@ class ProcessRunner:
                 read_files=[*read_files, proxy.certificate],
                 read_dirs=(*SYSTEM_READ_DIRS, sysconfig.get_path('stdlib')) if hook_args else SYSTEM_READ_DIRS,
                 port=proxy.port, hook_socket=hook_path, deny_reads=denied, provider=provider,
-                record_dir=branch / 'sessions' if provider == 'codex' else None)
+                record_dir=branch / 'sessions' if provider == 'codex' else None,
+                keychain_dir=home / 'Library' / 'Keychains' if provider == 'claude' else None)
             env = tracker.launch_env(env, tracker.new_marker())
             prepared = PreparedWake(wake_id, provider, capture, argv, MappingProxyType(env),
                                     cwd if provider == 'codex' else branch, stdin, checks, proxy, transcript)
