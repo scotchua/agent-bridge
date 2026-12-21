@@ -7,12 +7,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_gemini_execution import FAKE_AGY_SCRIPT, _git, _init_repo
 from agent_bridge import config, send_binding
 from agent_bridge.backends import gemini_backend
 from agent_bridge.execution import aider_task, codex_review, codex_task, gemini_task
+from agent_bridge.orchestration import autoroute, mcp
 from agent_bridge.orchestration.execution_queue import (
     ExecutionQueue, Harnesses, SubprocessHarnessExecutor, reserve_nothing,
 )
@@ -36,9 +38,12 @@ else:
     else:
         data = sys.stdin.buffer.read()
     Path(__file__).with_name("observed.json").write_bytes(data)
-    Path("app.py").write_text("value = 2\n")
+    review = "--output-schema" in args
+    if not review:
+        Path("app.py").write_text("value = 2\n")
     if "--output-last-message" in args:
-        Path(args[args.index("--output-last-message") + 1]).write_text("BRIDGE-STATUS: complete\n")
+        output = '{"verdict":"approve","findings":[]}' if review else "BRIDGE-STATUS: complete\n"
+        Path(args[args.index("--output-last-message") + 1]).write_text(output)
         print('{"type":"thread.started","thread_id":"fixture"}')
         print('{"type":"turn.completed"}')
     elif "-p" in args:
@@ -74,6 +79,10 @@ elif {provider!r} == "aider":
             argv = argv[3:]
         return run(argv, **kwargs)
     lane._run = run_fixture
+if len(sys.argv) > 1 and sys.argv[1] == "run":
+    from agent_bridge.execution import codex_review
+    codex_review.secrets = SimpleNamespace(token_hex=lambda n: "ab" * n)
+    raise SystemExit(codex_review.main())
 raise SystemExit(lane.main())
 '''
 
@@ -120,7 +129,7 @@ class DispatchTests(unittest.TestCase):
                 self.brief.write_bytes(self.raw)
         fake.chmod(0o700)
         executor = SubprocessHarnessExecutor(Harnesses(
-            python=Path(sys.executable), codex=lane, claude=lane, aider=lane, gemini=lane,
+            python=Path(sys.executable), codex=lane, claude=lane, aider=lane, gemini=lane, codex_review=lane,
             claude_config_dir=store, gemini_review=lane.with_name("gemini_review.py"),
             provider_executable=lambda _: str(fake)))
         self.queue = ExecutionQueue(self.root / "queue", executor, model_reserved=reserve_nothing)
@@ -128,15 +137,29 @@ class DispatchTests(unittest.TestCase):
     def dispatch(self, kind, settings):
         self.overlay.write_text(json.dumps({"rulebook": settings}))
         self.payload.unlink(missing_ok=True)
-        job = self.queue.submit(
-            caller="claude" if self.provider == "codex" else "codex",
-            provider=self.provider, kind=kind, repo=str(self.repo),
+        caller = "claude" if self.provider == "codex" else "codex"
+        args = dict(
+            provider=self.provider, repo=str(self.repo),
             brief=str(self.brief), base=self.base,
             model=aider_task.DEFAULT_MODEL if self.provider == "aider" else "pro", effort="medium",
-            item_id="sample", stage=kind, owner_id="owner", stage_revision=1,
-            classification="synthetic", check_active_sessions=False,
-            verify_argv=[["git", "diff", "--check"]] if self.provider in {"claude", "aider"} else [],
-            **({"author_provider": "codex", "head": self.head} if kind == "review" else {}))
+            item_id="sample", stage=kind, owner_id="owner", stage_revision=1)
+        if kind == "review":
+            policy = Path(autoroute.policy_path(str(self.root)))
+            policy.parent.mkdir(parents=True, exist_ok=True)
+            policy.write_text(json.dumps({"version": 1, "repos": {
+                str(self.repo): {"classification": "synthetic", "allowed_routes": [self.provider],
+                                 "mechanical_ok": False}}}))
+            stage = {"state": "owned", "owner_id": "owner", "revision": 1,
+                     "owner_route": self.provider, "author_route": caller}
+            router = SimpleNamespace(get=lambda item, stage_name: stage)
+            local = SimpleNamespace(allowed_task_types=(), backend_id="fixture")
+            tools = mcp.build_tools(caller, router, local, None, execution=self.queue, state_root=str(self.root))
+            job = tools["review_dispatch"]["handler"]({**args, "head": self.head})
+            self.assertTrue(job["ok"], job)
+        else:
+            job = self.queue.submit(
+                **args, caller=caller, kind=kind, classification="synthetic", check_active_sessions=False,
+                verify_argv=[["git", "diff", "--check"]] if self.provider in {"claude", "aider"} else [])
         directory = self.queue.root / job["job_id"]
         self.queue.run_once("worker")
         result = self.queue.result(job["job_id"])
@@ -152,6 +175,13 @@ class DispatchTests(unittest.TestCase):
             self.assertNotIn('rulebook', receipt)
         self.assertEqual(receipt["brief_sha256"], digest)
         wire = self.payload.read_bytes()
+        if self.provider == "codex" and kind == "review":
+            self.assertEqual(receipt["prompt_sha256"], hashlib.sha256(wire).hexdigest())
+            if not settings:
+                review = codex_review.compute_range(self.repo, self.base, self.head)
+                with patch.object(codex_review.secrets, "token_hex", return_value="ab" * 16):
+                    self.assertEqual(wire, codex_review.build_prompt(self.raw.decode(), review))
+            return wire, result["rulebook"]
         if self.provider != "gemini":
             if not settings:
                 original = self.raw if self.provider == "aider" else b"TASK BRIEF\n\n" + self.raw
@@ -193,7 +223,12 @@ class DispatchTests(unittest.TestCase):
         baseline, unset = self.dispatch(kind, {})
         self.assertNotIn(b"[BEGIN RULES]", baseline)
         self.assertEqual(unset["rulebook_status"], "unset")
+        self.assertFalse(unset["offered"])
         settings = {"path": str(self.rules)}
+        payload, oversized = self.dispatch(kind, {**settings, "max_brief_bytes": 100})
+        self.assertEqual(payload, baseline)
+        self.assertEqual(oversized["rulebook_status"], "oversized")
+        self.assertFalse(oversized["offered"])
         with patch.object(send_binding, "identifier_classes", wraps=send_binding.identifier_classes) as scan:
             payload, evidence = self.dispatch(kind, settings)
             count = scan.call_count
@@ -241,3 +276,6 @@ class DispatchTests(unittest.TestCase):
 
     def test_review(self):
         self.exercise("review")
+
+    def test_codex_review(self):
+        self.exercise("review", "codex")

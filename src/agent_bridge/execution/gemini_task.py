@@ -880,6 +880,7 @@ def run_task(
                 break
             if not session_id:
                 raise TaskError("Gemini did not report a session id")
+            claude_task._drop_caches(gen, env)
             snapshot_env = {**env, "GIT_INDEX_FILE": str(job / "snapshot-index")}
             claude_task._git(gen, "read-tree", base_sha, env=snapshot_env)
             previous_patch = b""

@@ -65,6 +65,7 @@ class ObserveDeclaredRoutes(unittest.TestCase):
         self.assertEqual(router.retracted, [
             ("gemini", autodecide.DECLARED_SOURCE),
             ("local", autodecide.DECLARED_SOURCE),
+            ("aider", autodecide.DECLARED_SOURCE),
         ])
         self.assertEqual(router.observed, [("codex", True)])
 
