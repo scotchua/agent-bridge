@@ -146,7 +146,11 @@ records, or hook files remain denied as `gate_state_protected`.
 Claude can land a Codex execution result in the routed stage's repository.
 The gate reads the private execution queue's durable request, completion
 receipt, and captured harness output. The item, stage and repository must
-match the routing receipt; earlier job owners and revisions qualify too.
+match the routing receipt. Only the newest matching completion qualifies,
+even across owners and revisions. The latest finish time (`finished_at`)
+wins, even if that job was submitted first. The gate falls back to
+`submitted_at` and breaks ties by job ID in descending order. Invalid
+evidence for that completion does not restore an older job's permission.
 The request must name Claude as caller and Codex as provider. The job must
 be complete with `harness_ok: true`,
 a zero process return code and all recorded verification return codes zero.
@@ -156,7 +160,14 @@ the runtime execution queue. Missing, unreadable or mismatched evidence grants
 no landing permission. Existing receipt expiry and live stage ownership
 checks still apply.
 
-This permits literal `git apply [--check] <that-patch>`, branch creation with
+This permits literal `git apply [--check] <that-patch>` using the queue patch
+or a regular file outside protected state with the same verified SHA-256.
+Copies must be at most 64 MiB and cannot be symlinks. A copy can change
+between verification and `git apply`. This race affects only the working
+tree. Before commit and push, `_matches_patch` compares the staged tree or
+committed change with the verified queue patch.
+
+The gate also permits branch creation with
 `checkout -b` or `switch -c`/`--create`, `add`, and commit with
 `-m`/`--message` or `-F`/`--file` (optionally preceded by `-q`/`--quiet`), and
 `push [-u|--set-upstream] REMOTE BRANCH` with one explicit remote name and
@@ -165,7 +176,17 @@ one plain branch name. Bare pushes, refspecs containing a colon, leading
 `master` or the remote's default branch (when its local
 `refs/remotes/REMOTE/HEAD` is readable)
 do not qualify. Merging remains with Scott. Commands may use `git -C` and `&&`
-sequencing with literal `cd`. Config overrides, wrappers, redirects and other
+sequencing with literal `cd`. A landing can start with
+`git worktree add [-b BRANCH] PATH [START]` outside protected state.
+The new or selected branch cannot be `main`, `master` or a locally recorded
+remote default. Worktree and push checks ignore case for these exclusions
+and reject names that differ only in case from an existing local branch.
+The same command can continue with `&& git -C PATH apply`
+and the verified patch. Later apply, add, commit and push calls can use
+the checkout as their working directory or select it with `git -C`.
+The gate verifies Git's registration and shared directory before using
+the repository's landing permission in a checkout without its own receipt.
+Config overrides, wrappers, redirects and other
 Git operations do not qualify. Commit requires the entire index to equal the
 tree produced by applying one validated patch to HEAD. Push requires the
 named branch to be checked out, with a single-parent tip whose entire delta
@@ -176,9 +197,8 @@ This is a command-limited landing exemption;
 other implementation writes still receive `routed_elsewhere`. Landing allows
 are logged as `execution_job_landing`, with the matching job IDs; the routing
 receipt continues to name Codex as implementation owner. A refusal for a
-stage with a completed job names that job and its patch landing path instead
-of asking to dispatch the stage again. A changed patch still requires its
-original verified bytes before it can be applied.
+stage with a verified completion names that job and its patch landing path.
+If the patch fails verification, the refusal reports the failure instead.
 
 ## Automatic routing
 
