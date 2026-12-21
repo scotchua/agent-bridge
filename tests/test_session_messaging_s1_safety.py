@@ -321,17 +321,34 @@ class InspectionTests(unittest.TestCase):
             self.inspect(sni=self.host, path='/synthetic-value', extra=auth + b'\r\n')
             with sqlite3.connect(audit.path) as db:
                 rows = db.execute('SELECT * FROM wake_egress ORDER BY rowid').fetchall()
-            self.assertEqual(rows, [(self.host, '/v1/messages', 60, 'allow'),
-                                    (self.host, None, 60, 'deny')])
+            self.assertEqual(rows, [(self.host, '/v1/messages', 60, 'allow')])
+            self.assertEqual(audit.egress_refusals(), [{'reason': 'request', 'fields': []}])
             self.assertNotIn(b'synthetic-value', audit.path.read_bytes())
             self.assertNotIn(b'synthetic-key', audit.path.read_bytes())
             self.assertNotIn(b'"text"', audit.path.read_bytes())
+
+    def test_schema_diagnostics_only_keep_top_level_field_names(self):
+        with tempfile.TemporaryDirectory() as temp:
+            audit = Audit(Path(temp) / 'audit.db')
+            self.inspection.audit = audit.egress
+            body = (b'{"model":"synthetic-model","unrecognized_field":"synthetic-private-value",'
+                    b'"input":{"nested_field":"another-private-value"}}')
+            self.assertTrue(self.inspect(body, sni=self.host,
+                                         extra=b'Authorization: Bearer synthetic-secret\r\n')[0]
+                            .startswith(b'HTTP/1.1 403'))
+            self.assertEqual(audit.egress_refusals(), [
+                {'reason': 'schema', 'fields': ['input', 'unrecognized_field']},
+            ])
+            for secret in (b'synthetic-private-value', b'another-private-value', b'synthetic-secret',
+                           b'nested_field'):
+                self.assertNotIn(secret, audit.path.read_bytes())
+            self.forward.assert_not_called()
 
     def test_upstream_tls_failure_marks_proxy_failed(self):
         self.forward.side_effect = ssl.SSLCertVerificationError('synthetic verification failure')
         self.assertTrue(self.inspect(sni=self.host)[0].startswith(b'HTTP/1.1 403'))
         self.assertTrue(self.inspection.failed.is_set())
-        self.audit.assert_called_once_with(self.host, '/v1/messages', 60, False)
+        self.audit.assert_called_once_with(None, None, None, False, reason='upstream', fields=())
 
     def test_forward_sends_original_auth_header_only_after_tls_verification(self):
         response = Mock(status=200, length=0, headers={'Content-Type': 'application/json'})

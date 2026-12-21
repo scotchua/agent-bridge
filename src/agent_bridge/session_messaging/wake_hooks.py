@@ -19,6 +19,16 @@ from .wake_hook_client import HOOKS
 _TOKEN = re.compile(r'[A-Za-z0-9_.:-]{1,128}')
 
 
+class HookTrustUnavailable(RuntimeError):
+    reason = 'r19_hook_trust'
+
+
+def require_hook_trust(provider):
+    if provider == 'codex':
+        # A fresh wake home has no provider-issued trust for its hooks.json.
+        raise HookTrustUnavailable('R19 Codex wake hook trust is unavailable')
+
+
 class HookReports:
     def __init__(self, authenticate_peer):
         self.authenticate_peer = authenticate_peer
@@ -136,12 +146,9 @@ def install(provider, branch, path):
 
 @contextmanager
 def hook_socket(launch, directory, reports):
+    require_hook_trust(launch.provider)
     # Keep the AF_UNIX path short even when the state root is deeply nested.
     with tempfile.TemporaryDirectory(prefix='bridge-hook-', dir='/tmp') as temp:
         with listen(Path(temp).resolve() / 'h', reports) as path:
             args = install(launch.provider, directory / 'branch', path)
-            if launch.provider == 'codex':
-                # Codex trusts each new definition at its canonical hooks.json
-                # path. A fresh wake home has no provider-issued trust record.
-                raise RuntimeError('R19 Codex wake hook trust is unavailable')
             yield path, args

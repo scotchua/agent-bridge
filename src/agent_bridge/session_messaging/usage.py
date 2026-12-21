@@ -230,6 +230,16 @@ def bound_input(parts, framing_allowance, tokenizer_byte_level):
         return None
 
 
+def bound_measured_input(prompt, transcript, config):
+    """Combine the staged history with operator measurements for this build."""
+    counts = [config.get(key) for key in ('system_prompt_bytes', 'tool_definition_bytes',
+                                          'hook_output_bytes')]
+    base = bound_input([prompt], config.get('framing_allowance'), config.get('tokenizer_byte_level'))
+    if base is None or not all(_number(value) for value in counts):
+        return None
+    return base + sum(counts) + (transcript.stat().st_size if transcript is not None else 0)
+
+
 DEFAULT_USAGE_CAP = 300_000
 DEFAULT_INPUT_CAP = 150_000
 

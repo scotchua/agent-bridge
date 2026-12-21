@@ -47,6 +47,7 @@ class PreparedWake:
     stdin: str
     tool_checks: object
     proxy: object
+    transcript: Path
 
 
 class UnreportedTool(ValueError):
@@ -181,7 +182,7 @@ class ProcessRunner:
         source = self.transcripts.get(provider, {}).get(session.session_id)
         if not source:
             raise ValueError('No trusted transcript export for wake')
-        self.branches.stage(wake_id, provider, session.session_id, source)
+        transcript = self.branches.stage(wake_id, provider, session.session_id, source)
         env = launch_env(parent=launch.env, allowed_overrides=())
         env.update(HOME=str(home), TMPDIR=str(temp))
         read_files = [executable]
@@ -214,7 +215,7 @@ class ProcessRunner:
                 record_dir=branch / 'sessions' if provider == 'codex' else None)
             env = tracker.launch_env(env, tracker.new_marker())
             prepared = PreparedWake(wake_id, provider, capture, argv, MappingProxyType(env),
-                                    cwd if provider == 'codex' else branch, launch.stdin, checks, proxy)
+                                    cwd if provider == 'codex' else branch, launch.stdin, checks, proxy, transcript)
             self._prepared.add(prepared)
             try:
                 yield prepared

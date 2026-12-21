@@ -68,11 +68,12 @@ CLAUDE_CREDENTIAL_READ_DENY = ('~/.claude/.credentials.json',)
 
 
 class ClaudeAdapter:
-    def __init__(self, wake_dir, *, real_config_verified=False, runner=None):
+    def __init__(self, wake_dir, *, real_config_verified=False, runner=None, model=None):
         # wake_dir: the unique wake-owned cwd (R11-1a); the fork lands in the
         # projects subdirectory that path maps to.
         self.wake_dir, self.real_config_verified, self.runner = (
             str(wake_dir), real_config_verified, runner)
+        self.model = model
 
     def build(self, session_record, prompt, ceiling):
         verified = self.real_config_verified
@@ -86,6 +87,7 @@ class ClaudeAdapter:
                        '--tools', ','.join(sorted(CLAUDE_READ_TOOLS)),
                        '--allowedTools', 'Read,Grep,Glob',
                        '--disallowedTools', 'Bash,Edit,Write,NotebookEdit,Agent,Task',
+                       *(('--model', self.model) if self.model is not None else ()),
                        '--output-format', 'stream-json', '--verbose', '--', prompt),
                       launch_env(allowed_overrides=()), self.wake_dir, '', 'claude', session_record)
 

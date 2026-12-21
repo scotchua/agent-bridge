@@ -97,7 +97,14 @@ class MessageStore:
             return screen.ScreenResult(False, '', reason='screen error')
 
     def submit(self, sender_record, target_session, body, classification, metadata, *, thread, kind, in_reply_to=None, automatic=False):
-        if sender_record is None or self.registry.lookup_caller(sender_record.provider_pid) != sender_record:
+        # Only the coordinator sets automatic for replies. A closed sender is
+        # bound to the inbound message below, and must still be registered.
+        if automatic and kind == 'reply' and sender_record is not None:
+            registered = self.registry.lookup_session(sender_record.session_id)
+        else:
+            registered = (self.registry.lookup_caller(sender_record.provider_pid)
+                          if sender_record is not None else None)
+        if registered is None or registered != sender_record:
             raise ValueError('Unregistered sender')
         if not self.registry.is_opted_in(sender_record.session_id) or not self.registry.is_opted_in(target_session):
             raise ValueError('Session not opted in')

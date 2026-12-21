@@ -231,6 +231,7 @@ def _coordinator(broker, root, cfg, enabled):
     from .tracker import WakeProcessTree, enumerate_pids, read_env
     from .usage import DEFAULT_INPUT_CAP, DEFAULT_USAGE_CAP, UsageLedger
     from .wake import WakeCoordinator
+    from .wake_hooks import require_hook_trust
     audit, switches = broker.registry.audit, broker.switches
 
     class Unavailable:
@@ -262,7 +263,11 @@ def _coordinator(broker, root, cfg, enabled):
                 raise ValueError('Wake transcripts must name absolute export paths')
             if 'egress' in entry:
                 policy = entry['egress']
+                if not isinstance(policy, dict) or set(policy) != {'endpoints', 'models'}:
+                    raise ValueError('Invalid wake egress configuration')
                 policies[name] = Policy(name, policy['endpoints'], policy['models'])
+            if 'input' in entry and not isinstance(entry['input'], dict):
+                raise ValueError('Invalid wake input measurements')
 
         def egress(provider, wake, directory):
             if provider not in policies:
@@ -288,8 +293,14 @@ def _coordinator(broker, root, cfg, enabled):
                     raise ValueError('Codex wakes require an explicit model')
                 adapters[name] = CodexAdapter(branches.root, model, runner=runner)
             else:
+                policy = policies.get(name)
+                model = entry.get('model')
+                if model is None and policy is not None and len(policy.models) == 1:
+                    model = next(iter(policy.models))
+                if model is not None and (not isinstance(model, str) or policy is None or model not in policy.models):
+                    raise ValueError('Claude wake model must be allowed by the egress policy')
                 adapters[name] = ClaudeAdapter(branches.root, real_config_verified=lambda: verify_real_config(home),
-                                               runner=runner)
+                                               runner=runner, model=model)
         adapter = ProviderAdapters(adapters, runner)
         provenance = ProvenanceGate(root / 'provenance.db', adapter, versions, provider_routes=routes,
                                     executable_paths=executables,
@@ -310,7 +321,10 @@ def _coordinator(broker, root, cfg, enabled):
         ledger = UsageLedger(usage_path, cap_tokens=usage_cap, input_cap=input_cap, switches=switches, audit=audit)
         os.chmod(usage_path, 0o600)
         coordinator = WakeCoordinator(broker.registry, broker.messages, lifecycle, caps, switches, adapter, audit,
-                                      ledger=ledger, provenance=provenance, bind=bind)
+                                      ledger=ledger, provenance=provenance, bind=bind,
+                                      input_config={name: entry.get('input', {}) for name, entry in enabled.items()},
+                                      ownership=lambda target: broker.session_ownership(target, enumerate_pids),
+                                      check_hook_trust=require_hook_trust)
     except BaseException:
         lifecycle.close()
         raise

@@ -18,6 +18,7 @@ import threading
 import time
 
 from ..schema_validate import assert_supported, validate
+from .secrets import contains_secret
 
 HOSTS = {
     'claude': frozenset({'api.anthropic.com'}),
@@ -48,6 +49,14 @@ SERVER_FIELDS = {
 
 class Refused(ValueError):
     pass
+
+
+class SchemaRefused(Refused):
+    def __init__(self, fields):
+        super().__init__('Request does not meet endpoint schema')
+        self.fields = tuple(sorted(name for name in fields
+                                   if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,63}', name)
+                                   and not contains_secret(name))[:100])
 
 
 def _string_enum(schema):
@@ -157,11 +166,19 @@ class Policy:
             raise Refused('Method or path refused')
         value = json.loads(body.decode('utf-8'), object_pairs_hook=_pairs,
                            parse_constant=_finite, parse_float=_finite)
-        if (validate(value, schema) or not isinstance(value.get('model'), str)
-                or value['model'] not in self.models):
-            raise Refused('Request does not meet endpoint policy')
+        if validate(value, schema):
+            if not isinstance(value, dict):
+                raise SchemaRefused(())
+            properties = schema.get('properties', {})
+            fields = set(value) - properties.keys()
+            fields.update(set(schema.get('required', ())) - value.keys())
+            fields.update(name for name in properties.keys() & value.keys()
+                          if validate(value[name], properties[name]))
+            raise SchemaRefused(fields)
+        if not isinstance(value.get('model'), str) or value['model'] not in self.models:
+            raise SchemaRefused(('model',))
         if any('name' not in tool for tool in value.get('tools', ())):
-            raise Refused('Client tool name is required')
+            raise SchemaRefused(('tools',))
         return json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode()
 
 
@@ -256,6 +273,7 @@ class Inspection:
 
     def handle(self, connection):
         accepted = False
+        reason, fields = 'connect', ()
         host = audit_path = size = None
         try:
             request = Request(connection)
@@ -266,11 +284,13 @@ class Inspection:
                     or request.data):
                 raise Refused('Expected a plain CONNECT')
             connection.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+            reason = 'tls'
             with self.downstream.wrap_socket(connection, server_side=True) as tls:
                 try:
                     if getattr(tls, 'wake_sni', None) != host:
                         raise Refused('Missing or mismatched TLS server name')
                     request = Request(tls)
+                    reason = 'framing'
                     method, path, headers = request.headers()
                     if (host, path) in self.policy.schemas:
                         audit_path = path
@@ -282,10 +302,12 @@ class Inspection:
                         raise Refused('Unsupported request framing or headers')
                     raw = request.body(int(length))
                     size = len(raw)
+                    reason = 'request'
                     body = self.policy.inspect(host, method, path, raw)
                     forwarded = tuple(line for key, line in request.header_lines.items()
                                       if key in UPSTREAM_HEADERS[host])
                     try:
+                        reason = 'upstream'
                         response = self.forward(host, path, body, forwarded, self.upstream, self.usage,
                                                 lambda: self.audit(host, audit_path, size, True))
                     except Exception:
@@ -293,7 +315,9 @@ class Inspection:
                         raise
                     accepted = True
                     tls.sendall(response)
-                except (OSError, ValueError, http.client.HTTPException, RecursionError):
+                except (OSError, ValueError, http.client.HTTPException, RecursionError) as exc:
+                    if isinstance(exc, SchemaRefused):
+                        reason, fields = 'schema', exc.fields
                     tls.sendall(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
         except ssl.SSLError:
             self.failed.set()
@@ -301,7 +325,7 @@ class Inspection:
             pass
         finally:
             if not accepted:
-                self.audit(host, audit_path, size, False)
+                self.audit(None, None, None, False, reason=reason, fields=fields)
 
 
 def _tls_contexts(tls_root, hosts):

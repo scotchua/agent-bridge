@@ -8,7 +8,8 @@ from typing import Protocol
 
 from .messages import WITHHELD
 from . import screen
-from .usage import UsageLedger, bound_input
+from .usage import UsageLedger, bound_input, bound_measured_input
+from .wake_hooks import HookTrustUnavailable
 
 
 class Adapter(Protocol):
@@ -41,10 +42,12 @@ class WakeResult:
     released: bool
     wake_id: str | None = None
     reply_id: int | None = None
+    input_bound: int | None = None
+    reason: str | None = None
 
 
 class WakeCoordinator:
-    def __init__(self, registry, messages, lifecycle, caps, switches, adapter, audit, *, timeout=1200, provenance=None, ledger=None, input_config=None, ownership=None, bind=None, kill=None):
+    def __init__(self, registry, messages, lifecycle, caps, switches, adapter, audit, *, timeout=1200, provenance=None, ledger=None, input_config=None, ownership=None, bind=None, kill=None, check_hook_trust=None):
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float('inf'):
             raise ValueError('Invalid wake timeout')
         self.registry, self.messages, self.lifecycle = registry, messages, lifecycle
@@ -54,6 +57,7 @@ class WakeCoordinator:
         self.ledger = ledger or UsageLedger(str(lifecycle.path) + '.usage', switches=switches, audit=audit)
         self.input_config = input_config or {}
         self.ownership = ownership or (lambda target: 'unknown')
+        self.check_hook_trust = check_hook_trust
         self._locks_guard = threading.Lock()
         self._launch_locks = {}
         self._cancelled = set()
@@ -120,6 +124,12 @@ class WakeCoordinator:
         if not routing or not target or not self.registry.is_opted_in(target_session_id) or not self.messages.wake_eligible(message_id, target_session_id):
             return WakeResult('refused', False)
         sender, classification, metadata, thread_id = routing
+        if self.check_hook_trust is not None:
+            try:
+                self.check_hook_trust(target.provider)
+            except HookTrustUnavailable as exc:
+                self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), exc.reason)
+                return WakeResult('refused', False, reason=str(exc))
         route = self.provenance.provider_routes.get(target.provider) if self.provenance else None
         # S1R-16: the provider config table is the routing source; a gate whose
         # own map disagrees with it is refused rather than trusted.
@@ -162,6 +172,7 @@ class WakeCoordinator:
         unbound = False
         resources = ExitStack()
         prepared = None
+        size = None
         try:
             if not self.switches.is_enabled(target_session_id):
                 outcome = 'cancelled'
@@ -199,7 +210,13 @@ class WakeCoordinator:
                     return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
                 config = self.input_config.get(target.provider, {})
                 parts = getattr(self.adapter, 'input_parts', None)
-                size = bound_input([*parts, prompt] if isinstance(parts, (list, tuple)) and len(parts) == 4 else [None], config.get('framing_allowance'), config.get('tokenizer_byte_level'))
+                prepare = getattr(self.adapter, 'prepare', None)
+                if parts is not None:
+                    size = bound_input([*parts, prompt] if isinstance(parts, (list, tuple)) and len(parts) == 4 else [None], config.get('framing_allowance'), config.get('tokenizer_byte_level'))
+                elif prepare is not None:
+                    # Check the operator measurements before opening safety
+                    # resources. The staged history is measured after prepare.
+                    size = bound_measured_input(prompt, None, config)
                 if size is None or size > self.ledger.input_cap:
                     self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(), 'input_bound')
                     outcome = 'cancelled'
@@ -212,7 +229,6 @@ class WakeCoordinator:
                     owned = self.ownership(target)
                 except Exception:
                     owned = 'unknown'
-                prepare = getattr(self.adapter, 'prepare', None)
                 if prepare is not None:
                     try:
                         prepared = resources.enter_context(prepare(wake_id, target, prompt, ceiling))
@@ -220,6 +236,13 @@ class WakeCoordinator:
                         self.audit.append('wake_refuse', hashlib.sha256(wake_id.encode()).hexdigest(),
                                           'safety_unavailable')
                         return WakeResult('refused', self.lifecycle.finish(wake_id), wake_id)
+                    if parts is None:
+                        size = bound_measured_input(prompt, prepared.transcript, config)
+                        if size > self.ledger.input_cap:
+                            self.audit.append('wake_refuse', hashlib.sha256(target_session_id.encode()).hexdigest(),
+                                              'input_bound')
+                            resources.close()
+                            return WakeResult('refused', self.lifecycle.finish(wake_id), wake_id, input_bound=size)
                 # Consume the cancel request first so it is never left behind.
                 cancel = self._cancel_pending(target_session_id, wake_id)
                 if prepared is not None:
@@ -338,7 +361,7 @@ class WakeCoordinator:
             with self._wake_lock(wake_id):
                 released = False if unbound else self.lifecycle.finish(wake_id, outcome)
             self._retire(wake_id, delivering=True)
-        return WakeResult(outcome, released, wake_id, reply_id)
+        return WakeResult(outcome, released, wake_id, reply_id, size)
 
     def _retire(self, wake_id, delivering=False):
         # S1R-30: drop per-wake state once nothing can consult it. A stop

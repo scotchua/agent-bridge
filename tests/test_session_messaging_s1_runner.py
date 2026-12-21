@@ -247,6 +247,7 @@ class RunnerTests(unittest.TestCase):
             return child.tree
 
         with patch('agent_bridge.session_messaging.tracker.WakeProcessTree', side_effect=build_tree), \
+             patch('agent_bridge.session_messaging.wake_hooks.require_hook_trust'), \
              patch.object(runner, 'ProcessRunner', side_effect=lambda tree, **kwargs: child.runner(
                  **{**kwargs, 'home': self.home})) as runner_factory:
             broker = launcher.build_broker(cfg, 8000)

@@ -25,7 +25,61 @@ class Process:
     cwd: str = ''
 
 
+class _DarwinBSDInfo(ctypes.Structure):
+    _fields_ = [('prefix', ctypes.c_uint32 * 12), ('comm', ctypes.c_char * 16),
+                ('name', ctypes.c_char * 32), ('tail', ctypes.c_uint32 * 6),
+                ('sec', ctypes.c_uint64), ('usec', ctypes.c_uint64)]
+
+
+def _darwin_bsd_info(lib, pid):
+    lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pidinfo.restype = ctypes.c_int
+    info = _DarwinBSDInfo()
+    if lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) == ctypes.sizeof(info) and info.prefix[3] == pid:
+        return info
+    return None
+
+
 class ProcessTable:
+    def executable(self, pid):
+        """Inspect the executable alone when scanning for session owners."""
+        try:
+            if sys.platform.startswith('linux'):
+                return os.readlink(Path('/proc') / str(pid) / 'exe')
+            if sys.platform == 'darwin':
+                lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+                lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+                lib.proc_pidpath.restype = ctypes.c_int
+                path = ctypes.create_string_buffer(4096)
+                if lib.proc_pidpath(pid, path, len(path)) > 0:
+                    return os.fsdecode(path.value)
+        except OSError:
+            pass
+        return None
+
+    def may_be_local(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            # Permission alone cannot distinguish another account's process
+            # from a same-account process with restricted inspection.
+            uid = os.geteuid()
+            try:
+                if sys.platform == 'darwin':
+                    lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+                    info = _darwin_bsd_info(lib, pid)
+                    return info is None or uid in (info.prefix[5], info.prefix[7], info.prefix[9])
+                if sys.platform.startswith('linux'):
+                    with (Path('/proc') / str(pid) / 'status').open() as status:
+                        for line in status:
+                            if line.startswith('Uid:'):
+                                return uid in map(int, line.split()[1:])
+            except (OSError, ValueError):
+                return True
+        return True
+
     def get(self, pid):
         try:
             if sys.platform.startswith('linux'):
@@ -39,19 +93,13 @@ class ProcessTable:
             return None
 
     def _darwin(self, pid):
-        class BSD(ctypes.Structure):
-            _fields_ = [('prefix', ctypes.c_uint32 * 12), ('comm', ctypes.c_char * 16),
-                        ('name', ctypes.c_char * 32), ('tail', ctypes.c_uint32 * 6),
-                        ('sec', ctypes.c_uint64), ('usec', ctypes.c_uint64)]
         lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
-        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
-        lib.proc_pidinfo.restype = ctypes.c_int
         lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
         lib.proc_pidpath.restype = ctypes.c_int
         lib.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
         lib.sysctl.restype = ctypes.c_int
-        info = BSD()
-        if lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info) or info.prefix[3] != pid:
+        info = _darwin_bsd_info(lib, pid)
+        if info is None:
             return None
         path = ctypes.create_string_buffer(4096)
         if lib.proc_pidpath(pid, path, len(path)) <= 0:
@@ -217,6 +265,30 @@ class IdentityBroker:
     def cancel_requested(self, session_id):
         with self.lock:
             return session_id in self._cancel_requested
+
+    def session_ownership(self, target, enumerate_pids):
+        """A closed session requires a verified record and a clean provider scan."""
+        provider = self.providers.get(target.provider)
+        if (provider is None or self.registry.lookup_session(target.session_id) != target
+                or not provider.store(target.session_id, target)):
+            return 'unknown'
+        for pid in enumerate_pids():
+            path = self.processes.executable(pid)
+            if path is None:
+                if self.processes.may_be_local(pid):
+                    return 'unknown'
+                continue
+            if not provider.matches(path):
+                continue
+            process = self.processes.get(pid)
+            record = self.registry.lookup_session_by_pid(pid)
+            if (process is None or process.executable != path or process.pid != pid or record is None
+                    or record.provider != target.provider or record.provider_start != process.start
+                    or record.launch_path != path or not provider.store(record.session_id, record)):
+                return 'unknown'
+            if record.session_id == target.session_id:
+                return 'open'
+        return 'closed'
 
     def identity(self, caller_pid):
         for process in self._chain(caller_pid):
