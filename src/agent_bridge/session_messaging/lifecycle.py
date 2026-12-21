@@ -338,6 +338,7 @@ class Lifecycle:
                 self.accounting_done(wake)
             except Exception:
                 return self._fail(wake, session, 'usage_missing')
+        self._check_original(wake, session)
         try:
             self.branches.delete(wake)
             if not self.branches.verify_gone(wake):
@@ -349,6 +350,16 @@ class Lifecycle:
             db.execute("UPDATE wakes SET state='released' WHERE wake=? AND state='cleaned'", (wake,))
         self.audit.append('wake_release', hashlib.sha256(wake.encode()).hexdigest())
         return True
+
+    def _check_original(self, wake, session):
+        verify = getattr(self.branches, 'verify_original', None)
+        if verify is not None:
+            try:
+                unchanged = verify(wake)
+            except Exception:
+                unchanged = False
+            if not unchanged:
+                self._fail(wake, session, 'original_changed')
 
     def recover(self):
         if self._lock.closed:
@@ -408,6 +419,7 @@ class Lifecycle:
         remaining = [{'pid': p.pid, 'start': p.start, 'executable': p.executable} for p in found]
         if unverifiable:
             remaining = [{'unverifiable': 'no launch marker was recorded'}]
+        self._check_original(wake, row[0])
         self.branches.delete(wake)
         if not self.branches.verify_gone(wake):
             raise ValueError('Branch deletion unconfirmed')

@@ -50,7 +50,9 @@ def adapter_fingerprint(adapter, provider_version, route, executable, provider, 
     identity = runner.provenance_identity()
     if not isinstance(identity, str) or not identity.strip():
         raise ValueError('A runner identity is required')
-    resolved = shutil.which(launch.argv[0], path=launch.env.get('PATH', ''))
+    resolve = getattr(runner, 'provider_executable', None)
+    resolved = (resolve(launch) if resolve is not None
+                else shutil.which(launch.argv[0], path=launch.env.get('PATH', '')))
     if not resolved:
         raise ValueError('Launch executable cannot be resolved')
     resolved = os.path.realpath(resolved)

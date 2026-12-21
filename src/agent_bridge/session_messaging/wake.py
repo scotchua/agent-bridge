@@ -1,4 +1,5 @@
-"""Reply-only wake coordination. No provider launch is implemented here."""
+"""Reply-only wake coordination."""
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import uuid
@@ -159,6 +160,8 @@ class WakeCoordinator:
         outcome, reply_id = 'reply_failed', None
         run_started = False
         unbound = False
+        resources = ExitStack()
+        prepared = None
         try:
             if not self.switches.is_enabled(target_session_id):
                 outcome = 'cancelled'
@@ -209,18 +212,34 @@ class WakeCoordinator:
                     owned = self.ownership(target)
                 except Exception:
                     owned = 'unknown'
+                prepare = getattr(self.adapter, 'prepare', None)
+                if prepare is not None:
+                    try:
+                        prepared = resources.enter_context(prepare(wake_id, target, prompt, ceiling))
+                    except Exception:
+                        self.audit.append('wake_refuse', hashlib.sha256(wake_id.encode()).hexdigest(),
+                                          'safety_unavailable')
+                        return WakeResult('refused', self.lifecycle.finish(wake_id), wake_id)
                 # Consume the cancel request first so it is never left behind.
                 cancel = self._cancel_pending(target_session_id, wake_id)
+                if prepared is not None:
+                    try:
+                        owned = self.ownership(target)
+                    except Exception:
+                        owned = 'unknown'
                 if owned != 'closed' or cancel:
+                    resources.close()
                     return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
                 # Mark delivered only now; a person who read it meanwhile wins.
                 stamp = self.messages.mark_delivered(message_id, target_session_id)
                 if stamp is None:
+                    resources.close()
                     return WakeResult('deferred', self.lifecycle.finish(wake_id), wake_id)
                 if not self.caps.check_and_consume(thread_id, target_session_id):
                     if not self.switches.is_enabled(target_session_id):
                         self.messages.unmark(message_id, target_session_id, stamp)
                         self.messages.hold(target=target_session_id, message_id=message_id)
+                    resources.close()
                     return WakeResult('refused', self.lifecycle.finish(wake_id), wake_id)
                 # S1R-3 (new approach): the single launch gate. Under the wake
                 # lock, immediately before the provider starts, it consumes any
@@ -240,12 +259,14 @@ class WakeCoordinator:
                     if not self.switches.is_enabled(target_session_id):
                         self.messages.hold(target=target_session_id, message_id=message_id)
                     outcome = 'cancelled'
+                    resources.close()
                     return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
                 run_started = True
                 handle = None
                 bound = False
                 try:
-                    handle = self.adapter.start(wake_id, target, prompt, ceiling)
+                    handle = (self.adapter.start_prepared(prepared) if prepared is not None
+                              else self.adapter.start(wake_id, target, prompt, ceiling))
                     if handle is not None:
                         if self.bind is None:
                             raise RuntimeError('Process binding unavailable')
@@ -264,6 +285,7 @@ class WakeCoordinator:
                 watcher.start()
             try:
                 adapter_outcome, reply, usages = self.adapter.wait(handle, self.timeout)
+                resources.close()
             finally:
                 watch_done.set()
                 if watcher is not None:
@@ -277,8 +299,12 @@ class WakeCoordinator:
             # U5-2: a wake that ran but reports no calls has missing usage.
             if not isinstance(usages, (list, tuple)) or not usages:
                 usages = [None]
-            for usage in usages:
-                self.ledger.record_call(wake_id, target.provider, usage)
+            filter_accounts = prepared is not None and self.adapter.runner.filter_accounts_usage
+            if not filter_accounts:
+                for usage in usages:
+                    self.ledger.record_call(wake_id, target.provider, usage)
+            elif not self.ledger.has_calls(wake_id):
+                self.ledger.record_call(wake_id, target.provider, None)
             run_started = False
             with self._wake_lock(wake_id):
                 # S1R-3 (new approach): the single reply gate, after usage is
@@ -300,6 +326,10 @@ class WakeCoordinator:
         except Exception:
             outcome = 'reply_failed'
         finally:
+            try:
+                resources.close()
+            except Exception:
+                outcome = 'reply_failed'
             if run_started:
                 # U5-1: the run did not return, so its usage is unknown.
                 self.ledger.record_call(wake_id, target.provider, None)

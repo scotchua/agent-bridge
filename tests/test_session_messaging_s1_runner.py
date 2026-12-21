@@ -1,18 +1,23 @@
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import sqlite3
 import stat
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from agent_bridge.session_messaging import launcher, runner
+from agent_bridge.session_messaging import launcher, profile, runner
 from agent_bridge.session_messaging.adapters import ClaudeAdapter, CodexAdapter
+from agent_bridge.session_messaging.branches import WakeBranchStore
+from agent_bridge.session_messaging.egress import ProxyEndpoint
 from agent_bridge.session_messaging.registry import SessionRecord
 from agent_bridge.session_messaging.tracker import MARKER_VAR
 from agent_bridge.session_messaging.usage import parse_cli_stream
-from test_session_messaging_s1_lifecycle import Branches
+
+ProcessRunner = runner.ProcessRunner
 
 
 def fixture(provider):
@@ -43,9 +48,18 @@ class FakeChild:
     def sleep(self, seconds):
         self.now += seconds
 
-    def runner(self, root):
-        return runner.ProcessRunner(self.tree, spawn=self.spawn, reap=self.reap,
-                                    clock=lambda: self.now, sleep=self.sleep, wake_root=root)
+    def runner(self, **kwargs):
+        @contextmanager
+        def hooks(launch, wake, directory):
+            yield directory / 'hook.sock'
+
+        @contextmanager
+        def egress(provider, wake, directory):
+            yield ProxyEndpoint(12345, directory / 'public.pem')
+
+        return ProcessRunner(self.tree, spawn=self.spawn, reap=self.reap, clock=lambda: self.now,
+                             sleep=self.sleep, **{**kwargs, 'egress': egress, 'hooks': hooks,
+                                                  'filter_accounts_usage': False})
 
 
 @unittest.skipUnless(os.name == 'posix', 'wake launch requires POSIX')
@@ -53,21 +67,55 @@ class RunnerTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / 'home'
+        self.home.mkdir(mode=0o700)
+        (self.home / '.claude').mkdir(mode=0o700)
+        (self.home / '.claude.json').touch(mode=0o600)
+        self.project = self.root / 'project'
+        self.project.mkdir()
+        self.executables = {}
+        for provider in ('codex', 'claude'):
+            executable = self.root / provider
+            executable.write_text('synthetic executable')
+            executable.chmod(0o700)
+            self.executables[provider] = str(executable)
+        codex = self.root / 'rollout-2026-01-02T03-04-05-synthetic-session.jsonl'
+        claude = self.root / 'synthetic-session.jsonl'
+        for export in (codex, claude):
+            export.touch(mode=0o600)
+            export.write_text('{"synthetic":true}\n')
+        self.transcripts = {'codex': {'synthetic-session': str(codex), 'target': str(
+            self.root / 'rollout-2026-01-02T03-04-05-target.jsonl')},
+                            'claude': {'synthetic-session': str(claude)}}
+        target = Path(self.transcripts['codex']['target'])
+        target.touch(mode=0o600)
+        target.write_bytes(codex.read_bytes())
+        sandbox = patch.multiple(profile, sys=SimpleNamespace(platform='darwin'),
+                                 SANDBOX_EXEC=self.executables['codex'])
+        sandbox.start()
+        self.addCleanup(sandbox.stop)
 
     def launch(self, provider, child):
-        process_runner = child.runner(self.root / 'wakes')
+        state = self.root / 'state'
+        state.mkdir(exist_ok=True)
+        branches = WakeBranchStore(state / 'wakes')
+        branches.create('synthetic-wake')
+        self.addCleanup(branches.delete, 'synthetic-wake')
+        process_runner = child.runner(branches=branches, home=self.home, transcripts=self.transcripts,
+                                      executables=self.executables)
         if provider == 'codex':
             adapter = CodexAdapter(self.root / 'branch', 'synthetic-model', runner=process_runner)
             ceiling = 'read-only'
         else:
             adapter = ClaudeAdapter(self.root / 'claude-work', runner=process_runner, real_config_verified=True)
             ceiling = 'read'
-        session = SessionRecord(provider, 'synthetic-session', 1, 2, provider, str(self.root / 'project'))
+        session = SessionRecord(provider, 'synthetic-session', 1, 2, self.executables[provider], str(self.project))
         env = {'PATH': str(self.root), 'CLAUDE_CONFIG_DIR': 'ignored', 'CODEX_HOME': 'ignored',
                'CLAUDE_CODE_OAUTH_TOKEN': 'synthetic', 'OPENAI_API_KEY': 'synthetic'}
         with patch.dict(os.environ, env, clear=True):
             handle = adapter.start('synthetic-wake', session, 'Synthetic prompt', ceiling)
+        self.addCleanup(handle.resources.close)
         return adapter, handle
 
     def test_start_and_wait_per_provider(self):
@@ -79,17 +127,29 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(handle.directory.stat().st_mode), 0o700)
                 child.tree.bind_launch.assert_called_once_with('synthetic-wake', 42)
                 argv, env, cwd, stdin = child.launches[0]
-                self.assertEqual(argv[0], provider)
+                self.assertEqual(argv[:2], (profile.SANDBOX_EXEC, '-p'))
+                self.assertEqual(argv[3], self.executables[provider])
+                self.assertIn('(deny network*)', argv[2])
                 self.assertEqual(stdin, b'Synthetic prompt' if provider == 'codex' else b'')
                 self.assertEqual((handle.directory / 'stdin').read_bytes(), stdin)
                 self.assertTrue(env.pop(MARKER_VAR))
-                expected_env = {'PATH': str(self.root)}
+                self.assertEqual(env['PATH'], str(self.root))
+                self.assertEqual(env['HOME'], str(self.home))
+                self.assertEqual(env['HTTPS_PROXY'], 'http://127.0.0.1:12345')
+                self.assertEqual(env['TMPDIR'], str(handle.directory.parent / 'tmp'))
+                self.assertNotIn('CLAUDE_CONFIG_DIR', env)
+                self.assertNotIn('OPENAI_API_KEY', env)
                 if provider == 'codex':
-                    expected_env['CODEX_HOME'] = str(self.root / 'branch')
+                    self.assertEqual(env['CODEX_HOME'], str(handle.directory.parent / 'branch'))
+                    self.assertEqual(cwd, str(self.project))
+                    self.assertEqual(len(list(Path(env['CODEX_HOME']).glob('sessions/*/*/*/*.jsonl'))), 1)
                 else:
+                    self.assertNotIn('CODEX_HOME', env)
+                    self.assertEqual(cwd, str(handle.directory.parent / 'branch'))
+                    self.assertTrue((Path(cwd) / 'synthetic-session.jsonl').is_file())
                     self.assertIn('--verbose', argv)
-                self.assertEqual(env, expected_env)
                 self.assertEqual(adapter.wait(handle, 1), ('reply_posted', reply, usages))
+                adapter.runner.branches.delete(handle.wake_id)
                 self.assertFalse(handle.directory.exists())
 
     def test_timeout_terminates_and_confirms(self):
@@ -100,6 +160,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(adapter.wait(handle, 0.1), ('timed_out', None, [None]))
         child.tree.terminate.assert_called_once_with('synthetic-wake', ['synthetic-process'])
         child.tree.confirm_none_survive.assert_called_once_with('synthetic-wake')
+        adapter.runner.branches.delete(handle.wake_id)
         self.assertFalse(handle.directory.exists())
 
     def test_output_limit_fails_on_either_stream(self):
@@ -111,6 +172,7 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual(adapter.wait(handle, 1), ('reply_failed', None, [None]))
                 child.tree.terminate.assert_called_once()
                 child.tree.confirm_none_survive.assert_called_once()
+                adapter.runner.branches.delete(handle.wake_id)
 
     def test_malformed_or_unknown_stream_discards_reply_and_usage(self):
         for provider, body in (('unknown', fixture('claude')), ('codex', fixture('codex') + b'{bad'),
@@ -127,24 +189,20 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(parse_cli_stream('claude', body), ('Synthetic Claude reply', [(11, 3), None]))
 
     def coordinator(self, child, **settings):
-        executable = self.root / 'codex'
-        executable.write_text('synthetic executable')
-        executable.chmod(0o700)
         cfg = {'enabled': True, 'state_dir': self.root / 'state',
                'wakes': {'codex': {'enabled': True, 'model': 'synthetic-model',
-                                   'codex_home': str(self.root / 'branch'), 'provider_version': 'synthetic',
-                                   'executable': str(executable)}}, **settings}
-        process_runner = child.runner(cfg['state_dir'] / 'wakes')
+                                   'provider_version': 'synthetic', 'transcripts': self.transcripts['codex'],
+                                   'executable': self.executables['codex']}}, **settings}
 
         def build_tree(*args, store, **kwargs):
             store.touch(mode=0o600)
             return child.tree
 
         with patch('agent_bridge.session_messaging.tracker.WakeProcessTree', side_effect=build_tree), \
-             patch.object(runner, 'ProcessRunner', return_value=process_runner) as runner_factory:
+             patch.object(runner, 'ProcessRunner', side_effect=lambda tree, **kwargs: child.runner(
+                 **{**kwargs, 'home': self.home})) as runner_factory:
             broker = launcher.build_broker(cfg, 8000)
-        # The launcher resolves the state dir (macOS temp dirs sit behind /var).
-        runner_factory.assert_called_once_with(child.tree, wake_root=Path(os.path.realpath(cfg['state_dir'])) / 'wakes')
+        self.assertEqual(runner_factory.call_args.kwargs['branches'].root, cfg['state_dir'] / 'wakes')
         coordinator = broker.wake_coordinator
         self.addCleanup(coordinator.lifecycle.close)
         self.assertIsInstance(coordinator.adapter.adapters['codex'], CodexAdapter)
@@ -157,18 +215,17 @@ class RunnerTests(unittest.TestCase):
         self.addCleanup(env.stop)
         registry = coordinator.registry
         registry.process_info = lambda pid: 'start'
-        sender = SessionRecord('claude', 'sender', 1, 2, 'fake', str(self.root), 'start')
-        target = SessionRecord('codex', 'target', 3, 4, 'fake', str(self.root), 'start')
+        sender = SessionRecord('claude', 'sender', 1, 2, 'fake', str(self.project), 'start')
+        target = SessionRecord('codex', 'target', 3, 4, self.executables['codex'], str(self.project), 'start')
         for record in (sender, target):
             mode = record.provider, 'tui'
-            registry.verified_modes[mode] = ['fake']
+            registry.verified_modes[mode] = [record.launch_path]
             self.assertTrue(registry.register(record, verified_mode=mode))
             registry.opt_in(record)
         gate = coordinator.provenance
         fingerprint = gate.fingerprint('codex_resume', 'codex', target.cwd)
         gate.record_negative_test('codex_resume', 'codex', fingerprint, 'a' * 64, cwd=target.cwd)
         coordinator.ownership = lambda record: 'closed'
-        coordinator.lifecycle.branches = Branches([])
         coordinator.adapter.input_parts = ('', '', '', '')
         coordinator.input_config = {'codex': {'tokenizer_byte_level': True, 'framing_allowance': 0}}
         coordinator.switches.approval_verifier = lambda reference: reference == 'synthetic-operator'
@@ -189,6 +246,22 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((coordinator.ledger.cap_tokens, coordinator.ledger.input_cap), (25, 50))
         self.assertFalse(coordinator.switches.global_enabled())
         self.assertFalse(coordinator.provenance.route_enabled('codex_resume', 'codex', self.root))
+
+    def test_preflight_failures_do_not_spawn_or_hold_a_branch(self):
+        child = FakeChild()
+        coordinator = self.coordinator(child)
+        pump = self.enable_synthetic_delivery(coordinator)
+        process_runner = coordinator.adapter.runner
+        for index, (owner, name) in enumerate(((process_runner, 'hooks'), (process_runner, 'egress'),
+                                                (runner, 'sandbox_command'))):
+            with self.subTest(name=name), patch.object(owner, name, side_effect=RuntimeError('unavailable')):
+                result = pump(f'thread-{index}')
+                self.assertEqual(result.outcome, 'refused')
+                self.assertTrue(result.released)
+                self.assertTrue(coordinator.lifecycle.branches.verify_gone(result.wake_id))
+                self.assertFalse(coordinator.ledger.has_calls(result.wake_id))
+        self.assertEqual(child.launches, [])
+        self.assertEqual(coordinator.lifecycle.active_wakes(), [])
 
     def test_missing_usage_disables_wake_until_operator_enables_it(self):
         missing = fixture('codex').splitlines()[:-1] + [b'{"type":"turn.completed"}']

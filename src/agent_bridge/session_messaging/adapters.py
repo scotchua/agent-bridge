@@ -26,6 +26,7 @@ class Launch:
     cwd: str
     stdin: str
     provider: str | None = None
+    session: object = None
 
 
 class CodexAdapter:
@@ -38,7 +39,7 @@ class CodexAdapter:
         return Launch(('codex', 'exec', 'resume', session_record.session_id,
                        '-m', self.model, '-c', 'sandbox_mode="danger-full-access"',
                        '-c', 'approval_policy="never"', '--json', '-'),
-                      launch_env({'CODEX_HOME': self.home}, allowed_overrides=('CODEX_HOME',)), session_record.cwd, prompt, 'codex')
+                      launch_env({'CODEX_HOME': self.home}, allowed_overrides=('CODEX_HOME',)), session_record.cwd, prompt, 'codex', session_record)
 
     def start(self, wake_id, session_record, prompt, ceiling):
         launch = self.build(session_record, prompt, ceiling)
@@ -72,9 +73,8 @@ class ClaudeAdapter:
             str(wake_dir), real_config_verified, runner)
 
     def build(self, session_record, prompt, ceiling):
-        if not self.real_config_verified:
-            # Stays False until R11-1 (a)-(e) are measured and reviewed; the
-            # flag is not evidence.
+        verified = self.real_config_verified
+        if (verified() if callable(verified) else verified) is not True:
             raise RuntimeError('Claude wakes unavailable: real config unverified')
         if session_record.provider != 'claude' or ceiling != 'read':
             raise ValueError('unsupported Claude wake')
@@ -83,7 +83,7 @@ class ClaudeAdapter:
                        '--allowedTools', 'Read,Grep,Glob',
                        '--disallowedTools', 'Bash,Edit,Write,NotebookEdit,Agent,Task',
                        '--output-format', 'stream-json', '--verbose', '--', prompt),
-                      launch_env(allowed_overrides=()), self.wake_dir, '', 'claude')
+                      launch_env(allowed_overrides=()), self.wake_dir, '', 'claude', session_record)
 
     def start(self, wake_id, session_record, prompt, ceiling):
         launch = self.build(session_record, prompt, ceiling)
@@ -111,6 +111,12 @@ class ProviderAdapters:
 
     def start(self, wake_id, session_record, prompt, ceiling):
         return self.adapters[session_record.provider].start(wake_id, session_record, prompt, ceiling)
+
+    def prepare(self, wake_id, session_record, prompt, ceiling):
+        return self.runner.prepare(self.build(session_record, prompt, ceiling), wake_id)
+
+    def start_prepared(self, prepared):
+        return self.runner.start_prepared(prepared)
 
     def wait(self, handle, timeout):
         return self.runner.wait(handle, timeout)

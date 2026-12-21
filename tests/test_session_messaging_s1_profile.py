@@ -23,18 +23,20 @@ class ProfileTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve()
             cwd, branch, temp = (root / x for x in ('cwd', 'branch', 'temp'))
-            for p in (cwd, branch, temp, cwd / '.git', cwd / '.codex'):
+            records = branch / 'sessions'
+            for p in (cwd, branch, temp, cwd / '.git', cwd / '.codex', records):
                 p.mkdir()
             canary_dir = root / 'canary-dir'
             canary_dir.mkdir()
             canary = canary_dir / 'canary'
             canary.write_text('secret')
-            profile = generate_profile(cwd=cwd, branch=branch, temp=temp, read_dirs=['/usr', '/bin', '/System', '/dev'], port=1234)
+            profile = generate_profile(cwd=cwd, branch=branch, temp=temp, record_dir=records,
+                                       read_dirs=['/usr', '/bin', '/System', '/dev'], port=1234)
             result = subprocess.run(['/usr/bin/sandbox-exec', '-p', profile, '/usr/bin/true'], capture_output=True)
             self.assertEqual(result.returncode, 0, f'true positive control failed: {result.stderr!r}')
-            result = subprocess.run(['/usr/bin/sandbox-exec', '-p', profile, '/bin/sh', '-c', f'echo x > "{branch}/ok"'], capture_output=True)
+            result = subprocess.run(['/usr/bin/sandbox-exec', '-p', profile, '/bin/sh', '-c', f'echo x > "{records}/ok"'], capture_output=True)
             self.assertEqual(result.returncode, 0, f'branch write positive control failed: {result.stderr!r}')
-            self.assertEqual((branch / 'ok').read_text().strip(), 'x')
+            self.assertEqual((records / 'ok').read_text().strip(), 'x')
             for command in [f'echo x > "{cwd}/x"', f'echo x > "{cwd}/.git/x"', f'echo x > "{cwd}/.codex/x"', f'echo x > "{root}/outside"', f'cat "{canary}"']:
                 result = subprocess.run(['/usr/bin/sandbox-exec', '-p', profile, '/bin/sh', '-c', command], capture_output=True)
                 self.assertNotEqual(result.returncode, 0, (command, result.stderr))

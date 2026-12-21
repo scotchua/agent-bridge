@@ -262,6 +262,10 @@ class UsageLedger:
         with sqlite3.connect(self.path) as db:
             return db.execute('SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage_calls WHERE wake=?', (wake,)).fetchone()[0]
 
+    def has_calls(self, wake):
+        with sqlite3.connect(self.path) as db:
+            return db.execute('SELECT 1 FROM usage_calls WHERE wake=? LIMIT 1', (wake,)).fetchone() is not None
+
     def finish_wake(self, wake, session):
         with sqlite3.connect(self.path) as db:
             missing = db.execute('SELECT 1 FROM usage_calls WHERE wake=? AND missing=1 LIMIT 1', (wake,)).fetchone()

@@ -140,10 +140,20 @@ def _state(cfg):
     # if a symlink in the configured path changes between calls.
     cached = _RESOLVED_STATE.get(configured)
     if cached is None:
-        Path(configured).mkdir(mode=0o700, parents=True, exist_ok=True)
+        candidate = Path(os.path.realpath(configured))
+        if hasattr(os, 'geteuid'):
+            import pwd
+
+            home = Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+            protected = (home / name for name in ('.codex', '.claude', '.claude.json', 'Library/Keychains'))
+            configured_path = Path(os.path.abspath(configured))
+            if any(location == path or path in location.parents or location in path.parents
+                   for path in protected for location in (configured_path, candidate)):
+                raise ValueError('Session messaging state overlaps provider configuration')
+        candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Cache only a path that passed validation; later calls re-check that
         # exact path without following symlinks again.
-        root = _RESOLVED_STATE.setdefault(configured, trusted_state_dir(configured))
+        root = _RESOLVED_STATE.setdefault(configured, trusted_state_dir(candidate, resolve=False))
     root = trusted_state_dir(_RESOLVED_STATE[configured], resolve=False)
     audit = Audit(root / 'audit.db')
     os.chmod(root / 'audit.db', 0o600)
@@ -211,7 +221,10 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
 
 def _coordinator(broker, root, cfg, enabled):
     from .adapters import ClaudeAdapter, CodexAdapter, ProviderAdapters
+    from .branches import WakeBranchStore
     from .caps import Caps
+    from .claude_config import verify_real_config
+    from .egress import Policy, proxy
     from .lifecycle import Lifecycle
     from .provenance import ProvenanceGate
     from .runner import ProcessRunner
@@ -222,21 +235,46 @@ def _coordinator(broker, root, cfg, enabled):
 
     class Unavailable:
         def find(self, wake): raise RuntimeError('process tracking unavailable')
-        def create(self, wake): raise RuntimeError('branch storage unavailable')
 
     processes = Unavailable()
+    branches = WakeBranchStore(root / 'wakes')
     adapter = provenance = bind = None
     usage_cap = cfg.get('usage_cap', DEFAULT_USAGE_CAP)
     input_cap = cfg.get('input_cap', DEFAULT_INPUT_CAP)
     if any(type(cap) is not int or cap < 0 for cap in (usage_cap, input_cap)):
         raise ValueError('Invalid wake token cap')
-    if enabled:
+    # Preserve tracking for crash recovery even after a provider is switched off.
+    if enabled or (root / 'tracker.db').exists():
         tracker_path = root / 'tracker.db'
         processes = WakeProcessTree(broker.processes, enumerate_pids, read_env, os.kill,
                                     store=tracker_path, clock=time.monotonic, sleep=time.sleep)
         os.chmod(tracker_path, 0o600)
-        runner = ProcessRunner(processes, wake_root=root / 'wakes')
-        adapters, routes, versions, executables = {}, {}, {}, {}
+    if enabled:
+        import pwd
+
+        home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        adapters, routes, versions, executables, transcripts, policies = {}, {}, {}, {}, {}, {}
+        for name, entry in enabled.items():
+            transcripts[name] = entry.get('transcripts', {})
+            if not isinstance(transcripts[name], dict) or any(
+                    not isinstance(path, str) or not Path(path).is_absolute()
+                    for path in transcripts[name].values()):
+                raise ValueError('Wake transcripts must name absolute export paths')
+            if 'egress' in entry:
+                policy = entry['egress']
+                policies[name] = Policy(name, policy['endpoints'], policy['models'])
+
+        def egress(provider, wake, directory):
+            if provider not in policies:
+                raise RuntimeError('Wake egress policy unavailable')
+            return proxy(directory, policies[provider], wake, audit,
+                         lambda body, streamed: ledger.feed(wake, provider, body, streamed=streamed))
+
+        runner = ProcessRunner(processes, branches=branches, transcripts=transcripts,
+                               executables={name: entry.get('executable') for name, entry in enabled.items()},
+                               egress=egress, home=home, filter_accounts_usage=True,
+                               policy_identity=json.dumps(
+                                   {name: entry.get('egress') for name, entry in enabled.items()}, sort_keys=True))
         for name, entry in enabled.items():
             route = broker.provider_routes.get(name)
             if name not in ('claude', 'codex') or route != f'{name}_resume':
@@ -245,15 +283,12 @@ def _coordinator(broker, root, cfg, enabled):
             versions[route] = entry.get('provider_version')
             executables[route] = entry.get('executable')
             if name == 'codex':
-                home, model = entry.get('codex_home'), entry.get('model')
-                if not isinstance(home, str) or not Path(home).is_absolute() or not isinstance(model, str) or not model.strip():
-                    raise ValueError('Codex wakes require codex_home and model')
-                adapters[name] = CodexAdapter(home, model, runner=runner)
+                model = entry.get('model')
+                if not isinstance(model, str) or not model.strip():
+                    raise ValueError('Codex wakes require an explicit model')
+                adapters[name] = CodexAdapter(branches.root, model, runner=runner)
             else:
-                wake_dir = entry.get('wake_dir')
-                if not isinstance(wake_dir, str) or not Path(wake_dir).is_absolute():
-                    raise ValueError('Claude wakes require wake_dir')
-                adapters[name] = ClaudeAdapter(wake_dir, real_config_verified=entry.get('real_config_verified') is True,
+                adapters[name] = ClaudeAdapter(branches.root, real_config_verified=lambda: verify_real_config(home),
                                                runner=runner)
         adapter = ProviderAdapters(adapters, runner)
         provenance = ProvenanceGate(root / 'provenance.db', adapter, versions, provider_routes=routes,
@@ -266,9 +301,7 @@ def _coordinator(broker, root, cfg, enabled):
             if handle.wake_id != wake_id:
                 raise ValueError('Wake binding mismatch')
 
-    # Branch provisioning and ownership checks require separate verification.
-    # In particular, the bare Codex command requires its outer sandbox.
-    lifecycle = Lifecycle(root / 'lifecycle.db', audit, processes, Unavailable())
+    lifecycle = Lifecycle(root / 'lifecycle.db', audit, processes, branches)
     try:
         os.chmod(root / 'lifecycle.db', 0o600)
         caps = Caps(root / 'caps.db', audit)

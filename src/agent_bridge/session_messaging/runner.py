@@ -1,17 +1,22 @@
 """Capture and account for a tracked wake launched by an authorized caller."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import sys
-import tempfile
+from types import MappingProxyType
 import time
 
 from . import tracker
 from .adapters import launch_env
+from .branches import private_directory
+from .claude_config import verify_real_config
+from .profile import SYSTEM_READ_DIRS, sandbox_command
 from .spawn import reap, spawn_wake
 from .usage import parse_cli_stream
+from .wake_hooks import hook_socket
 
 
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024  # per stream
@@ -28,33 +33,130 @@ class WakeHandle:
     streams: tuple
 
 
+@dataclass(frozen=True, eq=False)
+class PreparedWake:
+    wake_id: str
+    provider: str
+    directory: Path
+    argv: tuple
+    env: MappingProxyType
+    cwd: Path
+    stdin: str
+
+
 class ProcessRunner:
     def __init__(self, tree, *, spawn=spawn_wake, reap=reap, clock=time.monotonic,
-                 wake_root, sleep=time.sleep):
+                 branches, transcripts, executables, egress, home,
+                 hooks=hook_socket, sleep=time.sleep, filter_accounts_usage=False, policy_identity=''):
         self.tree, self.spawn, self.reap = tree, spawn, reap
         self.clock, self.sleep = clock, sleep
-        self.wake_root = Path(wake_root)
+        self.branches, self.transcripts = branches, transcripts
+        self.executables, self.egress, self.hooks = executables, egress, hooks
+        self.home = Path(home).resolve()
+        self.filter_accounts_usage = filter_accounts_usage
+        self.policy_identity = policy_identity
+        self._prepared = set()
+
+    def _protected_paths(self):
+        return tuple(self.home / name for name in (
+            '.codex', '.claude', '.claude.json', 'Library/Keychains', '.ssh', '.config'))
+
+    def provider_executable(self, launch):
+        executable = self.executables.get(launch.provider)
+        resolved = shutil.which(launch.argv[0], path=launch.env.get('PATH', ''))
+        if not isinstance(executable, str) or not Path(executable).is_absolute() or not resolved:
+            raise ValueError('Wake executable must be pinned')
+        executable = Path(executable).resolve(strict=True)
+        excluded = (*self._protected_paths(), self.branches.root.parent)
+        denied = (*excluded, *(path.resolve() for path in excluded))
+        if (Path(resolved).resolve() != executable
+                or any(executable == path or path in executable.parents for path in denied)):
+            raise ValueError('Wake executable does not match the pinned provider')
+        return executable
 
     def provenance_identity(self):
         digest = hashlib.sha256()
         system_transport = (self.spawn is spawn_wake and self.reap is reap
                             and type(self.tree) is tracker.WakeProcessTree)
         digest.update(f'{sys.platform}:{system_transport}'.encode('utf-8'))
-        for name in ('runner.py', 'spawn.py', 'tracker.py', 'usage.py'):
+        digest.update(str(self.filter_accounts_usage).encode('ascii'))
+        digest.update(self.policy_identity.encode('utf-8'))
+        for name in ('runner.py', 'spawn.py', 'tracker.py', 'usage.py', 'profile.py',
+                     'branches.py', 'claude_config.py', 'egress.py', 'wake_hooks.py', 'launcher.py'):
             with Path(__file__).with_name(name).open('rb') as source:
                 digest.update(hashlib.file_digest(source, 'sha256').digest())
         return digest.hexdigest()
 
+    @contextmanager
+    def prepare(self, launch, wake_id):
+        provider, session = launch.provider, launch.session
+        if provider not in ('codex', 'claude') or session is None or session.provider != provider:
+            raise ValueError('Invalid wake provider')
+        directory = self.branches.directory(wake_id)
+        branch, temp, capture = (private_directory(directory / name) for name in ('branch', 'tmp', 'capture'))
+        cwd = Path(session.cwd)
+        home = self.home
+        protected = self._protected_paths()
+        excluded = (*protected, self.branches.root.parent)
+        if not cwd.is_absolute() or not cwd.is_dir():
+            raise ValueError('Wake session needs an absolute directory')
+        cwd = cwd.resolve()
+        if any(cwd == path or cwd in path.parents or path in cwd.parents
+               for path in (*excluded, *(path.resolve() for path in excluded))):
+            raise ValueError('Wake session overlaps protected state')
+        executable = self.provider_executable(launch)
+        if Path(session.launch_path).resolve() != executable:
+            raise ValueError('Wake executable does not match the pinned provider')
+        source = self.transcripts.get(provider, {}).get(session.session_id)
+        if not source:
+            raise ValueError('No trusted transcript export for wake')
+        self.branches.stage(wake_id, provider, session.session_id, source)
+        env = launch_env(parent=launch.env, allowed_overrides=())
+        env.update(HOME=str(home), TMPDIR=str(temp))
+        read_files = [executable]
+        denied = [*protected]
+        if provider == 'codex':
+            env['CODEX_HOME'] = str(branch)
+        else:
+            if not verify_real_config(home):
+                raise ValueError('Claude real config metadata is unverified')
+            read_files.append(home / '.claude.json')
+            denied.remove(home / '.claude.json')
+        with ExitStack() as resources:
+            hook_path = resources.enter_context(self.hooks(launch, wake_id, directory))
+            proxy = resources.enter_context(self.egress(provider, wake_id, directory))
+            endpoint = f'http://127.0.0.1:{proxy.port}'
+            env.update(HTTPS_PROXY=endpoint, HTTP_PROXY=endpoint, https_proxy=endpoint,
+                       http_proxy=endpoint, SSL_CERT_FILE=str(proxy.certificate),
+                       NODE_EXTRA_CA_CERTS=str(proxy.certificate))
+            argv = sandbox_command(
+                (str(executable), *launch.argv[1:]), cwd=cwd, branch=branch, temp=temp,
+                read_files=[*read_files, proxy.certificate], read_dirs=SYSTEM_READ_DIRS,
+                port=proxy.port, hook_socket=hook_path, deny_reads=denied,
+                record_dir=branch / 'sessions' if provider == 'codex' else None)
+            env = tracker.launch_env(env, tracker.new_marker())
+            prepared = PreparedWake(wake_id, provider, capture, argv, MappingProxyType(env),
+                                    cwd if provider == 'codex' else branch, launch.stdin)
+            self._prepared.add(prepared)
+            try:
+                yield prepared
+            finally:
+                self._prepared.discard(prepared)
+
     def start(self, launch, wake_id):
-        self.wake_root.mkdir(mode=0o700, exist_ok=True)
-        provider = launch.provider or Path(launch.argv[0]).name
-        overrides = ('CODEX_HOME',) if provider == 'codex' else ()
-        base_env = launch_env(launch.env, parent=launch.env, allowed_overrides=overrides)
-        env = tracker.launch_env(base_env, tracker.new_marker())
+        with ExitStack() as resources:
+            prepared = resources.enter_context(self.prepare(launch, wake_id))
+            return self.start_prepared(prepared, resources.pop_all())
+
+    def start_prepared(self, prepared, preparation_resources=None):
+        wake_id, provider, directory = prepared.wake_id, prepared.provider, prepared.directory
         with ExitStack() as resources, ExitStack() as child_fds:
-            directory = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix='wake-', dir=self.wake_root)))
+            if preparation_resources is not None:
+                resources.enter_context(preparation_resources)
+            self._prepared.remove(prepared)
             stdin = directory / 'stdin'
-            stdin.write_text(launch.stdin, encoding='utf-8')
+            with stdin.open('x', encoding='utf-8') as request:
+                request.write(prepared.stdin)
             source = child_fds.enter_context(stdin.open('rb'))
             streams, writers = [], []
             # Pipes let the parent enforce a hard bound on the capture files
@@ -67,7 +169,7 @@ class ProcessRunner:
                 os.set_blocking(reader, False)
                 streams.append((reader, output))
                 writers.append(writer)
-            pid = self.spawn(launch.argv, env, launch.cwd, stdin=source.fileno(),
+            pid = self.spawn(prepared.argv, dict(prepared.env), os.fspath(prepared.cwd), stdin=source.fileno(),
                              stdout=writers[0], stderr=writers[1])
             try:
                 self.tree.bind_launch(wake_id, pid)

@@ -1,7 +1,7 @@
+from contextlib import nullcontext
 import os
 import socket
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -113,22 +113,30 @@ class SecurityPassTests(unittest.TestCase):
         from agent_bridge.session_messaging import launcher
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, 's')
-            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            server.bind(path); server.listen()
-            got = []
-            def accept():
-                conn, _ = server.accept()
-                conn.settimeout(0.5)
-                try:
-                    got.append(conn.recv(100))
-                except OSError:
-                    got.append(b'')
-                conn.close()
-            t = threading.Thread(target=accept, daemon=True); t.start()
             with patch('agent_bridge.session_messaging.broker.PeerCredentials.uid', return_value=os.geteuid() + 1):
-                self.assertIsNone(launcher.request(path, {'secret': 'body'}))
-            t.join(2); server.close()
-            self.assertEqual(got, [b''])
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                    try:
+                        server.bind(path)
+                    except PermissionError:
+                        # Restricted offline hosts may allow Unix socketpairs
+                        # but refuse named binds. Keep the real byte check.
+                        client, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                        with client, peer:
+                            connected = SimpleNamespace(connect=lambda _: None, settimeout=client.settimeout,
+                                                        sendall=client.sendall, recv=client.recv)
+                            sockets = SimpleNamespace(AF_UNIX=socket.AF_UNIX, SOCK_STREAM=socket.SOCK_STREAM,
+                                                      socket=lambda *_: nullcontext(connected))
+                            with patch.object(launcher, 'socket', sockets):
+                                self.assertIsNone(launcher.request(path, {'secret': 'body'}))
+                            client.shutdown(socket.SHUT_WR)
+                            self.assertEqual(peer.recv(100), b'')
+                        return
+                    server.listen()
+                    self.assertIsNone(launcher.request(path, {'secret': 'body'}))
+                    conn, _ = server.accept()
+                    with conn:
+                        conn.settimeout(0.5)
+                        self.assertEqual(conn.recv(100), b'')
 
     def test_peer_uid_reads_this_account(self):
         from agent_bridge.session_messaging.broker import PeerCredentials
