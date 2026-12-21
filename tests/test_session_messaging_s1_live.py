@@ -169,6 +169,15 @@ class ScratchWake:
                  patch('agent_bridge.session_messaging.tracker.enumerate_pids', side_effect=lambda: list(self.host)):
                 self.broker = launcher.build_broker(self.cfg, 8000)
         self.coordinator = self.broker.wake_coordinator
+        if live:
+            # The target session is synthetic and lives only in this scratch
+            # registry. Scope the ownership scan to the scratch host, so the
+            # operator's own unregistered sessions do not read as 'unknown'.
+            # The wake itself still runs on the real process table.
+            def scoped_ownership(target):
+                with patch.object(self.broker, 'processes', self.fixture_table):
+                    return self.broker.session_ownership(target, lambda: list(self.host))
+            self.coordinator.ownership = scoped_ownership
         self.test.addCleanup(self.coordinator.lifecycle.close)
         self.live = live
         self.switches = self.broker.switches
@@ -402,8 +411,8 @@ class ClaudeWakeHarness:
             argv, env = prepared.argv, prepared.env
             assert_closed_origin(self, scratch.coordinator.provenance, CLAUDE_ROUTE, (argv, env))
             self.assertEqual(argv[0], profile.SANDBOX_EXEC)
-            self.assertEqual(argv.count('--setting-sources'), 1)
-            self.assertEqual(argv[argv.index('--setting-sources') + 1], '')
+            self.assertEqual(argv.count('--setting-sources='), 1)
+            self.assertNotIn('', argv)
             self.assertIn('--strict-mcp-config', argv)
             self.assertEqual(argv.count('--mcp-config'), 1)
             self.assertEqual(json.loads(argv[argv.index('--mcp-config') + 1]), {'mcpServers': {}})

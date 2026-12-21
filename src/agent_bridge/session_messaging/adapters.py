@@ -81,7 +81,9 @@ class ClaudeAdapter:
         if session_record.provider != 'claude' or ceiling != 'read':
             raise ValueError('unsupported Claude wake')
         return Launch(('claude', '-p', '--no-session-persistence', '--add-dir', session_record.cwd,
-                       '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+                       # One token: the macOS process reader refuses an empty
+                       # argument, so a bare '' would hide the wake process.
+                       '--setting-sources=', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
                        '--tools', ','.join(sorted(CLAUDE_READ_TOOLS)),
                        '--allowedTools', 'Read,Grep,Glob',
                        '--disallowedTools', 'Bash,Edit,Write,NotebookEdit,Agent,Task',

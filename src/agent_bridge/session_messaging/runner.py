@@ -206,7 +206,9 @@ class ProcessRunner:
         transcript = self.branches.stage(wake_id, provider, session.session_id, source)
         stdin = launch.stdin
         env = launch_env(parent=launch.env, allowed_overrides=())
-        env.update(HOME=str(home), TMPDIR=str(temp))
+        # The sandbox matches real paths and denies reading symlinks such as
+        # /var and /tmp, so hand the provider the resolved temp path.
+        env.update(HOME=str(home), TMPDIR=str(temp.resolve()))
         read_files = [executable]
         denied = [*protected]
         if provider == 'codex':
@@ -218,6 +220,14 @@ class ProcessRunner:
                 raise ValueError('Claude real config metadata is unverified')
             read_files.append(home / '.claude.json')
             denied.remove(home / '.claude.json')
+            # Claude otherwise writes under a fixed /tmp/claude-<uid> path,
+            # which the sandbox denies. Keep its scratch files in the wake.
+            env['CLAUDE_CODE_TMPDIR'] = str(temp.resolve())
+            # Telemetry and error reporting are not model calls; the egress
+            # filter refuses them, so the wake does not send them at all.
+            env['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'] = '1'
+            env['DISABLE_TELEMETRY'] = '1'
+            env['DISABLE_ERROR_REPORTING'] = '1'
             stdin = _claude_prompt(transcript, stdin, self.input_cap)
         with ExitStack() as resources:
             checks = ToolChecks(self.tree, wake_id, provider)
