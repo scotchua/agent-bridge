@@ -68,13 +68,13 @@ class MessageStore:
             # wake_mark is cleared by any manual read, so a person's read is never undone.
             return db.execute('UPDATE messages SET delivered=NULL, wake_mark=NULL WHERE id=? AND target=? AND wake_mark=? AND body IS NOT NULL', (message_id, target_session, stamp)).rowcount == 1
 
-    def recover_unlaunched(self, was_launched):
-        """Requeue messages marked for a wake that never reached launch. The
+    def recover_undelivered(self, was_started):
+        """Requeue messages marked for a wake that never received them. The
         caller owns the lifecycle, so no such wake can still be starting."""
         with sqlite3.connect(self.path) as db:
             rows = db.execute('SELECT id, target, wake_mark, wake_id FROM messages WHERE wake_mark IS NOT NULL AND wake_id IS NOT NULL AND body IS NOT NULL').fetchall()
         for message_id, target, stamp, wake in rows:
-            if not was_launched(wake):
+            if not was_started(wake):
                 self.unmark(message_id, target, stamp)
 
     def pending_wakes(self):

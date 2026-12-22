@@ -31,6 +31,21 @@ class ProfileTest(unittest.TestCase):
         self.assertNotIn('(allow mach-lookup', codex)
         self.assertEqual([line for line in claude.splitlines() if line.startswith('(allow mach-lookup')], [lookup])
 
+    def test_an_approved_path_that_changes_kind_or_target_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            cwd = root / 'cwd'
+            for p in (cwd, cwd / 'docs', cwd / 'was-file'):
+                p.mkdir()
+            (cwd / 'sample.txt').write_text('content')
+            (cwd / 'swapped').symlink_to(cwd / 'sample.txt')
+            args = dict(cwd=cwd, branch=root / 'branch', temp=root / 'temp', port=1234, provider='claude')
+            text = generate_profile(**args, approved_reads=[f'{cwd}/sample.txt', f'{cwd}/docs/'])
+            self.assertIn(f'(literal "{cwd}/sample.txt") (subpath "{cwd}/docs")', text)
+            for path in ('was-file', 'sample.txt/', 'swapped', 'missing'):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'changed after it was approved'):
+                    generate_profile(**args, approved_reads=[f'{cwd}/{path}'])
+
     @unittest.skipUnless(os.environ.get('SESSION_MESSAGING_PROFILE_TESTS') == '1' and os.path.isfile('/usr/bin/sandbox-exec'), 'requires sandbox-exec and SESSION_MESSAGING_PROFILE_TESTS=1')
     def test_claude_reads_only_approved_paths_and_runs_only_listed_programs(self):
         with tempfile.TemporaryDirectory() as d:
@@ -46,7 +61,7 @@ class ProfileTest(unittest.TestCase):
             profile = generate_profile(
                 cwd=cwd, branch=branch, temp=temp, port=1234, provider='claude',
                 read_files=['/bin/sh', '/bin/bash', '/bin/cat', '/bin/ls', '/private/var/select/sh'],
-                read_dirs=['/usr/lib', '/System', '/dev'], approved_reads=[cwd / 'sample.txt', cwd / 'docs'],
+                read_dirs=['/usr/lib', '/System', '/dev'], approved_reads=[f'{cwd}/sample.txt', f'{cwd}/docs/'],
                 exec_files=['/bin/sh', '/bin/bash', '/bin/cat'],
                 deny_reads=[root / '.claude.json', branch / 'export.jsonl'])
 

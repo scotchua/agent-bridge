@@ -16,6 +16,7 @@ from agent_bridge.session_messaging.audit import Audit
 from agent_bridge.session_messaging.branches import WakeBranchStore
 from agent_bridge.session_messaging.egress import ProxyEndpoint
 from agent_bridge.session_messaging.registry import SessionRecord
+from agent_bridge.session_messaging.spawn import NotStarted
 from agent_bridge.session_messaging.tracker import MARKER_VAR
 from agent_bridge.session_messaging.usage import parse_cli_stream
 from agent_bridge.session_messaging.wake_hooks import install
@@ -41,12 +42,28 @@ class FakeChild:
         self.kill = Mock()  # the child pid is made up: never signal it
 
     def spawn(self, argv, env, cwd, *, stdin, stdout, stderr):
-        self.launches.append((argv, env, cwd, os.read(stdin, 4096)))
+        self.launches.append((argv, env, cwd, b''))
+        self.stdin = os.dup(stdin)
+        os.set_blocking(self.stdin, False)
         os.write(stdout, self.stdout)
         os.write(stderr, self.stderr)
         return 42
 
+    def read_input(self):
+        """Take what the runner has sent so far; None until it closes the pipe."""
+        try:
+            while chunk := os.read(self.stdin, 65536):
+                *launch, received = self.launches[-1]
+                self.launches[-1] = (*launch, received + chunk)
+        except BlockingIOError:
+            return None
+        os.close(self.stdin)
+        self.stdin = None
+        return self.launches[-1][3]
+
     def reap(self, pid, *, block):
+        if self.stdin is not None:
+            self.read_input()
         if block and not self.kill.called:
             raise AssertionError('Blocking reap')
         return (pid, 0) if self.done else (0, 0)
@@ -94,12 +111,13 @@ class RunnerTests(unittest.TestCase):
             self.executables[provider] = str(executable)
         codex = self.root / 'rollout-2026-01-02T03-04-05-synthetic-session.jsonl'
         claude = self.root / 'synthetic-session.jsonl'
+        # The session's own record comes first: an export is a later copy of it.
+        self.live_record = approved_reads.live_transcript(self.home, self.project, 'synthetic-session')
+        self.live_record.parent.mkdir(parents=True)
+        self.live_record.write_text('{"synthetic":true}\n')
         for export in (codex, claude):
             export.touch(mode=0o600)
             export.write_text('{"synthetic":true}\n')
-        self.live_record = approved_reads.live_transcript(self.home, self.project, 'synthetic-session')
-        self.live_record.parent.mkdir(parents=True)
-        self.live_record.write_bytes(claude.read_bytes())
         self.transcripts = {'codex': {'synthetic-session': str(codex), 'target': str(
             self.root / 'rollout-2026-01-02T03-04-05-target.jsonl')},
                             'claude': {'synthetic-session': str(claude)}}
@@ -111,7 +129,7 @@ class RunnerTests(unittest.TestCase):
         sandbox.start()
         self.addCleanup(sandbox.stop)
 
-    def launch(self, provider, child):
+    def launch(self, provider, child, prompt='Synthetic prompt'):
         state = self.root / 'state'
         state.mkdir(exist_ok=True)
         branches = WakeBranchStore(state / 'wakes')
@@ -129,7 +147,7 @@ class RunnerTests(unittest.TestCase):
         env = {'PATH': str(self.root), 'CLAUDE_CONFIG_DIR': 'ignored', 'CODEX_HOME': 'ignored',
                'CLAUDE_CODE_OAUTH_TOKEN': 'synthetic', 'OPENAI_API_KEY': 'synthetic'}
         with patch.dict(os.environ, env, clear=True):
-            handle = adapter.start('synthetic-wake', session, 'Synthetic prompt', ceiling)
+            handle = adapter.start('synthetic-wake', session, prompt, ceiling)
         self.addCleanup(handle.resources.close)
         return adapter, handle
 
@@ -141,11 +159,14 @@ class RunnerTests(unittest.TestCase):
                 adapter, handle = self.launch(provider, child)
                 self.assertEqual(stat.S_IMODE(handle.directory.stat().st_mode), 0o700)
                 child.tree.bind_launch.assert_called_once_with('synthetic-wake', 42)
+                # Nothing is sent until the launch is recorded and wait() runs.
+                self.assertIsNone(child.read_input())
+                self.assertEqual(child.launches[0][3], b'')
+                self.assertEqual(adapter.wait(handle, 1), ('reply_posted', reply, usages))
                 argv, env, cwd, stdin = child.launches[0]
                 self.assertEqual(argv[:2], (profile.SANDBOX_EXEC, '-p'))
                 self.assertEqual(argv[3], self.executables[provider])
                 self.assertIn('(deny network*)', argv[2])
-                self.assertEqual((handle.directory / 'stdin').read_bytes(), stdin)
                 self.assertTrue(env.pop(MARKER_VAR))
                 self.assertEqual(env['PATH'], str(self.root))
                 self.assertEqual(env['HOME'], str(self.home))
@@ -178,17 +199,42 @@ class RunnerTests(unittest.TestCase):
                     self.assertTrue((Path(cwd) / 'synthetic-session.jsonl').is_file())
                     self.assertIn('--verbose', argv)
                     self.assertEqual(argv[4:6], ('--settings', str(Path(cwd) / 'settings.json')))
-                self.assertEqual(adapter.wait(handle, 1), ('reply_posted', reply, usages))
                 adapter.runner.branches.delete(handle.wake_id)
                 self.assertFalse(handle.directory.exists())
 
     def test_claude_wake_refuses_an_export_older_than_the_session(self):
-        with self.live_record.open('a') as record:
-            record.write('{"later":true}\n')
+        original = self.live_record.read_bytes()
+        for later in (original + b'{"later":true}\n', original.replace(b'true', b'null')):
+            with self.subTest(same_size=len(later) == len(original)):
+                self.live_record.write_bytes(later)
+                child = FakeChild(fixture('claude'))
+                with self.assertRaisesRegex(ValueError, 'older than the session'):
+                    self.launch('claude', child)
+                self.assertEqual(child.launches, [])
+                WakeBranchStore(self.root / 'state' / 'wakes').delete('synthetic-wake')
+
+    def test_session_that_moves_on_during_preparation_is_not_started(self):
+        checks = iter((True, False))
         child = FakeChild(fixture('claude'))
-        with self.assertRaisesRegex(ValueError, 'older than the session'):
-            self.launch('claude', child)
+        with patch.object(approved_reads, 'export_is_current', lambda *args: next(checks)):
+            with self.assertRaises(NotStarted):
+                self.launch('claude', child)
         self.assertEqual(child.launches, [])
+
+    def test_a_prompt_larger_than_the_pipe_arrives_whole(self):
+        child = FakeChild(fixture('codex'))
+        adapter, handle = self.launch('codex', child, prompt='x' * 1_000_000)
+        child.done = False
+        reap = child.reap
+
+        def finish(pid, *, block):
+            reap(pid, block=block)
+            child.done = child.stdin is None
+            return reap(pid, block=block)
+
+        adapter.runner.reap = finish
+        self.assertEqual(adapter.wait(handle, 60)[0], 'reply_posted')
+        self.assertEqual(len(child.launches[0][3]), 1_000_000)
 
     def test_unbound_child_is_killed_and_reaped(self):
         child = FakeChild(fixture('codex'))

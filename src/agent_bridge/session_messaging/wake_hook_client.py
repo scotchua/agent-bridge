@@ -24,7 +24,8 @@ def _approved(value, cwd, approved):
     if not isinstance(value, str) or not value or not isinstance(cwd, str) or not os.path.isabs(cwd):
         return False
     path = os.path.realpath(os.path.join(cwd, value))
-    return any(path == entry or path.startswith(entry.rstrip('/') + '/') for entry in approved)
+    # Only an entry approved as a folder, marked by its slash, covers more.
+    return any((path + '/').startswith(entry) if entry.endswith('/') else path == entry for entry in approved)
 
 
 def _confined(pattern):

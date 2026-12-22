@@ -383,16 +383,29 @@ class InspectionTests(unittest.TestCase):
         self.audit.assert_called_once_with(None, None, None, False, reason='usage', fields=())
 
     def test_provider_refusal_is_not_unknown_usage(self):
-        response = Mock(status=529, length=0, headers={'Content-Type': 'application/json'})
-        response.read.return_value = b'{}'
-        upstream = Mock()
-        upstream.wrap_socket.return_value = FakeConnection(b'')
+        def error(kind, **extra):
+            return json.dumps({'type': 'error', 'error': {'type': kind}, **extra}).encode()
+
         address = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, ('93.184.216.34', 443))
-        with patch.object(egress, 'resolve_upstream', return_value=address), \
-             patch.object(egress.socket, 'socket'), \
-             patch.object(egress.http.client, 'HTTPResponse', return_value=nullcontext(response)):
-            egress._forward(self.host, '/v1/messages', b'{}', (), upstream, self.usage, Mock())
-        self.usage.assert_called_once_with(None, False, rejected=True)
+        for status, body, unused in ((529, error('overloaded_error'), True), (429, error('rate_limit_error'), True),
+                                     (529, b'{}', False), (529, b'not json', False),
+                                     (402, error('billing_error'), False), (500, error('api_error'), False),
+                                     (429, error('overloaded_error'), False),
+                                     (429, error('rate_limit_error', usage={'input_tokens': 5}), False)):
+            with self.subTest(status=status, body=body):
+                self.usage.reset_mock()
+                response = Mock(status=status, length=0, headers={'Content-Type': 'application/json'})
+                response.read.return_value = body
+                upstream = Mock()
+                upstream.wrap_socket.return_value = FakeConnection(b'')
+                with patch.object(egress, 'resolve_upstream', return_value=address), \
+                     patch.object(egress.socket, 'socket'), \
+                     patch.object(egress.http.client, 'HTTPResponse', return_value=nullcontext(response)):
+                    egress._forward('api.anthropic.com', '/v1/messages', b'{}', (), upstream, self.usage, Mock())
+                if unused:
+                    self.usage.assert_called_once_with(None, False, rejected=True)
+                else:
+                    self.usage.assert_called_once_with(body, False)
 
     def test_forward_keeps_the_transport_error_when_usage_fails(self):
         upstream = Mock()

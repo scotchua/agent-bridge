@@ -264,11 +264,51 @@ def _untracked(connection):
     return nullcontext(lambda: None)
 
 
+def _resolve(host):
+    """A stalled lookup cannot be interrupted, so stop waiting for it instead."""
+    answer = queue.SimpleQueue()
+
+    def look_up():
+        try:
+            answer.put((resolve_upstream(host), None))
+        except Exception as exc:
+            answer.put((None, exc))
+
+    threading.Thread(target=look_up, daemon=True).start()
+    try:
+        address, error = answer.get(timeout=TIMEOUT)
+    except queue.Empty:
+        raise Refused('Upstream lookup timed out') from None
+    if error is not None:
+        raise error
+    return address
+
+
+# Refusals the provider documents as made before a request runs. Any other
+# error, such as a billing error or a server fault, may follow billed work.
+UNUSED_ERRORS = {
+    400: 'invalid_request_error', 401: 'authentication_error', 403: 'permission_error', 404: 'not_found_error',
+    413: 'request_too_large', 429: 'rate_limit_error', 529: 'overloaded_error',
+}
+
+
+def _refused_unused(host, status, body):
+    if host != 'api.anthropic.com' or status not in UNUSED_ERRORS:
+        return False
+    try:
+        value = json.loads(body)
+        return (value['type'] == 'error' and value['error']['type'] == UNUSED_ERRORS[status]
+                and b'"usage"' not in body)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return False
+
+
 def _forward(host, path, body, headers, context, usage, authorize, *, track=_untracked):
-    family, kind, proto, address = resolve_upstream(host)
+    family, kind, proto, address = _resolve(host)
     media = b''
     try:
         with socket.socket(family, kind, proto) as connection, track(connection) as check_open:
+            check_open()  # the wake may have ended during the lookup
             connection.settimeout(TIMEOUT)
             connection.connect(address)
             with context.wrap_socket(connection, server_hostname=host) as tls:
@@ -295,12 +335,13 @@ def _forward(host, path, body, headers, context, usage, authorize, *, track=_unt
             # Inspection marks the proxy failed based on the original error.
             pass
         raise
-    if status >= 400:
-        # The provider refused the call, so nothing was used. Counting it as
-        # unknown usage would turn the session off on one overload reply.
+    if _refused_unused(host, status, reply):
+        # Counting this as unknown usage would turn the session off on one
+        # overload reply.
         usage(None, False, rejected=True)
     else:
-        usage(reply if 200 <= status < 300 else None, media == b'text/event-stream')
+        # An error without a usage report is recorded as unknown.
+        usage(None if 300 <= status < 400 else reply, media == b'text/event-stream')
     return (f'HTTP/1.1 {status} Model response\r\nContent-Length: {len(reply)}\r\n'
             'Connection: close\r\nContent-Type: '.encode() + media + b'\r\n\r\n' + reply)
 
@@ -468,15 +509,18 @@ class _Admission:
 
     def __init__(self, listeners, token, audit, accept):
         self.listeners, self.token, self.audit, self.accept = listeners, token, audit, accept
-        self.waiting, self.reported = {}, False
+        self.waiting, self.refused = {}, False
 
     def poll(self, timeout):
         ready, _, _ = select.select([*self.listeners, *self.waiting], [], [], timeout)
+        # Those already waiting go first, so a newcomer cannot displace a wake
+        # connection whose token has arrived.
+        for source in ready:
+            if source in self.waiting:
+                self._read(source)
         for source in ready:
             if source in self.listeners:
                 self._connect(source)
-            elif source in self.waiting:
-                self._read(source)
         now = time.monotonic()
         for conn in [conn for conn, (deadline, _) in self.waiting.items() if now >= deadline]:
             self._refuse(conn)
@@ -488,7 +532,10 @@ class _Admission:
             return
         conn.setblocking(False)
         if len(self.waiting) >= MAX_WAITING:
-            self._refuse(next(iter(self.waiting)))
+            oldest = next(iter(self.waiting))
+            self._read(oldest)  # its token may have arrived just now
+            if oldest in self.waiting:
+                self._refuse(oldest)
         self.waiting[conn] = (time.monotonic() + AUTH_TIMEOUT, bytearray())
 
     def _read(self, conn):
@@ -519,18 +566,19 @@ class _Admission:
                           b'Content-Length: 0\r\nConnection: close\r\n\r\n')
             except OSError:
                 pass
-        # One record per wake: an outsider must not fill the audit store, nor
-        # end the wake by making the write fail.
-        if not self.reported:
-            self.reported = True
-            try:
-                self.audit(None, None, None, False, reason='proxy_auth')
-            except Exception:
-                pass
+        self.refused = True
 
     def close(self):
         for conn in self.waiting:
             conn.close()
+        # One record per wake, written once nobody is waiting: an outsider must
+        # not fill the audit store, slow the wake, or end it by making the
+        # write fail.
+        if self.refused:
+            try:
+                self.audit(None, None, None, False, reason='proxy_auth')
+            except Exception:
+                pass
 
 
 @contextmanager

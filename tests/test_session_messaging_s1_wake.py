@@ -3,8 +3,9 @@ import threading
 import unittest
 import sqlite3
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from agent_bridge.session_messaging.spawn import NotStarted
 from agent_bridge.session_messaging.audit import Audit, is_approval_evidence
 from agent_bridge.session_messaging.caps import Caps
 from agent_bridge.session_messaging.lifecycle import Lifecycle
@@ -351,17 +352,35 @@ class WakeTests(unittest.TestCase):
         with sqlite3.connect(self.messages.path) as db:
             self.assertEqual(db.execute('SELECT delivered, held FROM messages WHERE id=?', (self.mid,)).fetchone(), (None, None))
 
-    def test_restart_requeues_only_messages_whose_wake_never_launched(self):
-        launched = set()
-        for wake in ('launched', 'unlaunched'):
-            self.assertIsNotNone(self.messages.mark_delivered(self.mid, 'target', wake=wake))
-            launched.add('launched')
-            self.messages.recover_unlaunched(launched.__contains__)
-            with sqlite3.connect(self.messages.path) as db:
-                delivered = db.execute('SELECT delivered FROM messages WHERE id=?', (self.mid,)).fetchone()[0]
-                self.assertEqual(delivered is None, wake == 'unlaunched')
-                db.execute('UPDATE messages SET delivered=NULL, wake_mark=NULL')
-        self.assertFalse(self.coordinator.lifecycle.was_launched('unlaunched'))
+    def delivered(self):
+        with sqlite3.connect(self.messages.path) as db:
+            return db.execute('SELECT delivered FROM messages WHERE id=?', (self.mid,)).fetchone()[0] is not None
+
+    def test_restart_requeues_a_message_no_provider_could_have_received(self):
+        """Crash at each real step of a launch: only a committed start counts."""
+        lifecycle = self.coordinator.lifecycle
+        steps = (lambda wake: lifecycle.running(wake), lambda wake: lifecycle.launching(wake, 'claude'),
+                 lambda wake: lifecycle.launched(wake))
+        for reached in range(len(steps) + 1):
+            with self.subTest(steps=reached):
+                wake = f'crashed-{reached}'
+                self.assertTrue(lifecycle.acquire(f'other-{reached}', wake))
+                self.assertIsNotNone(self.messages.mark_delivered(self.mid, 'target', wake=wake))
+                for step in steps[:reached]:
+                    step(wake)
+                self.messages.recover_undelivered(lifecycle.was_started)
+                self.assertEqual(self.delivered(), reached == len(steps))
+
+    def test_launch_that_creates_no_process_requeues_and_releases(self):
+        self.adapter.start = Mock(side_effect=NotStarted('synthetic'))
+        result = self.deliver()
+        self.assertEqual((result.outcome, result.released), ('refused', True))
+        self.assertFalse(self.delivered())
+        self.assertTrue(self.switches.is_enabled('target'))
+        self.assertEqual(self.coordinator.lifecycle.active_wakes(), [])
+        self.assertIsNone(self.coordinator.ledger.shutoff_reason('target'))
+        del self.adapter.start
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
 
     def test_manual_read_during_preparation_is_not_undone(self):
         """S1R-3 (Codex r4): a person's read during preparation wins; the wake defers."""

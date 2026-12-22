@@ -8,6 +8,7 @@ from typing import Protocol
 
 from .messages import WITHHELD
 from . import screen
+from .spawn import NotStarted
 from .usage import InputBoundExceeded, UsageLedger, bound_input, bound_measured_input
 from .wake_hooks import HookTrustUnavailable
 
@@ -67,9 +68,9 @@ class WakeCoordinator:
         self.cancel_poll = 0.5
         self.lifecycle.accounting_recover = self._recover_accounting
         self.lifecycle.recover()
-        # A crash between marking a message and launching its wake would
+        # A crash between marking a message and its wake receiving it would
         # otherwise lose the message silently.
-        self.messages.recover_unlaunched(self.lifecycle.was_launched)
+        self.messages.recover_undelivered(self.lifecycle.was_started)
 
     def _wake_lock(self, wake):
         with self._locks_guard:
@@ -306,7 +307,19 @@ class WakeCoordinator:
                         self.bind(wake_id, handle)
                         bound = True
                     self.lifecycle.launched(wake_id)
+                except NotStarted:
+                    # No process exists: put the message back and let go.
+                    self.lifecycle.not_started(wake_id)
+                    run_started = False
+                    self.messages.unmark(message_id, target_session_id, stamp)
+                    self.audit.append('wake_refuse', hashlib.sha256(wake_id.encode()).hexdigest(),
+                                      'safety_unavailable')
+                    resources.close()
+                    return WakeResult('refused', self.lifecycle.finish(wake_id), wake_id)
                 except Exception:
+                    # The provider gets its input only in wait(), so whatever
+                    # was created here never received the message.
+                    self.messages.unmark(message_id, target_session_id, stamp)
                     if not bound:
                         unbound = True
                         self.lifecycle.hold_unconfirmed(wake_id)

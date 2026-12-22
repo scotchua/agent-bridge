@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 import sqlite3
@@ -18,9 +19,22 @@ class SessionRecord:
     provider_start: str = ""
 
 
+def pid_absent(pid):
+    if os.name != 'posix':
+        return False  # signal 0 would end a Windows process
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
 class Registry:
-    def __init__(self, path, audit, verified_paths=(), *, process_info=lambda pid: None, approval_verifier=lambda reference: False, providers=None):
+    def __init__(self, path, audit, verified_paths=(), *, process_info=lambda pid: None, approval_verifier=lambda reference: False, providers=None, pid_absent=pid_absent):
         self.path, self.audit = Path(path), audit
+        self.pid_absent = pid_absent
         self.process_info, self.approval_verifier = process_info, approval_verifier
         self.providers = providers if providers is not None else {'claude': ('read', {'read', 'write'}), 'codex': ('read-only', {'read-only', 'workspace-write'})}
         self.verified_paths = frozenset(verified_paths)
@@ -87,9 +101,12 @@ class Registry:
 
     def _ended(self, pid, start):
         try:
-            return self.process_info(pid) != start
+            current = self.process_info(pid)
         except Exception:
             return False
+        # No details can mean a live process that could not be read, so only
+        # the kernel's word that the pid is gone counts as an exit.
+        return self.pid_absent(pid) if current is None else current != start
 
     def lookup_session_by_pid(self, pid):
         with sqlite3.connect(self.path) as db:

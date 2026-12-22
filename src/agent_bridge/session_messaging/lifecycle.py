@@ -213,6 +213,11 @@ class Lifecycle:
                 db.execute("INSERT OR IGNORE INTO accounting_pending SELECT wake, 'unknown' FROM wakes WHERE state IN ('running', 'launching', 'ended', 'cleaned')")
                 db.execute("INSERT OR IGNORE INTO launched_wakes SELECT wake FROM wakes WHERE state IN ('running', 'launching', 'ended', 'cleaned')")
                 db.execute("INSERT INTO lifecycle_meta VALUES ('accounting_schema', '1')")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='started_wakes'").fetchone():
+                # An older store cannot tell a start from an intent, so its
+                # messages stay delivered rather than run twice.
+                db.execute('CREATE TABLE started_wakes AS SELECT wake FROM launched_wakes')
+                db.execute('CREATE UNIQUE INDEX started_wake ON started_wakes(wake)')
         self.recover()
 
     def close(self):
@@ -269,15 +274,27 @@ class Lifecycle:
             db.execute('INSERT OR IGNORE INTO launched_wakes VALUES (?)', (wake,))
         return True
 
-    def was_launched(self, wake):
+    def not_started(self, wake):
+        """Undo launching when it is certain that no process was created."""
         with sqlite3.connect(self.path) as db:
-            return db.execute('SELECT 1 FROM launched_wakes WHERE wake=?', (wake,)).fetchone() is not None
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("UPDATE wakes SET state='running' WHERE wake=? AND state='launching'", (wake,)).rowcount != 1:
+                raise ValueError('Wake is not launching')
+            db.execute('DELETE FROM accounting_pending WHERE wake=?', (wake,))
+            db.execute('DELETE FROM launched_wakes WHERE wake=?', (wake,))
+
+    def was_started(self, wake):
+        """Whether the provider could have received the message. Its input is
+        withheld until launched() has committed this."""
+        with sqlite3.connect(self.path) as db:
+            return db.execute('SELECT 1 FROM started_wakes WHERE wake=?', (wake,)).fetchone() is not None
 
     def launched(self, wake):
         with sqlite3.connect(self.path) as db:
             cur = db.execute("UPDATE wakes SET state='running' WHERE wake=? AND state='launching'", (wake,))
             if cur.rowcount != 1:
                 raise ValueError('Wake is not launching')
+            db.execute('INSERT OR IGNORE INTO started_wakes VALUES (?)', (wake,))
 
     def hold_unconfirmed(self, wake):
         with sqlite3.connect(self.path) as db:

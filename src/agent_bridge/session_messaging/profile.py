@@ -37,10 +37,13 @@ def generate_profile(*, cwd, branch, temp, read_files=(), read_dirs=(), port,
     if provider == 'claude':
         # Loading an @-mention or running a tool can reach only these paths,
         # whatever the model or the hook decides.
-        for entry in map(_path, approved_reads):
+        for approved in map(str, approved_reads):
+            entry, folder = _path(approved), approved.endswith('/')
             if Path(cwd) not in Path(entry).parents:
                 raise ValueError('Approved read is outside the session directory')
-            reads.append(('subpath' if os.path.isdir(entry) else 'literal', entry))
+            if entry != approved.rstrip('/') or not (os.path.isdir if folder else os.path.isfile)(entry):
+                raise ValueError('Approved read changed after it was approved')
+            reads.append(('subpath' if folder else 'literal', entry))
             metadata.update(map(str, Path(entry).parents))
         metadata.update((cwd, *map(str, Path(cwd).parents)))
     else:

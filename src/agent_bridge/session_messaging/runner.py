@@ -1,6 +1,8 @@
 """Capture and account for a tracked wake launched by an authorized caller."""
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 import hashlib
 import json
 import os
@@ -19,7 +21,7 @@ from .branches import private_directory
 from .claude_config import verify_real_config
 from .egress import PROXY_USER
 from .profile import SECURITY_BIN, SYSTEM_READ_DIRS, sandbox_command
-from .spawn import reap, spawn_wake
+from .spawn import NotStarted, reap, spawn_wake
 from .usage import DEFAULT_INPUT_CAP, InputBoundExceeded, cli_event, parse_cli_stream
 from .wake_hooks import HookReports, hook_socket
 
@@ -77,6 +79,9 @@ class WakeHandle:
     streams: tuple
     tool_checks: object
     proxy: object
+    # The provider's input: withheld until wait(), after the launch is durable.
+    stdin: object
+    prompt: bytes
 
 
 @dataclass(frozen=True, eq=False)
@@ -91,6 +96,7 @@ class PreparedWake:
     tool_checks: object
     proxy: object
     transcript: Path
+    is_current: Callable = lambda: True
 
 
 class UnreportedTool(ValueError):
@@ -241,7 +247,7 @@ class ProcessRunner:
         env.update(HOME=str(home), TMPDIR=str(temp.resolve()))
         read_files = [executable]
         denied = [*protected]
-        approved, exec_files = (), [executable]
+        approved, exec_files, is_current = (), [executable], lambda: True
         if provider == 'codex':
             env['CODEX_HOME'] = str(branch)
         else:
@@ -269,7 +275,8 @@ class ProcessRunner:
             account = pwd.getpwuid(os.geteuid()).pw_name
             env.update(USER=account, LOGNAME=account)
             stdin, approved, size = _claude_prompt(transcript, stdin, self.input_cap, cwd)
-            if not approved_reads.export_is_current(home, session.cwd, session.session_id, size):
+            is_current = partial(approved_reads.export_is_current, home, session.cwd, session.session_id, source, size)
+            if not is_current():
                 raise ValueError('Transcript export is older than the session')
             launch = replace(launch, approved_reads=approved)
             exec_files.append(SECURITY_BIN)
@@ -304,7 +311,8 @@ class ProcessRunner:
                 keychain_dir=home / 'Library' / 'Keychains' if provider == 'claude' else None)
             env = tracker.launch_env(env, tracker.new_marker())
             prepared = PreparedWake(wake_id, provider, capture, argv, MappingProxyType(env),
-                                    cwd if provider == 'codex' else branch, stdin, checks, proxy, transcript)
+                                    cwd if provider == 'codex' else branch, stdin, checks, proxy, transcript,
+                                    is_current)
             self._prepared.add(prepared)
             try:
                 yield prepared
@@ -322,23 +330,30 @@ class ProcessRunner:
             if preparation_resources is not None:
                 resources.enter_context(preparation_resources)
             self._prepared.remove(prepared)
-            stdin = directory / 'stdin'
-            with stdin.open('x', encoding='utf-8') as request:
-                request.write(prepared.stdin)
-            source = child_fds.enter_context(stdin.open('rb'))
-            streams, writers = [], []
-            # Pipes let the parent enforce a hard bound on the capture files
-            # without changing the provider's sandbox or resource limits.
-            for name in ('stdout', 'stderr'):
-                output = resources.enter_context((directory / name).open('x+b', buffering=0))
-                reader, writer = os.pipe()
-                resources.callback(os.close, reader)
-                child_fds.callback(os.close, writer)
-                os.set_blocking(reader, False)
-                streams.append((reader, output))
-                writers.append(writer)
-            pid = self.spawn(prepared.argv, dict(prepared.env), os.fspath(prepared.cwd), stdin=source.fileno(),
-                             stdout=writers[0], stderr=writers[1])
+            try:
+                prompt = prepared.stdin.encode('utf-8')
+                source, writer = os.pipe()
+                child_fds.callback(os.close, source)
+                stdin = resources.enter_context(os.fdopen(writer, 'wb', buffering=0))
+                os.set_blocking(writer, False)
+                streams, writers = [], []
+                # Pipes let the parent enforce a hard bound on the capture files
+                # without changing the provider's sandbox or resource limits.
+                for name in ('stdout', 'stderr'):
+                    output = resources.enter_context((directory / name).open('x+b', buffering=0))
+                    reader, writer = os.pipe()
+                    resources.callback(os.close, reader)
+                    child_fds.callback(os.close, writer)
+                    os.set_blocking(reader, False)
+                    streams.append((reader, output))
+                    writers.append(writer)
+                # A withdrawal may have arrived since the wake was prepared.
+                if not prepared.is_current():
+                    raise ValueError('Transcript export is older than the session')
+                pid = self.spawn(prepared.argv, dict(prepared.env), os.fspath(prepared.cwd), stdin=source,
+                                 stdout=writers[0], stderr=writers[1])
+            except Exception as exc:
+                raise NotStarted('Wake process was not created') from exc
             try:
                 self.tree.bind_launch(wake_id, pid)
                 prepared.tool_checks.root_pid = pid
@@ -354,7 +369,7 @@ class ProcessRunner:
                     pass
                 raise
             return WakeHandle(wake_id, pid, provider, directory, resources.pop_all(), tuple(streams),
-                              prepared.tool_checks, prepared.proxy)
+                              prepared.tool_checks, prepared.proxy, stdin, prompt)
 
     def _stop(self, handle, outcome, status):
         wake_id = handle.wake_id
@@ -378,7 +393,7 @@ class ProcessRunner:
         with handle.resources:
             deadline = self.clock() + timeout
             streams = dict(handle.streams)
-            status = None
+            status, prompt = None, memoryview(handle.prompt)
             try:
                 while streams or status is None:
                     if handle.tool_checks.reports.failed.is_set() or handle.proxy.failed.is_set():
@@ -387,6 +402,15 @@ class ProcessRunner:
                     if remaining <= 0:
                         break
                     read_data = False
+                    if not handle.stdin.closed:
+                        try:
+                            # None when the pipe is full.
+                            written = handle.stdin.write(prompt) or 0
+                        except BrokenPipeError:
+                            written = len(prompt)  # it exited or closed its input
+                        prompt, read_data = prompt[written:], written > 0
+                        if not prompt:
+                            handle.stdin.close()
                     for reader, output in tuple(streams.items()):
                         try:
                             chunk = os.read(reader, min(65536, MAX_OUTPUT_BYTES - output.tell() + 1))

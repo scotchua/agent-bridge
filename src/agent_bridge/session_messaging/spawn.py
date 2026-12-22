@@ -6,6 +6,10 @@ import sys
 import threading
 
 
+class NotStarted(RuntimeError):
+    """The launch failed before any process existed."""
+
+
 _linux_children = {}
 _linux_children_lock = threading.Lock()
 
