@@ -759,6 +759,40 @@ print(json.dumps({"ok": True, "status": "complete"}))
                 self.root, str(self.repo), base=head, brain_root=self.root / "empty")
         self.assertEqual(Path(conflict["worktree"]).resolve(), (genuine / "generation-worktree").resolve())
 
+    def test_gemini_build_submits_while_a_review_runs(self):
+        """A running review never blocks a new build, even with guard files and a head ahead of base."""
+        def git(*args, cwd=self.repo):
+            return subprocess.run(["git", *args], cwd=cwd, env=git_env(), check=True, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False).stdout.strip()
+
+        base = git("rev-parse", "HEAD")
+        (self.repo / "reviewed.txt").write_text("reviewed change", encoding="utf-8")
+        git("add", "reviewed.txt")
+        git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-m", "reviewed")
+        head = git("rev-parse", "HEAD")
+        git("reset", "--hard", base)
+
+        review = self.submit("gemini", kind="review", base=base, head=head,
+                             author_provider="claude", verify_argv=[])
+        entered, release = self.block_jobs(review)
+        thread, results = self.start_worker()
+        self.assertTrue(entered[review].wait(WAIT))
+        try:
+            worktree = self.queue.root / review / "harness" / f"review-{'a' * 32}" / "worktree"
+            worktree.parent.mkdir(parents=True)
+            git("worktree", "add", "--detach", str(worktree), head)
+            (worktree / ".agents").mkdir()
+            (worktree / ".agents" / "guard.json").write_text("{}", encoding="utf-8")
+            with mock.patch.object(gemini_sessions, "_query_antigravity_ls",
+                                   return_value=([], {"status": "ok"})), \
+                    mock.patch.object(self.queue, "_gemini_executable", return_value=None):
+                build = self.submit("gemini", base=base, check_active_sessions=True)
+            self.assertEqual(self.queue.status(review)["state"], "running")
+            self.assertEqual(self.queue.status(build)["state"], "queued")
+        finally:
+            self.queue.executor = self.send
+            release[review].set()
+
     def fake_harness(self, code, **kwargs):
         harness = self.root / "fake_harness.py"
         harness.write_text(code, encoding="utf-8")
