@@ -190,7 +190,7 @@ def dispatch_effort(provider: str, model: str, profile_effort: str) -> str:
     return profile_effort
 
 
-def _dispatch_matches(provider: str, candidate: str, slug: str) -> bool:
+def _dispatch_matches(provider: str, candidate: str, slug: str, *, refined: bool = False) -> bool:
     """Exact IDs, or explicit family tokens in catalog order."""
     if candidate == slug:
         return True
@@ -204,6 +204,8 @@ def _dispatch_matches(provider: str, candidate: str, slug: str) -> bool:
         return False
     base, _ = _split_gemini_effort(slug)
     tokens = _gemini_tokens(base)
+    if refined:
+        return candidate in tokens
     if candidate == "flash":
         return bool(tokens & {"flash", *_GEMINI_FLASH_FAMILIES})
     if candidate == "pro":
@@ -214,7 +216,9 @@ def _dispatch_matches(provider: str, candidate: str, slug: str) -> bool:
 def auto_model(provider: str, tier: str, effort: str, candidates: Mapping[str, list[str]],
                *, catalog: dict | None, excluded: Collection[str],
                reserved: Callable[[str], str | None],
-               floor: str = "light") -> tuple[str, str, str | None] | None:
+               floor: str = "light",
+               profile_candidates: Mapping[str, list[str]] | None = None
+               ) -> tuple[str, str, str | None] | None:
     """Select a concrete subscription model. Never follow a successor suggestion."""
     from . import drift
 
@@ -250,17 +254,26 @@ def auto_model(provider: str, tier: str, effort: str, candidates: Mapping[str, l
             continue
         eligible.append(slug)
 
+    refined = profile_candidates is not None
+    tiers = profile_candidates if refined else candidates
     missed = []
+    missed_candidates = []
     for current in reversed(config.TIERS[:config.TIERS.index(tier) + 1]):
         if config.TIERS.index(current) < config.TIERS.index(floor):
             break
-        for candidate in candidates[current]:
-            if candidate.casefold() in blocked:
-                continue
-            for slug in eligible:
-                if _dispatch_matches(provider, candidate, slug) and reserved(slug) is None:
-                    reason = f"no eligible model in {', '.join(missed)}" if missed else None
-                    return slug, current, reason
+        for candidate in tiers.get(current, ()):
+            if candidate.casefold() not in blocked:
+                for slug in eligible:
+                    if (_dispatch_matches(provider, candidate, slug, refined=refined)
+                            and reserved(slug) is None):
+                        reasons = []
+                        if missed:
+                            reasons.append(f"no eligible model in {', '.join(missed)}")
+                        if missed_candidates:
+                            reasons.append(f"no eligible model for {', '.join(missed_candidates)}")
+                        return slug, current, ". ".join(reasons) or None
+            if refined:
+                missed_candidates.append(candidate)
         missed.append(current)
     return None
 

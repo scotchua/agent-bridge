@@ -1451,6 +1451,7 @@ class ExecutionQueue:
             self._refuse_reserved_model(model)
         effort = self._clean_text(effort, "effort")
         profile = _work_profile(kind, work_profile)
+        profile_key = f"{profile['kind']}.{profile['difficulty']}"
         if provider == "gemini":
             if self._resolver_state_root and (
                     self._require_stage_binding
@@ -1487,7 +1488,7 @@ class ExecutionQueue:
                     selection = bridge_config.load().dispatch_selection
                 except (OSError, ValueError) as exc:
                     raise ExecutionAdmissionError("dispatch_config_invalid") from exc
-                tier, profile_effort = selection["table"][f"{profile['kind']}.{profile['difficulty']}"]
+                tier, profile_effort = selection["table"][profile_key]
             if effort == "auto":
                 effort = model_resolver.dispatch_effort(provider, model, profile_effort)
             if provider == "gemini":
@@ -1515,6 +1516,7 @@ class ExecutionQueue:
                 choice = model_resolver.auto_model(
                     provider, tier, effort, selection["candidates"][provider], catalog=filtered,
                     excluded=excluded.union(remembered), reserved=reserved,
+                    profile_candidates=selection.get("profile_candidates", {}).get(provider, {}).get(profile_key),
                     floor="standard" if profile["kind"] == "design" or profile["difficulty"] == "named_risk" else "light")
                 if choice is None:
                     raise ExecutionAdmissionError("auto_model_unavailable")
