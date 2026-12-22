@@ -26,7 +26,7 @@ ROUTES = {
     'codex_queue': Route('codex live queue', 'bridge', False),
     'codex_resume': Route('codex exec resume stdin', None),
     # Keep the stored route key. The channel and launch fingerprint invalidate old evidence.
-    'claude_resume': Route('claude -p with transcript context on stdin', None),
+    'claude_resume': Route('claude -p with the message on stdin', None),
     'peer_rounds': Route('headless resume stdin', None),
 }
 HUMAN_ORIGINS = frozenset(('composer', 'bridge', 'remote control', 'composer injection'))

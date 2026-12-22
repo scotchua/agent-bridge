@@ -419,6 +419,17 @@ class WakeTests(unittest.TestCase):
         del self.adapter.start
         self.assertEqual(self.deliver().outcome, 'reply_posted')
 
+    def test_a_wake_that_never_started_uses_no_quota(self):
+        self.coordinator.caps = Caps(Path(self.lifecycle.path).parent/'unstarted', self.audit, {'thread': 1})
+        self.adapter.start = Mock(side_effect=NotStarted('synthetic'))
+        for _ in range(3):
+            self.assertEqual(self.deliver().outcome, 'refused')
+        self.assertEqual(self.adapter.start.call_count, 3)
+        del self.adapter.start
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+        # The one that ran did use it.
+        self.assertEqual(self.coordinator.caps.blocked_threads(), ['thread'])
+
     def test_manual_read_during_preparation_is_not_undone(self):
         """S1R-3 (Codex r4): a person's read during preparation wins; the wake defers."""
         real_ownership = iter(('closed', 'closed', 'open'))

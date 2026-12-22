@@ -131,10 +131,8 @@ class WakeBranchStore:
                 raise ValueError('Invalid Codex rollout export name')
             folder = branch.joinpath('sessions', *match.groups())
             folder.mkdir(mode=0o700, parents=True)
-        elif provider == 'claude' and name == f'{session}.jsonl':
-            folder = branch
         else:
-            raise ValueError('Invalid transcript export name')
+            raise ValueError('Only a Codex wake stages a transcript')
         target = folder / name
         with _export(source) as original, os.fdopen(
                 os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as copy:

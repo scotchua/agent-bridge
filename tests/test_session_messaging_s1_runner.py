@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from agent_bridge.session_messaging import history, launcher, profile, runner
+from agent_bridge.session_messaging import launcher, profile, runner
 from agent_bridge.session_messaging.adapters import ClaudeAdapter, CodexAdapter
 from agent_bridge.session_messaging.audit import Audit
 from agent_bridge.session_messaging.branches import WakeBranchStore
@@ -110,17 +110,10 @@ class RunnerTests(unittest.TestCase):
             executable.chmod(0o700)
             self.executables[provider] = str(executable)
         codex = self.root / 'rollout-2026-01-02T03-04-05-synthetic-session.jsonl'
-        claude = self.root / 'synthetic-session.jsonl'
-        # The session's own record comes first: an export is a later copy of it.
-        self.live_record = history.live_transcript(self.home, self.project, 'synthetic-session')
-        self.live_record.parent.mkdir(parents=True)
-        self.live_record.write_text('{"synthetic":true}\n')
-        for export in (codex, claude):
-            export.touch(mode=0o600)
-            export.write_text('{"synthetic":true}\n')
+        codex.touch(mode=0o600)
+        codex.write_text('{"synthetic":true}\n')
         self.transcripts = {'codex': {'synthetic-session': str(codex), 'target': str(
-            self.root / 'rollout-2026-01-02T03-04-05-target.jsonl')},
-                            'claude': {'synthetic-session': str(claude)}}
+            self.root / 'rollout-2026-01-02T03-04-05-target.jsonl')}}
         target = Path(self.transcripts['codex']['target'])
         target.touch(mode=0o600)
         target.write_bytes(codex.read_bytes())
@@ -181,7 +174,6 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual(cwd, str(self.project))
                     self.assertEqual(len(list(Path(env['CODEX_HOME']).glob('sessions/*/*/*/*.jsonl'))), 1)
                 else:
-                    self.assertIn(b'--- END PRIOR CONVERSATION ---\n\n', stdin)
                     self.assertTrue(stdin.endswith(b'\n\nSynthetic prompt'))
                     self.assertEqual(env['CLAUDE_CODE_DISABLE_ATTACHMENTS'], '1')
                     lines = argv[2].splitlines()
@@ -189,37 +181,17 @@ class RunnerTests(unittest.TestCase):
                     config = str(self.home / '.claude.json')
                     self.assertIn(f'(subpath "{config}")', deny_reads)
                     self.assertFalse([line for line in lines if line.startswith('(allow') and config in line])
-                    self.assertIn(f'(subpath "{Path(cwd) / "synthetic-session.jsonl"}")', deny_reads)
                     self.assertFalse([line for line in lines if line.startswith('(allow file-read* ')
                                       and f'"{self.project}"' in line])
                     self.assertIn(f'(subpath "{self.home / ".claude"}")', deny_reads)
                     self.assertIn(f'(subpath "{self.home / "Library/Keychains"}")', deny_reads)
                     self.assertNotIn('CODEX_HOME', env)
                     self.assertEqual(cwd, str(handle.directory.parent / 'branch'))
-                    self.assertTrue((Path(cwd) / 'synthetic-session.jsonl').is_file())
+                    self.assertEqual(list(Path(cwd).glob('**/*.jsonl')), [])
                     self.assertIn('--verbose', argv)
                     self.assertEqual(argv[4:6], ('--settings', str(Path(cwd) / 'settings.json')))
                 adapter.runner.branches.delete(handle.wake_id)
                 self.assertFalse(handle.directory.exists())
-
-    def test_claude_wake_refuses_an_export_older_than_the_session(self):
-        original = self.live_record.read_bytes()
-        for later in (original + b'{"later":true}\n', original.replace(b'true', b'null')):
-            with self.subTest(same_size=len(later) == len(original)):
-                self.live_record.write_bytes(later)
-                child = FakeChild(fixture('claude'))
-                with self.assertRaisesRegex(ValueError, 'older than the session'):
-                    self.launch('claude', child)
-                self.assertEqual(child.launches, [])
-                WakeBranchStore(self.root / 'state' / 'wakes').delete('synthetic-wake')
-
-    def test_session_that_moves_on_during_preparation_is_not_started(self):
-        checks = iter((True, False))
-        child = FakeChild(fixture('claude'))
-        with patch.object(history, 'export_is_current', lambda *args: next(checks)):
-            with self.assertRaises(NotStarted):
-                self.launch('claude', child)
-        self.assertEqual(child.launches, [])
 
     def test_a_prompt_larger_than_the_pipe_arrives_whole(self):
         child = FakeChild(fixture('codex'))

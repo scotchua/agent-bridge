@@ -5,6 +5,9 @@ import sqlite3
 from pathlib import Path
 
 
+INPUT_COUNTS = ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')
+
+
 def _number(value):
     return type(value) is int and value >= 0
 
@@ -62,6 +65,12 @@ def anthropic(body, streamed=False):
                 output = next_delta['output_tokens']
                 if not _number(output) or (delta is not None and output < delta['output_tokens']):
                     return None
+                # These counts are cumulative and may grow after the start.
+                for key in INPUT_COUNTS:
+                    if next_delta.get(key) is not None:
+                        if not _number(next_delta[key]):
+                            return None
+                        start = {**start, key: max(start.get(key, 0), next_delta[key])}
                 delta = next_delta
             elif kind == 'message_stop':
                 if start is None or delta is None:
@@ -242,14 +251,6 @@ def bound_measured_input(prompt, transcript, config):
 
 DEFAULT_USAGE_CAP = 300_000
 DEFAULT_INPUT_CAP = 150_000
-
-
-class InputBoundExceeded(ValueError):
-    """A byte count exceeds the input budget before rendering can finish."""
-
-    def __init__(self, transcript_bytes):
-        super().__init__('Wake transcript exceeds input budget')
-        self.transcript_bytes = transcript_bytes
 
 
 class UsageLedger:

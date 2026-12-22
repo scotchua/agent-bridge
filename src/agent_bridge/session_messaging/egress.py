@@ -261,7 +261,7 @@ class Request:
 
 
 def _untracked(connection):
-    return nullcontext(lambda sending=False: None)
+    return nullcontext(lambda sent=False: None)
 
 
 def _resolve(host):
@@ -320,12 +320,15 @@ def _forward(host, path, body, headers, context, usage, authorize, *, track=_unt
             connection.connect(address)
             with context.wrap_socket(connection, server_hostname=host) as tls:
                 authorize()
-                # Last, so a slow audit write cannot outlive the wake.
-                check_open(sending=True)
+                # Last, so a slow audit write cannot outlive the wake. Until
+                # the whole request is written, the end of the wake cuts the
+                # connection, so the provider never gets a complete one.
+                check_open()
                 tls.sendall(
                     f'POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n'
                     f'Content-Type: application/json\r\nContent-Length: {len(body)}\r\n'.encode()
                     + b''.join(line + b'\r\n' for line in headers) + b'\r\n' + body)
+                check_open(sent=True)
                 with http.client.HTTPResponse(tls) as response:
                     response.begin()
                     media = response.headers.get('Content-Type', '').split(';', 1)[0].encode('ascii')
@@ -595,7 +598,7 @@ def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True
     failed = threading.Event()
     token = secrets.token_urlsafe(32)
     active = upstream_call = None
-    sent = False  # whether that call's request may already be on its way
+    complete = False  # whether that call's request has been written in full
     lock = threading.Lock()
     authenticated = queue.SimpleQueue()
 
@@ -606,21 +609,21 @@ def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True
             except OSError:
                 pass
 
-    def check_open(sending=False):
-        nonlocal sent
-        # One step with the end of the wake: a request either is marked sent
-        # before it, and gets the grace period, or is never sent.
+    def check_open(sent=False):
+        nonlocal complete
+        # One step with the end of the wake: only a request already written in
+        # full before it gets the grace period.
         with lock:
             if stop.is_set():
                 raise Refused('Wake has ended')
-            sent = sent or sending
+            complete = complete or sent
 
     @contextmanager
     def track(connection):
-        nonlocal upstream_call, sent
+        nonlocal upstream_call, complete
         with connection.dup() as control:
             with lock:
-                upstream_call, sent = control, False
+                upstream_call, complete = control, False
             try:
                 yield check_open
             finally:
@@ -688,7 +691,7 @@ def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True
                 broken = failed.is_set()
                 stop.set()
                 cut(active)
-                if not sent:
+                if not complete:
                     cut(upstream_call)
             threads[0].join()
             authenticated.put(None)

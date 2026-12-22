@@ -272,6 +272,8 @@ def _coordinator(broker, root, cfg, enabled):
                     not isinstance(path, str) or not Path(path).is_absolute()
                     for path in transcripts[name].values()):
                 raise ValueError('Wake transcripts must name absolute export paths')
+            if name == 'claude' and transcripts[name]:
+                raise ValueError('A Claude wake takes no transcript')
             if 'egress' in entry:
                 policy = entry['egress']
                 if not isinstance(policy, dict) or set(policy) != {'endpoints', 'models'}:
@@ -295,7 +297,7 @@ def _coordinator(broker, root, cfg, enabled):
         runner = ProcessRunner(processes, branches=branches, transcripts=transcripts,
                                executables={name: entry.get('executable') for name, entry in enabled.items()},
                                egress=egress, home=home, filter_accounts_usage=True, audit=audit,
-                               input_cap=input_cap, shared=check_shared_folders(
+                               shared=check_shared_folders(
                                    enabled.get('claude', {}).get('shared_folders', [])),
                                policy_identity=json.dumps(
                                    {name: entry.get('egress') for name, entry in enabled.items()}, sort_keys=True))

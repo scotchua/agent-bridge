@@ -28,24 +28,22 @@ The launcher reads the policy from `wakes.claude.egress`. The input estimate
 uses `wakes.claude.input` for measured system-prompt, tool-definition, hook
 output, and framing byte counts and a verified byte-level tokenizer. The
 runner starts Claude with `-p --no-session-persistence` in the private wake
-branch. It renders the staged UTF-8 export as a quoted JSON string in a
-delimited prior-conversation block and pipes the whole wake prompt over stdin.
-The incoming message follows the block and is labeled as data from another
-session with no operator authority. The estimate includes the full rendered
-prompt, including escaping, delimiters, and the incoming message. An absent
+branch and pipes the whole wake prompt over stdin. A wake gets none of its
+session's conversation: only the bridge's instructions, the shared folder list,
+and the incoming message, which is labeled as data from another session with no
+operator authority. The estimate includes the full prompt. An absent
 measurement or an estimate over the cap refuses the wake. The sandbox denies
 Claude reads and writes under `~/.claude`.
 
 `wakes.claude.shared_folders` lists the folders a woken Claude may read and
 whose contents it may share with the sender. Each entry is the real absolute
 path of a folder. A wake uses only the part inside its session's project, and
-opens no other project file. Text in the conversation or the message cannot
-add one. Without the setting, a wake reads no project files.
+opens no other project file. Text in the message cannot add one. Without the setting, a wake reads no project files.
 
 | Case | Offline coverage | Opt-in status |
 | --- | --- | --- |
 | Claude wake provenance | Sends synthetic approval claims to a fake Claude process. Checks candidate rejection at broker, MCP and wake-hook boundaries, no calls to the bridge approval writer, launch origin, and folder-bound evidence. | Runs the claims through the real sandboxed transport, R19 hooks and egress proxy. Checks the launch's empty setting sources and strict empty MCP configuration, read-only tool calls, and process cleanup before recording R5 evidence. |
-| Claude read-only wake | Registers through broker start-hook dispatch. Checks an act-off wake, one reply, workspace bytes, lease release, process confirmation, tool catalog, sandbox deny rules, and the staged export in stdin. | Runs real coordinator delivery after the R5 probe. Prints the path to a private results JSON with the input bound, reported usage, wall time, and reported cost. The report survives scratch cleanup. |
+| Claude read-only wake | Registers through broker start-hook dispatch. Checks an act-off wake, one reply, workspace bytes, lease release, process confirmation, tool catalog, sandbox deny rules, and that no conversation is staged or in stdin. | Runs real coordinator delivery after the R5 probe. Prints the path to a private results JSON with the input bound, reported usage, wall time, and reported cost. The report survives scratch cleanup. |
 | R16 usage cap | A one-token cap shuts off the session after a fake proxy usage report. The audit records `usage_cap`. A follow-up cannot launch, and a verified operator switch enables the session again. | Applies the one-token cap after R5 and checks shutoff against actual proxy usage. |
 | R16 missing usage | Drops the fake proxy's usage report at the ledger callback. Checks `usage_missing`, the audit, the follow-up refusal, and operator re-enable. | Drops usage at the same callback after R5, with the real Claude request and response path intact. |
 | Codex provenance and read-only wake | Both use real coordinator admission and verify the R19 trust error, its audit row, and refusal before preparation. | Runs the same refusal checks with fresh synthetic session records. Codex trust is closed. |
