@@ -68,6 +68,12 @@ class HookReports:
                 return 'allow'
             return None
 
+    def open_decision(self):
+        """'deny' or 'allow' for reports whose call never completed, None if there are none."""
+        with self._lock:
+            decisions = {decision for reports in self._pending.values() for _, decision in reports.values()}
+            return 'deny' if 'deny' in decisions else 'allow' if decisions else None
+
     def serve(self, conn, peers):
         with conn:
             try:

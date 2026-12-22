@@ -144,6 +144,13 @@ class ToolChecks:
         for line in lines:
             if line.strip():
                 self._observe(cli_event(line))
+        if eof:
+            # A call without a result was never checked against its reports.
+            decision = self.reports.open_decision()
+            if decision == 'deny':
+                raise DeniedTool
+            if self.tools or decision is not None:
+                raise UnreportedTool
 
 
 class ProcessRunner:

@@ -74,7 +74,7 @@ class ListenerTests(unittest.TestCase):
     HEAD = b'CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n'
 
     @contextmanager
-    def listen(self, handle):
+    def listen(self, handle, usage=None):
         self.audit, self.handled = Mock(), []
 
         def record(inspection, conn, data=b''):
@@ -82,7 +82,7 @@ class ListenerTests(unittest.TestCase):
             handle(inspection, conn)
 
         with patch.object(egress.Inspection, 'handle', record):
-            with egress._listen(Path('cert'), Mock(), Mock(), Mock(), self.audit, Mock()) as endpoint:
+            with egress._listen(Path('cert'), Mock(), Mock(), Mock(), self.audit, usage or Mock()) as endpoint:
                 yield endpoint
 
     def request(self, endpoint, credential=None):
@@ -171,8 +171,8 @@ class ListenerTests(unittest.TestCase):
             self.end_wake_during(handle, started)
             self.assertTrue(ended.is_set())
 
-    def end_wake_during(self, handle, started):
-        with self.listen(handle) as endpoint, \
+    def end_wake_during(self, handle, started, usage=None):
+        with self.listen(handle, usage) as endpoint, \
                 socket.create_connection(('127.0.0.1', endpoint.port), timeout=5) as conn:
             conn.sendall(self.HEAD + b'Proxy-Authorization: Basic '
                          + base64.b64encode(f'wake:{endpoint.token}'.encode()) + b'\r\n\r\n')
@@ -237,6 +237,31 @@ class ListenerTests(unittest.TestCase):
         with upstream, peer, patch.object(egress, 'CLOSE_GRACE', 60):
             self.end_wake_during(handle, started)
         self.assertEqual(finished, [b'reply'])
+
+    def test_usage_that_cannot_be_recorded_while_closing_is_a_failure(self):
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                upstream, peer = socket.socketpair()
+                started = threading.Event()
+                usage = Mock(side_effect=None if recorded else OSError('synthetic'))
+
+                def handle(inspection, conn):
+                    with inspection.forward.keywords['track'](upstream) as check_open:
+                        check_open(sent=True)
+                        started.set()
+                        upstream.recv(1)  # returns only when the connection is cut
+                    try:
+                        inspection.usage(None, False)
+                    except OSError:
+                        pass  # as _forward does
+
+                with upstream, peer, patch.object(egress, 'CLOSE_GRACE', 0.1):
+                    if recorded:
+                        self.end_wake_during(handle, started, usage)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'listener failed'):
+                            self.end_wake_during(handle, started, usage)
+                usage.assert_called_once_with(None, False)
 
 
 class DeliveryTests(unittest.TestCase):

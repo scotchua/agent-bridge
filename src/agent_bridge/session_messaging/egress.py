@@ -601,6 +601,14 @@ def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True
     complete = False  # whether that call's request has been written in full
     lock = threading.Lock()
     authenticated = queue.SimpleQueue()
+    uncounted = threading.Event()
+
+    def count(*args, **kwargs):
+        try:
+            return usage(*args, **kwargs)
+        except BaseException:
+            uncounted.set()
+            raise
 
     def cut(connection):
         if connection is not None:
@@ -630,7 +638,7 @@ def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True
                 with lock:
                     upstream_call = None
 
-    inspection = Inspection(policy, downstream, upstream, audit, usage, failed=failed, admit=admit,
+    inspection = Inspection(policy, downstream, upstream, audit, count, failed=failed, admit=admit,
                             forward=partial(_forward, track=track))
     # sandbox-exec names the loopback exception "localhost". Own that port
     # in both address families or refuse, so it cannot name another listener.
@@ -702,5 +710,6 @@ def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True
             while not authenticated.empty():
                 if (item := authenticated.get()) is not None:
                     item[0].close()
-            if broken:
+            # Usage that could not be recorded is a failure even this late.
+            if broken or uncounted.is_set():
                 raise RuntimeError('Wake egress listener failed')

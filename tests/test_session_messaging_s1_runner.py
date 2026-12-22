@@ -262,6 +262,28 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual([(record['event'], record['reason']) for record in child.audit.records()],
                          [('wake_failure', 'tool_denied')])
 
+    def test_a_tool_call_without_a_result_withholds_the_reply(self):
+        lines = fixture('claude').splitlines(keepends=True)
+        without_result = b''.join(line for line in lines if b'tool_result' not in line)
+        without_call = b''.join(line for line in lines if b'synthetic-tool' not in line)
+        for stdout, decision, outcome, reason in (
+                (without_result, 'deny', 'tool_denied', 'tool_denied'),
+                (without_result, 'allow', 'reply_failed', 'hook_report_missing'),
+                (without_result, None, 'reply_failed', 'hook_report_missing'),
+                (without_call, 'deny', 'tool_denied', 'tool_denied'),
+                (without_call, 'allow', 'reply_failed', 'hook_report_missing'),
+                (without_call, None, 'reply_posted', None)):
+            with self.subTest(call=stdout is without_result, decision=decision):
+                child = FakeChild(stdout)
+                child.tool_decision = decision
+                adapter, handle = self.launch('claude', child)
+                self.assertEqual(adapter.wait(handle, 1)[0], outcome)
+                if reason is None:
+                    child.audit.append.assert_not_called()
+                else:
+                    self.assertEqual(child.audit.append.call_args.args[::2], ('wake_failure', reason))
+                adapter.runner.branches.delete(handle.wake_id)
+
     def test_failed_proxy_stops_a_running_wake(self):
         child = FakeChild(fixture('codex'))
         child.done = False
