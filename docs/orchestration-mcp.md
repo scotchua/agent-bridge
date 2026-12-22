@@ -341,8 +341,13 @@ passed through as the harness receives them). A command outside that policy is r
 the same command reaching a harness is refused with the same words. The
 Claude lane requires at least one command (`claude_verification_required`);
 Codex implementation dispatches with omitted or empty `verify_argv` resolve
-`.agent-bridge-verification.json` at admission. Its required key is `verify_argv`,
-a nonempty array of argv arrays subject to that same policy. The optional
+`.agent-bridge-verification.json` at admission. The file is read as committed at
+the job's resolved `base`, never from the operator's working tree, index or a
+newer HEAD, so a job's checks always match its own code. A base that does not
+contain the file records `none`, even when the checkout has one. If `base` is a
+name that moves between that read and pinning the source, the dispatch is refused
+as `base_moved_during_admission` and can be retried. Its required key is
+`verify_argv`, a nonempty array of argv arrays subject to that same policy. The optional
 `verify_timeout_seconds` is an integer from 1 through 3600; an explicit dispatch
 timeout wins, and without either setting the existing 300-second limit applies.
 This repository selects 600 seconds per command for its bounded offline checks.
@@ -356,8 +361,8 @@ or `none`. A missing default is visibly `none`, never an implied test pass.
 Review jobs do not acquire implementation defaults. The Claude lane's existing
 explicit verification requirement remains unchanged.
 
-This repo selects `python3 -m unittest bridge_verify` (a small unittest adapter
-that executes `python3 tests/test_suite.py`) followed by an explicit unittest
+This repo selects `python3 -m unittest discover -s tests -p bridge_verify.py` (a
+small unittest adapter that executes `python3 tests/test_suite.py`) followed by an explicit unittest
 module list for the touched and core components, pinned in
 `.agent-bridge-verification.json` and `tests/test_verify_policy.py`. The dispatch
 defaults omit `test_local_first`, whose pre-existing bare-verify launcher test
@@ -441,6 +446,70 @@ The isolated `CODEX_HOME` defaults to the same path
 (`~/.agent-bridge/codex-home`), so one `codex login` covers both lanes; the
 harness never copies credentials into it and never falls back to the shared
 desktop `~/.codex` home.
+
+## Dispatch model and effort
+
+For subscription jobs, omit `model` and `effort` on `execution_dispatch` or
+`review_dispatch` to let the bridge choose both. Omission and `"auto"` mean
+the same thing for each field. Keep the provider and stage binding as usual.
+To describe a harder review, include this fragment in the dispatch arguments.
+
+```json
+{"work_profile": {"kind": "review", "difficulty": "hard"}}
+```
+
+If supplied, the profile must contain exactly `kind` and `difficulty`.
+Execution defaults to `production.routine` and review to `review.routine`.
+The profile affects only model and effort selection. The dispatch tool
+determines whether the job can implement changes or only review them.
+
+| Kind | routine | hard | named_risk |
+| --- | --- | --- | --- |
+| lookup | light / low | light / low | top / high |
+| production | standard / medium | standard / high | top / high |
+| visual | standard / medium | standard / medium | top / high |
+| design | top / high | top / high | top / high |
+| review | standard / medium | standard / high | top / high |
+
+An explicit model pins the choice and keeps all existing admission checks.
+An explicit effort constrains automatic model selection. With automatic
+effort, a pinned Gemini slug that encodes effort supplies that value.
+A pinned model without effort control uses `default`. Paid Aider execution
+still requires an explicit allowlisted model.
+
+For an automatic model, the bridge tries the provider's
+[ordered candidates](../INSTALL.md#automatic-dispatch-settings) for the
+selected tier. Codex and Gemini require a readable CLI catalog. Claude
+uses CLI aliases. Reserved, excluded, recently rejected and incompatible
+models are skipped. A Gemini effort suffix satisfies the matching effort,
+and orchestrator models are never chosen automatically. If necessary,
+selection descends from top to standard to light, keeping the effort.
+Exhaustion returns `auto_model_unavailable` before a job is created.
+There is no switch to another provider, paid lane or API key.
+
+The shipped Gemini preferences use exact family name tokens, with catalog
+order used within each family.
+
+| Work profile | Family order | Default effort |
+| --- | --- | --- |
+| Lookup, routine or hard | Helium, Hydrogen | low |
+| Production, review or visual, routine | Helium, Hydrogen | medium |
+| Production or review, hard | Neon, Helium, Hydrogen | high |
+| Visual, hard | Neon, Helium, Hydrogen | medium |
+| All design work and any named-risk work | Carbon, Neon | high |
+
+For hard production, review and visual work, Helium and Hydrogen are light-tier
+fallbacks. For design and named-risk work, Carbon is top tier and Neon is
+standard tier. These profiles return `auto_model_unavailable` if both families
+are ineligible.
+
+The request, receipt, `execution_status` and `execution_result` include
+`model_selection` (`auto` or `caller_pinned`), `work_profile`, `tier`,
+`model_requested`, `model_resolved`, `model`, `effort` and `step_down_reason`
+(null unless a tier or a refined candidate was skipped). For pins, the tier is null.
+For automatic choices it identifies the tier that supplied the model.
+Design work and named-risk work never step below standard; if neither top nor
+standard has an eligible candidate, admission fails with `auto_model_unavailable`.
 
 ## Read-only Codex & Gemini review
 
@@ -539,8 +608,22 @@ Client-derived repositories are refused unless the operator settings file
 lists `execution` under `client_derived_routes`, the same setting used by the
 implementation lane. On an older install that still carries the key in the
 orchestration config and routing policy, both must opt in. A receipt retains the
-`client_derived` classification. `review_result` reads the durable receipt,
-and `review_verify` requires the exact reviewed head plus a disposition for
+`client_derived` classification. Before Codex or Gemini starts, the bridge
+checks the outbound review brief and diff for identifiers and records its
+decision in the job's `send-decisions.jsonl`. The review scan skips full-length
+hex digests and canonical UUIDs containing hex letters, Git index object IDs,
+and patch line markers. A refusal reports a fixed reason and identifier
+classes in `review_result`. The review receipt includes up to 20 locations
+without matched values or line text. Removed lines are numbered on the
+merge-base side. Added and context lines are numbered on the head side.
+Patch metadata and brief locations use line numbers within those sections.
+Ambiguous UTF-8 decoding fails the check because it can interrupt an identifier.
+
+For client-derived reviews, the prompt omits binary contents and the receipt
+lists the affected paths. The check covers what the bridge sends. A reviewer
+can still open other files in its read-only worktree, as execution jobs can.
+The full range, including binary changes, remains bound to the receipt.
+`review_verify` requires the exact reviewed head plus a disposition for
 every finding: `fixed`, `rejected` with a reason, or `waived` with an approval
 reference. A delta chain is accepted only when each reviewed range is
 contiguous and reaches the final head.

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import uuid
 from typing import Any
 
@@ -20,12 +21,17 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 DEFAULT_CONFIG_PATH = os.path.join(REPO_ROOT, "config", "broker.json")
 SUPPORTED_CONFIG_VERSIONS = ("1",)
 PEERS = ("claude", "codex", "gemini")
+DEFAULT_PEER_TIMEOUT_SECONDS = 900
+WORK_KINDS = ("lookup", "production", "visual", "design", "review")
+DIFFICULTIES = ("routine", "hard", "named_risk")
+TIERS = ("light", "standard", "top")
+MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}")
 _DEFAULT_GEMINI_PEER: dict[str, Any] = {
     "executable": None,
     "allowed_versions": [],
     "version_argv": ["--version"],
     "model": None,
-    "timeout_seconds": 300,
+    "timeout_seconds": DEFAULT_PEER_TIMEOUT_SECONDS,
     "grace_seconds": 5,
     "reasoning_effort": None,
 }
@@ -82,6 +88,56 @@ class Config:
         # asked about classifications.
         self.client_derived_routes
         self.rulebook
+        if "dispatch_selection" in raw:
+            self.dispatch_selection
+
+    @property
+    def dispatch_selection(self) -> dict[str, Any]:
+        """Validate the complete table after overlay merge, including unused rows."""
+        value = self.raw.get("dispatch_selection")
+        if "dispatch_selection" not in self.raw:
+            # Complete snapshots from before automatic dispatch have no section.
+            value = store.read_json(DEFAULT_CONFIG_PATH)["dispatch_selection"]
+        required = {"table", "candidates"}
+        if not isinstance(value, dict) or not required <= set(value) <= required | {"profile_candidates"}:
+            raise ValueError("dispatch_selection requires table and candidates and supports optional profile_candidates")
+        table = value["table"]
+        keys = {f"{kind}.{level}" for kind in WORK_KINDS for level in DIFFICULTIES}
+        if not isinstance(table, dict) or set(table) != keys:
+            raise ValueError("dispatch_selection.table must cover exactly the work profiles")
+        for key, row in table.items():
+            if (not isinstance(row, list) or len(row) != 2
+                    or row[0] not in TIERS or row[1] not in self.EFFORT_LEVELS):
+                raise ValueError(f"dispatch_selection.table.{key} requires [tier, effort]")
+        candidates = value["candidates"]
+        if not isinstance(candidates, dict) or set(candidates) != set(PEERS):
+            raise ValueError("dispatch_selection.candidates requires claude, codex and gemini")
+        for provider, tiers in candidates.items():
+            if not isinstance(tiers, dict) or set(tiers) != set(TIERS):
+                raise ValueError(f"dispatch_selection.candidates.{provider} requires all tiers")
+            for tier, names in tiers.items():
+                if not isinstance(names, list) or any(
+                        not isinstance(name, str) or not MODEL_ID.fullmatch(name)
+                        or name.lower() in ("auto", "default") for name in names):
+                    raise ValueError(f"dispatch_selection.candidates.{provider}.{tier} requires a list of model IDs or families")
+        refinements = value.get("profile_candidates", {})
+        if not isinstance(refinements, dict) or set(refinements) - set(PEERS):
+            raise ValueError("dispatch_selection.profile_candidates requires an object keyed by provider")
+        for provider, profiles in refinements.items():
+            path = f"dispatch_selection.profile_candidates.{provider}"
+            if not isinstance(profiles, dict) or set(profiles) - keys:
+                raise ValueError(f"{path} requires an object keyed by work profile")
+            for profile, tiers in profiles.items():
+                if not isinstance(tiers, dict) or not tiers or set(tiers) - set(TIERS):
+                    raise ValueError(f"{path}.{profile} requires an object keyed by tier")
+                pattern = r"[a-z0-9]+" if provider == "gemini" else MODEL_ID
+                for tier, names in tiers.items():
+                    if not isinstance(names, list) or any(
+                            not isinstance(name, str) or not re.fullmatch(pattern, name)
+                            or name.lower() in ("auto", "default") for name in names):
+                        raise ValueError(f"{path}.{profile}.{tier} requires a list of candidate names"
+                                         " (Gemini refinements use lowercase family tokens)")
+        return value
 
     @property
     def rulebook(self) -> dict[str, Any]:
@@ -131,7 +187,7 @@ class Config:
         return max(0, min(value, self.limit("prompt_max_chars") - 1))
 
     def request_timeout(self, peer: str) -> float:
-        value = float(self.peer(peer).get("timeout_seconds", 300 if peer in ("claude", "gemini") else 420))
+        value = float(self.peer(peer).get("timeout_seconds", DEFAULT_PEER_TIMEOUT_SECONDS))
         if not math.isfinite(value):
             raise ValueError(f"peers.{peer}.timeout_seconds must be finite")
         return max(0.0, value)

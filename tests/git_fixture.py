@@ -22,6 +22,21 @@ def git_env() -> dict[str, str]:
             "GIT_COMMITTER_EMAIL": "queue@example.invalid"}
 
 
+def commit_all(repo: Path, message: str = "change") -> str:
+    """Commit every change in ``repo`` and return the new commit id."""
+    for argv in (("git", "add", "--all"),
+                 ("git", "commit", "--quiet", "--no-verify", "--no-gpg-sign", "-m", message)):
+        subprocess.run(argv, cwd=repo, check=True, env=git_env(), stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, shell=False)
+    return head_commit(repo)
+
+
+def head_commit(repo: Path) -> str:
+    return subprocess.run(("git", "rev-parse", "HEAD"), cwd=repo, check=True, env=git_env(),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
+                          text=True).stdout.strip()
+
+
 def make_git_repo(path: Path) -> Path:
     """Create (or fill an existing empty) ``path`` with one committed file."""
     path.mkdir(exist_ok=True)

@@ -31,6 +31,7 @@ from . import store
 from .platform import platform as host_platform
 
 CACHE_SECONDS = 600.0
+PROBE_FAILURE_CACHE_SECONDS = 30.0
 # Test suites set this opt-out; production services never do.
 NO_DESKTOP_ALERTS_ENV = "AGENT_BRIDGE_NO_DESKTOP_ALERTS"
 # Synthetic operating notes: the headline fits the delegate's 10% summary
@@ -49,6 +50,7 @@ GEMMA_CHECK_TEXT = (
     "The temporary folder is removed after the check finishes."
 )
 QUICK_CHECK_TIMEOUT = 2
+PROBE_RETRY_TIMEOUT = 10
 _quick_cache: dict[tuple[str | None, str], tuple[Any, ...]] = {}
 
 # Keep these beside the compatibility probe.  These are the documented long
@@ -155,6 +157,20 @@ def _probe_env(path: str, env: dict[str, str] | None = None) -> dict[str, str] |
     return child
 
 
+def _parse_version_output(text: str) -> str | None:
+    client_version = None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if not line.startswith("Warning:"):
+            return line
+        match = re.fullmatch(r"Warning: client version is (\S+)", line)
+        if match and client_version is None:
+            client_version = match.group(1)
+    return f"ollama version is {client_version}" if client_version else None
+
+
 def _version(path: str | None, runner: Any | None = None) -> str | None:
     if not path:
         return None
@@ -169,17 +185,7 @@ def _version(path: str | None, runner: Any | None = None) -> str | None:
         return None
     if completed is None or completed.returncode != 0:
         return None
-    client_version = None
-    for line in _completed_text(completed).splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if not line.startswith("Warning:"):
-            return line
-        match = re.fullmatch(r"Warning: client version is (\S+)", line)
-        if match and client_version is None:
-            client_version = match.group(1)
-    return f"ollama version is {client_version}" if client_version else None
+    return _parse_version_output(_completed_text(completed))
 
 
 # Use the launcher's Node runtime for process.arch (including emulation) and
@@ -740,12 +746,28 @@ def _merge_good_baseline(old: dict[str, Any] | None, current: dict[str, Any], pa
     return merged
 
 
-def _run(argv: list[str], *, cwd: str, text: str, timeout: int = 20, env: dict[str, str] | None = None) -> subprocess.CompletedProcess | None:
+def _run_with_cause(argv: list[str], *, cwd: str, text: str, timeout: int = 20,
+                    env: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess | None, str | None]:
     try:
-        return subprocess.run(argv, cwd=cwd, input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=timeout, check=False, shell=False, env=_probe_env(argv[0], env))
+        result = subprocess.run(argv, cwd=cwd, input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=timeout, check=False, shell=False, env=_probe_env(argv[0], env))
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
     except (OSError, subprocess.SubprocessError):
-        return None
+        return None, "start_error"
+    if result is None:
+        return None, "start_error"
+    if result.returncode != 0:
+        return result, "exit_code"
+    return result, None
+
+
+def _run(argv: list[str], *, cwd: str, text: str, timeout: int = 20, env: dict[str, str] | None = None) -> subprocess.CompletedProcess | None:
+    result, _ = _run_with_cause(argv, cwd=cwd, text=text, timeout=timeout, env=env)
+    return result
+
+
+_DEFAULT_RUN = _run
 
 
 def _quick_run(argv: list[str], *, cwd: str, text: str,
@@ -758,6 +780,38 @@ def _quick_run(argv: list[str], *, cwd: str, text: str,
     consume an executor interval on a cache miss.
     """
     return _run(argv, cwd=cwd, text=text, timeout=min(timeout, QUICK_CHECK_TIMEOUT), env=env)
+
+
+_DEFAULT_QUICK_RUN = _quick_run
+
+
+def _probe_attempt(argv: list[str], *, cwd: str, text: str, timeout: int,
+                   first_attempt: bool) -> tuple[subprocess.CompletedProcess | None, str | None]:
+    runner: Any | None = None
+    if first_attempt and _quick_run is not _DEFAULT_QUICK_RUN:
+        runner = _quick_run
+    elif _run is not _DEFAULT_RUN:
+        runner = _run
+    if runner is None:
+        return _run_with_cause(argv, cwd=cwd, text=text, timeout=timeout)
+    try:
+        result = runner(argv, cwd=cwd, text=text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    except (OSError, subprocess.SubprocessError):
+        return None, "start_error"
+    if result is None:
+        return None, "start_error"
+    if result.returncode != 0:
+        return result, "exit_code"
+    return result, None
+
+
+def _quick_probe_with_retry(argv: list[str], *, cwd: str) -> tuple[subprocess.CompletedProcess | None, str | None]:
+    result, cause = _probe_attempt(argv, cwd=cwd, text="", timeout=QUICK_CHECK_TIMEOUT, first_attempt=True)
+    if cause is None:
+        return result, None
+    return _probe_attempt(argv, cwd=cwd, text="", timeout=PROBE_RETRY_TIMEOUT, first_attempt=False)
 
 
 def _completed_text(result: subprocess.CompletedProcess | None) -> str:
@@ -779,6 +833,9 @@ def _help_has_flags(path: str | None, runner: Any = _run) -> dict[str, Any]:
             "missing": missing}
 
 
+_DEFAULT_HELP_HAS_FLAGS = _help_has_flags
+
+
 def _claude_help_has_flags(path: str | None, runner: Any = _run) -> dict[str, Any]:
     if not path:
         return {"ok": False, "missing": ["executable"]}
@@ -789,6 +846,57 @@ def _claude_help_has_flags(path: str | None, runner: Any = _run) -> dict[str, An
     text = _completed_text(result)
     missing = [flag for flag in CLAUDE_FLAGS if not re.search(re.escape(flag) + r"\b(?!-)", text)]
     return {"ok": bool(result and result.returncode == 0 and not missing), "missing": missing}
+
+
+_DEFAULT_CLAUDE_HELP_HAS_FLAGS = _claude_help_has_flags
+
+
+def _blocking_reason_from_flags(flags: dict[str, Any]) -> dict[str, str] | None:
+    if flags.get("ok"):
+        return None
+    if str(flags.get("reason", "")).startswith("codex_runtime_missing"):
+        return {"reason": "provider_runtime_missing"}
+    if flags.get("missing") == ["executable"]:
+        return {"reason": "provider_missing"}
+    return {"reason": "provider_flags_missing"}
+
+
+def _quick_codex_help(path: str) -> dict[str, str] | None:
+    uses_node, node = _codex_node(path)
+    if uses_node and not node:
+        return {"reason": "provider_runtime_missing"}
+    cwd = str(Path(path).parent)
+    codex, codex_cause = _quick_probe_with_retry([path, "exec", "--help"], cwd=cwd)
+    if codex_cause is not None:
+        return {"reason": "provider_probe_failed", "probe": "exec_help", "cause": codex_cause}
+    resume, resume_cause = _quick_probe_with_retry([path, "exec", "resume", "--help"], cwd=cwd)
+    if resume_cause is not None:
+        return {"reason": "provider_probe_failed", "probe": "resume_help", "cause": resume_cause}
+    text = _completed_text(codex) + "\n" + _completed_text(resume)
+    missing = [flag for flag in CODEX_FLAGS if not re.search(re.escape(flag) + r"\b(?!-)", text)]
+    if missing:
+        return {"reason": "provider_flags_missing"}
+    return None
+
+
+def _quick_claude_help(path: str) -> dict[str, str] | None:
+    cwd = str(Path(path).parent)
+    result, cause = _quick_probe_with_retry([path, "--help"], cwd=cwd)
+    if cause is not None:
+        return {"reason": "provider_probe_failed", "probe": "help", "cause": cause}
+    text = _completed_text(result)
+    missing = [flag for flag in CLAUDE_FLAGS if not re.search(re.escape(flag) + r"\b(?!-)", text)]
+    if missing:
+        return {"reason": "provider_flags_missing"}
+    return None
+
+
+def _has_probe_failure(report: dict[str, Any]) -> bool:
+    reasons = report.get("blocking_reasons")
+    if not isinstance(reasons, dict):
+        return False
+    return any(isinstance(item, dict) and item.get("reason") == "provider_probe_failed"
+               for item in reasons.values())
 
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -1458,12 +1566,35 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
     except OSError:
         baseline_stamp = None
     cached = _quick_cache.get(key)
-    if (cached and len(cached) == 3 and not force_refresh and cached[1] == baseline_stamp
-            and time.monotonic() - cached[0] < CACHE_SECONDS):
-        return {**cached[2], "cache_age_seconds": max(0.0, time.monotonic() - cached[0])}
+    if cached and len(cached) == 3 and not force_refresh and cached[1] == baseline_stamp:
+        ttl = PROBE_FAILURE_CACHE_SECONDS if _has_probe_failure(cached[2]) else CACHE_SECONDS
+        age = time.monotonic() - cached[0]
+        if age < ttl:
+            return {**cached[2], "cache_age_seconds": max(0.0, age)}
     # This is called from executor loops.  It is intentionally limited to
     # version probes whose per-process timeout is shorter than one interval.
     current, baseline = inventory(resolved, home=home, runner=_quick_run), _read_baseline(home)
+    version_failures: dict[str, str] = {}
+    for name in ("claude", "codex"):
+        entry = current.get("executables", {}).get(name)
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("path")
+        if not path or entry.get("version"):
+            continue
+        if name == "codex" and entry.get("runtime_missing"):
+            continue
+        completed, cause = _probe_attempt(
+            [path, "--version"], cwd=str(Path(path).parent), text="",
+            timeout=PROBE_RETRY_TIMEOUT, first_attempt=False)
+        if cause is not None:
+            version_failures[name] = cause
+            continue
+        parsed = _parse_version_output(_completed_text(completed))
+        if parsed:
+            entry["version"] = parsed
+        else:
+            version_failures[name] = "empty_output"
     # A missing comparison point needs operator attention, but is not evidence
     # of drift.  Holding every provider on a fresh install would make it
     # impossible for the bridge to work until someone happened to run doctor.
@@ -1514,12 +1645,17 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
         if model_check.get("status") == "needs_you":
             attention.append(model_check["reason"])
     local_blocking = [name for name in ("gemma_model", "gemma_delegate", "gemma_validator") if name in names]
+    if "gemma_model" in names:
+        attention.append("Gemma model changed. Local work is held until the Gemma check passes.")
     # Ollama itself never holds local work: neither a runtime update nor the
     # runtime being down (Scott, 2026-12-13). A job sent while Ollama is down
     # fails at the worker with its own error instead of waiting here.
     ollama = current.get("ollama", {})
+    updates = []
     if baseline is not None and "ollama" in names:
-        attention.append("Ollama runtime identity changed; local work can continue if the runtime is available.")
+        if (baseline.get("ollama") or {}).get("path") and not ollama.get("path"):
+            attention.append("Ollama is no longer on PATH. Restore it to run local jobs.")
+        updates.append("Ollama runtime identity changed; local work can continue if the runtime is available.")
         # Preserve the certified model identity until its own check passes.
         if ollama.get("path") and ollama.get("client_version") and ollama.get("running"):
             updated = json.loads(json.dumps(baseline))
@@ -1530,19 +1666,43 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
                 _write_baseline(home, updated)
             except OSError:
                 attention.append("Could not record the Ollama runtime identity in the drift baseline.")
-    blocking = []
+    blocking: list[str] = []
+    blocking_reasons: dict[str, dict[str, str]] = {}
     for name in ("claude", "codex"):
-        entry = current["executables"][name]
+        entry = current.get("executables", {}).get(name, {})
         path = entry.get("path")
-        if not path or not entry.get("version"):
+        if not path:
             blocking.append(name)
+            blocking_reasons[name] = {"reason": "provider_missing"}
             continue
-        flags = (_claude_help_has_flags if name == "claude" else _help_has_flags)(path, _quick_run)
-        if not flags.get("ok"):
+        if name == "codex" and entry.get("runtime_missing"):
             blocking.append(name)
-    result = {"ok": not names, "changed": sorted(set(names)), "moved": _moved(current, baseline), "blocking_changed": blocking, "local_blocking_changed": local_blocking, "inventory": current,
+            blocking_reasons[name] = {"reason": "provider_runtime_missing"}
+            continue
+        if not entry.get("version"):
+            blocking.append(name)
+            blocking_reasons[name] = {
+                "reason": "provider_probe_failed",
+                "probe": "version",
+                "cause": version_failures.get(name, "empty_output"),
+            }
+            continue
+        if name == "claude":
+            reason_info = (_quick_claude_help(path)
+                           if _claude_help_has_flags is _DEFAULT_CLAUDE_HELP_HAS_FLAGS
+                           else _blocking_reason_from_flags(_claude_help_has_flags(path, _quick_run)))
+        else:
+            reason_info = (_quick_codex_help(path)
+                           if _help_has_flags is _DEFAULT_HELP_HAS_FLAGS
+                           else _blocking_reason_from_flags(_help_has_flags(path, _quick_run)))
+        if reason_info is not None:
+            blocking.append(name)
+            blocking_reasons[name] = reason_info
+    result = {"ok": not names, "changed": sorted(set(names)), "moved": _moved(current, baseline),
+              "blocking_changed": blocking, "blocking_reasons": blocking_reasons,
+              "local_blocking_changed": local_blocking, "inventory": current,
               "baseline": "missing" if baseline is None else "recorded",
-              "attention": attention, "checked_at": time.time()}
+              "attention": attention, "updates": updates, "checked_at": time.time()}
     # A bounded Node probe can fail transiently. Keep the hold for this check,
     # but let the next loop retry if missing native proof is the only difference
     # for a same-path executable. Moves still require proof and remain cached.
@@ -2182,9 +2342,12 @@ def report_attention(home: str | None, report: dict[str, Any]) -> None:
         with store.file_lock(locations["attention_lock"], timeout=2.0):
             old = store.read_json_or_none(locations["attention"])
             previous = old.get("signature") if isinstance(old, dict) else None
-            if previous != signature:
+            if (previous != signature or not isinstance(old, dict)
+                    or old.get("ok") is not (not bool(attention))
+                    or "drift_detected" not in old):
                 store.atomic_write_json(locations["attention"],
-                                        {**report, "signature": signature,
+                                        {**report, "drift_detected": not report.get("ok", True),
+                                         "ok": not bool(attention), "signature": signature,
                                          "signature_since": time.time()})
             # A version change the bridge absorbed on its own is recorded
             # above for the doctor's probe, but only a line that needs the
@@ -2223,7 +2386,7 @@ def append_attention(home: str | None, item: str) -> None:
         items.append(item)
         changed = report.get("changed", [])
         changed = changed if isinstance(changed, list) else []
-        report.update(attention=items, changed=changed,
+        report.update(attention=items, changed=changed, ok=False,
                       signature=json.dumps({"changed": sorted(changed), "needs_you": sorted(items)}, sort_keys=True),
                       signature_since=time.time())
         store.atomic_write_json(locations["attention"], report)

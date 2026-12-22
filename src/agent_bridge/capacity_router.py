@@ -64,6 +64,12 @@ HARNESS_PROBE_FRESHNESS_SECONDS = 60.0
 #: Source recorded by the capacity feed and reported when a suspended ceiling
 #: returns at dispatch time before the next feed pass restores the refusal row.
 CEILING_FEED_SOURCE = "quota:over-ceiling"
+_REFUSAL_CODES = {
+    CEILING_FEED_SOURCE: "quota_over_ceiling",
+    "usage:over-ceiling": "quota_over_ceiling",
+    "quota:exhausted": "quota_exhausted",
+    "disabled": "disabled",
+}
 
 #: What :func:`capacity_fingerprint` returns when no route is eligible.  A
 #: word rather than an empty string, so a receipt shows the state was computed
@@ -428,11 +434,43 @@ class StageRouter:
         reaches an assignment decision.  Any route with an enforced ceiling
         suspension (override ended or cleared) is excluded immediately.
         """
+        fresh, _ = self._route_availability(db, now)
+        return fresh
+
+    def _route_availability(self, db: sqlite3.Connection, now: float) -> tuple[set[str], set[str]]:
+        """Use the same ceiling decision for assignment and its explanation."""
         available = {row["route"] for row in db.execute(
             "SELECT route FROM capacity WHERE available=1 AND trusted=1 "
             "AND observed_at<=? AND fresh_until>=?",
             (now + 1, now)).fetchall()}
-        return available - self._ceiling_enforced(db, now)
+        enforced = self._ceiling_enforced(db, now)
+        return available - enforced, enforced
+
+    @staticmethod
+    def _blocked_routes(db: sqlite3.Connection, now: float, preferred: list[str],
+                        author: str | None, enforced: set[str],
+                        failures: dict[str, str]) -> dict[str, str]:
+        """Explain the claim snapshot using fixed codes, never raw probe or feed data."""
+        reasons = {}
+        for route in preferred:
+            row = db.execute("SELECT * FROM capacity WHERE route=?", (route,)).fetchone()
+            if route == author:
+                reason = "review_independence_required"
+            elif route in enforced:
+                reason = "quota_over_ceiling"
+            elif (row and row["trusted"] and row["observed_at"] <= now + 1
+                  and row["fresh_until"] >= now and not row["available"]):
+                reason = _REFUSAL_CODES.get(row["source"], "capacity_unavailable")
+            elif failures.get(route) == "harness_probe_failed":
+                reason = "harness_probe_failed"
+            elif not row:
+                reason = "capacity_missing"
+            elif not row["trusted"]:
+                reason = "capacity_untrusted"
+            else:
+                reason = "capacity_stale"
+            reasons[route] = reason
+        return reasons
 
     def retract_capacity(self, route: str, *, source: str) -> bool:
         """Remove this route's row, but only if ``source`` is what wrote it.
@@ -595,7 +633,7 @@ class StageRouter:
             if row["state"] == "reconcile_required":
                 db.execute("ROLLBACK")
                 raise RoutingError("liveness_reconciliation_required")
-            fresh = self._fresh_routes(db, now)
+            fresh, enforced = self._route_availability(db, now)
             allowed = json.loads(row["allowed_routes"])
             preferred = json.loads(row["preferred_routes"])
             eligible = [route for route in preferred if route in allowed and route in fresh]
@@ -612,7 +650,11 @@ class StageRouter:
                 db.execute("""UPDATE stages SET state='blocked',blocked_reason=?,
                     revision=revision+1,assignment=assignment+1,updated_at=? WHERE item_id=? AND stage=?""",
                            (reason, now, item_id, stage))
-                self._event(db, item_id, stage, "blocked", owner_id, {"reason": reason})
+                detail = self._blocked_routes(db, now, preferred,
+                                              row["author_route"] if row["is_review"] else None,
+                                              enforced, failures)
+                self._event(db, item_id, stage, "blocked", owner_id,
+                            {"reason": reason, "blocked_reason_detail": detail})
                 db.execute("COMMIT")
                 return self.get(item_id, stage)
             route = eligible[0]
@@ -699,7 +741,12 @@ class StageRouter:
     def get(self, item_id: str, stage: str) -> dict:
         with self._db() as db:
             row = self._row(db, item_id, stage)
-        result = dict(row)
+            result = dict(row)
+            if row["state"] == "blocked":
+                event = db.execute("""SELECT detail FROM events WHERE item_id=? AND stage=?
+                    AND event='blocked' ORDER BY id DESC LIMIT 1""", (item_id, stage)).fetchone()
+                if event:
+                    result["blocked_reason_detail"] = json.loads(event["detail"]).get("blocked_reason_detail", {})
         result["allowed_routes"] = json.loads(result["allowed_routes"])
         result["preferred_routes"] = json.loads(result["preferred_routes"])
         result["is_review"] = bool(result["is_review"])

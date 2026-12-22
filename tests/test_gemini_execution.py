@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,8 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO = TESTS_DIR.parent
@@ -29,6 +32,7 @@ from agent_bridge.execution import (  # noqa: E402
     gemini_review,
     gemini_sessions,
     gemini_task,
+    hostenv,
 )
 from agent_bridge.orchestration import (  # noqa: E402
     autoroute,
@@ -43,6 +47,7 @@ from agent_bridge.orchestration import (  # noqa: E402
 )
 from agent_bridge.localq.spool import LocalQueue  # noqa: E402
 from agent_bridge.localq.intake import AutomaticIntake  # noqa: E402
+from test_claude_task import requires_confinement  # noqa: E402
 
 
 FAKE_AGY_SCRIPT = """#!/usr/bin/env python3
@@ -453,6 +458,7 @@ class ToolGateTests(unittest.TestCase):
                 gemini_task._restore_worktree_guards(wt, state)
 
     def test_resume_message_rebinds_file_edit_to_new_worktree(self) -> None:
+        requires_confinement(self)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo, base = _init_repo(root)
@@ -479,10 +485,10 @@ class ToolGateTests(unittest.TestCase):
                 for detail in ("agy 1.6.1", "no listing or search tool", "run_command",
                                "refused until command confinement is verified"):
                     self.assertIn(detail, gap["reason"])
-            gemini_task.run_task(brief=brief, repo=repo, base=base,
-                                 task_root=root / "tasks", gemini_bin=agy,
-                                 classification="synthetic", verify_argv=[],
-                                 resume_session_id=session_id)
+            resumed = gemini_task.run_task(
+                brief=brief, repo=repo, base=base, task_root=root / "tasks", gemini_bin=agy,
+                classification="synthetic", verify_argv=[], resume_session_id=session_id)
+            self.assertEqual(resumed["resume_binding"], {"source": "unverified", "verified": False})
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual(len(calls), 2)
             self.assertNotEqual(calls[0]["cwd"], calls[1]["cwd"])
@@ -604,12 +610,73 @@ class SessionDiscoveryAndConflictTests(unittest.TestCase):
 
 
 class GeminiTaskAndQueueE2ETests(unittest.TestCase):
+    def test_mismatched_binding_source_is_unverified(self):
+        expected = {"source": "parent_job_id"}
+        for source, binding in (("session_registry", expected), ("parent_job_id", None),
+                                ("unknown", expected)):
+            with self.subTest(source=source, expected=binding):
+                receipt = {"ok": True, "status": "complete",
+                           "resume_binding": {"source": source, "verified": True}}
+                summary = execution_queue._harness_summary(json.dumps(receipt).encode(),
+                                                           expected_binding=binding)
+                self.assertEqual(summary["resume_binding"], {"source": "unverified", "verified": False})
+
+    def test_parent_resume_carries_checked_binding_to_harness_receipt(self):
+        requires_confinement(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base = _init_repo(root)
+            brief = root / "brief.md"
+            brief.write_text("Update app.py")
+            agy = root / "fake-agy"
+            agy.write_text(FAKE_AGY_SCRIPT)
+            agy.chmod(0o700)
+            harnesses = execution_queue.Harnesses(
+                codex=agy, claude=agy, python=Path(sys.executable),
+                gemini=Path(gemini_task.__file__).resolve(), provider_executable=lambda _: str(agy))
+            queue = execution_queue.ExecutionQueue(
+                root / "jobs", execution_queue.SubprocessHarnessExecutor(harnesses),
+                state_root=str(root / "state"), model_reserved=lambda _: None)
+            args = dict(caller="codex", provider="gemini", repo=str(repo), brief=str(brief),
+                        base=base, classification="synthetic", model="pro", effort="medium",
+                        item_id="example", stage="build", owner_id="worker", stage_revision=0,
+                        verify_argv=[], check_active_sessions=False)
+            # Model a pre-upgrade queue entry whose UUID includes an account-like run.
+            legacy_id = "1234567890ab4def8abc" + "a" * 12
+            with mock.patch.object(execution_queue, "random_hex_id", return_value=legacy_id):
+                parent = queue.submit(**args)
+            self.assertEqual(parent["job_id"], legacy_id)
+            queue.run_once("worker")
+            self.assertEqual(queue.result(legacy_id)["state"], "complete")
+            child = queue.submit(**args, parent_job_id=parent["job_id"])
+            queue.run_once("worker")
+            result = queue.result(child["job_id"])
+            self.assertEqual(result["state"], "complete", result)
+            expected = {"source": "parent_job_id", "verified": True}
+            self.assertEqual(result["harness"]["resume_binding"], expected)
+            receipt, = (queue.root / child["job_id"] / "harness").glob("*/receipt.json")
+            self.assertEqual(json.loads(receipt.read_text())["resume_binding"], expected)
+
+            explicit = queue.submit(**args, resume_session_id=result["gemini_session_id"])
+            queue.run_once("worker")
+            registered = queue.result(explicit["job_id"])
+            self.assertEqual(registered["harness"]["resume_binding"],
+                             {"source": "session_registry", "verified": True})
+
+            with self.assertRaisesRegex(gemini_task.TaskError, "resume_session_mismatch"):
+                gemini_task.run_task(
+                    brief=brief, repo=repo, base=base, task_root=root / "tasks", gemini_bin=agy,
+                    classification="synthetic", verify_argv=[], resume_session_id="another-session",
+                    resume_binding={"repo": str(repo), "classification": "synthetic",
+                                    "session_id": result["gemini_session_id"]})
+
     def _dummy_harness(self, path: Path) -> Path:
         path.write_text("#!/usr/bin/env python3\nprint('{}')\n", encoding="utf-8")
         path.chmod(0o755)
         return path
 
     def test_execution_and_followup_dispatch_plus_review_and_3way_routing(self) -> None:
+        requires_confinement(self)
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             state_root = tpath / "state"
@@ -749,9 +816,8 @@ class GeminiTaskAndQueueE2ETests(unittest.TestCase):
                     {"item_id": "item-1", "stage": "impl", "owner_route": "gemini"},
                     "codex",
                 )
-                self.assertEqual(len(landed), 2)
-                by_id = {jid: Path(ppath).read_text(encoding="utf-8") for jid, ppath in landed}
-                self.assertIn("resumed:gem-sess-001", by_id[d2["job_id"]])
+                self.assertEqual([jid for jid, _ in landed], [d2["job_id"]])
+                self.assertIn("resumed:gem-sess-001", Path(landed[0][1]).read_text(encoding="utf-8"))
 
                 # Bidirectional + cross-repo resume isolation (P3-02)
                 other_repo = tpath / "other-repo"
@@ -890,6 +956,7 @@ class GeminiTaskAndQueueE2ETests(unittest.TestCase):
             self.assertEqual(dec_unconf.route, autoroute.RETAIN)
 
     def test_symlink_and_untrusted_workspace_config_refusals(self) -> None:
+        requires_confinement(self)
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             fake_agy = tpath / "fake_agy.py"
@@ -966,6 +1033,7 @@ class Round2RegressionTests(unittest.TestCase):
             self.assertEqual(res["gemini"]["usable_windows"], 2)
 
     def test_redirect_refused_and_self_review_and_missing_route_cls_and_bypass_postcheck(self) -> None:
+        requires_confinement(self)
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             # 1. Loopback redirect must not forward CSRF header
@@ -1358,6 +1426,23 @@ class CompletedWorktreeConflictTests(unittest.TestCase):
             self.assertEqual(recent["reason"], "antigravity_gui_state_unknown")
             self.assertIsNone(check(mtime + 20 * 60))
 
+    def test_unreadable_neighbor_folder_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name in ("sample-repo", "locked-folder", "other-repo"):
+                (root / name / ".git").mkdir(parents=True)
+            real_exists = Path.exists
+
+            def exists(path, *args, **kwargs):
+                if path.parent.name == "locked-folder":
+                    raise PermissionError(13, "Permission denied")
+                return real_exists(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "exists", exists):
+                names = gemini_sessions._other_repo_names(str(root / "sample-repo"))
+            self.assertIn("otherrepo", names)
+            self.assertNotIn("lockedfolder", names)
+
     def test_chat_titled_for_another_repo_does_not_block(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
@@ -1535,6 +1620,7 @@ class GeminiEffortAndModelRejectionTests(unittest.TestCase):
             )
 
     def test_run_task_and_run_review_record_model_unavailable_and_memory(self) -> None:
+        requires_confinement(self)
         import io
         import contextlib
         from unittest import mock
@@ -1630,8 +1716,11 @@ class GeminiEffortAndModelRejectionTests(unittest.TestCase):
 
 
 class GeminiContinuationTests(unittest.TestCase):
-    def run_scenario(self, expression, limit=6, timeout=60, expire=False, behavior=None):
-        from unittest import mock
+    def setUp(self):
+        requires_confinement(self)
+
+    def run_scenario(self, expression, limit=6, timeout=60, expire=False, behavior=None,
+                     classification="synthetic", queue_id=None, task_parent=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo, base = _init_repo(root)
@@ -1644,10 +1733,18 @@ class GeminiContinuationTests(unittest.TestCase):
             agy = root / "fake-agy"
             agy.write_text(script)
             agy.chmod(0o700)
+            task_root = root / task_parent if task_parent else root
+            task_root = task_root / queue_id / "harness" if queue_id else task_root / "tasks"
             real_release = gemini_task.claude_task._release_send
             real_run = gemini_task.claude_task._run
+            last_cleanup = 0
             def run(argv, **kwargs):
+                nonlocal last_cleanup
+                if "diff" in argv and "--binary" in argv:
+                    self.assertGreater(cache_cleanup.call_count, last_cleanup)
+                    last_cleanup = cache_cleanup.call_count
                 if str(argv[0]) == str(agy) and '--print-timeout' in argv:
+                    last_cleanup = cache_cleanup.call_count
                     print_timeout = int(argv[argv.index('--print-timeout') + 1][:-1])
                     self.assertGreater(kwargs['timeout'] - print_timeout, 13)
                     self.assertLessEqual(kwargs['timeout'] - print_timeout, 15)
@@ -1668,14 +1765,60 @@ class GeminiContinuationTests(unittest.TestCase):
                     offset[0] += timeout + 1
             with mock.patch.object(gemini_task.time, "monotonic", side_effect=lambda: real_clock() + offset[0]), \
                  mock.patch.object(gemini_task.claude_task, "_release_send", side_effect=release) as release_mock, \
+                 mock.patch.object(gemini_task.claude_task, "_drop_caches", wraps=gemini_task.claude_task._drop_caches) as cache_cleanup, \
                  mock.patch.object(gemini_task.claude_task, "_run", side_effect=run), \
                  mock.patch.object(send_binding, "guard", wraps=send_binding.guard) as guard:
-                gemini_task.run_task(brief=brief, repo=repo, base=base, task_root=root / "tasks", gemini_bin=agy, classification="synthetic", verify_argv=[], max_continuations=limit, timeout=timeout)
-            receipt = json.loads(next((root / "tasks").glob("*/receipt.json")).read_text())
+                gemini_task.run_task(
+                    brief=brief, repo=repo, base=base, task_root=task_root, gemini_bin=agy,
+                    classification=classification, client_derived_routes=("execution",),
+                    allowed_account_domains=("example.test",), verify_argv=[],
+                    max_continuations=limit, timeout=timeout,
+                )
+            receipt = json.loads(next(task_root.glob("*/receipt.json")).read_text())
             if behavior == "timeout":
-                self.assertNotIn("partial round", next((root / "tasks").glob("*/changes.patch")).read_text())
+                self.assertNotIn("partial round", next(task_root.glob("*/changes.patch")).read_text())
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             return receipt, calls, release_mock.call_args_list, guard.call_args_list
+
+    def test_client_derived_send_retries_random_ids(self):
+        bad = "1234567890abcdef" * 2
+        queue_id = "ab" * 16
+        harness_id = "cd" * 16
+        candidates = iter((bad, queue_id, bad, harness_id))
+        random_hex = secrets.token_hex
+
+        def draw(nbytes):
+            if nbytes == 16:
+                return next(candidates, None) or random_hex(nbytes)
+            return random_hex(nbytes)
+
+        with mock.patch("secrets.token_hex", side_effect=draw), \
+             mock.patch("uuid.uuid4", return_value=SimpleNamespace(hex=bad)), \
+             mock.patch.object(gemini_task.claude_task, "_require_confinement",
+                               return_value=hostenv.LINUX_CONFINEMENT):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo, base = _init_repo(root)
+                brief = root / "brief.md"
+                brief.write_text("Update app.py")
+                queue = execution_queue.ExecutionQueue(root / "queue", None,
+                    client_derived_routes=frozenset({"execution"}), model_reserved=lambda _: None)
+                job = queue.submit(caller="codex", provider="gemini", repo=str(repo), base=base,
+                    brief=str(brief), classification="client_derived", model="pro", effort="medium",
+                    item_id="item", stage="impl", owner_id="worker", stage_revision=1,
+                    check_active_sessions=False)
+            receipt, _, _, guards = self.run_scenario("'BRIDGE-STATUS: complete'",
+                classification="client_derived", queue_id=job["job_id"])
+        self.assertEqual(receipt["job_id"], harness_id)
+        self.assertIn(f"/{queue_id}/harness/{harness_id}/".encode(), guards[0].args[0])
+        self.assertEqual(send_binding.identifier_classes(guards[0].args[0].decode()), ())
+
+    def test_client_derived_send_refuses_digit_run_in_operator_path(self):
+        with mock.patch.object(gemini_task.claude_task, "_require_confinement",
+                               return_value=hostenv.LINUX_CONFINEMENT), \
+             self.assertRaisesRegex(gemini_task.TaskError, "identifiers_need_exception"):
+            self.run_scenario("'BRIDGE-STATUS: complete'", classification="client_derived",
+                              task_parent="operator-1234567890")
 
     def test_incomplete_then_complete(self):
         receipt, calls, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete' if not conv_id else 'BRIDGE-STATUS: complete'")

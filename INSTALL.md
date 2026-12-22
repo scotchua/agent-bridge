@@ -385,6 +385,52 @@ per side. Whatever you choose, including choosing nothing, is recorded on every
 consultation in the ledger, so you can always tell later how hard the model was
 asked to think about an answer you relied on.
 
+### Automatic dispatch settings
+
+`execution_dispatch` and `review_dispatch` accept `auto` or omission for
+either model or effort. They use a shared [work profile table](docs/orchestration-mcp.md#dispatch-model-and-effort)
+and separate ordered model lists for each subscription provider.
+The shipped defaults are in [config/broker.json](config/broker.json).
+To change a row or a list, merge a fragment like this into your broker
+overlay (`config/local.json` for a checkout).
+
+```json
+{
+  "dispatch_selection": {
+    "table": {"production.hard": ["top", "high"]},
+    "candidates": {
+      "claude": {"top": ["opus", "sonnet"]},
+      "codex": {"standard": ["gpt-5", "gpt-codex"]}
+    },
+    "profile_candidates": {
+      "gemini": {"production.hard": {"top": ["neon"]}}
+    }
+  }
+}
+```
+
+Each `kind.difficulty` row is a pair of tier (`light`, `standard`, `top`)
+and effort (`low`, `medium`, `high`, `xhigh`, `max`). The merged configuration
+must cover all 15 profiles and every provider and tier. Invalid entries
+fail configuration loading. Each list replaces the entire tier's preferences.
+An empty list skips that tier.
+
+Use Claude aliases (`haiku`, `sonnet`, `opus`), catalog IDs, or family tokens.
+For example, `gpt-codex` matches versioned IDs such as `gpt-5-codex`,
+and Gemini `pro` and `flash` select compatible effort variants.
+Candidate order wins, then CLI catalog order within a family.
+Optional `profile_candidates` entries replace the provider's tier lists for
+the specified work profile. Each entry maps tiers to ordered lists. The bridge
+skips omitted or empty tiers and still applies the work profile's tier floor.
+Gemini profile lists use exact lowercase name tokens such as `neon`.
+Providers and profiles without an entry use the regular `candidates` lists.
+The existing `no_auto_models` list in `operator-settings.json` excludes IDs
+from automatic selection. Operator model reservations still apply. When a
+tier has no eligible candidate, the bridge tries lower tiers at the same
+effort and records why. A fallback within a refined tier also records the
+unavailable preferences. If none qualify, it refuses the dispatch with
+`auto_model_unavailable`. Consultation settings above are independent.
+
 ## 4d. Web access (research mode)
 
 Nothing to configure. Both peers run with web access disabled, and a caller can

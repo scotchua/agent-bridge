@@ -462,7 +462,7 @@ class ClaudeConsultationMutationTests(unittest.TestCase):
 
     def test_default_timeout_and_grace_reach_runner(self):
         self.consultation({'session_id': 'session', 'result': {'account': 'Maple Works'}})
-        self.assertEqual(self.last_run_call.kwargs['timeout'], 300.0)
+        self.assertEqual(self.last_run_call.kwargs['timeout'], 900.0)
         self.assertEqual(self.last_run_call.kwargs['grace'], 5.0)
 
     def test_cap_flag_and_exact_limit_reject_output(self):

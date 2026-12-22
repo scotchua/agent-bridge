@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -38,6 +39,71 @@ class QueueMutationTests(unittest.TestCase):
                   "stage": "implement", "owner_id": "owner-1", "stage_revision": 1}
         values.update(changes)
         return self.queue.submit(**values)
+
+    def submit_at(self, job_number, submitted_at, **changes):
+        with mock.patch.object(eq, "random_hex_id", return_value=UUID(int=job_number).hex), \
+                mock.patch.object(self.queue, "clock", return_value=submitted_at):
+            return self.submit(item_id=f"item-{job_number}", **changes)["job_id"]
+
+    def test_run_once_claims_the_oldest_submission_first(self):
+        oldest = self.submit_at(2, 100)
+        newest = self.submit_at(1, 200)
+
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], oldest)
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], newest)
+
+    def test_run_once_breaks_submission_time_ties_by_job_id(self):
+        higher = self.submit_at(2, 100)
+        lower = self.submit_at(1, 100)
+
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], lower)
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], higher)
+
+    def test_run_once_claims_malformed_submission_times_after_valid_times(self):
+        missing = object()
+        malformed = []
+        for job_number, value in enumerate((missing, True, "100", float("nan"),
+                                            float("inf"), float("-inf")), start=1):
+            job_id = self.submit_at(job_number, 100)
+            path = self.queue.root / job_id / "receipt.json"
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            if value is missing:
+                del receipt["submitted_at"]
+            else:
+                receipt["submitted_at"] = value
+            path.write_text(json.dumps(receipt), encoding="utf-8")
+            malformed.append(job_id)
+        valid = self.submit_at(20, 200)
+
+        for expected in [valid, *malformed]:
+            with self.subTest(job_id=expected):
+                self.assertEqual(self.queue.run_once("worker-1")["job_id"], expected)
+
+    def test_run_once_skips_an_older_dependency_hold(self):
+        held = self.submit_at(2, 100)
+        eligible = self.submit_at(1, 200, caller="codex", provider="claude",
+                                  verify_argv=[["git", "status"]])
+        self.queue.hold_dependencies({"codex": "capacity-pause"})
+
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], eligible)
+        self.assertEqual(self.queue.status(held)["state"], "queued")
+
+    def test_run_once_reconciles_an_older_claim_and_preserves_its_submission_time(self):
+        interrupted = self.submit_at(3, 100)
+        next_job = self.submit_at(2, 200)
+        newest = self.submit_at(1, 300)
+        directory = self.queue.root / interrupted
+        claim = directory / "claim.lock"
+        claim.touch()
+        eq._append_step(directory, "claimed", "commit", 150, 0)
+
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], next_job)
+        self.assertFalse(claim.exists())
+        receipt = json.loads((directory / "receipt.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipt["resume_count"], 1)
+        self.assertEqual(receipt["submitted_at"], 100)
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], interrupted)
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], newest)
 
     def test_read_json_missing_file_has_named_refusal(self):
         with self.assertRaisesRegex(eq.ExecutionAdmissionError, "execution_receipt_unreadable"):
@@ -132,12 +198,12 @@ class QueueMutationTests(unittest.TestCase):
                          "waiting_on_dependency:provider_readiness_unavailable")
 
     def test_run_once_does_not_claim_a_provider_outside_readiness_set(self):
-        codex = self.submit(provider="codex")
-        claude = self.submit(caller="codex", provider="claude", item_id="item-2",
-                             verify_argv=[["git", "status"]])
+        codex = self.submit_at(2, 100)
+        claude = self.submit_at(1, 200, caller="codex", provider="claude",
+                               verify_argv=[["git", "status"]])
         completed = self.queue.run_once("worker-1", allowed_providers={"claude"})
-        self.assertEqual(completed["job_id"], claude["job_id"])
-        self.assertEqual(self.queue.status(codex["job_id"])["state"], "queued")
+        self.assertEqual(completed["job_id"], claude)
+        self.assertEqual(self.queue.status(codex)["state"], "queued")
 
     def test_drift_hold_status_has_only_fixed_reason_and_timing(self):
         job = self.submit()
@@ -150,6 +216,95 @@ class QueueMutationTests(unittest.TestCase):
         self.queue.hold_dependencies({}, drift_status={
             "checked_at": 101.0, "cache_age_seconds": 0.0})
         self.assertNotIn("drift_checked_at", self.queue.status(job["job_id"]))
+
+    def test_drift_hold_reason_probe_and_cause_lifecycle(self):
+        job = self.submit()
+        job_id = job["job_id"]
+        receipt_path = self.queue.root / job_id / "receipt.json"
+
+        self.queue.hold_dependencies({"codex": "codex"}, drift_status={
+            "checked_at": 100.0,
+            "cache_age_seconds": 5.0,
+            "blocking_reasons": {
+                "codex": {
+                    "reason": "provider_probe_failed",
+                    "probe": "exec_help",
+                    "cause": "timeout",
+                },
+            },
+        })
+        status = self.queue.status(job_id)
+        self.assertEqual(status["drift_hold_reason"], "provider_probe_failed:codex")
+        self.assertEqual(status["drift_hold_probe"], "exec_help")
+        self.assertEqual(status["drift_hold_cause"], "timeout")
+
+        self.queue.hold_dependencies({"codex": "codex"}, drift_status={
+            "checked_at": 110.0,
+            "cache_age_seconds": 0.0,
+            "blocking_reasons": {
+                "codex": {"reason": "provider_flags_missing"},
+            },
+        })
+        status = self.queue.status(job_id)
+        self.assertEqual(status["drift_hold_reason"], "provider_flags_missing:codex")
+        self.assertNotIn("drift_hold_probe", status)
+        self.assertNotIn("drift_hold_cause", status)
+
+        self.queue.hold_dependencies({"codex": "codex"}, drift_status={
+            "checked_at": 120.0,
+            "cache_age_seconds": 0.0,
+            "blocking_reasons": {
+                "codex": {
+                    "reason": "provider_probe_failed",
+                    "probe": "unknown_probe",
+                    "cause": "timeout",
+                },
+            },
+        })
+        status = self.queue.status(job_id)
+        self.assertEqual(status["drift_hold_reason"], "provider_probe_failed:codex")
+        self.assertNotIn("drift_hold_probe", status)
+        self.assertEqual(status["drift_hold_cause"], "timeout")
+
+        self.queue.hold_dependencies({"codex": "codex"}, drift_status={
+            "checked_at": 125.0,
+            "cache_age_seconds": 0.0,
+            "blocking_reasons": {
+                "codex": {
+                    "reason": "unknown_reason",
+                    "probe": "exec_help",
+                    "cause": "timeout",
+                },
+            },
+        })
+        status = self.queue.status(job_id)
+        self.assertEqual(status["drift_hold_reason"], "provider_changed:codex")
+        self.assertNotIn("drift_hold_probe", status)
+        self.assertNotIn("drift_hold_cause", status)
+
+        self.queue.hold_dependencies({}, drift_status={
+            "checked_at": 130.0,
+            "cache_age_seconds": 0.0,
+        })
+        status = self.queue.status(job_id)
+        self.assertNotIn("waiting_on_dependency", status)
+        self.assertNotIn("drift_hold_reason", status)
+        self.assertNotIn("drift_hold_probe", status)
+        self.assertNotIn("drift_hold_cause", status)
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        for key in ("drift_hold_reason", "drift_hold_probe", "drift_hold_cause"):
+            self.assertNotIn(key, receipt)
+
+        receipt.update(
+            waiting_on_dependency="codex",
+            drift_checked_at=200.0,
+            drift_cache_age_seconds=1.0,
+        )
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        legacy = self.queue.status(job_id)
+        self.assertEqual(legacy["drift_hold_reason"], "provider_changed:codex")
+        self.assertNotIn("drift_hold_probe", legacy)
+        self.assertNotIn("drift_hold_cause", legacy)
 
     def test_identical_content_move_from_quick_check_releases_provider_hold(self):
         from agent_bridge import drift
@@ -172,6 +327,7 @@ class QueueMutationTests(unittest.TestCase):
         self.addCleanup(drift._quick_cache.clear)
         with mock.patch.object(drift, "inventory", return_value=current), \
              mock.patch.object(drift, "_read_baseline", return_value=baseline), \
+             mock.patch.object(drift, "_help_has_flags", return_value={"ok": True}), \
              mock.patch.object(drift, "discover_config", return_value=str(self.root / "config.json")):
             report = drift.quick_check(home=str(self.root))
         self.assertTrue(report["ok"])

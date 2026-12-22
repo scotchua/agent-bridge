@@ -70,6 +70,19 @@ class OrchestrationServerTests(unittest.TestCase):
         self.assertIn("stage_claim", names)
         self.assertIn("orchestration_status", names)
 
+    def test_initialize_only_recommends_log_triage_when_enabled(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                tasks = {"summarize", "log_triage"} if enabled else {"summarize"}
+                self.service.queue.allowed_task_types = frozenset(tasks)
+                server = Server("codex", self.service, self.router)
+                reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+                instructions = reply["result"]["instructions"]
+                self.assertEqual("log_triage for test/CI logs" in instructions, enabled)
+                self.assertIn("summarize for execution receipts", instructions)
+                description = server.tools["work_route_local"]["description"]
+                self.assertEqual("log_triage for test/CI logs" in description, enabled)
+
     def test_consultation_server_remains_unchanged_and_separate(self):
         self.assertEqual(set(build_consultation_tools("codex")), {
             "claude_start", "claude_continue", "claude_poll", "claude_cancel", "claude_read", "claude_close",

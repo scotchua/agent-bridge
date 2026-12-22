@@ -124,7 +124,11 @@ class ConfigMutationTests(unittest.TestCase):
             self.cfg.prompt_budget("start")
 
     def test_request_timeout_checks_finite_value_and_floor(self):
-        self.assertEqual(self.cfg.request_timeout("claude"), 300.0)
+        default_cfg = config.load(config.DEFAULT_CONFIG_PATH)
+        for peer in config.PEERS:
+            self.assertEqual(default_cfg.request_timeout(peer), 900.0)
+            self.raw["peers"].setdefault(peer, {}).pop("timeout_seconds", None)
+            self.assertEqual(self.cfg.request_timeout(peer), 900.0)
         self.raw["peers"]["claude"]["timeout_seconds"] = -3
         self.assertEqual(self.cfg.request_timeout("claude"), 0.0)
         self.raw["peers"]["claude"]["timeout_seconds"] = "inf"

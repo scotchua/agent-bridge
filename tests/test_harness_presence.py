@@ -48,6 +48,28 @@ class HarnessPresenceTests(unittest.TestCase):
         return self.router.assign(item, "build", owner_id="worker", lease_seconds=300,
                                   expected_revision=0)
 
+    def test_blocked_claim_and_status_keep_only_fixed_route_reasons(self):
+        router = StageRouter(self.router.path, clock=lambda: self.now)
+        server = Server("codex", Service(self.root / "local"), router)
+        self.addCleanup(server.stop)
+        self.observe("codex", available=False, source="quota:over-ceiling")
+        self.observe("claude", stale=True)
+        self.observe("gemini", available=False, source="disabled")
+        self.observe("aider", available=False, source="private feed detail")
+        identity = {"item_id": "blocked", "stage": "build"}
+        expected = {"codex": "quota_over_ceiling", "claude": "capacity_stale",
+                    "gemini": "disabled", "aider": "capacity_unavailable"}
+        router.register(**identity, allowed_routes=list(expected))
+        claim = server.tools["stage_claim"]["handler"]({
+            **identity, "owner_id": "worker", "expected_revision": 0, "lease_seconds": 300})
+        self.assertEqual(claim["blocked_reason"], "no_fresh_eligible_route")
+        self.assertEqual(claim["blocked_reason_detail"], expected)
+        self.now += 200
+        self.observe("codex")
+        status = server.tools["stage_status"]["handler"](identity)
+        self.assertEqual(status["blocked_reason_detail"], expected)
+        self.assertNotIn("private feed detail", json.dumps([claim, status]))
+
     def test_stale_interactive_presence_claims_with_broker_source_for_both_providers(self):
         for provider in PROVIDERS:
             with self.subTest(provider=provider):
@@ -74,6 +96,7 @@ class HarnessPresenceTests(unittest.TestCase):
                     self.assertEqual(result["state"], "blocked")
                     self.assertEqual(result["blocked_reason"],
                                      "no_fresh_eligible_route:harness_probe_failed")
+                    self.assertEqual(result["blocked_reason_detail"], {provider: "harness_probe_failed"})
                     self.assertEqual(self.router.report()["capacity"][provider]["status"], "stale")
                     self.probe.reset_mock()
                     self.probe.side_effect = None
@@ -92,6 +115,8 @@ class HarnessPresenceTests(unittest.TestCase):
                 self.observe(provider)  # A hook must not clear the refusal either.
                 result = self.claim(provider, provider + source)
                 self.assertEqual(result["state"], "blocked")
+                code = "quota_exhausted" if source == "quota:exhausted" else "quota_over_ceiling"
+                self.assertEqual(result["blocked_reason_detail"], {provider: code})
                 self.assertEqual(self.router.report()["capacity"][provider]["source"], source)
                 with self.assertRaisesRegex(RoutingError, "no_fresh_eligible_route"):
                     self.router.require_execution_presence(provider)

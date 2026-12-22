@@ -30,7 +30,6 @@ import subprocess
 import sys
 import time
 import unicodedata
-import uuid
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -43,6 +42,8 @@ except ImportError:  # Invoked directly by the execution worker.
     from agent_bridge import model_rejection, operator_settings, runner, token_usage
     from agent_bridge.backends import gemini_backend
     from agent_bridge.execution import claude_task, codex_task, gemini_exec_tool_gate, verify_policy
+
+from agent_bridge.random_id import random_hex_id
 
 
 TaskError = claude_task.TaskError
@@ -618,7 +619,9 @@ def run_task(
     if resolved_resume_id and resume_binding is not None:
         bound_repo = resume_binding.get("repo")
         bound_repo_real = os.path.realpath(str(bound_repo)) if isinstance(bound_repo, str) and os.path.exists(bound_repo) else bound_repo
-        if bound_repo_real != os.path.realpath(str(repo)) or resume_binding.get("classification") != classification:
+        if (bound_repo_real != os.path.realpath(str(repo))
+                or resume_binding.get("classification") != classification
+                or resume_binding.get("session_id", resolved_resume_id) != resolved_resume_id):
             raise TaskError("resume_session_mismatch")
 
     raw = brief.read_bytes()
@@ -654,7 +657,7 @@ def run_task(
         claude_task.wpv.require_private_directory(task_root, root=task_root)
     except claude_task.wpv.PrivacyError as exc:
         raise TaskError(f"execution task root could not be protected [{exc.reason}]") from exc
-    job = task_root / uuid.uuid4().hex
+    job = task_root / random_hex_id(32, prefix="/harness/", suffix="/generation-worktree")
     job.mkdir(mode=0o700)
     gen = job / "generation-worktree"
     fresh = job / "verification-worktree"
@@ -739,7 +742,8 @@ def run_task(
             claude_task._git(repo, "worktree", "add", "--detach", str(gen), base_sha, timeout=120, env=env)
         marker = (gen / ".git").read_bytes()
 
-        agent_name = "agent-bridge-exec-" + secrets.token_hex(8)
+        agent_prefix = "agent-bridge-exec-"
+        agent_name = agent_prefix + random_hex_id(16, prefix=agent_prefix)
         gate_nonce = secrets.token_hex(16)
         gate_log = job / "gate-invocations.jsonl"
         guard_state = _install_worktree_guards(
@@ -880,6 +884,7 @@ def run_task(
                 break
             if not session_id:
                 raise TaskError("Gemini did not report a session id")
+            claude_task._drop_caches(gen, env)
             snapshot_env = {**env, "GIT_INDEX_FILE": str(job / "snapshot-index")}
             claude_task._git(gen, "read-tree", base_sha, env=snapshot_env)
             previous_patch = b""
@@ -944,12 +949,15 @@ def run_task(
         if hashlib.sha256(applied).digest() != hashlib.sha256(patch).digest():
             raise TaskError("fresh patch differs from generated patch")
 
+        verification_env = verify_policy.verification_env()
         evidence = []
         capability_skips: dict[str, int] = {}
         for idx, cmd in enumerate(checks, 1):
             scratch = job / f"verify-{idx}-scratch"
             extra = (str(repo),) if manifest is not None else ()
-            v = claude_task._sandboxed(cmd, fresh, scratch, env, verify_timeout, backend, extra_canaries=extra)
+            v = claude_task._sandboxed(
+                cmd, fresh, scratch, verification_env, verify_timeout, backend, extra_canaries=extra,
+            )
             outlog = job / f"verify-{idx}.stdout"
             errlog = job / f"verify-{idx}.stderr"
             outlog.write_bytes(v.stdout)
@@ -1110,10 +1118,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--verification-default", default="explicit")
     p.add_argument("--max-continuations", type=int, default=6)
     p.add_argument("--resume-session-id", default=None)
+    p.add_argument("--resume-binding-json", default=None, help=argparse.SUPPRESS)
     p.add_argument("--allowed-account-domain", action="append", default=[], dest="allowed_account_domains")
     p.add_argument("--verify-json", action="append", default=[])
     a = p.parse_args(argv)
     try:
+        binding_json = vars(a).pop("resume_binding_json")
+        if binding_json is not None:
+            binding = json.loads(binding_json)
+            if (not isinstance(binding, dict) or not a.resume_session_id
+                    or binding.get("session_id") != a.resume_session_id
+                    or binding.get("source") not in ("parent_job_id", "session_registry")):
+                raise TaskError("resume_session_mismatch")
+            a.resume_binding = binding
         checks = [json.loads(item) for item in a.verify_json]
         del a.verify_json
         result = run_task(**vars(a), verify_argv=checks)

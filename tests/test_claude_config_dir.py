@@ -8,6 +8,7 @@ directory left readable by other accounts.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -400,16 +401,34 @@ class HarnessWiringTests(ConfigDirTestCase):
 
     def test_verification_subprocesses_never_see_the_selector(self):
         """Project code under verification has no use for a credential store."""
-        source = (ROOT / "src" / "agent_bridge" / "execution" /
-                  "claude_task.py").read_text(encoding="utf-8")
-        marker = 'sandbox_env.pop("CLAUDE_CONFIG_DIR",None)'
-        self.assertIn(marker, source)
-        self.assertLess(source.index("sandbox_env={"), source.index(marker))
+        self.check_lane_drops_from_verification("claude_task.py", "CLAUDE_CONFIG_DIR")
 
     def test_the_codex_lane_keeps_its_store_out_of_verification_too(self):
-        source = (ROOT / "src" / "agent_bridge" / "execution" /
-                  "codex_task.py").read_text(encoding="utf-8")
-        self.assertIn('sandbox_env.pop("CODEX_HOME",None)', source)
+        self.check_lane_drops_from_verification("codex_task.py", "CODEX_HOME")
+
+    def check_lane_drops_from_verification(self, name, selector):
+        from agent_bridge.execution import verify_policy
+
+        # The shared builder drops the store even from an environment that has it.
+        env = verify_policy.sandbox_verification_env(
+            {"PATH": "kept", selector: str(self.canonical)}, self.home)
+        self.assertEqual(env["PATH"], "kept")
+        self.assertNotIn(selector, env)
+
+        # Every verification environment in the lane comes from that builder,
+        # and nothing is added to it afterwards.
+        tree = ast.parse((ROOT / "src" / "agent_bridge" / "execution" / name)
+                         .read_text(encoding="utf-8"))
+        built = [ast.unparse(node.value) for node in ast.walk(tree)
+                 if isinstance(node, ast.Assign)
+                 and any(ast.unparse(target) == "sandbox_env" for target in node.targets)]
+        self.assertEqual(built, ["verify_policy.sandbox_verification_env(env, scratch)"] * 2)
+        passed = [node for node in ast.walk(tree) if isinstance(node, ast.keyword)
+                  and node.arg == "env" and ast.unparse(node.value) == "sandbox_env"]
+        uses = [node for node in ast.walk(tree)
+                if isinstance(node, ast.Name) and node.id == "sandbox_env"]
+        self.assertEqual(len(passed), 2)
+        self.assertEqual(len(uses), len(built) + len(passed))
 
     def test_the_cli_has_no_default_pointing_at_the_shared_store(self):
         source = (ROOT / "src" / "agent_bridge" / "execution" /

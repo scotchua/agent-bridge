@@ -688,6 +688,7 @@ class CeilingOverrideDispatchEnforcementTests(unittest.TestCase):
                                      lease_seconds=60, expected_revision=0)
         self.assertEqual(blocked["state"], "blocked")
         self.assertEqual(blocked["blocked_reason"], "no_fresh_eligible_route")
+        self.assertEqual(blocked["blocked_reason_detail"], {"codex": "quota_over_ceiling"})
 
         with self.assertRaisesRegex(RoutingError, "no_fresh_eligible_route"):
             self.router.require_execution_presence("codex")

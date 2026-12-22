@@ -13,6 +13,7 @@ import hashlib
 import functools
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -20,7 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
-import uuid
+from ..random_id import random_hex_id
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -59,6 +60,9 @@ PROVIDERS_FOR_CALLER = {
     "gemini": ("claude", "codex"),
 }
 TERMINAL = frozenset({"complete", "failed", "blocked"})
+_OMITTED = object()
+_SELECTION_FIELDS = ("model_selection", "work_profile", "tier", "step_down_reason",
+                     "model", "model_requested", "model_resolved", "effort")
 
 # Execution is deliberately one finite job, not a generation call followed by
 # unaccounted-for verification and cleanup.  The generation limit remains the
@@ -93,6 +97,16 @@ class ExecutionAdmissionError(ValueError):
         super().__init__(reason)
         self.suggested_model = suggested_model
         self.details = details
+
+
+def _work_profile(kind: str, value: object = _OMITTED) -> dict[str, str]:
+    if value is _OMITTED:
+        return {"kind": "review" if kind == "review" else "production", "difficulty": "routine"}
+    if (not isinstance(value, dict) or set(value) != {"kind", "difficulty"}
+            or value["kind"] not in bridge_config.WORK_KINDS
+            or value["difficulty"] not in bridge_config.DIFFICULTIES):
+        raise ExecutionAdmissionError("work_profile_invalid")
+    return dict(value)
 
 
 @dataclass(frozen=True)
@@ -479,6 +493,8 @@ class SubprocessHarnessExecutor:
                          "--task-root", str(job_dir / "harness")]
                 if request.get("resume_session_id"):
                     argv += ["--resume-session-id", str(request["resume_session_id"])]
+                    if "resume_binding" in request:
+                        argv += ["--resume-binding-json", json.dumps(request["resume_binding"])]
         else:
             # Fail closed rather than let the harness fall back to the shared
             # default store; an unisolated lane is the recurring login-loss
@@ -494,7 +510,8 @@ class SubprocessHarnessExecutor:
         if provider == "gemini":
             for domain in self.harnesses.gemini_allowed_account_domains:
                 argv += ["--allowed-account-domain", domain]
-        if "execution" in self.client_derived_routes and not is_review and provider != "aider":
+        if ("execution" in self.client_derived_routes and provider != "aider"
+                and (not is_review or request["classification"] == CLIENT_DERIVED)):
             argv += ["--client-derived-routes", "execution"]
         if request.get("exception_id") is not None and not is_review:
             argv += ["--exception-id", request["exception_id"]]
@@ -582,7 +599,8 @@ class SubprocessHarnessExecutor:
         if capture.failure is not None:
             raise ExecutionAdmissionError("execution_harness_capture_failed")
         summary = _harness_summary_file(job_dir / "harness.stdout",
-                                        limit=self.capture_limit_bytes)
+                                        limit=self.capture_limit_bytes,
+                                        expected_binding=request.get("resume_binding"))
         if request.get("verification_default") == "repo" and summary.get("harness_ok"):
             observed = [row["argv"] for row in summary.get("verification", [])]
             if observed != request["verify_argv"]:
@@ -646,6 +664,52 @@ PUBLIC_HARNESS_VERDICTS = frozenset({
     "refused", "translation_refused", "guest_receipt",
     "guest_response_rejected", "result_not_stored",
 })
+
+DRIFT_HOLD_REASONS = frozenset({
+    "provider_missing",
+    "provider_probe_failed",
+    "provider_flags_missing",
+    "provider_runtime_missing",
+})
+DRIFT_HOLD_PROBES = frozenset({
+    "version",
+    "help",
+    "exec_help",
+    "resume_help",
+})
+DRIFT_HOLD_CAUSES = frozenset({
+    "timeout",
+    "exit_code",
+    "start_error",
+    "empty_output",
+})
+
+
+def _drift_hold_fields(drift_status: Mapping[str, Any] | None,
+                       provider: object, dependency: str) -> dict[str, str]:
+    if (not isinstance(drift_status, Mapping)
+            or not isinstance(provider, str)
+            or dependency != provider
+            or dependency not in {"codex", "claude", "gemini"}):
+        return {}
+    reasons = drift_status.get("blocking_reasons")
+    if not isinstance(reasons, Mapping):
+        return {}
+    detail = reasons.get(provider)
+    if not isinstance(detail, Mapping):
+        return {}
+    reason = detail.get("reason")
+    if not isinstance(reason, str) or reason not in DRIFT_HOLD_REASONS:
+        return {}
+    fields = {"drift_hold_reason": reason}
+    if reason == "provider_probe_failed":
+        probe = detail.get("probe")
+        if isinstance(probe, str) and probe in DRIFT_HOLD_PROBES:
+            fields["drift_hold_probe"] = probe
+        cause = detail.get("cause")
+        if isinstance(cause, str) and cause in DRIFT_HOLD_CAUSES:
+            fields["drift_hold_cause"] = cause
+    return fields
 
 #: Fields every outcome must carry. ``harness_verdict`` says how the status was
 #: learned, which is what distinguishes "the harness said it failed" from "the
@@ -733,7 +797,7 @@ def _check_patch(job_dir: Path, printed: object, reported_sha256: object) -> dic
     return {"patch_path": str(patch), "patch_bytes": size, "patch_sha256": sha256}
 
 
-def _harness_summary(stdout: bytes) -> dict[str, Any]:
+def _harness_summary(stdout: bytes, *, expected_binding: object = None) -> dict[str, Any]:
     """Read the harness's own verdict out of its final JSON line.
 
     A process that exits 0 is not a task that succeeded, and treating it as
@@ -753,6 +817,17 @@ def _harness_summary(stdout: bytes) -> dict[str, Any]:
             return _unreadable("receipt_not_an_object")
         status = parsed.get("status")
         diagnostics = _harness_diagnostics(parsed)
+        if status == "refused" and parsed.get("error") == "ReviewSendRefused" and parsed.get("ok") is False:
+            reason = parsed.get("reason")
+            classes = parsed.get("identifier_classes")
+            if (isinstance(reason, str) and reason in send_binding.REFUSAL_REASONS
+                    and isinstance(classes, list) and len(classes) <= len(send_binding.IDENTIFIER_CLASSES)
+                    and all(isinstance(name, str) and name in send_binding.IDENTIFIER_CLASSES for name in classes)):
+                status = HARNESS_FAILED
+                diagnostics = {
+                    "error": "ReviewSendRefused", "error_detail": f"review send refused: {reason}",
+                    "reason": reason, "identifier_classes": sorted(set(classes)),
+                }
         rejection = _safe_rejection(parsed.get("model_rejection"))
         if rejection and diagnostics.get("error") == "ModelUnavailable":
             diagnostics["model_rejection"] = rejection
@@ -795,13 +870,23 @@ def _harness_summary(stdout: bytes) -> dict[str, Any]:
         if raw_sid is None and isinstance(parsed.get("response_metadata"), Mapping):
             raw_sid = _valid_gemini_session_id(parsed["response_metadata"].get("session_id"))
         session_info = {"gemini_session_id": raw_sid} if raw_sid is not None else {}
+        binding = parsed.get("resume_binding")
+        if isinstance(binding, dict):
+            source = binding.get("source")
+            verified = (binding.get("verified") is True
+                        and source in ("parent_job_id", "session_registry")
+                        and isinstance(expected_binding, Mapping)
+                        and source == expected_binding.get("source"))
+            session_info["resume_binding"] = {"source": source if verified else "unverified",
+                                              "verified": verified}
         return {"harness_ok": parsed.get("ok") is True and status == HARNESS_COMPLETE,
                 "harness_status": status, "harness_verdict": "read", **diagnostics,
                 **review_receipt, **patch_info, **verification, **session_info}
     return _unreadable("receipt_absent")
 
 
-def _harness_summary_file(path: Path, *, limit: int = HARNESS_CAPTURE_MAX_BYTES) -> dict[str, Any]:
+def _harness_summary_file(path: Path, *, limit: int = HARNESS_CAPTURE_MAX_BYTES,
+                          expected_binding: object = None) -> dict[str, Any]:
     """Read the complete final receipt line without loading an unbounded file.
 
     The capture limit is also the largest permissible receipt line.  Search
@@ -833,7 +918,7 @@ def _harness_summary_file(path: Path, *, limit: int = HARNESS_CAPTURE_MAX_BYTES)
             except OSError:
                 return _unreadable("receipt_unparseable")
         line_start = -1
-    return _harness_summary(suffix[line_start + 1:final_end])
+    return _harness_summary(suffix[line_start + 1:final_end], expected_binding=expected_binding)
 
 
 #: Longest diagnostic text copied from a harness line into a receipt.
@@ -1146,12 +1231,15 @@ class ExecutionQueue:
         """
         if not isinstance(model, str) or not model:
             raise ExecutionAdmissionError("model_invalid")
-        try:
-            reserved = self._model_reserved(model)
-        except Exception as exc:  # noqa: BLE001  any failure is a refusal
-            raise ExecutionAdmissionError("reservation_policy_check_failed") from exc
+        reserved = self._reservation(model)
         if reserved is not None:
             raise ExecutionAdmissionError(f"model_reserved_to_operator:{reserved}")
+
+    def _reservation(self, model: str) -> str | None:
+        try:
+            return self._model_reserved(model)
+        except Exception as exc:  # noqa: BLE001  any failure is a refusal
+            raise ExecutionAdmissionError("reservation_policy_check_failed") from exc
 
     @staticmethod
     def _idempotency_index_key(caller: str, key: str) -> str:
@@ -1270,9 +1358,15 @@ class ExecutionQueue:
         # Legacy requests have no provenance field. Preserve
         # idempotent retries when their selected checks match.
         comparison = dict(previous)
+        comparison.setdefault("effort_requested", previous.get("effort"))
         comparison.setdefault("model_requested", previous.get("model"))
         comparison.setdefault("model_resolved", previous.get("model"))
+        comparison.setdefault("model_selection", "caller_pinned")
+        comparison.setdefault("work_profile", _work_profile(previous.get("kind")))
+        comparison.setdefault("tier", identity["tier"])
         comparison.setdefault("verification_default", "explicit" if previous.get("verify_argv") else "none")
+        if comparison.get("model_selection") == "auto" and identity.get("model_selection") == "auto":
+            identity = {k: v for k, v in identity.items() if k not in {"model", "model_resolved", "tier", "step_down_reason", "effort"}}
         if any(comparison.get(name) != value for name, value in identity.items()):
             raise ExecutionAdmissionError("idempotency_conflict")
         return job_id
@@ -1313,7 +1407,8 @@ class ExecutionQueue:
 
     @_serialize_idempotent_submit
     def submit(self, *, caller: str, provider: str, repo: str, brief: str,
-               base: str, classification: str, model: str, effort: str,
+               base: str, classification: str, model: str = "auto", effort: str = "auto",
+               work_profile: object = _OMITTED, reserved_models: tuple[str, ...] = (),
                item_id: str, stage: str, owner_id: str, stage_revision: int,
                stage_assignment: int | None = None,
                verify_argv: list[list[str]] | None = None,
@@ -1383,6 +1478,8 @@ class ExecutionQueue:
             brief_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ExecutionAdmissionError("brief_not_utf8") from exc
+        if provider == "aider" and model == "auto":
+            raise ExecutionAdmissionError("auto_model_unavailable")
         if provider == "aider":
             from ..execution.aider_task import declared_files, settings, TaskError
             try:
@@ -1408,12 +1505,12 @@ class ExecutionQueue:
         # is a convention. Checked again at spawn: see run_once.
         if model.startswith("-"):
             raise ExecutionAdmissionError("model_invalid")
-        self._refuse_reserved_model(model)
+        if model != "auto":
+            self._refuse_reserved_model(model)
         effort = self._clean_text(effort, "effort")
+        profile = _work_profile(kind, work_profile)
+        profile_key = f"{profile['kind']}.{profile['difficulty']}"
         if provider == "gemini":
-            effort = effort.lower()
-            if effort not in {"low", "medium", "high", "xhigh", "max", "default"}:
-                raise ExecutionAdmissionError("effort_invalid")
             if self._resolver_state_root and (
                     self._require_stage_binding
                     or (Path(self._resolver_state_root) / "routing" / "routing-policy.json").is_file()):
@@ -1423,25 +1520,82 @@ class ExecutionQueue:
                     raise ExecutionAdmissionError("classification_not_eligible") from exc
                 if provider not in policy.for_repo(str(repo_path)).allowed_routes:
                     raise ExecutionAdmissionError("classification_not_eligible")
-        try:
-            catalog = self._model_catalog(provider) if self._model_catalog else None
-        except Exception:
-            catalog = None
-        remembered = model_rejection_memory.active(self._resolver_state_root, provider, self.clock())
-        rows = catalog.get("models") if isinstance(catalog, dict) else None
-        listed = isinstance(rows, list) and any(isinstance(row, dict) and row.get("slug") == model for row in rows)
-        filtered = _without_models(catalog, remembered)
-        resolved_model, outcome = model_resolver.resolve_for_lane(
-            provider, model, effort, catalog=filtered, home=self._resolver_home,
-            state_root=self._resolver_state_root)
-        if outcome.action != "requested" or (model in remembered and (catalog is None or listed)):
-            suggestion = outcome.model if outcome.action != "requested" else None
-            if suggestion:
+        requested_effort = effort
+        replay = None
+        if idempotency_key and model == "auto":
+            with self._lock:
+                self._load_idempotency_index()
+                prior_id = self._idempotency_entries.get(self._idempotency_index_key(caller, idempotency_key))
+                if prior_id and (self.root / prior_id / "request.json").is_file():
+                    prior = _read_json(self.root / prior_id / "request.json")
+                    if prior.get("model_selection") == "auto":
+                        replay = prior
+        if replay is not None:
+            requested = model
+            model = replay["model"]
+            resolved_model = replay["model_resolved"]
+            effort = replay["effort"]
+            tier = replay["tier"]
+            step_down_reason = replay.get("step_down_reason")
+        else:
+            selection = None
+            tier = None
+            profile_effort = None
+            if model == "auto" or effort == "auto" or work_profile is not _OMITTED:
                 try:
-                    self._refuse_reserved_model(suggestion)
-                except ExecutionAdmissionError:
-                    suggestion = None
-            raise ExecutionAdmissionError("model_unavailable", suggested_model=suggestion)
+                    selection = bridge_config.load().dispatch_selection
+                except (OSError, ValueError) as exc:
+                    raise ExecutionAdmissionError("dispatch_config_invalid") from exc
+                tier, profile_effort = selection["table"][profile_key]
+            if effort == "auto":
+                effort = model_resolver.dispatch_effort(provider, model, profile_effort)
+            if provider == "gemini":
+                effort = effort.lower()
+                if effort not in {"low", "medium", "high", "xhigh", "max", "default"}:
+                    raise ExecutionAdmissionError("effort_invalid")
+            try:
+                catalog = self._model_catalog(provider) if self._model_catalog else None
+            except Exception:
+                catalog = None
+            remembered = model_rejection_memory.active(self._resolver_state_root, provider, self.clock())
+            rows = catalog.get("models") if isinstance(catalog, dict) else None
+            filtered = _without_models(catalog, remembered)
+            requested = model
+            step_down_reason = None
+            if model == "auto":
+                try:
+                    excluded, _ = model_resolver.load_resolver_settings(home=self._resolver_home)
+                except (OSError, ValueError) as exc:
+                    raise ExecutionAdmissionError("auto_model_unavailable") from exc
+
+                def reserved(slug: str) -> str | None:
+                    return autoroute.reserved_model_match(slug, reserved_models) or self._reservation(slug)
+
+                choice = model_resolver.auto_model(
+                    provider, tier, effort, selection["candidates"][provider], catalog=filtered,
+                    excluded=excluded.union(remembered), reserved=reserved,
+                    profile_candidates=selection.get("profile_candidates", {}).get(provider, {}).get(profile_key),
+                    floor="standard" if profile["kind"] == "design" or profile["difficulty"] == "named_risk" else "light")
+                if choice is None:
+                    raise ExecutionAdmissionError("auto_model_unavailable")
+                model, tier, step_down_reason = choice
+                if provider == "gemini" and effort == "default":
+                    effort = model_resolver.dispatch_effort(provider, model, effort)
+                self._refuse_reserved_model(model)
+            else:
+                tier = None
+            listed = isinstance(rows, list) and any(isinstance(row, dict) and row.get("slug") == model for row in rows)
+            resolved_model, outcome = model_resolver.resolve_for_lane(
+                provider, model, effort, catalog=filtered, home=self._resolver_home,
+                state_root=self._resolver_state_root)
+            if outcome.action != "requested" or (model in remembered and (catalog is None or listed)):
+                suggestion = outcome.model if outcome.action != "requested" else None
+                if suggestion:
+                    try:
+                        self._refuse_reserved_model(suggestion)
+                    except ExecutionAdmissionError:
+                        suggestion = None
+                raise ExecutionAdmissionError("model_unavailable", suggested_model=suggestion)
         item_id = self._clean_text(item_id, "item_id")
         stage = self._clean_text(stage, "stage")
         owner_id = self._clean_text(owner_id, "owner_id")
@@ -1527,16 +1681,30 @@ class ExecutionQueue:
             rec_cls = recorded.get("classification")
             if rec_repo_real != str(repo_path.resolve()) or rec_cls != classification:
                 raise ExecutionAdmissionError("resume_session_mismatch")
+        # Keep the checked facts separate from the caller's idempotency identity.
+        resume_metadata = {}
+        if resume_session_id is not None:
+            resume_metadata["resume_binding"] = {
+                "source": "parent_job_id" if inherited_from_parent else "session_registry",
+                "session_id": resume_session_id, "repo": str(repo_path), "classification": classification,
+            }
+        policy_commit: str | None = None
         try:
             # The harness's own policy, applied at admission. A command the
             # harness would refuse is refused here, now, with the harness's
             # words, instead of after a claim, a worker slot and a receipt
             # that said only "TaskError".
             if provider in {"codex", "gemini"} and kind == "execution":
+                # Repository defaults come from the job's base commit, not
+                # from whatever the operator checkout holds right now.
+                if not checks:
+                    policy_commit = job_source.resolve_commit(repo_path, base)
                 checks, verification_default, verify_timeout_seconds = verify_policy.resolve_verification(
-                    repo_path, verify_argv, timeout=requested_verify_timeout)
+                    repo_path, verify_argv, commit=policy_commit, timeout=requested_verify_timeout)
             else:
                 checks = verify_policy.check_verify_argv(checks)
+        except job_source.JobSourceError as exc:
+            raise ExecutionAdmissionError(f"job_source_refused:{exc.reason}") from None
         except verify_policy.VerifyPolicyError as exc:
             if str(exc) == verify_policy.MESSAGE_SHAPE:
                 raise ExecutionAdmissionError("verify_argv_invalid") from None
@@ -1558,11 +1726,14 @@ class ExecutionQueue:
                 or total_timeout_seconds > MAX_TOTAL_TIMEOUT_SECONDS):
             raise ExecutionAdmissionError("total_timeout_invalid")
         key = self._clean_text(idempotency_key, "idempotency_key") if idempotency_key else None
+        choice_fields = {"model_selection": "auto" if requested == "auto" else "caller_pinned",
+                         "work_profile": profile, "tier": tier, "step_down_reason": step_down_reason,
+                         "model": model, "model_requested": requested, "model_resolved": resolved_model,
+                         "effort": effort, "effort_requested": requested_effort}
         identity = {"caller": caller, "provider": provider, "repo": str(repo_path),
                     "brief": str(brief_path), "brief_sha256": hashlib.sha256(brief_bytes).hexdigest(),
-                    "base": base, "classification": classification, "model": model,
-                    "model_requested": model, "model_resolved": resolved_model,
-                    "effort": effort, "verify_argv": checks, "timeout_seconds": timeout_seconds,
+                    "base": base, "classification": classification, **choice_fields,
+                    "verify_argv": checks, "timeout_seconds": timeout_seconds,
                     "verify_timeout_seconds": verify_timeout_seconds,
                     "cleanup_timeout_seconds": cleanup_timeout_seconds,
                     "total_timeout_seconds": total_timeout_seconds,
@@ -1631,7 +1802,7 @@ class ExecutionQueue:
                             self._admission_condition.wait()
                     if provider == "gemini" and kind == "execution" and check_active_sessions:
                         self._refuse_queued_gemini_conflict(str(repo_path), item_id, resume_session_id)
-                    job_id = uuid.uuid4().hex
+                    job_id = random_hex_id(32, prefix="/", suffix="/harness/")
                     directory = self.root / job_id
                     directory.mkdir(mode=0o700)
                     # Before the source or request, never after either.
@@ -1641,7 +1812,11 @@ class ExecutionQueue:
                 # Keep the queue lock free while Git packs the source.  A
                 # directory without request.json is deliberately not a job.
                 manifest = job_source.prepare_job_source(repo_path, base, directory)
-                request = {"schema": 1, "job_id": job_id, **identity,
+                # ``base`` may be a moving name. Checks read from one commit
+                # must not be attached to a job pinned at another.
+                if policy_commit is not None and manifest["commit"] != policy_commit:
+                    raise ExecutionAdmissionError("base_moved_during_admission")
+                request = {"schema": 1, "job_id": job_id, **identity, **resume_metadata,
                            "base_commit": manifest["commit"],
                            "job_source_manifest_sha256": manifest["manifest_sha256"],
                            "check_active_sessions": bool(check_active_sessions),
@@ -1651,6 +1826,7 @@ class ExecutionQueue:
                     _atomic_json(directory / "job-source-manifest.json", manifest)
                     _atomic_json(directory / "request.json", request)
                     _atomic_json(directory / "receipt.json", {
+                        **choice_fields,
                         "schema": 1, "job_id": job_id, "state": "queued", "caller": caller,
                         "provider": provider, "classification": classification,
                         "verification_default": verification_default,
@@ -1685,7 +1861,7 @@ class ExecutionQueue:
                     return self.status(existing)
             if provider == "gemini" and kind == "execution" and check_active_sessions:
                 self._refuse_queued_gemini_conflict(str(repo_path), item_id, resume_session_id)
-            job_id = uuid.uuid4().hex
+            job_id = random_hex_id(32, prefix="/", suffix="/harness/")
             directory = self.root / job_id
             directory.mkdir(mode=0o700)
             # Before the request, never after it. The request names the brief
@@ -1693,12 +1869,13 @@ class ExecutionQueue:
             # readable by other accounts would have leaked them already.
             require_private_queue(directory, platform=self._platform,
                                   root=self.root)
-            request = {"schema": 1, "job_id": job_id, **identity,
+            request = {"schema": 1, "job_id": job_id, **identity, **resume_metadata,
                        "check_active_sessions": bool(check_active_sessions),
                        "paid_fallback": False, "idempotency_key": key,
                        "submitted_at": self.clock()}
             _atomic_json(directory / "request.json", request)
             _atomic_json(directory / "receipt.json", {
+                **choice_fields,
                 "schema": 1, "job_id": job_id, "state": "queued", "caller": caller,
                 "provider": provider, "classification": classification,
                 "verification_default": verification_default,
@@ -1716,9 +1893,10 @@ class ExecutionQueue:
         resume_session_id: str | None,
     ) -> None:
         repo_real = os.path.realpath(repo_path) if os.path.exists(repo_path) else repo_path
-        for directory in self.root.iterdir():
-            if not directory.is_dir(follow_symlinks=False):
+        for entry in os.scandir(self.root):
+            if not entry.is_dir(follow_symlinks=False):
                 continue
+            directory = Path(entry.path)
             rpath = directory / "receipt.json"
             qpath = directory / "request.json"
             if not rpath.is_file() or not qpath.is_file():
@@ -1756,6 +1934,7 @@ class ExecutionQueue:
         answer = {"job_id": job_id, "state": receipt["state"],
                 "caller": receipt["caller"], "provider": receipt["provider"],
                 "classification": receipt["classification"]}
+        answer.update({key: receipt[key] for key in _SELECTION_FIELDS if key in receipt})
         if receipt["provider"] == "gemini":
             acked = receipt.get("acknowledged_at", receipt.get("submitted_at"))
             if isinstance(acked, (int, float)) and not isinstance(acked, bool):
@@ -1824,7 +2003,18 @@ class ExecutionQueue:
                     and checked_at >= 0 and cache_age >= 0):
                 answer["drift_checked_at"] = checked_at
                 answer["drift_cache_age_seconds"] = cache_age
-                answer["drift_hold_reason"] = "provider_changed:" + dependency
+                reason = receipt.get("drift_hold_reason")
+                if isinstance(reason, str) and reason in DRIFT_HOLD_REASONS:
+                    answer["drift_hold_reason"] = f"{reason}:{dependency}"
+                    if reason == "provider_probe_failed":
+                        probe = receipt.get("drift_hold_probe")
+                        if isinstance(probe, str) and probe in DRIFT_HOLD_PROBES:
+                            answer["drift_hold_probe"] = probe
+                        cause = receipt.get("drift_hold_cause")
+                        if isinstance(cause, str) and cause in DRIFT_HOLD_CAUSES:
+                            answer["drift_hold_cause"] = cause
+                else:
+                    answer["drift_hold_reason"] = "provider_changed:" + dependency
         return answer
 
     def hold_dependencies(self, dependencies: dict[str, str], *,
@@ -1868,8 +2058,18 @@ class ExecutionQueue:
                             receipt["drift_checked_at"] = checked_at
                             receipt["drift_cache_age_seconds"] = cache_age
                             changed = True
+                    hold_fields = _drift_hold_fields(drift_status, receipt.get("provider"), dependency)
+                    for field in ("drift_hold_reason", "drift_hold_probe", "drift_hold_cause"):
+                        if field in hold_fields:
+                            if receipt.get(field) != hold_fields[field]:
+                                receipt[field] = hold_fields[field]
+                                changed = True
+                        elif field in receipt:
+                            receipt.pop(field, None)
+                            changed = True
                 else:
-                    for field in ("waiting_on_dependency", "drift_checked_at", "drift_cache_age_seconds"):
+                    for field in ("waiting_on_dependency", "drift_checked_at", "drift_cache_age_seconds",
+                                  "drift_hold_reason", "drift_hold_probe", "drift_hold_cause"):
                         if field in receipt:
                             receipt.pop(field, None)
                             changed = True
@@ -1954,37 +2154,46 @@ class ExecutionQueue:
 
     def run_once(self, worker_id: str, *,
                  allowed_providers: set[str] | None = None) -> dict[str, Any] | None:
-        """Claim one unheld job, optionally only from readiness-proven routes.
+        """Claim the oldest unheld job, optionally only from readiness-proven routes.
 
         The worker supplies the providers whose same-lane readiness probes
         completed successfully in its current pass.  Keeping this check under
         the queue lock closes the interval between that pass's queue snapshot
         and the claim: newly submitted work cannot be claimed on a route that
         was not probed.
+
+        Missing or invalid submission times sort after all valid times.
+        Jobs with the same submission time sort by job ID.
         """
         self._clean_text(worker_id, "worker_id")
         if self.executor is None:
             raise ExecutionAdmissionError("execution_worker_not_configured")
         with self._lock:
-            selected = None
-            for directory in sorted(self.root.iterdir()):
+            candidates = []
+            for directory in self.root.iterdir():
                 receipt_path = directory / "receipt.json"
-                receipt = self._receipt_for_scan(receipt_path) if receipt_path.is_file() else {}
-                if receipt is None:
+                if not receipt_path.is_file():
                     continue
-                if (receipt.get("state") == "queued"
+                receipt = self._receipt_for_scan(receipt_path)
+                if (receipt is not None and receipt.get("state") == "queued"
                         and not receipt.get("waiting_on_dependency")
                         and (allowed_providers is None
                              or receipt.get("provider") in allowed_providers)):
-                    # A claim is evidence that a previous worker may already
-                    # have sent this job.  Do not let it starve later jobs,
-                    # but never infer success or send it again.
-                    if (directory / "claim.lock").exists():
-                        self._reconcile_interrupted(directory, receipt)
-                        continue
-                    selected = directory
-                    break
-            if selected is None:
+                    submitted_at = receipt.get("submitted_at")
+                    if (type(submitted_at) is not int
+                            and not (isinstance(submitted_at, float) and math.isfinite(submitted_at))):
+                        submitted_at = math.inf
+                    candidates.append((submitted_at, directory, receipt))
+
+            for _, selected, receipt in sorted(candidates, key=lambda job: (job[0], job[1].name)):
+                # A claim is evidence that a previous worker may already
+                # have sent this job.  Do not let it starve later jobs,
+                # but never infer success or send it again.
+                if (selected / "claim.lock").exists():
+                    self._reconcile_interrupted(selected, receipt)
+                    continue
+                break
+            else:
                 return None
             lock_path = selected / "claim.lock"
             try:

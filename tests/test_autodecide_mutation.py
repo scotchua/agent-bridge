@@ -63,8 +63,8 @@ class ObserveDeclaredRoutes(unittest.TestCase):
         policy = SimpleNamespace(declared_routes=frozenset({"codex"}))
         autodecide._observe_declared_routes(router, policy, client="claude")
         self.assertEqual(router.retracted, [
-            ("gemini", autodecide.DECLARED_SOURCE),
-            ("local", autodecide.DECLARED_SOURCE),
+            (route, autodecide.DECLARED_SOURCE) for route in autodecide.autoroute.ROUTES
+            if route not in {"claude", "codex"}
         ])
         self.assertEqual(router.observed, [("codex", True)])
 

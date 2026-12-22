@@ -1437,13 +1437,124 @@ _SHELL_TOKEN = re.compile(
     r'''(?:'[^']*'|"(?:\\.|[^"\\])*"|\\[^\n]|[^\s;&|<>()'"\\])+|[;&|<>()]+|\n''')
 
 
+#: Options that make a known reader run the program named in their value, as
+#: (full name, shortest spelling accepted). Git takes any unambiguous prefix
+#: of a long option; rg and bat take none.
+_READER_PROGRAM_OPTIONS = {
+    "rg": (("--pre", "--pre"), ("--hostname-bin", "--hostname-bin")),
+    "bat": (("--pager", "--pager"),),
+    "git difftool": (("--extcmd", "--e"),),
+    "git ls-remote": (("--upload-pack", "--u"), ("--exec", "--exe")),
+    "git fetch-pack": (("--upload-pack", "--u"), ("--exec", "--exe")),
+    "git send-pack": (("--receive-pack", "--rec"), ("--exec", "--e")),
+    "git archive": (("--exec", "--e"),),
+    "git grep": (("--open-files-in-pager", "--op"),),
+}
+#: Options whose next word is text to search for, not another option.
+_READER_TEXT_OPTIONS = {
+    "rg": re.compile(r"-(?:(?![ABCEMTdefgjmrt])[A-Za-z0-9.])*[ABCEMTdefgjmrt]"
+                     r"|--(regexp|file|i?glob|replace)"),
+    "git grep": re.compile(r"-(?:(?![efABCm])[A-Za-z0-9])*[efABCm]"),
+    "less": re.compile(r"-(?:(?![DOPTbhjkoptxyz])[A-Za-z])*[OPTopt]|--(pattern|prompt|tag)"),
+}
+#: less -k, alone or in a flag cluster, but not a k inside another option's
+#: value: ``-pcheck`` searches for text.
+_LESS_KEY_FILE = re.compile(r"-(?:(?![DOPTbhjkoptxyz])[A-Za-z])*k|--lesskey")
+#: The short spelling of a program option, alone or ending a flag cluster.
+_READER_PROGRAM_FLAGS = {
+    "git grep": re.compile(r"-(?:(?![efABCm])[A-Za-z0-9])*?O(.*)", re.S),
+    "git difftool": re.compile(r"-[ygd]*x(.*)", re.S),
+}
+#: Global git options whose value is the next word, so that the value is not
+#: mistaken for the subcommand.
+_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace",
+                                "--config-env", "--super-prefix", "--attr-source"})
+
+
+def _less_program(text: str) -> list[str]:
+    """The shell command in a less ``+cmd``, if there is one.
+
+    ``!`` and ``#`` start a shell and ``|m`` pipes to one, but not inside a
+    search: ``+/rm|mv`` looks for text.
+    """
+    found = []
+    for line in re.split(r"[\r\n]", text):
+        match = re.match(r"[^/?&!#|]*(?:[!#]|\|.)(.*)", line)
+        if match:
+            found.append(match.group(1).strip())
+    return found
+
+
+def _reader_programs(words: list[str]) -> list[str]:
+    """Commands a known reader is being told to run, as shell text.
+
+    ``rg --pre PROG`` and ``git bisect run PROG`` are not reads of PROG, so
+    PROG is judged as a command of its own. An empty string means a program
+    runs but the command line does not say which one.
+    """
+    if not words:
+        return []
+    name, args = _program_name(words[0]).lower(), words[1:]
+    if name in {"less", "more"}:
+        found = []
+        index = 0
+        while index < len(args) and args[index] != "--":
+            arg = args[index]
+            following = args[index + 1] if index + 1 < len(args) else ""
+            index += 1
+            if arg.startswith("+"):
+                found += _less_program(arg.lstrip("+"))
+            elif arg.startswith("--cmd"):
+                found += _less_program(arg.partition("=")[2] or following)
+            elif name == "more" and arg.startswith("-p"):
+                # less run as more takes a command here, not a pattern.
+                found += _less_program(arg[2:] or following)
+            elif _LESS_KEY_FILE.match(arg):
+                found.append("")            # key bindings can run anything
+            elif name == "less" and _READER_TEXT_OPTIONS["less"].fullmatch(arg):
+                index += 1
+        return found
+    if name == "git":
+        index = 0
+        while index < len(args) and args[index].startswith("-"):
+            index += 2 if args[index] in _GIT_VALUE_OPTIONS else 1
+        if index >= len(args):
+            return []
+        name, args = "git " + args[index], args[index + 1:]
+        if name == "git bisect":
+            return [shlex.join(args[1:])] if args[:1] == ["run"] else []
+    # These always launch a tool, which configuration may be what names.
+    found = [""] if name in {"git difftool", "git mergetool"} else []
+    options = _READER_PROGRAM_OPTIONS.get(name, ())
+    text_option = _READER_TEXT_OPTIONS.get(name)
+    flag = _READER_PROGRAM_FLAGS.get(name)
+    index = 0
+    while index < len(args) and args[index] != "--":
+        arg = args[index]
+        following = args[index + 1] if index + 1 < len(args) else ""
+        option, equals, value = arg.partition("=")
+        short = flag.fullmatch(arg) if flag is not None else None
+        if any(full.startswith(option) and option.startswith(least) for full, least in options):
+            # git grep's pager is optional, so only ``=`` can supply it.
+            found.append(value if equals or name == "git grep" else following)
+        elif short is not None:
+            found.append(short.group(1) or ("" if name == "git grep" else following))
+        elif text_option is not None and text_option.fullmatch(arg):
+            index += 1
+        index += 1
+    return found
+
+
 def _shell_commands(command: str, *, preserve_quotes: bool = False,
-                    separators: list[str] | None = None
+                    separators: list[str] | None = None,
+                    keep_reader_programs: bool = False
                     ) -> list[tuple[list[str], list[tuple[str, str]]]] | None:
     """Simple commands and their redirects; None keeps the conservative legacy
     heuristic for syntax we cannot resolve (substitution, eval, here-docs).
     Quoted operators are ordinary arguments. No command is executed here.
     preserve_quotes retains raw arguments for target expansion checks.
+    keep_reader_programs returns readers that run a program instead of None,
+    for the caller that applies both checks itself.
     """
     commands = []
     words: list[str] = []
@@ -1504,6 +1615,7 @@ def _shell_commands(command: str, *, preserve_quotes: bool = False,
                 "timeout", "nice", "nohup", "source", ".", "call"}
                 or (name == "find" and any(word in {"-exec", "-execdir", "-ok", "-okdir"}
                                            for word in words[1:]))
+                or (not keep_reader_programs and _reader_programs(words))
                 or (name in _SHELLS and not any(_SHELL_COMMAND_FLAGS.match(word)
                                                for word in words[1:]))):
             return None
@@ -1855,13 +1967,22 @@ def shell_writes(command: str) -> bool:
         return True
     if _git_landing_read(command):
         return False
-    commands = _shell_commands(command)
+    commands = _shell_commands(command, keep_reader_programs=True)
     if commands is not None:
         # Keep redirect envelopes for the reader/device check in _judge_write:
         # a null sink does not make an otherwise opaque command read-only.
         # _shell_write_targets omits the null sink itself as a mutation target.
-        return any(any(operator != "<" for operator, _ in redirects)
-                   or _simple_shell_writes(words) for words, redirects in commands)
+        if any(any(operator != "<" for operator, _ in redirects)
+               or _simple_shell_writes(words) for words, redirects in commands):
+            return True
+        # A reader told to run a program is as much a write as that program.
+        # The scan below then still applies, on top of the checks here and
+        # not instead of them: it does not flag ``git -c`` or ``/bin/rm``.
+        programs = [program for words, _ in commands for program in _reader_programs(words)]
+        if not programs:
+            return False
+        if any(program and shell_writes(program) for program in programs):
+            return True
     return (any(pattern.search(command) for pattern in _WRITE_PATTERNS)
             or _launches_bridge(command) or _git_worktree_writes(command)
             or _git_tag_writes(command) or _formatter_writes(command))
@@ -3452,11 +3573,21 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
         governing: dict[str, dict[str, Any]] = {}
         overrides: list[Decision] = []
         landing_jobs: dict[str, list[str]] = {}
-        for repo in repos:
+        # Check shared owners first, still holding all locks in path order.
+        # A verified landing can supply a linked checkout's missing receipt.
+        owners = {repo: owner for repo in repos
+                  if kind == "shell" and len(repos) > 1
+                  and (owner := _worktree_shared_owner(repo)) in repo_set}
+        for repo in sorted(repos, key=owners.__contains__):
             if monotonic() >= budget_ends:
                 return out_of_time()
             try:
                 receipt, alongside = effective(repo)
+                owner = owners.get(repo)
+                if (receipt is None and owner in landing_jobs
+                        and read_receipt(state_root, repo, grace=False) is None):
+                    governing[repo] = governing[owner]
+                    continue
                 if decide is not None and capacity_db is not None and (receipt is None or receipt.get("owner_route") == client):
                     try:
                         override = _attended_ceiling_override(client, repo, task_type, state_root, capacity_db, now, local_queue_root)
@@ -3510,8 +3641,10 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
             if receipt["owner_route"] != client:
                 route = receipt["owner_route"]
                 from . import landing
-                completed = landing.completed_jobs(state_root, repo, receipt, client)
-                if completed and kind == "shell" and landing.permits(command, cwd, repo, completed):
+                latest = landing.newest_terminal(state_root, repo, receipt, client)
+                completed = landing.completed_patches(latest)
+                if completed and kind == "shell" and landing.permits(
+                        command, cwd, repo, completed, protected=(*protected, state_root)):
                     if capacity_db is not None:
                         stale = stage_binding(capacity_db, receipt, now)
                         if stale is not None:
@@ -3519,17 +3652,30 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                     governing[repo] = receipt
                     landing_jobs[repo] = [job for job, _ in completed]
                     continue
-                if not completed:
-                    completed = landing.completed_jobs(state_root, repo, receipt, client, verify_patch=False)
+                if not completed and latest:
+                    completed = landing.completed_patches(latest, verify_patch=False)
                 if completed:
                     job, patch = completed[0]
+                    patch_hash = landing.patch_hash(job, patch)
+                    if patch_hash is None or landing._patch_digest(patch) != patch_hash:
+                        return Decision("deny", "routed_elsewhere",
+                                        f"delegation-first gate: completed job {job} evidence is invalid. "
+                                        "The patch failed verification.",
+                                        repos, receipt)
                     return Decision(
                         "deny", "routed_elsewhere",
                         f"delegation-first gate: stage {receipt.get('item_id')}/{receipt.get('stage')} "
-                        f"in {repo} is routed to {route}. Completed job {job} is ready to land: "
-                        f"create a branch, git apply {shlex.quote(patch)}, then add/commit/push in that repository "
-                        "after the patch hash validates. "
+                        f"in {repo} is routed to {route}. For completed job {job}, create a branch "
+                        f"and run git apply {shlex.quote(patch)} or apply a copy outside protected "
+                        f"state after verifying SHA-256 {patch_hash}. Then add/commit/push in that repository. "
                         "Other implementation writes remain routed to the assigned provider.", repos, receipt)
+                outcome = ""
+                if latest:
+                    directory, job_receipt = latest
+                    if job_receipt["state"] in ("complete", "invalid"):
+                        outcome = f" Latest job {directory.name} evidence is invalid."
+                    else:
+                        outcome = f" Latest job {directory.name} ended {job_receipt['state']}."
                 call = "work_route_local" if route == "local" else "execution_dispatch"
                 automatic = ((" The routing decision was made automatically: "
                               + str(receipt.get("code", "")) + ".")
@@ -3538,7 +3684,7 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                     "deny", "routed_elsewhere",
                     f"delegation-first gate: stage {receipt.get('item_id')}/{receipt.get('stage')} "
                     f"in {repo} is routed to {route}; this client does not implement it."
-                    f"{automatic} Reason: {receipt.get('reason')}. Call {call} with "
+                    f"{outcome}{automatic} Reason: {receipt.get('reason')}. Call {call} with "
                     f"item_id={receipt.get('item_id')!r}, stage={receipt.get('stage')!r}, "
                     f"owner_id={receipt.get('owner_id')!r}, "
                     f"stage_revision={receipt.get('stage_revision')} and your brief; the stage is "

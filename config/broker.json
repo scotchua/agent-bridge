@@ -30,6 +30,49 @@
     "client_derived"
   ],
   "client_derived_routes": [],
+  "dispatch_selection": {
+    "table": {
+      "lookup.routine": ["light", "low"],
+      "lookup.hard": ["light", "low"],
+      "lookup.named_risk": ["top", "high"],
+      "production.routine": ["standard", "medium"],
+      "production.hard": ["standard", "high"],
+      "production.named_risk": ["top", "high"],
+      "visual.routine": ["standard", "medium"],
+      "visual.hard": ["standard", "medium"],
+      "visual.named_risk": ["top", "high"],
+      "design.routine": ["top", "high"],
+      "design.hard": ["top", "high"],
+      "design.named_risk": ["top", "high"],
+      "review.routine": ["standard", "medium"],
+      "review.hard": ["standard", "high"],
+      "review.named_risk": ["top", "high"]
+    },
+    "candidates": {
+      "claude": {"light": ["haiku"], "standard": ["sonnet"], "top": ["opus"]},
+      "codex": {"light": ["gpt-mini", "gpt-codex-mini"], "standard": ["gpt-codex", "gpt"], "top": ["gpt-pro"]},
+      "gemini": {"light": ["flash"], "standard": ["pro"], "top": ["pro"]}
+    },
+    "profile_candidates": {
+      "gemini": {
+        "lookup.routine": {"light": ["helium", "hydrogen"]},
+        "lookup.hard": {"light": ["helium", "hydrogen"]},
+        "lookup.named_risk": {"top": ["carbon"], "standard": ["neon"]},
+        "production.routine": {"standard": ["helium", "hydrogen"]},
+        "production.hard": {"standard": ["neon"], "light": ["helium", "hydrogen"]},
+        "production.named_risk": {"top": ["carbon"], "standard": ["neon"]},
+        "visual.routine": {"standard": ["helium", "hydrogen"]},
+        "visual.hard": {"standard": ["neon"], "light": ["helium", "hydrogen"]},
+        "visual.named_risk": {"top": ["carbon"], "standard": ["neon"]},
+        "design.routine": {"top": ["carbon"], "standard": ["neon"]},
+        "design.hard": {"top": ["carbon"], "standard": ["neon"]},
+        "design.named_risk": {"top": ["carbon"], "standard": ["neon"]},
+        "review.routine": {"standard": ["helium", "hydrogen"]},
+        "review.hard": {"standard": ["neon"], "light": ["helium", "hydrogen"]},
+        "review.named_risk": {"top": ["carbon"], "standard": ["neon"]}
+      }
+    }
+  },
   "rulebook": {
     "max_brief_bytes": 24000
   },
@@ -43,7 +86,7 @@
       ],
       "model": "sonnet",
       "max_budget_usd": 0.5,
-      "timeout_seconds": 300,
+      "timeout_seconds": 900,
       "grace_seconds": 5,
       "reasoning_effort": null
     },
@@ -56,7 +99,7 @@
       "model": null,
       "codex_home": "~/.agent-bridge/codex-home",
       "sandbox_mode": "read-only",
-      "timeout_seconds": 420,
+      "timeout_seconds": 900,
       "grace_seconds": 5,
       "reasoning_effort": null
     },
@@ -67,7 +110,7 @@
         "--version"
       ],
       "model": null,
-      "timeout_seconds": 300,
+      "timeout_seconds": 900,
       "grace_seconds": 5,
       "reasoning_effort": null
     }

@@ -1,6 +1,6 @@
 """Fixed, private diagnostics emitted by verification test helpers.
 
-The environment names here are created only by the two execution harnesses
+The environment names here are created only by the execution harnesses
 when they start an already-admitted verification command.  They are not part
 of a brief or verification argv, both of which have been validated before
 this point.

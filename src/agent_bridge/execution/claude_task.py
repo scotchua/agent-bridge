@@ -1,7 +1,7 @@
 """Bounded Claude subscription implementation lane."""
 from __future__ import annotations
 
-import argparse, hashlib, json, os, platform, re, shutil, stat, subprocess, sys, tempfile, time, uuid
+import argparse, hashlib, json, os, platform, re, shutil, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 try:
     from .. import claude_token, model_rejection, operator_settings, runner, send_binding, token_usage
@@ -14,6 +14,8 @@ except ImportError:  # The orchestration worker invokes this file directly.
     from agent_bridge.platform import platform as agent_platform
     from agent_bridge.orchestration import windows_privacy as wpv
     from agent_bridge.execution import claude_config, hostenv, job_source, verification_diagnostics, verify_policy
+
+from agent_bridge.random_id import random_hex_id
 
 from agent_bridge.rulebook import attach as rulebook_attach
 
@@ -532,11 +534,7 @@ def _netns_confined(command:list[str],tree:Path,scratch:Path,env:dict[str,str],t
     verification result, because a command that did not run under the
     confinement it claims has told us nothing."""
     scratch.mkdir(mode=0o700)
-    sandbox_env={**env,"HOME":str(scratch),"TMPDIR":str(scratch),"TMP":str(scratch),"TEMP":str(scratch),
-                 verification_diagnostics.JOB_VERIFICATION_MARKER:"1",
-                 verification_diagnostics.SKIP_RECORD_PATH:str(scratch / verification_diagnostics.SKIP_RECORD_NAME)}
-    sandbox_env.pop("CLAUDE_CONFIG_DIR",None)
-    sandbox_env.pop("CLAUDE_CODE_OAUTH_TOKEN",None)
+    sandbox_env=verify_policy.sandbox_verification_env(env,scratch)
     if command[0]=="git": command=_git_argv(*command[1:])
     started=time.monotonic()
     result=_run(hostenv.confined_argv(command,tree=tree,scratch=scratch,
@@ -584,12 +582,14 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
     scratch.mkdir(mode=0o700)
     profile=scratch/"verify.sb"
     def quoted(value:Path): return str(value).replace('\\','\\\\').replace('"','\\"')
-    executable=Path(_git_bin() if command[0]=="git" else (shutil.which(command[0],path=env.get("PATH")) or command[0])).resolve()
-    runtime_root=executable.parent.parent if str(executable).startswith("/Users/") else executable.parent
     read_roots=[Path("/System"),Path("/usr"),Path("/bin"),Path("/sbin"),Path("/Library/Frameworks"),Path("/Library/Developer"),
                 Path("/etc"),Path("/var/db"),Path("/var/select"),Path("/var/run"),Path("/private/etc"),
                 Path("/private/var/db"),Path("/private/var/select"),Path("/private/var/run"),
-                tree,tree.resolve(),scratch,scratch.resolve(),runtime_root]
+                tree,tree.resolve(),scratch,scratch.resolve()]
+    env=verify_policy.macos_verification_env(env,scratch,read_roots)
+    if command[0]!="git":
+        executable=Path(shutil.which(command[0],path=env.get("PATH")) or command[0]).resolve()
+        read_roots.append(executable.parent.parent if str(executable).startswith("/Users/") else executable.parent)
     # A pinned interpreter running inside a virtual environment reads its
     # packages from that environment, not from the resolved base binary.
     if command and command[0]==sys.executable and sys.prefix!=sys.base_prefix:
@@ -598,14 +598,25 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
     # repository's git directory. Permit only those git internals, never the
     # source working tree or its local config.
     git_marker=tree/".git"
+    source_repo=None
     marker=git_marker.read_text().strip() if git_marker.exists() else ""
     if marker.startswith("gitdir: "):
         gitdir=Path(marker[8:]).resolve()
         commondir=(gitdir/(gitdir/"commondir").read_text().strip()).resolve()
+        source_repo=commondir.parent
         read_roots.extend([gitdir,commondir/"objects",commondir/"refs",commondir/"HEAD",commondir/"packed-refs",commondir/"config"])
+    # Direct Git checks use the lane's binary. Tests may find another on PATH.
+    git_paths={Path(_git_bin()).resolve()}
+    if command[0]!="git" and (found:=shutil.which("git",path=env.get("PATH"))):
+        git_paths.add(Path(found).resolve())
+    for git_path in git_paths:
+        if exec_path:=verify_policy.git_exec_path(git_path, tree, env, source_repo=source_repo):
+            read_roots.append(exec_path)
     read_rules=" ".join(f'(subpath "{quoted(path)}")' for path in read_roots)
+    read_rules += "".join(f' (literal "{quoted(path)}")'
+                          for path in [*sorted(git_paths), verify_policy.XCODE_LICENSE_PLIST])
     ancestors=set()
-    for path in read_roots:
+    for path in [*read_roots,*git_paths]:
         ancestors.update(path.resolve().parents)
     ancestor_rules=" ".join(f'(literal "{quoted(path)}")' for path in ancestors)
     profile.write_text('(version 1)\n(allow default)\n(deny network*)\n(deny file-read-data)\n(deny file-write*)\n'
@@ -613,14 +624,7 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
                        f'(allow file-write* (literal "/dev/null") (subpath "{quoted(tree)}") (subpath "{quoted(tree.resolve())}") '
                        f'(subpath "{quoted(scratch)}") (subpath "{quoted(scratch.resolve())}"))\n')
     os.chmod(profile,0o600)
-    sandbox_env={**env,"HOME":str(scratch),"TMPDIR":str(scratch),"TMP":str(scratch),"TEMP":str(scratch),
-                 verification_diagnostics.JOB_VERIFICATION_MARKER:"1",
-                 verification_diagnostics.SKIP_RECORD_PATH:str(scratch / verification_diagnostics.SKIP_RECORD_NAME)}
-    # Verification runs project code from the brief's repository. It has no use
-    # for the lane's credential store, and pointing it at one would hand every
-    # verify command a path to a live subscription session.
-    sandbox_env.pop("CLAUDE_CONFIG_DIR",None)
-    sandbox_env.pop("CLAUDE_CODE_OAUTH_TOKEN",None)
+    sandbox_env=verify_policy.sandbox_verification_env(env,scratch)
     if command[0]=="git": command=_git_argv(*command[1:])
     started=time.monotonic()
     result=_run([hostenv.SANDBOX_EXEC,"-f",str(profile),*command],cwd=tree,env=sandbox_env,timeout=timeout)
@@ -747,7 +751,10 @@ def run_task(*,brief:Path,repo:Path,task_root:Path,claude_bin:Path,claude_config
     # every job directory under it inherit whatever their parent grants there.
     try: wpv.require_private_directory(task_root,root=task_root)
     except wpv.PrivacyError as exc: raise TaskError(f"execution task root could not be protected [{exc.reason}]") from exc
-    job=task_root/uuid.uuid4().hex; job.mkdir(mode=0o700); gen=job/"generation-worktree"; fresh=job/"verification-worktree"
+    job = task_root / random_hex_id(32, prefix="/harness/", suffix="/generation-worktree")
+    job.mkdir(mode=0o700)
+    gen = job / "generation-worktree"
+    fresh = job / "verification-worktree"
     try: wpv.require_private_directory(job,root=task_root)
     except wpv.PrivacyError as exc: raise TaskError(f"execution job directory could not be protected [{exc.reason}]") from exc
     receipt={"schema":2,"job_id":job.name,"status":"running","route":"claude-subscription-cli","classification":classification,
@@ -834,14 +841,15 @@ def run_task(*,brief:Path,repo:Path,task_root:Path,claude_bin:Path,claude_config
         try: applied=_patch(fresh,base_sha,env)
         except NoPatchError: raise TaskError("fresh patch differs from generated patch") from None
         if hashlib.sha256(applied).digest()!=hashlib.sha256(patch).digest(): raise TaskError("fresh patch differs from generated patch")
+        verification_env=verify_policy.verification_env()
         evidence=[]; capability_skips={}
         for i,c in enumerate(checks,1):
             scratch=job/f"verify-{i}-scratch"
             if manifest is not None:
-                v=_sandboxed(c,fresh,scratch,env,verify_timeout,backend,
+                v=_sandboxed(c,fresh,scratch,verification_env,verify_timeout,backend,
                              extra_canaries=(str(repo),))
             else:
-                v=_sandboxed(c,fresh,scratch,env,verify_timeout,backend)
+                v=_sandboxed(c,fresh,scratch,verification_env,verify_timeout,backend)
             outlog=job/f"verify-{i}.stdout"; errlog=job/f"verify-{i}.stderr"
             outlog.write_bytes(v.stdout); errlog.write_bytes(v.stderr); os.chmod(outlog,0o600); os.chmod(errlog,0o600)
             skipped=verification_diagnostics.skip_counts(

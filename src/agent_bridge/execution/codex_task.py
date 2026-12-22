@@ -50,7 +50,7 @@ stdin when given no prompt argument).
 """
 from __future__ import annotations
 
-import argparse, hashlib, json, os, platform, re, shutil, stat, subprocess, sys, tempfile, time, uuid
+import argparse, hashlib, json, os, platform, re, shutil, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 try:
     from .. import model_rejection, operator_settings, runner, send_binding, preflight, store, token_usage
@@ -65,6 +65,8 @@ except ImportError:  # The orchestration worker invokes this file directly.
     from agent_bridge.orchestration import windows_privacy as wpv
     from agent_bridge.errors import BrokerError
     from agent_bridge.execution import codex_promotion, hostenv, job_source, verification_diagnostics, verify_policy
+
+from agent_bridge.random_id import random_hex_id
 
 from agent_bridge.rulebook import attach as rulebook_attach
 
@@ -113,14 +115,6 @@ MAX_BRIEF_BYTES=100_000; MAX_STREAM_BYTES=16_000_000
 # Both values are deterministic rather than inherited from the worker. They
 # prevent the two cache classes the narrow cleanup below otherwise handles.
 CACHE_PREVENTION_ENV={"PYTHONDONTWRITEBYTECODE":"1","PYTEST_ADDOPTS":"-p no:cacheprovider"}
-# Verification runs after the patch is captured, so its caches never reach the
-# delivered patch. Disabling pytest's cache plugin there would only break
-# verify commands that need it (`pytest --lf`, the `cache` fixture).
-VERIFICATION_ENV_EXCLUDED=frozenset({"PYTEST_ADDOPTS"})
-
-def _verification_env(env:dict[str,str])->dict[str,str]:
-    return {**{k:v for k,v in env.items() if k not in VERIFICATION_ENV_EXCLUDED},
-            "PYTHONPATH":os.pathsep.join(("src", "tests"))}
 MAX_IGNORED_ARTIFACT_PATHS=20
 MAX_IGNORED_ARTIFACT_PATH_BYTES=512
 DEFAULT_TASK_ROOT=Path.home()/".agent-bridge"/"execution"
@@ -625,10 +619,7 @@ def _netns_confined(command:list[str],tree:Path,scratch:Path,env:dict[str,str],t
     verification result, because a command that did not run under the
     confinement it claims has told us nothing."""
     scratch.mkdir(mode=0o700)
-    sandbox_env={**env,"HOME":str(scratch),"USERPROFILE":str(scratch),"TMPDIR":str(scratch),"TMP":str(scratch),"TEMP":str(scratch),
-                 verification_diagnostics.JOB_VERIFICATION_MARKER:"1",
-                 verification_diagnostics.SKIP_RECORD_PATH:str(scratch / verification_diagnostics.SKIP_RECORD_NAME)}
-    sandbox_env.pop("CODEX_HOME",None)
+    sandbox_env=verify_policy.sandbox_verification_env(env,scratch)
     if command[0]=="git": command=_git_argv(*command[1:])
     started=time.monotonic()
     result=_run(hostenv.confined_argv(command,tree=tree,scratch=scratch,
@@ -676,12 +667,14 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
     scratch.mkdir(mode=0o700)
     profile=scratch/"verify.sb"
     def quoted(value:Path): return str(value).replace('\\','\\\\').replace('"','\\"')
-    executable=Path(_git_bin() if command[0]=="git" else (shutil.which(command[0],path=env.get("PATH")) or command[0])).resolve()
-    runtime_root=executable.parent.parent if str(executable).startswith("/Users/") else executable.parent
     read_roots=[Path("/System"),Path("/usr"),Path("/bin"),Path("/sbin"),Path("/Library/Frameworks"),Path("/Library/Developer"),
                 Path("/etc"),Path("/var/db"),Path("/var/select"),Path("/var/run"),Path("/private/etc"),
                 Path("/private/var/db"),Path("/private/var/select"),Path("/private/var/run"),
-                tree,tree.resolve(),scratch,scratch.resolve(),runtime_root]
+                tree,tree.resolve(),scratch,scratch.resolve()]
+    env=verify_policy.macos_verification_env(env,scratch,read_roots)
+    if command[0]!="git":
+        executable=Path(shutil.which(command[0],path=env.get("PATH")) or command[0]).resolve()
+        read_roots.append(executable.parent.parent if str(executable).startswith("/Users/") else executable.parent)
     # A pinned interpreter running inside a virtual environment reads its
     # packages from that environment, not from the resolved base binary.
     if command and command[0]==sys.executable and sys.prefix!=sys.base_prefix:
@@ -690,14 +683,25 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
     # repository's git directory. Permit only those git internals, never the
     # source working tree or its local config.
     git_marker=tree/".git"
+    source_repo=None
     marker=git_marker.read_text().strip() if git_marker.exists() else ""
     if marker.startswith("gitdir: "):
         gitdir=Path(marker[8:]).resolve()
         commondir=(gitdir/(gitdir/"commondir").read_text().strip()).resolve()
+        source_repo=commondir.parent
         read_roots.extend([gitdir,commondir/"objects",commondir/"refs",commondir/"HEAD",commondir/"packed-refs",commondir/"config"])
+    # Direct Git checks use the lane's binary. Tests may find another on PATH.
+    git_paths={Path(_git_bin()).resolve()}
+    if command[0]!="git" and (found:=shutil.which("git",path=env.get("PATH"))):
+        git_paths.add(Path(found).resolve())
+    for git_path in git_paths:
+        if exec_path:=verify_policy.git_exec_path(git_path, tree, env, source_repo=source_repo):
+            read_roots.append(exec_path)
     read_rules=" ".join(f'(subpath "{quoted(path)}")' for path in read_roots)
+    read_rules += "".join(f' (literal "{quoted(path)}")'
+                          for path in [*sorted(git_paths), verify_policy.XCODE_LICENSE_PLIST])
     ancestors=set()
-    for path in read_roots:
+    for path in [*read_roots,*git_paths]:
         ancestors.update(path.resolve().parents)
     ancestor_rules=" ".join(f'(literal "{quoted(path)}")' for path in ancestors)
     profile.write_text('(version 1)\n(allow default)\n(deny network*)\n(deny file-read-data)\n(deny file-write*)\n'
@@ -705,13 +709,7 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
                        f'(allow file-write* (literal "/dev/null") (subpath "{quoted(tree)}") (subpath "{quoted(tree.resolve())}") '
                        f'(subpath "{quoted(scratch)}") (subpath "{quoted(scratch.resolve())}"))\n')
     os.chmod(profile,0o600)
-    sandbox_env={**env,"HOME":str(scratch),"USERPROFILE":str(scratch),"TMPDIR":str(scratch),"TMP":str(scratch),"TEMP":str(scratch),
-                 verification_diagnostics.JOB_VERIFICATION_MARKER:"1",
-                 verification_diagnostics.SKIP_RECORD_PATH:str(scratch / verification_diagnostics.SKIP_RECORD_NAME)}
-    # The base environment never carried CODEX_HOME (it is added per Codex
-    # call), and this makes that invariant explicit rather than inherited:
-    # verification runs project code and has no use for a credential store.
-    sandbox_env.pop("CODEX_HOME",None)
+    sandbox_env=verify_policy.sandbox_verification_env(env,scratch)
     if command[0]=="git": command=_git_argv(*command[1:])
     started=time.monotonic()
     result=_run([hostenv.SANDBOX_EXEC,"-f",str(profile),*command],cwd=tree,env=sandbox_env,timeout=timeout)
@@ -784,10 +782,16 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
     if not raw or len(raw)>MAX_BRIEF_BYTES: raise TaskError("brief empty or too large")
     try: brief_text=raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc: raise TaskError("brief must be UTF-8") from exc
+    env=_env()
+    base_sha=None
     try:
         if verification_default is None and job_source is None:
+            # The default comes from the commit this task runs at, so resolve
+            # the base once and use that same commit for the worktree below.
+            if not verify_argv:
+                base_sha=_git(repo,"rev-parse","--verify",f"{base}^{{commit}}",env=env)
             checks,verification_default,verify_timeout=verify_policy.resolve_verification(
-                repo,verify_argv,timeout=requested_verify_timeout)
+                repo,verify_argv,commit=base_sha,timeout=requested_verify_timeout)
         else:
             checks=_verify_argv(verify_argv or [])
             verification_default=verification_default or ("explicit" if checks else "none")
@@ -796,7 +800,6 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
             raise TaskError("verification_default_invalid")
     except verify_policy.VerifyPolicyError as exc:
         raise TaskError(str(exc)) from None
-    env=_env()
     codex_runtime_env=runtime_env or runner.env_with_script_runtime(str(codex_bin),env)
     manifest,manifest_sha256,pinned_git_dir=_pinned_source(job_source,base)
     source_before=None if manifest is not None else _source_state(repo,env)
@@ -811,7 +814,8 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
     # above used; client-derived material gets no backend without it.
     backend=_require_confinement(classification,client_derived_opt_in=(
         classification == "client_derived" and "execution" in client_derived_routes))
-    base_sha=manifest["commit"] if manifest is not None else _git(repo,"rev-parse","--verify",f"{base}^{{commit}}",env=env)
+    if manifest is not None: base_sha=manifest["commit"]
+    elif base_sha is None: base_sha=_git(repo,"rev-parse","--verify",f"{base}^{{commit}}",env=env)
     version=_run([str(codex_bin),"--version"],cwd=codex_bin.parent,env=codex_runtime_env,timeout=30)
     if version.returncode: raise TaskError("could not identify Codex executable")
     admission.check_reported_version(version.stdout.decode("utf-8","replace"))
@@ -820,7 +824,10 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
     # every job directory under it inherit whatever their parent grants there.
     try: wpv.require_private_directory(task_root,root=task_root)
     except wpv.PrivacyError as exc: raise TaskError(f"execution task root could not be protected [{exc.reason}]") from exc
-    job=task_root/uuid.uuid4().hex; job.mkdir(mode=0o700); gen=job/"generation-worktree"; fresh=job/"verification-worktree"
+    job = task_root / random_hex_id(32, prefix="/harness/", suffix="/generation-worktree")
+    job.mkdir(mode=0o700)
+    gen = job / "generation-worktree"
+    fresh = job / "verification-worktree"
     try: wpv.require_private_directory(job,root=task_root)
     except wpv.PrivacyError as exc: raise TaskError(f"execution job directory could not be protected [{exc.reason}]") from exc
     receipt={"schema":2,"job_id":job.name,"status":"running","route":"codex-subscription-cli","classification":classification,
@@ -963,15 +970,16 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
         try: applied=_patch(fresh,base_sha,env)
         except NoPatchError: raise TaskError("fresh patch differs from generated patch") from None
         if hashlib.sha256(applied).digest()!=hashlib.sha256(patch).digest(): raise TaskError("fresh patch differs from generated patch")
+        verification_env=verify_policy.verification_env()
         evidence=[]; capability_skips={}
         receipt.update(verification=evidence, verification_capability_skips=capability_skips)
         for i,c in enumerate(checks,1):
             scratch=job/f"verify-{i}-scratch"
             if manifest is not None:
-                v=_sandboxed(c,fresh,scratch,_verification_env(env),verify_timeout,backend,
+                v=_sandboxed(c,fresh,scratch,verification_env,verify_timeout,backend,
                              extra_canaries=(str(repo),))
             else:
-                v=_sandboxed(c,fresh,scratch,_verification_env(env),verify_timeout,backend)
+                v=_sandboxed(c,fresh,scratch,verification_env,verify_timeout,backend)
             outlog=job/f"verify-{i}.stdout"; errlog=job/f"verify-{i}.stderr"
             outlog.write_bytes(v.stdout); errlog.write_bytes(v.stderr); os.chmod(outlog,0o600); os.chmod(errlog,0o600)
             skipped=verification_diagnostics.skip_counts(

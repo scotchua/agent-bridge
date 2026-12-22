@@ -10,9 +10,9 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Collection, Mapping
+from typing import Callable, Collection, Mapping
 
-from . import operator_settings
+from . import config, operator_settings
 from .orchestration import autoroute
 
 
@@ -159,7 +159,9 @@ def resolve_claude_for_lane(requested):
 
 
 _GEMINI_EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max")
-_GEMINI_FAMILY_TOKENS = ("neon", "carbon", "helium", "hydrogen")
+_GEMINI_PRO_FAMILIES = ("neon", "carbon")
+_GEMINI_FLASH_FAMILIES = ("helium", "hydrogen")
+_GEMINI_FAMILY_TOKENS = _GEMINI_PRO_FAMILIES + _GEMINI_FLASH_FAMILIES
 
 
 def _split_gemini_effort(slug: str) -> tuple[str, str | None]:
@@ -169,6 +171,111 @@ def _split_gemini_effort(slug: str) -> tuple[str, str | None]:
         if low.endswith(suffix) and len(slug) > len(suffix):
             return slug[:-len(suffix)], eff
     return slug, None
+
+
+def _gemini_tokens(slug: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", slug.lower()))
+
+
+def dispatch_effort(provider: str, model: str, profile_effort: str) -> str:
+    """A caller's model pin can itself specify the effort."""
+    if provider == "aider":
+        return "default"
+    if provider == "gemini":
+        _, suffix = _split_gemini_effort(model)
+        if suffix:
+            return suffix
+        if "orchestrator" in _gemini_tokens(model):
+            return "default"
+    return profile_effort
+
+
+def _dispatch_matches(provider: str, candidate: str, slug: str, *, refined: bool = False) -> bool:
+    """Exact IDs, or explicit family tokens in catalog order."""
+    if candidate == slug:
+        return True
+    if provider == "codex":
+        # The successor resolver only parses single-suffix families.
+        if candidate == "gpt-codex-mini":
+            return bool(re.fullmatch(r"gpt-\d+(?:\.\d+)?-codex-mini", slug))
+        parsed = _versioned(slug)
+        return parsed is not None and candidate == parsed[0]
+    if provider != "gemini":
+        return False
+    base, _ = _split_gemini_effort(slug)
+    tokens = _gemini_tokens(base)
+    if refined:
+        return candidate in tokens
+    if candidate == "flash":
+        return bool(tokens & {"flash", *_GEMINI_FLASH_FAMILIES})
+    if candidate == "pro":
+        return bool(tokens & {"pro", *_GEMINI_PRO_FAMILIES})
+    return candidate == base or candidate in tokens
+
+
+def auto_model(provider: str, tier: str, effort: str, candidates: Mapping[str, list[str]],
+               *, catalog: dict | None, excluded: Collection[str],
+               reserved: Callable[[str], str | None],
+               floor: str = "light",
+               profile_candidates: Mapping[str, list[str]] | None = None
+               ) -> tuple[str, str, str | None] | None:
+    """Select a concrete subscription model. Never follow a successor suggestion."""
+    from . import drift
+
+    if provider == "claude" and catalog is None:
+        # Claude has no catalog probe. Only its stable CLI aliases pass through.
+        models = dict.fromkeys(("haiku", "sonnet", "opus"), config.Config.EFFORT_LEVELS)
+    elif isinstance(catalog, dict) and isinstance(catalog.get("models"), list):
+        models = drift._resolver_catalog(catalog) or {}
+        for row in catalog["models"]:
+            if isinstance(row, dict) and row.get("synthesized_family") and isinstance(row.get("slug"), str):
+                models.pop(row["slug"], None)
+    else:
+        return None
+
+    blocked = {name.casefold() for name in excluded}
+    eligible = []
+    for slug, levels in models.items():
+        if (not config.MODEL_ID.fullmatch(slug) or slug.lower() in ("auto", "default")
+                or slug.casefold() in blocked):
+            continue
+        if provider == "gemini":
+            base, suffix = _split_gemini_effort(slug)
+            if (not slug.startswith("gemini-") or "orchestrator" in _gemini_tokens(slug)
+                    or base.casefold() in blocked):
+                continue
+            if suffix:
+                if effort not in (suffix, "default"):
+                    continue
+            elif effort not in levels or set(levels) == {"default"}:
+                continue
+        elif effort not in levels and not (provider == "claude" and not levels
+                                           and effort in config.Config.EFFORT_LEVELS):
+            continue
+        eligible.append(slug)
+
+    refined = profile_candidates is not None
+    tiers = profile_candidates if refined else candidates
+    missed = []
+    missed_candidates = []
+    for current in reversed(config.TIERS[:config.TIERS.index(tier) + 1]):
+        if config.TIERS.index(current) < config.TIERS.index(floor):
+            break
+        for candidate in tiers.get(current, ()):
+            if candidate.casefold() not in blocked:
+                for slug in eligible:
+                    if (_dispatch_matches(provider, candidate, slug, refined=refined)
+                            and reserved(slug) is None):
+                        reasons = []
+                        if missed:
+                            reasons.append(f"no eligible model in {', '.join(missed)}")
+                        if missed_candidates:
+                            reasons.append(f"no eligible model for {', '.join(missed_candidates)}")
+                        return slug, current, ". ".join(reasons) or None
+            if refined:
+                missed_candidates.append(candidate)
+        missed.append(current)
+    return None
 
 
 def _resolve_gemini_for_lane(requested: str, effort: str, *, catalog, home=None, state_root=None):
@@ -252,38 +359,35 @@ def _resolve_gemini_for_lane(requested: str, effort: str, *, catalog, home=None,
         return requested, Decision("unavailable", model=None, reason="no_eligible_replacement")
 
     ordered_slugs = list(models.keys())
-    tokens = set(re.findall(r"[a-z0-9]+", req))
+    tokens = _gemini_tokens(req)
     suggestion: str | None = None
 
-    def _slug_tokens(slug: str) -> set[str]:
-        return set(re.findall(r"[a-z0-9]+", slug.lower()))
-
     if "orchestrator" in tokens:
-        orch = [s for s in ordered_slugs if "orchestrator" in _slug_tokens(s)]
+        orch = [s for s in ordered_slugs if "orchestrator" in _gemini_tokens(s)]
         if "neon" in tokens:
-            preferred = [s for s in orch if "neon" in _slug_tokens(s)] + orch
+            preferred = [s for s in orch if "neon" in _gemini_tokens(s)] + orch
         else:
             preferred = [s for s in orch if s == "gemini-pro-orchestrator"] + orch
         suggestion = _first_eligible(preferred)
     else:
         matched_family = next((fam for fam in _GEMINI_FAMILY_TOKENS if fam in tokens), None)
         if matched_family is not None:
-            fam_slugs = [s for s in ordered_slugs if matched_family in _slug_tokens(s)]
+            fam_slugs = [s for s in ordered_slugs if matched_family in _gemini_tokens(s)]
             suggestion = _first_eligible(fam_slugs)
         elif "flash" in tokens or "lite" in tokens:
-            for fam in ("hydrogen", "helium"):
-                fam_slugs = [s for s in ordered_slugs if fam in _slug_tokens(s)]
+            for fam in reversed(_GEMINI_FLASH_FAMILIES):
+                fam_slugs = [s for s in ordered_slugs if fam in _gemini_tokens(s)]
                 suggestion = _first_eligible(fam_slugs)
                 if suggestion is not None:
                     break
         elif "pro" in tokens:
             pro_slugs = [
                 s for s in ordered_slugs
-                if not (_slug_tokens(s) & {"hydrogen", "helium", "orchestrator"})
+                if not (_gemini_tokens(s) & {*_GEMINI_FLASH_FAMILIES, "orchestrator"})
             ]
             suggestion = _first_eligible(pro_slugs)
         elif "auto" in tokens or "gemini" in tokens:
-            non_orch = [s for s in ordered_slugs if "orchestrator" not in _slug_tokens(s)]
+            non_orch = [s for s in ordered_slugs if "orchestrator" not in _gemini_tokens(s)]
             suggestion = _first_eligible(non_orch)
 
     return requested, Decision("unavailable", model=suggestion, reason="model_not_in_catalog")

@@ -337,6 +337,14 @@ def _norm_name(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", urllib.parse.unquote(value).lower())
 
 
+def _has_git_entry(path: Path) -> bool:
+    """True if ``path`` holds a .git entry; an unreadable folder counts as no."""
+    try:
+        return (path / ".git").exists()
+    except OSError:
+        return False
+
+
 def _other_repo_names(repo_real: str) -> frozenset[str]:
     """Normalized names of git repositories near ``repo_real``, excluding it.
 
@@ -358,7 +366,7 @@ def _other_repo_names(repo_real: str) -> frozenset[str]:
         candidates.extend(children)
         if root == target.parent.parent:  # e.g. ~/Claude/apps/<repo> under ~/Claude
             for child in children:
-                if (child / ".git").exists():
+                if _has_git_entry(child):
                     continue
                 try:
                     candidates.extend(c for c in child.iterdir() if c.is_dir())
@@ -370,7 +378,7 @@ def _other_repo_names(repo_real: str) -> frozenset[str]:
         seen += 1
         if seen > MAX_REPO_NAME_DIRS:
             break
-        if (cand / ".git").exists():
+        if _has_git_entry(cand):
             norm = _norm_name(cand.name)
             if len(norm) >= 4 and norm != target_norm:
                 names.add(norm)
