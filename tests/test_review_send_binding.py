@@ -34,6 +34,7 @@ TOKEN = "12345678901234567890123456789012"
 FINDINGS = {"verdict": "approve", "findings": []}
 
 
+@unittest.skipUnless(os.name == "posix", "the client-derived send log needs POSIX modes and locking")
 class ReviewSendTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -63,13 +64,6 @@ class ReviewSendTests(unittest.TestCase):
         for name in ("_install_worktree_guards", "_scoped_settings",
                      "_verify_guard_integrity", "_restore_worktree_guards"):
             self.enterContext(mock.patch.object(gemini_task, name, return_value=self.root / "settings"))
-        if os.name == "nt":
-            # The review harness admission and send log currently use POSIX
-            # hooks and mode bits. Fake those platform seams on Windows.
-            lane_os = mock.Mock(wraps=os)
-            lane_os.name = "posix"
-            self.enterContext(mock.patch.object(gemini_review, "os", lane_os))
-            self.enterContext(mock.patch.object(send_binding, "_owned", return_value=True))
 
     def git(self, *args):
         return subprocess.run([self.git_bin, *args], cwd=self.repo, check=True,
@@ -268,7 +262,6 @@ class ReviewSendTests(unittest.TestCase):
                               receipt["identifier_locations"])
                 self.assertNotIn(value, output + json.dumps(receipt) + (job / "send-decisions.jsonl").read_text())
 
-    @unittest.skipUnless(os.name == "posix", "review queue subprocess executor is POSIX")
     def test_worker_passes_execution_routes_and_surfaces_refusal(self):
         harness = self.root / "review.py"
         harness.write_text(
@@ -298,6 +291,16 @@ class ReviewSendTests(unittest.TestCase):
                 self.assertFalse(execution_queue.outcome_is_success(result))
                 self.assertEqual(result["reason"], send_binding.REFUSED_IDENTIFIERS)
                 self.assertEqual(result["identifier_classes"], ["email"])
+
+
+@unittest.skipUnless(os.name == "nt", "the Windows send log limit")
+class WindowsSendLogTests(unittest.TestCase):
+    def test_logged_send_is_refused(self):
+        """No trusted log on Windows, so a logged client-derived send never goes out."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with self.assertRaises(send_binding.SendRefused) as exc:
+            send_binding._log(str(root / "send-decisions.jsonl"), "bound", {})
+        self.assertEqual(str(exc.exception), send_binding.REFUSED_LOG)
 
 
 class ReviewScanTests(unittest.TestCase):
