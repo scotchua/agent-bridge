@@ -13,8 +13,10 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from agent_bridge.execution import claude_task, codex_task, verify_policy
+import platform_support
+from agent_bridge.execution import claude_task, codex_task, job_source, verify_policy
 from agent_bridge.execution.verify_policy import VerifyPolicyError, check_verify_argv
+from git_fixture import commit_all, head_commit, make_git_repo
 
 
 class MacOSVerificationProfileTests(unittest.TestCase):
@@ -359,34 +361,102 @@ class VerificationDefaultsTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.repo = Path(self.temp.name)
+        self.repo = make_git_repo(Path(self.temp.name) / "repo")
         self.path = self.repo / verify_policy.DEFAULT_FILE
         self.checks = [["python3", "-m", "unittest", "discover", "-s", "tests"]]
 
+    def commit(self, text):
+        self.path.write_text(text, encoding="utf-8")
+        return commit_all(self.repo)
+
     def write(self, commands):
-        self.path.write_text(json.dumps({"verify_argv": commands}), encoding="utf-8")
+        return self.commit(json.dumps({"verify_argv": commands}))
+
+    def resolve(self, commands=None, *, commit=None, **kwargs):
+        return verify_policy.resolve_verification(
+            self.repo, commands, commit=commit or head_commit(self.repo), **kwargs)
 
     def test_omitted_and_empty_commands_resolve_the_repo_default(self):
         self.write(self.checks)
         for value in (None, []):
-            self.assertEqual(verify_policy.resolve_verification(self.repo, value), (self.checks, "repo", 300))
+            self.assertEqual(self.resolve(value), (self.checks, "repo", 300))
 
     def test_no_default_is_visible(self):
-        self.assertEqual(verify_policy.resolve_verification(self.repo, None), ([], "none", 300))
+        self.assertEqual(self.resolve(), ([], "none", 300))
 
     def test_explicit_commands_win_even_over_an_invalid_default_file(self):
-        self.path.write_text("invalid", encoding="utf-8")
-        self.assertEqual(verify_policy.resolve_verification(self.repo, self.checks), (self.checks, "explicit", 300))
+        self.commit("invalid")
+        self.assertEqual(self.resolve(self.checks), (self.checks, "explicit", 300))
+
+    def test_explicit_commands_never_read_the_default(self):
+        self.write([["git", "status"]])
+        with mock.patch.object(job_source, "read_committed_file") as read:
+            self.assertEqual(verify_policy.resolve_verification(self.repo, self.checks, commit=None),
+                             (self.checks, "explicit", 300))
+            with self.assertRaisesRegex(VerifyPolicyError, verify_policy.MESSAGE_PROGRAM):
+                verify_policy.resolve_verification(self.repo, [["sh", "-c", "exit 0"]], commit=None)
+        read.assert_not_called()
+
+    def test_a_missing_commit_refuses_instead_of_reading_the_working_tree(self):
+        self.write(self.checks)
+        with self.assertRaisesRegex(VerifyPolicyError, "verification_default_unreadable"):
+            verify_policy.resolve_verification(self.repo, None, commit=None)
+
+    def test_base_that_predates_the_default_has_none(self):
+        base = head_commit(self.repo)
+        self.write(self.checks)
+        self.assertEqual(self.resolve(commit=base), ([], "none", 300))
+        self.assertEqual(self.resolve(commit=base, timeout=60), ([], "none", 60))
+
+    def test_only_the_base_commit_supplies_the_default(self):
+        base = self.commit(json.dumps({"verify_argv": self.checks, "verify_timeout_seconds": 700}))
+        self.commit(json.dumps({"verify_argv": [["git", "status"]], "verify_timeout_seconds": 800}))
+        for text in (json.dumps({"verify_argv": [["git", "diff"]]}), "invalid"):
+            self.path.write_text(text, encoding="utf-8")
+            self.assertEqual(self.resolve(commit=base), (self.checks, "repo", 700))
+        # Staging the edit changes nothing either.
+        subprocess.run(["git", "add", self.path.name], cwd=self.repo, check=True)
+        self.assertEqual(self.resolve(commit=base), (self.checks, "repo", 700))
+
+    def test_working_tree_presence_does_not_matter(self):
+        self.path.write_text(json.dumps({"verify_argv": self.checks}), encoding="utf-8")
+        self.assertEqual(self.resolve(), ([], "none", 300))
+        commit_all(self.repo)
+        self.path.unlink()
+        self.assertEqual(self.resolve(), (self.checks, "repo", 300))
+
+    def test_only_a_regular_file_at_the_base_is_accepted(self):
+        self.path.mkdir()
+        (self.path / "nested.json").write_text("{}", encoding="utf-8")
+        commit = commit_all(self.repo)
+        with self.assertRaisesRegex(VerifyPolicyError, "verification_default_invalid"):
+            self.resolve(commit=commit)
+
+    def test_symlink_at_the_base_is_refused(self):
+        platform_support.require_symlinks(self)
+        (self.repo / "real.json").write_text(json.dumps({"verify_argv": self.checks}), encoding="utf-8")
+        self.path.symlink_to("real.json")
+        commit = commit_all(self.repo)
+        with self.assertRaisesRegex(VerifyPolicyError, "verification_default_invalid"):
+            self.resolve(commit=commit)
+
+    def test_oversize_default_is_refused_before_its_content_is_read(self):
+        commit = self.commit(" " * (64 * 1024 + 1))
+        real = job_source._run_git
+        with mock.patch.object(job_source, "_run_git", side_effect=real) as run:
+            with self.assertRaisesRegex(VerifyPolicyError, "verification_default_invalid"):
+                self.resolve(commit=commit)
+        self.assertEqual([call.args[1] for call in run.call_args_list], ["ls-tree"])
 
     def test_repo_timeout_is_bounded_and_explicit_timeout_wins(self):
         for timeout in (0, 3601, True, "600"):
-            self.path.write_text(json.dumps({"verify_argv": self.checks, "verify_timeout_seconds": timeout}))
+            self.commit(json.dumps({"verify_argv": self.checks, "verify_timeout_seconds": timeout}))
             with self.assertRaisesRegex(VerifyPolicyError, "verification_default_invalid"):
-                verify_policy.resolve_verification(self.repo, None)
-        self.path.write_text(json.dumps({"verify_argv": self.checks, "verify_timeout_seconds": 1800}))
-        self.assertEqual(verify_policy.resolve_verification(self.repo, None), (self.checks, "repo", 1800))
-        self.assertEqual(verify_policy.resolve_verification(self.repo, None, timeout=60), (self.checks, "repo", 60))
-        self.assertEqual(verify_policy.resolve_verification(self.repo, self.checks), (self.checks, "explicit", 300))
+                self.resolve()
+        self.commit(json.dumps({"verify_argv": self.checks, "verify_timeout_seconds": 1800}))
+        self.assertEqual(self.resolve(), (self.checks, "repo", 1800))
+        self.assertEqual(self.resolve(timeout=60), (self.checks, "repo", 60))
+        self.assertEqual(self.resolve(self.checks), (self.checks, "explicit", 300))
 
     def test_defaults_cannot_relax_the_command_policy_or_silently_disable_tests(self):
         for value in ([], [["sh", "-c", "exit 0"]], [["python3", "tests/test_suite.py"]],
@@ -394,20 +464,35 @@ class VerificationDefaultsTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.write(value)
                 with self.assertRaisesRegex(VerifyPolicyError, "verification_default_invalid"):
-                    verify_policy.resolve_verification(self.repo, None)
+                    self.resolve()
         for value in ("bad json", "[]", '{"verify_argv": [], "env": {}}', " " * (64 * 1024 + 1)):
-            self.path.write_text(value, encoding="utf-8")
+            self.commit(value)
             with self.assertRaisesRegex(VerifyPolicyError, "verification_default_invalid"):
-                verify_policy.resolve_verification(self.repo, None)
+                self.resolve()
 
-    def test_unreadable_default_is_refused(self):
-        with mock.patch.object(Path, "open", side_effect=PermissionError):
-            with self.assertRaisesRegex(VerifyPolicyError, "verification_default_unreadable"):
-                verify_policy.resolve_verification(self.repo, None)
+    def test_a_git_failure_is_unreadable_and_never_absent(self):
+        commit = self.write(self.checks)
+        real = job_source._run_git
+        for failing in ("ls-tree", "cat-file"):
+            def run(cwd, *args, **kwargs):
+                if args[0] == failing:
+                    raise job_source.JobSourceError("job_source_git_failed")
+                return real(cwd, *args, **kwargs)
+            with self.subTest(failing=failing), mock.patch.object(job_source, "_run_git", side_effect=run):
+                with self.assertRaisesRegex(VerifyPolicyError, "verification_default_unreadable"):
+                    self.resolve(commit=commit)
+        # The same holds for a real failure: a commit this repository lacks.
+        with self.assertRaisesRegex(VerifyPolicyError, "verification_default_unreadable"):
+            self.resolve(commit="0" * 39 + "1")
 
     def test_repository_defaults_are_policy_valid_and_bounded(self):
         repo = Path(__file__).resolve().parents[1]
-        checks, source, timeout = verify_policy.resolve_verification(repo, None)
+        # This test runs inside verification, where the worktree's Git
+        # metadata may be unreadable, so hand the policy the file's bytes.
+        raw = (repo / verify_policy.DEFAULT_FILE).read_bytes()
+        self.assertLessEqual(len(raw), verify_policy.DEFAULT_MAX_BYTES)
+        with mock.patch.object(job_source, "read_committed_file", return_value=raw):
+            checks, source, timeout = verify_policy.resolve_verification(repo, None, commit="base")
         self.assertEqual(source, "repo")
         self.assertEqual(timeout, 600)
         modules = ["bridge_verify", "test_checkpoint", "test_codex_task", "test_execution_dispatcher",

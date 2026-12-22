@@ -782,10 +782,16 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
     if not raw or len(raw)>MAX_BRIEF_BYTES: raise TaskError("brief empty or too large")
     try: brief_text=raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc: raise TaskError("brief must be UTF-8") from exc
+    env=_env()
+    base_sha=None
     try:
         if verification_default is None and job_source is None:
+            # The default comes from the commit this task runs at, so resolve
+            # the base once and use that same commit for the worktree below.
+            if not verify_argv:
+                base_sha=_git(repo,"rev-parse","--verify",f"{base}^{{commit}}",env=env)
             checks,verification_default,verify_timeout=verify_policy.resolve_verification(
-                repo,verify_argv,timeout=requested_verify_timeout)
+                repo,verify_argv,commit=base_sha,timeout=requested_verify_timeout)
         else:
             checks=_verify_argv(verify_argv or [])
             verification_default=verification_default or ("explicit" if checks else "none")
@@ -794,7 +800,6 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
             raise TaskError("verification_default_invalid")
     except verify_policy.VerifyPolicyError as exc:
         raise TaskError(str(exc)) from None
-    env=_env()
     codex_runtime_env=runtime_env or runner.env_with_script_runtime(str(codex_bin),env)
     manifest,manifest_sha256,pinned_git_dir=_pinned_source(job_source,base)
     source_before=None if manifest is not None else _source_state(repo,env)
@@ -809,7 +814,8 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
     # above used; client-derived material gets no backend without it.
     backend=_require_confinement(classification,client_derived_opt_in=(
         classification == "client_derived" and "execution" in client_derived_routes))
-    base_sha=manifest["commit"] if manifest is not None else _git(repo,"rev-parse","--verify",f"{base}^{{commit}}",env=env)
+    if manifest is not None: base_sha=manifest["commit"]
+    elif base_sha is None: base_sha=_git(repo,"rev-parse","--verify",f"{base}^{{commit}}",env=env)
     version=_run([str(codex_bin),"--version"],cwd=codex_bin.parent,env=codex_runtime_env,timeout=30)
     if version.returncode: raise TaskError("could not identify Codex executable")
     admission.check_reported_version(version.stdout.decode("utf-8","replace"))

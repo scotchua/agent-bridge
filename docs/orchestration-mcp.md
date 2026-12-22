@@ -341,8 +341,13 @@ passed through as the harness receives them). A command outside that policy is r
 the same command reaching a harness is refused with the same words. The
 Claude lane requires at least one command (`claude_verification_required`);
 Codex implementation dispatches with omitted or empty `verify_argv` resolve
-`.agent-bridge-verification.json` at admission. Its required key is `verify_argv`,
-a nonempty array of argv arrays subject to that same policy. The optional
+`.agent-bridge-verification.json` at admission. The file is read as committed at
+the job's resolved `base`, never from the operator's working tree, index or a
+newer HEAD, so a job's checks always match its own code. A base that does not
+contain the file records `none`, even when the checkout has one. If `base` is a
+name that moves between that read and pinning the source, the dispatch is refused
+as `base_moved_during_admission` and can be retried. Its required key is
+`verify_argv`, a nonempty array of argv arrays subject to that same policy. The optional
 `verify_timeout_seconds` is an integer from 1 through 3600; an explicit dispatch
 timeout wins, and without either setting the existing 300-second limit applies.
 This repository selects 600 seconds per command for its bounded offline checks.
@@ -356,8 +361,8 @@ or `none`. A missing default is visibly `none`, never an implied test pass.
 Review jobs do not acquire implementation defaults. The Claude lane's existing
 explicit verification requirement remains unchanged.
 
-This repo selects `python3 -m unittest bridge_verify` (a small unittest adapter
-that executes `python3 tests/test_suite.py`) followed by an explicit unittest
+This repo selects `python3 -m unittest discover -s tests -p bridge_verify.py` (a
+small unittest adapter that executes `python3 tests/test_suite.py`) followed by an explicit unittest
 module list for the touched and core components, pinned in
 `.agent-bridge-verification.json` and `tests/test_verify_policy.py`. The dispatch
 defaults omit `test_local_first`, whose pre-existing bare-verify launcher test

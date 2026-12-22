@@ -251,7 +251,8 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _resolve_commit(operator_repo: Path, base_spelling: str) -> str:
+def resolve_commit(operator_repo: Path, base_spelling: str) -> str:
+    """Resolve ``base_spelling`` to one commit id, or refuse."""
     if not isinstance(base_spelling, str) or not base_spelling or "\x00" in base_spelling:
         raise JobSourceError("base_commit_unresolved")
     try:
@@ -270,6 +271,33 @@ def _resolve_commit(operator_repo: Path, base_spelling: str) -> str:
     if not value or any(ch not in "0123456789abcdef" for ch in value.lower()):
         raise JobSourceError("base_commit_unresolved")
     return value
+
+
+def read_committed_file(repo: Path, commit: str, path: str, *,
+                        max_bytes: int) -> bytes | None:
+    """Return a regular file's bytes at ``commit``, or None when it is absent.
+
+    Only the commit is consulted, never the index or the working tree. A Git
+    failure is raised rather than reported as absence, and the recorded size
+    is checked before any content is read. Works on every platform.
+    """
+    raw = _run_git(repo, "ls-tree", "--full-tree", "-z", "-l", commit, "--", path)
+    if not raw:
+        return None
+    try:
+        prefix, name = raw.removesuffix(b"\0").split(b"\t", 1)
+        mode, _kind, object_id, size = prefix.decode("ascii", "strict").split()
+        if name != path.encode("utf-8"):
+            raise ValueError
+    except (UnicodeError, ValueError) as exc:
+        raise JobSourceError("job_source_git_failed") from exc
+    if mode not in {"100644", "100755"}:
+        raise JobSourceError("committed_file_not_regular")
+    if not size.isdigit():
+        raise JobSourceError("job_source_git_failed")
+    if int(size) > max_bytes:
+        raise JobSourceError("committed_file_too_large")
+    return _run_git(repo, "cat-file", "blob", object_id)
 
 
 def _object_format(operator_repo: Path) -> str:
@@ -498,7 +526,7 @@ def prepare_job_source(operator_repo: Path | str, base_spelling: str,
         raise JobSourceError("job_source_exists")
 
     operator = Path(operator_repo)
-    commit = _resolve_commit(operator, base_spelling)
+    commit = resolve_commit(operator, base_spelling)
     object_format = _object_format(operator)
     object_ids = _object_ids(operator, commit)
     created = False

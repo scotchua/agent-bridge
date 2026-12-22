@@ -21,7 +21,7 @@ import subprocess
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable
 
-from . import verification_diagnostics
+from . import job_source, verification_diagnostics
 
 
 def verification_env() -> dict[str, str]:
@@ -225,35 +225,42 @@ MESSAGE_GIT = "git verification is read-only"
 MESSAGE_CONTROL = "control character in verification argv"
 MESSAGE_NOT_ON_PATH = "verification program is not on the worker's PATH: {}"
 DEFAULT_FILE = ".agent-bridge-verification.json"
+DEFAULT_MAX_BYTES = 64 * 1024
 DEFAULT_SOURCES = ("repo", "explicit", "none")
 
 
-def resolve_verification(repo: Path, commands: object, *, timeout: int | None = None
-                         ) -> tuple[list[list[str]], str, int]:
+def resolve_verification(repo: Path, commands: object, *, commit: str | None,
+                         timeout: int | None = None) -> tuple[list[list[str]], str, int]:
     """Resolve omitted/empty checks once, before generation, and validate them.
 
     Repository defaults have exactly the explicit-command policy; they cannot
     introduce shell execution, Python scripts, arbitrary environment variables,
     or a less confined verifier. A malformed/unreadable file is a refusal.
+
+    The default is read as committed at ``commit``, the job's resolved base,
+    never from the working tree: the job's checks must match the job's code.
+    A base without the file has no default. ``commit`` may be None only when
+    ``commands`` is nonempty, since explicit commands never read the file.
     """
     selected_timeout = 300 if timeout is None else timeout
     if commands is not None:
         checked = check_verify_argv(commands)
         if checked:
             return checked, "explicit", selected_timeout
-    path = repo / DEFAULT_FILE
+    if commit is None:
+        raise VerifyPolicyError("verification_default_unreadable")
     try:
-        if path.is_symlink():
-            raise VerifyPolicyError("verification_default_invalid")
-        with path.open("rb") as stream:
-            raw = stream.read(64 * 1024 + 1)
-    except FileNotFoundError:
-        return [], "none", selected_timeout
-    except OSError:
+        raw = job_source.read_committed_file(repo, commit, DEFAULT_FILE,
+                                             max_bytes=DEFAULT_MAX_BYTES)
+    except job_source.JobSourceError as exc:
+        if exc.reason in {"committed_file_not_regular", "committed_file_too_large"}:
+            raise VerifyPolicyError("verification_default_invalid") from None
         raise VerifyPolicyError("verification_default_unreadable") from None
+    if raw is None:
+        return [], "none", selected_timeout
     try:
         value = json.loads(raw)
-        if (len(raw) > 64 * 1024 or not isinstance(value, dict)
+        if (not isinstance(value, dict)
                 or "verify_argv" not in value
                 or set(value) - {"verify_argv", "verify_timeout_seconds"}):
             raise ValueError

@@ -336,6 +336,40 @@ class CodexTaskTests(unittest.TestCase):
                       (Path(result["job_dir"]) / "verify-2.stderr").read_text(encoding="utf-8"))
         self.assertEqual(result["status"], "verification_failed")
 
+    def test_repo_defaults_come_from_the_base_commit(self):
+        requires_confinement(self)
+        default = self.repo / ".agent-bridge-verification.json"
+
+        def commit(test, timeout):
+            default.write_text(json.dumps({
+                "verify_argv": [["python3", "-m", "unittest", "repo_checks." + test]],
+                "verify_timeout_seconds": timeout}))
+            subprocess.run(["git", "add", "--all"], cwd=self.repo, check=True)
+            subprocess.run(["git", "commit", "-qm", test], cwd=self.repo, check=True)
+            return _git(self.repo, "rev-parse", "HEAD")
+
+        before = _git(self.repo, "rev-parse", "HEAD")
+        (self.repo / "repo_checks.py").write_text(
+            "import unittest\n"
+            "class AtBase(unittest.TestCase):\n"
+            "    def test_pass(self): self.assertTrue(True)\n", encoding="utf-8")
+        base = commit("AtBase", 70)
+        commit("AtHead", 80)
+        default.write_text("invalid uncommitted edit")
+
+        with mock.patch.object(module, "_sandboxed", side_effect=module._sandboxed) as sandboxed:
+            result = self.run_default(verify_argv=None, base=base)
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual(result["base_sha"], base)
+        self.assertEqual(result["verification_default"], "repo")
+        self.assertEqual([row["argv"][-1] for row in result["verification"]], ["repo_checks.AtBase"])
+        self.assertIn(70, sandboxed.call_args.args)
+
+        result = self.run_default(verify_argv=None, base=before)
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual(result["base_sha"], before)
+        self.assertEqual((result["verification_default"], result["verification"]), ("none", []))
+
     def test_refuses_shell_verification(self):
         for commands in ([["sh", "-c", "touch escaped"]], [["python3", "-c", "print(1)"]]):
             with self.subTest(commands=commands), self.assertRaises(TaskError):
