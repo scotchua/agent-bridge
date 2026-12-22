@@ -2,6 +2,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import stat
 import tempfile
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from agent_bridge.session_messaging import launcher, profile, runner
+from agent_bridge.session_messaging import approved_reads, launcher, profile, runner
 from agent_bridge.session_messaging.adapters import ClaudeAdapter, CodexAdapter
 from agent_bridge.session_messaging.audit import Audit
 from agent_bridge.session_messaging.branches import WakeBranchStore
@@ -37,6 +38,7 @@ class FakeChild:
         self.tree.find.return_value = ['synthetic-process']
         self.tree.confirm_none_survive.return_value = True
         self.audit = Mock()
+        self.kill = Mock()  # the child pid is made up: never signal it
 
     def spawn(self, argv, env, cwd, *, stdin, stdout, stderr):
         self.launches.append((argv, env, cwd, os.read(stdin, 4096)))
@@ -45,7 +47,7 @@ class FakeChild:
         return 42
 
     def reap(self, pid, *, block):
-        if block:
+        if block and not self.kill.called:
             raise AssertionError('Blocking reap')
         return (pid, 0) if self.done else (0, 0)
 
@@ -60,14 +62,15 @@ class FakeChild:
                     reports.dispatch(42, os.geteuid(), {'hook': hook, 'call': 'synthetic-tool',
                                                         'tool': 'Read', 'decision': self.tool_decision})
             path = directory / 'hook.sock'
-            yield path, install(launch.provider, directory / 'branch', path)
+            yield path, install(launch.provider, directory / 'branch', path, launch.approved_reads)
 
         @contextmanager
         def egress(provider, wake, directory):
-            yield ProxyEndpoint(12345, directory / 'public.pem')
+            yield ProxyEndpoint(12345, directory / 'public.pem', token='synthetic-token')
 
         return ProcessRunner(self.tree, spawn=self.spawn, reap=self.reap, clock=lambda: self.now,
-                             sleep=self.sleep, **{'audit': self.audit, **kwargs, 'egress': egress, 'hooks': hooks,
+                             sleep=self.sleep, kill=self.kill,
+                             **{'audit': self.audit, **kwargs, 'egress': egress, 'hooks': hooks,
                                                   'filter_accounts_usage': False})
 
 
@@ -94,6 +97,9 @@ class RunnerTests(unittest.TestCase):
         for export in (codex, claude):
             export.touch(mode=0o600)
             export.write_text('{"synthetic":true}\n')
+        self.live_record = approved_reads.live_transcript(self.home, self.project, 'synthetic-session')
+        self.live_record.parent.mkdir(parents=True)
+        self.live_record.write_bytes(claude.read_bytes())
         self.transcripts = {'codex': {'synthetic-session': str(codex), 'target': str(
             self.root / 'rollout-2026-01-02T03-04-05-target.jsonl')},
                             'claude': {'synthetic-session': str(claude)}}
@@ -143,7 +149,7 @@ class RunnerTests(unittest.TestCase):
                 self.assertTrue(env.pop(MARKER_VAR))
                 self.assertEqual(env['PATH'], str(self.root))
                 self.assertEqual(env['HOME'], str(self.home))
-                self.assertEqual(env['HTTPS_PROXY'], 'http://127.0.0.1:12345')
+                self.assertEqual(env['HTTPS_PROXY'], 'http://wake:synthetic-token@127.0.0.1:12345')
                 self.assertEqual(env['TMPDIR'], str(handle.directory.parent / 'tmp'))
                 self.assertNotIn('CLAUDE_CONFIG_DIR', env)
                 self.assertNotIn('OPENAI_API_KEY', env)
@@ -156,8 +162,15 @@ class RunnerTests(unittest.TestCase):
                 else:
                     self.assertIn(b'--- END PRIOR CONVERSATION ---\n\n', stdin)
                     self.assertTrue(stdin.endswith(b'\n\nSynthetic prompt'))
-                    self.assertIn('(allow mach-lookup (global-name "com.apple.SecurityServer"))', argv[2])
-                    deny_reads = next(line for line in argv[2].splitlines() if line.startswith('(deny file-read* '))
+                    self.assertEqual(env['CLAUDE_CODE_DISABLE_ATTACHMENTS'], '1')
+                    lines = argv[2].splitlines()
+                    deny_reads = next(line for line in lines if line.startswith('(deny file-read* '))
+                    config = str(self.home / '.claude.json')
+                    self.assertIn(f'(subpath "{config}")', deny_reads)
+                    self.assertFalse([line for line in lines if line.startswith('(allow') and config in line])
+                    self.assertIn(f'(subpath "{Path(cwd) / "synthetic-session.jsonl"}")', deny_reads)
+                    self.assertFalse([line for line in lines if line.startswith('(allow file-read* ')
+                                      and f'"{self.project}"' in line])
                     self.assertIn(f'(subpath "{self.home / ".claude"}")', deny_reads)
                     self.assertIn(f'(subpath "{self.home / "Library/Keychains"}")', deny_reads)
                     self.assertNotIn('CODEX_HOME', env)
@@ -168,6 +181,21 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(adapter.wait(handle, 1), ('reply_posted', reply, usages))
                 adapter.runner.branches.delete(handle.wake_id)
                 self.assertFalse(handle.directory.exists())
+
+    def test_claude_wake_refuses_an_export_older_than_the_session(self):
+        with self.live_record.open('a') as record:
+            record.write('{"later":true}\n')
+        child = FakeChild(fixture('claude'))
+        with self.assertRaisesRegex(ValueError, 'older than the session'):
+            self.launch('claude', child)
+        self.assertEqual(child.launches, [])
+
+    def test_unbound_child_is_killed_and_reaped(self):
+        child = FakeChild(fixture('codex'))
+        child.tree.bind_launch.side_effect = RuntimeError('synthetic bind failure')
+        with self.assertRaisesRegex(RuntimeError, 'synthetic bind failure'):
+            self.launch('codex', child)
+        child.kill.assert_called_once_with(42, signal.SIGKILL)
 
     def test_timeout_terminates_and_confirms(self):
         child = FakeChild(fixture('codex'))

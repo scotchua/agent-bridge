@@ -127,12 +127,17 @@ def listen(path, reports, *, peers=None):
             path.unlink(missing_ok=True)
 
 
-def install(provider, branch, path):
+def install(provider, branch, path, approved=()):
     branch = private_directory(branch)
     script = branch / 'wake-hook.py'
-    command = shlex.join((str(Path(sys.executable).resolve()), '-I', '-S', str(script), provider, str(path)))
-    config = {'hooks': {'PreToolUse': [{'matcher': '*', 'hooks': [
-        {'type': 'command', 'command': command, 'timeout': 5}]}]}}
+    command = shlex.join((str(Path(sys.executable).resolve()), '-I', '-S', str(script), provider, str(path),
+                          json.dumps(list(approved))))
+    hook = {'type': 'command', 'command': command, 'timeout': 5}
+    if provider == 'claude':
+        # A hook that cannot start, crashes or times out must block the read.
+        # Claude ignores this before 2.1.295, so the launcher refuses those.
+        hook['onFailure'] = 'block'
+    config = {'hooks': {'PreToolUse': [{'matcher': '*', 'hooks': [hook]}]}}
     name = 'settings.json' if provider == 'claude' else 'hooks.json'
     files = {script: Path(__file__).with_name('wake_hook_client.py').read_bytes(),
              branch / name: json.dumps(config).encode('utf-8')}
@@ -150,5 +155,5 @@ def hook_socket(launch, directory, reports):
     # Keep the AF_UNIX path short even when the state root is deeply nested.
     with tempfile.TemporaryDirectory(prefix='bridge-hook-', dir='/tmp') as temp:
         with listen(Path(temp).resolve() / 'h', reports) as path:
-            args = install(launch.provider, directory / 'branch', path)
+            args = install(launch.provider, directory / 'branch', path, launch.approved_reads)
             yield path, args

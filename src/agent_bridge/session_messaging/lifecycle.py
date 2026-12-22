@@ -269,6 +269,10 @@ class Lifecycle:
             db.execute('INSERT OR IGNORE INTO launched_wakes VALUES (?)', (wake,))
         return True
 
+    def was_launched(self, wake):
+        with sqlite3.connect(self.path) as db:
+            return db.execute('SELECT 1 FROM launched_wakes WHERE wake=?', (wake,)).fetchone() is not None
+
     def launched(self, wake):
         with sqlite3.connect(self.path) as db:
             cur = db.execute("UPDATE wakes SET state='running' WHERE wake=? AND state='launching'", (wake,))

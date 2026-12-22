@@ -1,14 +1,19 @@
 """Wake-only HTTPS request inspection. There is no opaque tunnel mode."""
 
-from contextlib import contextmanager
+import base64
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from functools import partial
+import hmac
 import http.client
 import ipaddress
 import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
+import secrets
 import select
 import socket
 import ssl
@@ -18,7 +23,6 @@ import threading
 import time
 
 from ..schema_validate import assert_supported, validate
-from .secrets import contains_secret
 
 HOSTS = {
     'claude': frozenset({'api.anthropic.com'}),
@@ -27,6 +31,12 @@ HOSTS = {
 MAX_HEADERS = 16 * 1024
 MAX_BODY = 4 * 1024 * 1024
 TIMEOUT = 10
+PROXY_USER = 'wake'
+AUTH_TIMEOUT = 2
+MAX_WAITING = 8
+# After a wake ends, how long a model call already sent may still finish so
+# that its usage is counted. The connection is then cut.
+CLOSE_GRACE = 10
 HEADER = re.compile(rb'[a-zA-Z0-9-]+')
 TARGET = re.compile(r'/[A-Za-z0-9_/-]+')
 # Each is a plain model-call endpoint, independent of the operator schema.
@@ -72,10 +82,10 @@ class Refused(ValueError):
 
 class SchemaRefused(Refused):
     def __init__(self, fields):
+        # Callers pass only names from the operator schema or 'unknown_field':
+        # a name the wake chose could itself carry private text.
         super().__init__('Request does not meet endpoint schema')
-        self.fields = tuple(sorted(name for name in fields
-                                   if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,63}', name)
-                                   and not contains_secret(name))[:100])
+        self.fields = tuple(sorted(fields)[:100])
 
 
 def _string_enum(schema):
@@ -190,7 +200,7 @@ class Policy:
             if not isinstance(value, dict):
                 raise SchemaRefused(())
             properties = schema.get('properties', {})
-            fields = set(value) - properties.keys()
+            fields = {'unknown_field'} if value.keys() - properties.keys() else set()
             fields.update(set(schema.get('required', ())) - value.keys())
             fields.update(name for name in properties.keys() & value.keys()
                           if validate(value[name], properties[name]))
@@ -204,8 +214,8 @@ class Policy:
 
 class Request:
     """One bounded request, with no persistence or request pipelining."""
-    def __init__(self, sock):
-        self.sock, self.data = sock, bytearray()
+    def __init__(self, sock, data=b''):
+        self.sock, self.data = sock, bytearray(data)
         self.deadline = time.monotonic() + TIMEOUT
         self.header_lines = {}
 
@@ -250,14 +260,19 @@ class Request:
         return bytes(self.data)
 
 
-def _forward(host, path, body, headers, context, usage, authorize):
+def _untracked(connection):
+    return nullcontext(lambda: None)
+
+
+def _forward(host, path, body, headers, context, usage, authorize, *, track=_untracked):
     family, kind, proto, address = resolve_upstream(host)
     media = b''
     try:
-        with socket.socket(family, kind, proto) as connection:
+        with socket.socket(family, kind, proto) as connection, track(connection) as check_open:
             connection.settimeout(TIMEOUT)
             connection.connect(address)
             with context.wrap_socket(connection, server_hostname=host) as tls:
+                check_open()
                 authorize()
                 tls.sendall(
                     f'POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n'
@@ -280,27 +295,34 @@ def _forward(host, path, body, headers, context, usage, authorize):
             # Inspection marks the proxy failed based on the original error.
             pass
         raise
-    usage(reply if 200 <= status < 300 else None, media == b'text/event-stream')
+    if status >= 400:
+        # The provider refused the call, so nothing was used. Counting it as
+        # unknown usage would turn the session off on one overload reply.
+        usage(None, False, rejected=True)
+    else:
+        usage(reply if 200 <= status < 300 else None, media == b'text/event-stream')
     return (f'HTTP/1.1 {status} Model response\r\nContent-Length: {len(reply)}\r\n'
             'Connection: close\r\nContent-Type: '.encode() + media + b'\r\n\r\n' + reply)
 
 
 class Inspection:
-    def __init__(self, policy, downstream, upstream, audit, usage, *, forward=_forward, failed=None):
+    def __init__(self, policy, downstream, upstream, audit, usage, *, forward=_forward, failed=None,
+                 admit=lambda: True):
         self.policy, self.downstream, self.upstream = policy, downstream, upstream
         self.audit, self.usage, self.forward = audit, usage, forward
         self.failed = failed or threading.Event()
+        self.admit = admit
 
-    def handle(self, connection):
+    def handle(self, connection, data=b''):
         accepted = False
         reason, fields = 'connect', ()
         host = audit_path = size = None
         try:
-            request = Request(connection)
+            request = Request(connection, data)
             method, target, headers = request.headers()
             host = target_host(self.policy.provider, target)
             if (method != 'CONNECT' or headers.get(b'host') != target.encode()
-                    or set(headers) - {b'host', b'user-agent', b'proxy-connection'}
+                    or set(headers) - {b'host', b'user-agent', b'proxy-connection', b'proxy-authorization'}
                     or request.data):
                 raise Refused('Expected a plain CONNECT')
             connection.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
@@ -336,6 +358,10 @@ class Inspection:
                     body = self.policy.inspect(host, method, path, raw)
                     forwarded = tuple(line for key, line in request.header_lines.items()
                                       if key in UPSTREAM_HEADERS[host])
+                    if not self.admit():
+                        reason = 'usage'
+                        self.failed.set()  # ends the wake
+                        raise Refused('Wake usage limit reached')
                     try:
                         reason = 'upstream'
                         response = self.forward(host, raw_path, body, forwarded, self.upstream, self.usage,
@@ -413,23 +439,134 @@ class ProxyEndpoint:
     port: int
     certificate: Path
     failed: threading.Event = field(default_factory=threading.Event)
+    # Any local process can reach the port; only this wake holds the token.
+    token: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
+
+
+def _authenticated(data, token):
+    try:
+        _, _, headers = Request(None, data).headers()
+    except ValueError:
+        return False
+    scheme, _, supplied = headers.get(b'proxy-authorization', b'').partition(b' ')
+    expected = base64.b64encode(f'{PROXY_USER}:{token}'.encode('ascii'))
+    return scheme.lower() == b'basic' and hmac.compare_digest(supplied.strip(), expected)
 
 
 @contextmanager
-def proxy(directory, policy, audit, usage, *, tls_contexts=_tls_contexts):
+def proxy(directory, policy, audit, usage, *, tls_contexts=_tls_contexts, admit=lambda: True):
     with tempfile.TemporaryDirectory(prefix='tls-', dir=directory) as temp:
         cert, downstream, upstream = tls_contexts(Path(temp), {host for host, _ in policy.schemas})
-        with _listen(cert, policy, downstream, upstream, audit.egress, usage) as endpoint:
+        with _listen(cert, policy, downstream, upstream, audit.egress, usage, admit) as endpoint:
             yield endpoint
 
 
+class _Admission:
+    """Reads each connection's first request and passes on only those holding
+    the wake's token. Other local processes cannot hold up the wake: they get
+    a short deadline, and the oldest is dropped when too many are waiting."""
+
+    def __init__(self, listeners, token, audit, accept):
+        self.listeners, self.token, self.audit, self.accept = listeners, token, audit, accept
+        self.waiting, self.reported = {}, False
+
+    def poll(self, timeout):
+        ready, _, _ = select.select([*self.listeners, *self.waiting], [], [], timeout)
+        for source in ready:
+            if source in self.listeners:
+                self._connect(source)
+            elif source in self.waiting:
+                self._read(source)
+        now = time.monotonic()
+        for conn in [conn for conn, (deadline, _) in self.waiting.items() if now >= deadline]:
+            self._refuse(conn)
+
+    def _connect(self, listener):
+        try:
+            conn, _ = listener.accept()
+        except (BlockingIOError, ConnectionError):
+            return
+        conn.setblocking(False)
+        if len(self.waiting) >= MAX_WAITING:
+            self._refuse(next(iter(self.waiting)))
+        self.waiting[conn] = (time.monotonic() + AUTH_TIMEOUT, bytearray())
+
+    def _read(self, conn):
+        _, data = self.waiting[conn]
+        try:
+            chunk = conn.recv(MAX_HEADERS - len(data))
+        except BlockingIOError:
+            return
+        except OSError:
+            chunk = b''
+        data.extend(chunk)
+        complete = b'\r\n\r\n' in data
+        if chunk and not complete and len(data) < MAX_HEADERS:
+            return
+        if not complete or not _authenticated(data, self.token):
+            self._refuse(conn)
+            return
+        del self.waiting[conn]
+        conn.setblocking(True)
+        self.accept(conn, bytes(data))
+
+    def _refuse(self, conn):
+        del self.waiting[conn]
+        with conn:
+            try:
+                conn.send(b'HTTP/1.1 407 Proxy Authentication Required\r\n'
+                          b'Proxy-Authenticate: Basic realm="wake"\r\n'
+                          b'Content-Length: 0\r\nConnection: close\r\n\r\n')
+            except OSError:
+                pass
+        # One record per wake: an outsider must not fill the audit store, nor
+        # end the wake by making the write fail.
+        if not self.reported:
+            self.reported = True
+            try:
+                self.audit(None, None, None, False, reason='proxy_auth')
+            except Exception:
+                pass
+
+    def close(self):
+        for conn in self.waiting:
+            conn.close()
+
+
 @contextmanager
-def _listen(cert, policy, downstream, upstream, audit, usage):
+def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True):
     stop = threading.Event()
     failed = threading.Event()
-    inspection = Inspection(policy, downstream, upstream, audit, usage, failed=failed)
-    active = None
+    token = secrets.token_urlsafe(32)
+    active = sending = None
     lock = threading.Lock()
+    authenticated = queue.SimpleQueue()
+
+    def cut(connection):
+        if connection is not None:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def check_open():
+        if stop.is_set():
+            raise Refused('Wake has ended')
+
+    @contextmanager
+    def track(connection):
+        nonlocal sending
+        with connection.dup() as control:
+            with lock:
+                sending = control
+            try:
+                yield check_open
+            finally:
+                with lock:
+                    sending = None
+
+    inspection = Inspection(policy, downstream, upstream, audit, usage, failed=failed, admit=admit,
+                            forward=partial(_forward, track=track))
     # sandbox-exec names the loopback exception "localhost". Own that port
     # in both address families or refuse, so it cannot name another listener.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, \
@@ -443,49 +580,60 @@ def _listen(cert, policy, downstream, upstream, audit, usage):
             endpoint.listen(8)
             endpoint.setblocking(False)
 
+        admission = _Admission(listeners, token, audit, lambda *item: authenticated.put(item))
+
+        def accept():
+            try:
+                while not stop.is_set() and not failed.is_set():
+                    admission.poll(0.2)
+            except Exception:
+                failed.set()
+            finally:
+                admission.close()
+
         def serve():
             nonlocal active
             try:
-                while not stop.is_set():
-                    ready, _, _ = select.select(listeners, [], [], 0.2)
-                    for endpoint in ready:
+                while (item := authenticated.get()) is not None:
+                    conn, data = item
+                    with conn, conn.dup() as control:
+                        with lock:
+                            active = control
+                            stopped = stop.is_set()
                         try:
-                            conn, _ = endpoint.accept()
-                        except BlockingIOError:
-                            continue
-                        with conn, conn.dup() as control:
+                            if stopped:
+                                inspection.audit(None, None, None, False)
+                                return
+                            inspection.handle(conn, data)
+                            if failed.is_set():
+                                return
+                        finally:
                             with lock:
-                                active = control
-                                stopped = stop.is_set()
-                            try:
-                                if stopped:
-                                    inspection.audit(None, None, None, False)
-                                    return
-                                inspection.handle(conn)
-                                if failed.is_set():
-                                    return
-                            finally:
-                                with lock:
-                                    active = None
+                                active = None
             except Exception:
                 failed.set()
-                for endpoint in listeners:
-                    endpoint.close()
 
-        thread = threading.Thread(target=serve, daemon=True)
-        thread.start()
+        threads = [threading.Thread(target=target, daemon=True) for target in (accept, serve)]
+        for thread in threads:
+            thread.start()
         try:
-            if failed.is_set() or not thread.is_alive():
+            if failed.is_set() or not all(thread.is_alive() for thread in threads):
                 raise RuntimeError('Wake egress listener failed to start')
-            yield ProxyEndpoint(port, cert, failed)
+            yield ProxyEndpoint(port, cert, failed, token)
         finally:
             with lock:
+                # Cutting the last call below is not a failure of the wake.
+                broken = failed.is_set()
                 stop.set()
-                if active is not None:
-                    try:
-                        active.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-            thread.join()
-            if failed.is_set():
+                cut(active)
+            threads[0].join()
+            authenticated.put(None)
+            threads[1].join(CLOSE_GRACE)
+            with lock:
+                cut(sending)
+            threads[1].join()
+            while not authenticated.empty():
+                if (item := authenticated.get()) is not None:
+                    item[0].close()
+            if broken:
                 raise RuntimeError('Wake egress listener failed')

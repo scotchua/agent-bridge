@@ -1,5 +1,7 @@
 """Standalone PreToolUse command for the read-only wake policy."""
 import json
+import os
+import re
 import socket
 import sys
 
@@ -18,7 +20,32 @@ def report(path, message):
             return response.readline(32) == b'{"ok":true}\n'
 
 
-def run(provider, path, source):
+def _approved(value, cwd, approved):
+    if not isinstance(value, str) or not value or not isinstance(cwd, str) or not os.path.isabs(cwd):
+        return False
+    path = os.path.realpath(os.path.join(cwd, value))
+    return any(path == entry or path.startswith(entry.rstrip('/') + '/') for entry in approved)
+
+
+def _confined(pattern):
+    # Braces can hide an absolute path or a parent folder, so refuse them too.
+    return (isinstance(pattern, str) and not pattern.startswith(('/', '~')) and '{' not in pattern
+            and '..' not in re.split(r'[/\\]', pattern))
+
+
+def permitted(tool, arguments, cwd, approved):
+    if tool not in CLAUDE_READ_TOOLS or not isinstance(arguments, dict):
+        return False
+    if tool == 'Read':
+        return _approved(arguments.get('file_path'), cwd, approved)
+    pattern = 'pattern' if tool == 'Glob' else 'glob'
+    if (tool == 'Glob' or pattern in arguments) and not _confined(arguments.get(pattern)):
+        return False
+    # Without a path the search covers only the wake's own branch.
+    return 'path' not in arguments or _approved(arguments['path'], cwd, approved)
+
+
+def run(provider, path, source, approved=()):
     try:
         raw = source.read(MAX_INPUT + 1)
         if len(raw) > MAX_INPUT:
@@ -29,8 +56,9 @@ def run(provider, path, source):
                 or not isinstance(tool, str) or not isinstance(call, str)):
             return 2
         # A wake cannot delegate or originate an approved action. Its only
-        # currently defined tool permissions are Claude's built-in reads.
-        decision = 'allow' if provider == 'claude' and tool in CLAUDE_READ_TOOLS else 'deny'
+        # tool permissions are Claude's built-in reads, on approved paths.
+        allowed = provider == 'claude' and permitted(tool, payload.get('tool_input'), payload.get('cwd'), approved)
+        decision = 'allow' if allowed else 'deny'
         for hook in HOOKS:
             if not report(path, {'hook': hook, 'call': call, 'tool': tool, 'decision': decision}):
                 return 2
@@ -40,7 +68,7 @@ def run(provider, path, source):
 
 
 if __name__ == '__main__':
-    result = run(sys.argv[1], sys.argv[2], sys.stdin.buffer)
+    result = run(sys.argv[1], sys.argv[2], sys.stdin.buffer, json.loads(sys.argv[3]))
     if result:
         # Exit 2 blocks in Claude. Codex's structured deny is needed when
         # its hook trust and completion contract are established.

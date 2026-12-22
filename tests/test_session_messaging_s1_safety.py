@@ -4,6 +4,7 @@ import json
 import sqlite3
 import os
 from pathlib import Path
+import shlex
 import socket
 import ssl
 import sys
@@ -331,16 +332,16 @@ class InspectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             audit = Audit(Path(temp) / 'audit.db')
             self.inspection.audit = audit.egress
-            body = (b'{"model":"synthetic-model","unrecognized_field":"synthetic-private-value",'
+            body = (b'{"model":"synthetic-model","hunter2":"synthetic-private-value",'
                     b'"input":{"nested_field":"another-private-value"}}')
             self.assertTrue(self.inspect(body, sni=self.host,
                                          extra=b'Authorization: Bearer synthetic-secret\r\n')[0]
                             .startswith(b'HTTP/1.1 403'))
             self.assertEqual(audit.egress_refusals(), [
-                {'reason': 'schema', 'fields': ['input', 'unrecognized_field']},
+                {'reason': 'schema', 'fields': ['input', 'unknown_field']},
             ])
             for secret in (b'synthetic-private-value', b'another-private-value', b'synthetic-secret',
-                           b'nested_field'):
+                           b'nested_field', b'hunter2'):
                 self.assertNotIn(secret, audit.path.read_bytes())
             self.forward.assert_not_called()
 
@@ -373,6 +374,25 @@ class InspectionTests(unittest.TestCase):
                 egress._forward(self.host, '/v1/messages', b'{}', (auth,), upstream, self.usage, authorize)
             authorize.assert_not_called()
             self.assertEqual(tls.sent, [])
+
+    def test_usage_limit_ends_the_wake_before_the_next_call_is_sent(self):
+        self.inspection.admit = lambda: False
+        self.assertTrue(self.inspect(sni=self.host)[0].startswith(b'HTTP/1.1 403'))
+        self.forward.assert_not_called()
+        self.assertTrue(self.inspection.failed.is_set())
+        self.audit.assert_called_once_with(None, None, None, False, reason='usage', fields=())
+
+    def test_provider_refusal_is_not_unknown_usage(self):
+        response = Mock(status=529, length=0, headers={'Content-Type': 'application/json'})
+        response.read.return_value = b'{}'
+        upstream = Mock()
+        upstream.wrap_socket.return_value = FakeConnection(b'')
+        address = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, ('93.184.216.34', 443))
+        with patch.object(egress, 'resolve_upstream', return_value=address), \
+             patch.object(egress.socket, 'socket'), \
+             patch.object(egress.http.client, 'HTTPResponse', return_value=nullcontext(response)):
+            egress._forward(self.host, '/v1/messages', b'{}', (), upstream, self.usage, Mock())
+        self.usage.assert_called_once_with(None, False, rejected=True)
 
     def test_forward_keeps_the_transport_error_when_usage_fails(self):
         upstream = Mock()
@@ -477,10 +497,12 @@ class HookTests(unittest.TestCase):
         with patch('agent_bridge.session_messaging.wake_hook_client.report', return_value=True) as send:
             self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode())), 2)
             self.assertEqual([call.args[1]['decision'] for call in send.call_args_list], ['deny', 'deny'])
-            payload['tool_name'] = 'Read'
-            self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode())), 0)
-            send.return_value = False
+            payload.update(tool_name='Read', cwd='/wake', tool_input={'file_path': '/project/sample.txt'})
+            approved = ['/project/sample.txt']
+            self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode()), approved), 0)
             self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode())), 2)
+            send.return_value = False
+            self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode()), approved), 2)
 
     def test_wake_owned_hook_configs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -490,10 +512,13 @@ class HookTests(unittest.TestCase):
                     branch = root / provider
                     branch.mkdir(mode=0o700)
                     socket_path = root / 'sock'
-                    args = install(provider, branch, socket_path)
+                    args = install(provider, branch, socket_path, ('/project/a b.txt',))
                     config = branch / ('settings.json' if provider == 'claude' else 'hooks.json')
-                    command = json.loads(config.read_text())['hooks']['PreToolUse'][0]['hooks'][0]['command']
+                    hook = json.loads(config.read_text())['hooks']['PreToolUse'][0]['hooks'][0]
+                    self.assertEqual(hook.get('onFailure'), 'block' if provider == 'claude' else None)
+                    command = shlex.split(hook['command'])
                     self.assertIn(str(socket_path), command)
+                    self.assertEqual(json.loads(command[-1]), ['/project/a b.txt'])
                     self.assertEqual(args, ('--settings', str(config)) if provider == 'claude' else ())
                     if provider == 'codex':
                         self.assertEqual((branch / 'config.toml').read_text(), '[features]\nhooks = true\n')

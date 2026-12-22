@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import select
 import socket
 import sys
@@ -219,6 +220,15 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
     return broker
 
 
+def hook_failures_block(version):
+    """Older releases ignore onFailure, so a hook that cannot run would let
+    the read through. This checks only the configured label. The live test
+    that records evidence compares the label with what the program reports,
+    and the evidence is bound to that program's digest."""
+    match = re.fullmatch(r'(\d{1,6})\.(\d{1,6})\.(\d{1,6})', version) if isinstance(version, str) else None
+    return match is not None and tuple(map(int, match.groups())) >= (2, 1, 295)
+
+
 def _coordinator(broker, root, cfg, enabled):
     from .adapters import ClaudeAdapter, CodexAdapter, ProviderAdapters
     from .branches import WakeBranchStore
@@ -272,8 +282,14 @@ def _coordinator(broker, root, cfg, enabled):
         def egress(provider, wake, directory):
             if provider not in policies:
                 raise RuntimeError('Wake egress policy unavailable')
-            return proxy(directory, policies[provider], audit,
-                         lambda body, streamed: ledger.feed(wake, provider, body, streamed=streamed))
+
+            def usage(body, streamed, rejected=False):
+                if rejected:
+                    ledger.record_call(wake, provider, (0, 0))
+                else:
+                    ledger.feed(wake, provider, body, streamed=streamed)
+
+            return proxy(directory, policies[provider], audit, usage, admit=lambda: ledger.admits(wake))
 
         runner = ProcessRunner(processes, branches=branches, transcripts=transcripts,
                                executables={name: entry.get('executable') for name, entry in enabled.items()},
@@ -294,6 +310,8 @@ def _coordinator(broker, root, cfg, enabled):
                     raise ValueError('Codex wakes require an explicit model')
                 adapters[name] = CodexAdapter(branches.root, model, runner=runner)
             else:
+                if not hook_failures_block(versions[route]):
+                    raise ValueError('Claude wakes require Claude Code 2.1.295 or later')
                 policy = policies.get(name)
                 model = entry.get('model')
                 if model is None and policy is not None and len(policy.models) == 1:
@@ -348,8 +366,20 @@ def _allowed(cfg):
     return _state(cfg)[2].global_enabled()
 
 
-def deliver_once(coordinator, stop_event=None):
-    for message_id, target in coordinator.messages.pending_wakes():
+# Longest wait before retrying a message whose wake did not start. An open
+# session is checked every minute; a refusal, which repeats more work, slows
+# to 15 minutes.
+RETRY_LIMITS = {'deferred': 60, 'refused': 900}
+
+
+def deliver_once(coordinator, stop_event=None, clock=time.monotonic):
+    # Each attempt writes permanent rows, so an undeliverable message must not
+    # be tried on every one-second pass. A restart simply tries again.
+    retries = coordinator.__dict__.setdefault('delivery_retries', {})
+    pending = coordinator.messages.pending_wakes()
+    for message_id in retries.keys() - {message_id for message_id, _ in pending}:
+        del retries[message_id]
+    for message_id, target in pending:
         # S1R-33: a shutdown stops between messages, never mid-delivery.
         if stop_event is not None and stop_event.is_set():
             return
@@ -357,7 +387,16 @@ def deliver_once(coordinator, stop_event=None):
         if not coordinator.switches.is_enabled(target):
             coordinator.messages.hold(message_id=message_id)
             continue
-        coordinator.deliver(message_id, target)
+        due, delay = retries.get(message_id, (0, 1))
+        if message_id in retries and clock() < due:
+            continue
+        result = coordinator.deliver(message_id, target)
+        limit = RETRY_LIMITS.get(getattr(result, 'outcome', None))
+        if limit is None:
+            retries.pop(message_id, None)
+        else:
+            delay = min(delay * 2, limit)
+            retries[message_id] = (clock() + delay, delay)
 
 
 def main(argv=None):

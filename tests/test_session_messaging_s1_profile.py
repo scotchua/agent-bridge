@@ -24,12 +24,44 @@ class ProfileTest(unittest.TestCase):
         baseline = generate_profile(**args)
         codex = generate_profile(**args, provider='codex')
         claude = generate_profile(**args, provider='claude')
-        lookup = '(allow mach-lookup (global-name "com.apple.SecurityServer"))\n'
+        lookup = ('(allow mach-lookup (require-all (global-name "com.apple.SecurityServer") '
+                  '(process-path "/usr/bin/security")))')
         self.assertEqual(codex, baseline)
         self.assertIn('(deny mach-lookup)', codex)
         self.assertNotIn('(allow mach-lookup', codex)
-        self.assertEqual(claude.count(lookup), 1)
-        self.assertEqual(claude.replace(lookup, ''), baseline)
+        self.assertEqual([line for line in claude.splitlines() if line.startswith('(allow mach-lookup')], [lookup])
+
+    @unittest.skipUnless(os.environ.get('SESSION_MESSAGING_PROFILE_TESTS') == '1' and os.path.isfile('/usr/bin/sandbox-exec'), 'requires sandbox-exec and SESSION_MESSAGING_PROFILE_TESTS=1')
+    def test_claude_reads_only_approved_paths_and_runs_only_listed_programs(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            cwd, branch, temp = (root / x for x in ('cwd', 'branch', 'temp'))
+            for p in (cwd, branch, temp, cwd / 'docs', cwd / 'docs-private'):
+                p.mkdir()
+            readable = [cwd / 'sample.txt', cwd / 'docs' / 'a.txt']
+            unreadable = [cwd / 'private.txt', cwd / 'docs-private' / 'a.txt', cwd / 'sample.txt.bak',
+                          root / '.claude.json', branch / 'export.jsonl']
+            for p in readable + unreadable:
+                p.write_text('content')
+            profile = generate_profile(
+                cwd=cwd, branch=branch, temp=temp, port=1234, provider='claude',
+                read_files=['/bin/sh', '/bin/bash', '/bin/cat', '/bin/ls', '/private/var/select/sh'],
+                read_dirs=['/usr/lib', '/System', '/dev'], approved_reads=[cwd / 'sample.txt', cwd / 'docs'],
+                exec_files=['/bin/sh', '/bin/bash', '/bin/cat'],
+                deny_reads=[root / '.claude.json', branch / 'export.jsonl'])
+
+            def run(*argv):
+                return subprocess.run(['/usr/bin/sandbox-exec', '-p', profile, *map(str, argv)], capture_output=True)
+
+            for p in readable:
+                self.assertEqual(run('/bin/cat', p).stdout, b'content', p)
+            for p in unreadable:
+                result = run('/bin/cat', p)
+                self.assertNotEqual(result.returncode, 0, p)
+                self.assertEqual(result.stdout, b'', p)
+            self.assertEqual(run('/bin/sh', '-c', '/bin/cat ' + str(readable[0])).stdout, b'content')
+            # Readable, but not on the list of programs.
+            self.assertNotEqual(run('/bin/sh', '-c', '/bin/ls /dev/null').returncode, 0)
 
     @unittest.skipUnless(os.environ.get('SESSION_MESSAGING_PROFILE_TESTS') == '1' and os.path.isfile('/usr/bin/sandbox-exec'), 'requires sandbox-exec and SESSION_MESSAGING_PROFILE_TESTS=1')
     def test_adversarial_writes_and_reads(self):

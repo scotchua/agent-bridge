@@ -288,10 +288,19 @@ class UsageLedger:
         with sqlite3.connect(self.path) as db:
             return db.execute('SELECT 1 FROM usage_calls WHERE wake=? LIMIT 1', (wake,)).fetchone() is not None
 
+    def admits(self, wake):
+        """Whether a running wake may make another model call. One call can
+        still pass the cap, since its size is known only afterwards."""
+        with sqlite3.connect(self.path) as db:
+            total, missing = db.execute('SELECT COALESCE(SUM(input_tokens + output_tokens), 0), COALESCE(SUM(missing), 0) FROM usage_calls WHERE wake=?', (wake,)).fetchone()
+        return not missing and total <= self.cap_tokens
+
     def finish_wake(self, wake, session):
         with sqlite3.connect(self.path) as db:
             missing = db.execute('SELECT 1 FROM usage_calls WHERE wake=? AND missing=1 LIMIT 1', (wake,)).fetchone()
-        reason = 'usage_missing' if missing else 'usage_cap' if self.total(wake) > self.cap_tokens else None
+        # Passing the limit is certain, so it is named even if a call that was
+        # cut off also left unknown usage. Either one turns the session off.
+        reason = 'usage_cap' if self.total(wake) > self.cap_tokens else 'usage_missing' if missing else None
         if reason:
             if self.switches is None or self.audit is None:
                 raise ValueError('Switches and audit required for shutoff')

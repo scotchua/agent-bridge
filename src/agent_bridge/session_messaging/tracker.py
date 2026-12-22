@@ -13,6 +13,7 @@ import struct
 import sys
 
 MARKER_VAR = 'AGENT_BRIDGE_WAKE_MARKER'
+CONFIRM_SCANS = 8
 
 
 def new_marker():
@@ -337,7 +338,14 @@ class WakeProcessTree:
             self.sleep(min(self.interval, remaining))
 
     def confirm_none_survive(self, wake):
-        if self.find(wake):
-            return False
-        self.sleep(self.interval)
-        return not self.find(wake)
+        # Every scan covers the whole machine, and an unrelated process that is
+        # just starting or exiting can read as unknown. Look again rather than
+        # hold the session for it. Only two clean scans in a row count.
+        clean = 0
+        for attempt in range(CONFIRM_SCANS):
+            if attempt:
+                self.sleep(self.interval)
+            clean = 0 if self.find(wake) else clean + 1
+            if clean == 2:
+                return True
+        return False

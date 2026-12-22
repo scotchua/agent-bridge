@@ -345,6 +345,24 @@ class WakeTests(unittest.TestCase):
         with sqlite3.connect(self.messages.path) as db:
             self.assertEqual(db.execute('SELECT delivered, held FROM messages WHERE id=?', (self.mid,)).fetchone(), (None, 1))
 
+    def test_cap_refusal_requeues_the_message(self):
+        self.coordinator.caps.check_and_consume = lambda *a: False
+        self.assertEqual(self.deliver().outcome, 'refused')
+        with sqlite3.connect(self.messages.path) as db:
+            self.assertEqual(db.execute('SELECT delivered, held FROM messages WHERE id=?', (self.mid,)).fetchone(), (None, None))
+
+    def test_restart_requeues_only_messages_whose_wake_never_launched(self):
+        launched = set()
+        for wake in ('launched', 'unlaunched'):
+            self.assertIsNotNone(self.messages.mark_delivered(self.mid, 'target', wake=wake))
+            launched.add('launched')
+            self.messages.recover_unlaunched(launched.__contains__)
+            with sqlite3.connect(self.messages.path) as db:
+                delivered = db.execute('SELECT delivered FROM messages WHERE id=?', (self.mid,)).fetchone()[0]
+                self.assertEqual(delivered is None, wake == 'unlaunched')
+                db.execute('UPDATE messages SET delivered=NULL, wake_mark=NULL')
+        self.assertFalse(self.coordinator.lifecycle.was_launched('unlaunched'))
+
     def test_manual_read_during_preparation_is_not_undone(self):
         """S1R-3 (Codex r4): a person's read during preparation wins; the wake defers."""
         real_ownership = iter(('closed', 'closed', 'open'))

@@ -25,7 +25,7 @@ class MessageStore:
             db.execute('CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, sender TEXT, target TEXT, body TEXT, classification TEXT, metadata TEXT, digest TEXT, reason TEXT, created REAL, delivered REAL, automatic INTEGER)')
 
             columns = {row[1] for row in db.execute('PRAGMA table_info(messages)')}
-            for name, definition in (('thread', 'TEXT'), ('kind', 'TEXT'), ('in_reply_to', 'INTEGER'), ('held', 'INTEGER'), ('wake_mark', 'REAL')):
+            for name, definition in (('thread', 'TEXT'), ('kind', 'TEXT'), ('in_reply_to', 'INTEGER'), ('held', 'INTEGER'), ('wake_mark', 'REAL'), ('wake_id', 'TEXT')):
                 if name not in columns:
                     db.execute(f'ALTER TABLE messages ADD COLUMN {name} {definition}')
 
@@ -46,7 +46,7 @@ class MessageStore:
                 return db.execute('UPDATE messages SET held=NULL WHERE held=1').rowcount
             return db.execute('UPDATE messages SET held=NULL WHERE held=1 AND target=?', (target,)).rowcount
 
-    def mark_delivered(self, message_id, target_session):
+    def mark_delivered(self, message_id, target_session, wake=None):
         """S1R-3/S1R-36: a wake marks its message delivered only right before
         launch. Returns the stamp, or None if it was read meanwhile, held,
         or expired, so a manual delivery is never undone."""
@@ -55,8 +55,8 @@ class MessageStore:
             stamp = self.clock()  # sampled after the write lock is held
             # One write with every condition, inside the transaction: not
             # read, not held, body present, and not past its 24-hour life.
-            if db.execute('UPDATE messages SET delivered=?, wake_mark=? WHERE id=? AND target=? AND delivered IS NULL AND body IS NOT NULL AND held IS NULL AND created>?',
-                          (stamp, stamp, message_id, target_session, stamp - 86400)).rowcount != 1:
+            if db.execute('UPDATE messages SET delivered=?, wake_mark=?, wake_id=? WHERE id=? AND target=? AND delivered IS NULL AND body IS NOT NULL AND held IS NULL AND created>?',
+                          (stamp, stamp, wake, message_id, target_session, stamp - 86400)).rowcount != 1:
                 return None
             row = db.execute('SELECT digest FROM messages WHERE id=?', (message_id,)).fetchone()
         self.audit.append('message_deliver', row[0])
@@ -67,6 +67,15 @@ class MessageStore:
         with sqlite3.connect(self.path) as db:
             # wake_mark is cleared by any manual read, so a person's read is never undone.
             return db.execute('UPDATE messages SET delivered=NULL, wake_mark=NULL WHERE id=? AND target=? AND wake_mark=? AND body IS NOT NULL', (message_id, target_session, stamp)).rowcount == 1
+
+    def recover_unlaunched(self, was_launched):
+        """Requeue messages marked for a wake that never reached launch. The
+        caller owns the lifecycle, so no such wake can still be starting."""
+        with sqlite3.connect(self.path) as db:
+            rows = db.execute('SELECT id, target, wake_mark, wake_id FROM messages WHERE wake_mark IS NOT NULL AND wake_id IS NOT NULL AND body IS NOT NULL').fetchall()
+        for message_id, target, stamp, wake in rows:
+            if not was_launched(wake):
+                self.unmark(message_id, target, stamp)
 
     def pending_wakes(self):
         self.expire()

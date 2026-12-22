@@ -71,12 +71,25 @@ class Registry:
             return False
         try:
             with sqlite3.connect(self.path) as db:
+                db.execute('BEGIN IMMEDIATE')
+                old = db.execute('SELECT provider_pid, provider_start FROM sessions WHERE provider=? AND session_id=?', (record.provider, record.session_id)).fetchone()
+                # A resumed session is a new process under the same id. Its old
+                # row would block it from opting out, so replace it, opted out,
+                # once that process has ended.
+                if old and self._ended(*old):
+                    db.execute('DELETE FROM sessions WHERE provider_pid=? AND provider_start=?', old)
                 db.execute('INSERT INTO sessions(provider,session_id,provider_pid,hook_pid,launch_path,cwd,provider_start,ceiling,act,wake_tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)', (record.provider, record.session_id, record.provider_pid, record.hook_pid, record.launch_path, record.cwd, record.provider_start, self.providers[record.provider][0], '[]'))
         except sqlite3.IntegrityError:
             self.audit.append('registration_refuse', digest, 'duplicate')
             return False
         self.audit.append('registration_accept', digest)
         return True
+
+    def _ended(self, pid, start):
+        try:
+            return self.process_info(pid) != start
+        except Exception:
+            return False
 
     def lookup_session_by_pid(self, pid):
         with sqlite3.connect(self.path) as db:
