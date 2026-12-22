@@ -47,6 +47,7 @@ from agent_bridge.orchestration import (  # noqa: E402
 )
 from agent_bridge.localq.spool import LocalQueue  # noqa: E402
 from agent_bridge.localq.intake import AutomaticIntake  # noqa: E402
+from test_claude_task import requires_confinement  # noqa: E402
 
 
 FAKE_AGY_SCRIPT = """#!/usr/bin/env python3
@@ -457,6 +458,7 @@ class ToolGateTests(unittest.TestCase):
                 gemini_task._restore_worktree_guards(wt, state)
 
     def test_resume_message_rebinds_file_edit_to_new_worktree(self) -> None:
+        requires_confinement(self)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo, base = _init_repo(root)
@@ -620,6 +622,7 @@ class GeminiTaskAndQueueE2ETests(unittest.TestCase):
                 self.assertEqual(summary["resume_binding"], {"source": "unverified", "verified": False})
 
     def test_parent_resume_carries_checked_binding_to_harness_receipt(self):
+        requires_confinement(self)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo, base = _init_repo(root)
@@ -673,6 +676,7 @@ class GeminiTaskAndQueueE2ETests(unittest.TestCase):
         return path
 
     def test_execution_and_followup_dispatch_plus_review_and_3way_routing(self) -> None:
+        requires_confinement(self)
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             state_root = tpath / "state"
@@ -952,6 +956,7 @@ class GeminiTaskAndQueueE2ETests(unittest.TestCase):
             self.assertEqual(dec_unconf.route, autoroute.RETAIN)
 
     def test_symlink_and_untrusted_workspace_config_refusals(self) -> None:
+        requires_confinement(self)
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             fake_agy = tpath / "fake_agy.py"
@@ -1028,6 +1033,7 @@ class Round2RegressionTests(unittest.TestCase):
             self.assertEqual(res["gemini"]["usable_windows"], 2)
 
     def test_redirect_refused_and_self_review_and_missing_route_cls_and_bypass_postcheck(self) -> None:
+        requires_confinement(self)
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             # 1. Loopback redirect must not forward CSRF header
@@ -1420,6 +1426,23 @@ class CompletedWorktreeConflictTests(unittest.TestCase):
             self.assertEqual(recent["reason"], "antigravity_gui_state_unknown")
             self.assertIsNone(check(mtime + 20 * 60))
 
+    def test_unreadable_neighbor_folder_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name in ("sample-repo", "locked-folder", "other-repo"):
+                (root / name / ".git").mkdir(parents=True)
+            real_exists = Path.exists
+
+            def exists(path, *args, **kwargs):
+                if path.parent.name == "locked-folder":
+                    raise PermissionError(13, "Permission denied")
+                return real_exists(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "exists", exists):
+                names = gemini_sessions._other_repo_names(str(root / "sample-repo"))
+            self.assertIn("otherrepo", names)
+            self.assertNotIn("lockedfolder", names)
+
     def test_chat_titled_for_another_repo_does_not_block(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
@@ -1597,6 +1620,7 @@ class GeminiEffortAndModelRejectionTests(unittest.TestCase):
             )
 
     def test_run_task_and_run_review_record_model_unavailable_and_memory(self) -> None:
+        requires_confinement(self)
         import io
         import contextlib
         from unittest import mock
@@ -1692,6 +1716,9 @@ class GeminiEffortAndModelRejectionTests(unittest.TestCase):
 
 
 class GeminiContinuationTests(unittest.TestCase):
+    def setUp(self):
+        requires_confinement(self)
+
     def run_scenario(self, expression, limit=6, timeout=60, expire=False, behavior=None,
                      classification="synthetic", queue_id=None, task_parent=None):
         with tempfile.TemporaryDirectory() as tmp:

@@ -19,6 +19,19 @@ def catalog(**models):
         {"effort": effort} for effort in levels]} for slug, levels in models.items()]}
 
 
+GEMINI_BASES = {
+    "hydrogen": "gemini-4-hydrogen", "carbon": "gemini-4-carbon",
+    "neon": "gemini-4-neon", "helium": "gemini-helium",
+}
+GEMINI_ROWS = [
+    f"{base}-{effort}\t{family} {effort}"
+    for family, base in GEMINI_BASES.items() for effort in ("low", "medium", "high")
+] + [
+    "gemini-pro-orchestrator-neon\tNeon Orchestrator",
+    "gemini-pro-orchestrator\tCarbon Orchestrator",
+]
+
+
 class SelectionTests(unittest.TestCase):
     def test_bad_full_snapshot_rejected(self):
         with tempfile.TemporaryDirectory() as root:
@@ -42,6 +55,88 @@ class SelectionTests(unittest.TestCase):
                 path.write_text(json.dumps({"dispatch_selection": bad}))
                 with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "dispatch_selection"):
                     config.load(str(path))
+
+    def test_bad_profile_candidates_rejected_at_load(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "overlay.json"
+            for bad in (None, [], {"local": {}}, {"gemini": []}, {"gemini": {"other.hard": {}}},
+                        {"gemini": {"review.hard": ["neon"]}},
+                        {"gemini": {"review.hard": {"ultra": ["neon"]}}}):
+                path.write_text(json.dumps({"dispatch_selection": {"profile_candidates": bad}}))
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "profile_candidates"):
+                    config.load(str(path))
+            for names in ("neon", [None], ["--flag"], ["neonish-carbon"], ["auto"]):
+                bad = {"gemini": {"review.hard": {"standard": names}}}
+                path.write_text(json.dumps({"dispatch_selection": {"profile_candidates": bad}}))
+                with self.subTest(names=names), self.assertRaisesRegex(
+                        ValueError, r"profile_candidates\.gemini\.review\.hard\.standard"):
+                    config.load(str(path))
+
+    def select_profile(self, provider, models, kind, difficulty, *, selection=None):
+        if selection is None:
+            selection = config.build_effective().dispatch_selection
+        key = f"{kind}.{difficulty}"
+        tier, effort = selection["table"][key]
+        choice = model_resolver.auto_model(
+            provider, tier, effort, selection["candidates"][provider], catalog=models,
+            excluded=(), reserved=reserve_nothing,
+            floor="standard" if kind == "design" or difficulty == "named_risk" else "light",
+            profile_candidates=selection.get("profile_candidates", {}).get(provider, {}).get(key))
+        return choice, effort
+
+    def test_gemini_profiles_in_catalog_orders(self):
+        routine_hard = {
+            "lookup": [("helium", "light", "low")] * 2,
+            "production": [("helium", "standard", "medium"), ("neon", "standard", "high")],
+            "review": [("helium", "standard", "medium"), ("neon", "standard", "high")],
+            "visual": [("helium", "standard", "medium"), ("neon", "standard", "medium")],
+            "design": [("carbon", "top", "high")] * 2,
+        }
+        for rows in (GEMINI_ROWS, GEMINI_ROWS[::-1], GEMINI_ROWS[5:] + GEMINI_ROWS[:5]):
+            models = drift._parse_gemini_models_output("\n".join(rows))
+            for kind, expected in routine_hard.items():
+                for difficulty, (family, tier, effort) in zip(
+                        ("routine", "hard", "named_risk"), expected + [("carbon", "top", "high")]):
+                    with self.subTest(kind=kind, difficulty=difficulty, first_row=rows[0]):
+                        self.assertEqual(self.select_profile("gemini", models, kind, difficulty),
+                                         ((f"{GEMINI_BASES[family]}-{effort}", tier, None), effort))
+
+    def test_claude_and_codex_profile_snapshot(self):
+        levels = ["low", "medium", "high"]
+        models = catalog(**{slug: levels for slug in ("gpt-5", "gpt-5-pro", "gpt-5-codex", "gpt-5-mini")})
+        snapshot = {
+            "lookup": [("haiku", "gpt-5-mini", "light", "low")] * 2,
+            "production": [("sonnet", "gpt-5-codex", "standard", "medium"),
+                           ("sonnet", "gpt-5-codex", "standard", "high")],
+            "review": [("sonnet", "gpt-5-codex", "standard", "medium"),
+                       ("sonnet", "gpt-5-codex", "standard", "high")],
+            "visual": [("sonnet", "gpt-5-codex", "standard", "medium")] * 2,
+            "design": [("opus", "gpt-5-pro", "top", "high")] * 2,
+        }
+        for kind, expected in snapshot.items():
+            for difficulty, (claude, codex, tier, effort) in zip(
+                    ("routine", "hard", "named_risk"), expected + [("opus", "gpt-5-pro", "top", "high")]):
+                with self.subTest(kind=kind, difficulty=difficulty):
+                    self.assertEqual(self.select_profile("claude", None, kind, difficulty),
+                                     ((claude, tier, None), effort))
+                    self.assertEqual(self.select_profile("codex", models, kind, difficulty),
+                                     ((codex, tier, None), effort))
+
+    def test_unconfigured_profiles_keep_legacy_selection(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "snapshot.json"
+            snapshot = json.loads(Path(config.DEFAULT_CONFIG_PATH).read_text())
+            selection = snapshot["dispatch_selection"]
+            refinements = selection.pop("profile_candidates")
+            models = catalog(**{"gemini-4-neon-medium": ["medium"], "gemini-helium-medium": ["medium"]})
+            for refinement in (None, {}, {"gemini": {"lookup.hard": refinements["gemini"]["lookup.hard"]}}):
+                if refinement is not None:
+                    selection["profile_candidates"] = refinement
+                path.write_text(json.dumps(snapshot))
+                loaded = config.load(str(path)).dispatch_selection
+                self.assertEqual(self.select_profile("gemini", models, "production", "routine",
+                                                     selection=loaded),
+                                 (("gemini-4-neon-medium", "standard", None), "medium"))
 
     def select(self, provider, models, *, tier="standard", effort="medium", reserved=(), excluded=()):
         choices = config.build_effective().dispatch_selection["candidates"][provider]
@@ -99,17 +194,17 @@ class DispatchTests(unittest.TestCase):
         _git(repo, "commit", "-qam", "change")
         brief = root / "brief.md"
         brief.write_text("Synthetic change")
-        policy = Path(autoroute.policy_path(str(root)))
-        policy.parent.mkdir(parents=True, exist_ok=True)
-        policy.write_text(json.dumps({"version": 1, "reserved_models": ["held"], "repos": {
+        self.policy = Path(autoroute.policy_path(str(root)))
+        self.policy.parent.mkdir(parents=True, exist_ok=True)
+        self.policy.write_text(json.dumps({"version": 1, "reserved_models": ["held"], "repos": {
             str(repo): {"classification": "synthetic", "allowed_routes": ["codex"]}}}))
         self.models = catalog(**{"gpt-5": ["medium", "high"]})
         self.executor = FakeExecutor()
         self.queue = ExecutionQueue(root / "queue", self.executor, model_reserved=reserve_nothing,
                                     home=str(root), model_catalog=lambda provider: self.models)
-        stage = dict(state="owned", owner_id="owner", revision=1,
-                     owner_route="codex", author_route="claude")
-        router = SimpleNamespace(get=lambda *_: stage, require_execution_presence=lambda *_: None,
+        self.stage = dict(state="owned", owner_id="owner", revision=1,
+                          owner_route="codex", author_route="claude")
+        router = SimpleNamespace(get=lambda *_: self.stage, require_execution_presence=lambda *_: None,
                                  clock=lambda: 100)
         local = SimpleNamespace(allowed_task_types=(), backend_id="fixture")
         self.tools = mcp.build_tools("claude", router, local, None,
@@ -149,8 +244,72 @@ class DispatchTests(unittest.TestCase):
             "gemini-pro-orchestrator\tOrchestrator\ngemini-4-neon-medium\tMedium\n")
         args = {**self.args, "provider": "gemini", "caller": "claude",
                 "classification": "synthetic", "check_active_sessions": False}
-        job = self.queue.submit(**args, effort="default")
+        job = self.queue.submit(**args, effort="default",
+                                work_profile={"kind": "visual", "difficulty": "hard"})
         self.assertEqual((job["model"], job["effort"]), ("gemini-4-neon-medium", "medium"))
+
+    def test_gemini_family_fallbacks_and_receipts(self):
+        args = {**self.args, "provider": "gemini", "caller": "claude",
+                "classification": "synthetic", "check_active_sessions": False}
+        self.models = drift._parse_gemini_models_output("\n".join(GEMINI_ROWS))
+        for kind, difficulty, effort, missing, family, tier in (
+                ("lookup", "hard", "low", ("helium",), "hydrogen", "light"),
+                ("production", "routine", "medium", ("helium",), "hydrogen", "standard"),
+                ("review", "hard", "high", ("neon",), "helium", "light"),
+                ("visual", "hard", "medium", ("neon", "helium"), "hydrogen", "light"),
+                ("design", "routine", "high", ("carbon",), "neon", "standard"),
+                ("lookup", "named_risk", "high", ("carbon",), "neon", "standard")):
+            with self.subTest(kind=kind, difficulty=difficulty):
+                rejected = {f"{GEMINI_BASES[missing[0]]}-{effort}"}
+                with patch("agent_bridge.model_rejection_memory.active", return_value=rejected):
+                    job = self.queue.submit(
+                        **args, work_profile={"kind": kind, "difficulty": difficulty},
+                        reserved_models=missing[1:])
+                self.assertEqual((job["model"], job["tier"]), (f"{GEMINI_BASES[family]}-{effort}", tier))
+                self.assertIn(f"no eligible model for {', '.join(missing)}", job["step_down_reason"])
+                self.assertEqual(self.queue.status(job["job_id"])["step_down_reason"], job["step_down_reason"])
+
+    def test_gemini_execution_and_review_use_profile_candidates(self):
+        policy = json.loads(self.policy.read_text())
+        policy["repos"][self.args["repo"]]["allowed_routes"] = ["gemini"]
+        self.policy.write_text(json.dumps(policy))
+        self.stage["owner_route"] = "gemini"
+        self.queue._resolver_state_root = str(self.overlay.parent)
+        self.executor.harnesses = SimpleNamespace(provider_executable=None)
+        self.models = drift._parse_gemini_models_output("\n".join(GEMINI_ROWS))
+        self.overlay.write_text(json.dumps({"dispatch_selection": {"profile_candidates": {
+            "gemini": {"review.hard": {"standard": ["hydrogen", "neon"]}}}}}))
+        with patch("agent_bridge.execution.gemini_sessions.check_active_conflict", return_value=None):
+            execution = self.dispatch(provider="gemini")
+        review = self.tools["review_dispatch"]["handler"]({
+            **self.args, "provider": "gemini", "head": "HEAD", "stage": "review",
+            "work_profile": {"kind": "review", "difficulty": "hard"}})
+        for job, model, effort in ((execution, "gemini-helium-medium", "medium"),
+                                   (review, "gemini-4-hydrogen-high", "high")):
+            self.assertTrue(job["ok"], job)
+            self.assertEqual((job["model"], job["effort"], job["tier"]), (model, effort, "standard"))
+
+    def test_gemini_risk_profiles_refuse_flash_and_non_family_matches(self):
+        self.models = drift._parse_gemini_models_output("\n".join(
+            row for row in GEMINI_ROWS if "-carbon-" not in row and "-neon-" not in row
+        ) + "\ngemini-carbonish-high\tNot a Carbon token\ngemini-4-neon-low\tWrong effort")
+        args = {**self.args, "provider": "gemini", "caller": "claude",
+                "classification": "synthetic", "check_active_sessions": False}
+        for kind in config.WORK_KINDS:
+            difficulties = config.DIFFICULTIES if kind == "design" else ("named_risk",)
+            for difficulty in difficulties:
+                with self.subTest(kind=kind, difficulty=difficulty):
+                    with self.assertRaisesRegex(ValueError, "^auto_model_unavailable$"):
+                        self.queue.submit(**args, work_profile={"kind": kind, "difficulty": difficulty})
+        self.assertEqual(list(self.queue.root.iterdir()), [])
+
+    def test_gemini_explicit_pro_and_flash_still_use_pinned_path(self):
+        args = {**self.args, "provider": "gemini", "caller": "claude",
+                "classification": "synthetic", "check_active_sessions": False}
+        self.models = catalog(pro=["medium"], flash=["medium"])
+        for model in ("pro", "flash"):
+            job = self.queue.submit(**args, model=model)
+            self.assertEqual((job["model"], job["model_selection"]), (model, "caller_pinned"))
 
     def test_claude_dispatch_alias(self):
         self.queue._model_catalog = lambda provider: None

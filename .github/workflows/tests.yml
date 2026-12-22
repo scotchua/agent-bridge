@@ -130,6 +130,13 @@ jobs:
       - name: Security regression tests
         run: python3 -m unittest discover -s tests -p "test_*security*.py"
 
+      - name: Session messaging (offline)
+        if: runner.os != 'Windows'
+        run: |
+          test_home=$(mktemp -d)
+          trap 'rm -rf "$test_home"' EXIT
+          HOME="$test_home" PYTHONPATH=src python3 -m unittest discover -v -s tests -p "test_session_messaging_s1_*.py"
+
       - name: Portable orchestration tests
         run: |
           python3 -m unittest discover -s tests -p "test_capacity_router.py"
@@ -229,6 +236,8 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -p "test_claude_task.py"
           python3 -m unittest discover -s tests -p "test_codex_task.py"
+          python3 -m unittest discover -s tests -p "test_gemini_execution.py"
+          python3 -m unittest discover -s tests -p "test_execution_queue_mutations.py"
 
       # The whole workflow, through the installed hook, the MCP server as a
       # subprocess, the real queue and both real harnesses, with stand-in

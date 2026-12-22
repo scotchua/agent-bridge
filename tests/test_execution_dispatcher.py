@@ -99,6 +99,35 @@ class ExecutionDispatcherTests(unittest.TestCase):
                                       verify_argv=[])
         self.assertEqual(claude_to_codex["provider"], "codex")
 
+    def submit_gemini(self):
+        with mock.patch("agent_bridge.orchestration.execution_queue.gemini_sessions.check_active_conflict",
+                        return_value=None):
+            return self.submit(provider="gemini", model="gemini-4-neon-high",
+                               effort="high", verify_argv=[])
+
+    def test_gemini_dispatch_checks_existing_queued_jobs(self):
+        self.queue = ExecutionQueue(self.root / "gemini-queue", None,
+                                    model_reserved=reserve_nothing, state_root=str(self.root),
+                                    home=str(self.root))
+        self.submit()
+        job = self.submit_gemini()
+        self.assertEqual(job["state"], "queued")
+        with self.assertRaisesRegex(ExecutionAdmissionError, "active_session_conflict") as caught:
+            self.submit_gemini()
+        self.assertEqual(caught.exception.details["job_id"], job["job_id"])
+
+    def test_gemini_dispatch_skips_symlinked_queue_entry(self):
+        platform_support.require_symlinks(self)
+        self.queue = ExecutionQueue(self.root / "gemini-queue", None,
+                                    model_reserved=reserve_nothing, state_root=str(self.root),
+                                    home=str(self.root))
+        job = self.submit_gemini()
+        entry = self.queue.root / job["job_id"]
+        target = self.root / "outside-queue"
+        entry.rename(target)
+        entry.symlink_to(target, target_is_directory=True)
+        self.assertEqual(self.submit_gemini()["state"], "queued")
+
     def test_deadline_contract_is_bounded_and_covers_every_verification_and_cleanup(self):
         job = self.submit(caller="claude", provider="codex", model="gpt-5.6-terra",
                           verify_argv=[["git", "status"], ["git", "diff"]],

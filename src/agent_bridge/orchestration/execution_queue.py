@@ -664,6 +664,52 @@ PUBLIC_HARNESS_VERDICTS = frozenset({
     "guest_response_rejected", "result_not_stored",
 })
 
+DRIFT_HOLD_REASONS = frozenset({
+    "provider_missing",
+    "provider_probe_failed",
+    "provider_flags_missing",
+    "provider_runtime_missing",
+})
+DRIFT_HOLD_PROBES = frozenset({
+    "version",
+    "help",
+    "exec_help",
+    "resume_help",
+})
+DRIFT_HOLD_CAUSES = frozenset({
+    "timeout",
+    "exit_code",
+    "start_error",
+    "empty_output",
+})
+
+
+def _drift_hold_fields(drift_status: Mapping[str, Any] | None,
+                       provider: object, dependency: str) -> dict[str, str]:
+    if (not isinstance(drift_status, Mapping)
+            or not isinstance(provider, str)
+            or dependency != provider
+            or dependency not in {"codex", "claude", "gemini"}):
+        return {}
+    reasons = drift_status.get("blocking_reasons")
+    if not isinstance(reasons, Mapping):
+        return {}
+    detail = reasons.get(provider)
+    if not isinstance(detail, Mapping):
+        return {}
+    reason = detail.get("reason")
+    if not isinstance(reason, str) or reason not in DRIFT_HOLD_REASONS:
+        return {}
+    fields = {"drift_hold_reason": reason}
+    if reason == "provider_probe_failed":
+        probe = detail.get("probe")
+        if isinstance(probe, str) and probe in DRIFT_HOLD_PROBES:
+            fields["drift_hold_probe"] = probe
+        cause = detail.get("cause")
+        if isinstance(cause, str) and cause in DRIFT_HOLD_CAUSES:
+            fields["drift_hold_cause"] = cause
+    return fields
+
 #: Fields every outcome must carry. ``harness_verdict`` says how the status was
 #: learned, which is what distinguishes "the harness said it failed" from "the
 #: harness said nothing we could read".
@@ -1451,6 +1497,7 @@ class ExecutionQueue:
             self._refuse_reserved_model(model)
         effort = self._clean_text(effort, "effort")
         profile = _work_profile(kind, work_profile)
+        profile_key = f"{profile['kind']}.{profile['difficulty']}"
         if provider == "gemini":
             if self._resolver_state_root and (
                     self._require_stage_binding
@@ -1487,7 +1534,7 @@ class ExecutionQueue:
                     selection = bridge_config.load().dispatch_selection
                 except (OSError, ValueError) as exc:
                     raise ExecutionAdmissionError("dispatch_config_invalid") from exc
-                tier, profile_effort = selection["table"][f"{profile['kind']}.{profile['difficulty']}"]
+                tier, profile_effort = selection["table"][profile_key]
             if effort == "auto":
                 effort = model_resolver.dispatch_effort(provider, model, profile_effort)
             if provider == "gemini":
@@ -1515,6 +1562,7 @@ class ExecutionQueue:
                 choice = model_resolver.auto_model(
                     provider, tier, effort, selection["candidates"][provider], catalog=filtered,
                     excluded=excluded.union(remembered), reserved=reserved,
+                    profile_candidates=selection.get("profile_candidates", {}).get(provider, {}).get(profile_key),
                     floor="standard" if profile["kind"] == "design" or profile["difficulty"] == "named_risk" else "light")
                 if choice is None:
                     raise ExecutionAdmissionError("auto_model_unavailable")
@@ -1822,9 +1870,10 @@ class ExecutionQueue:
         resume_session_id: str | None,
     ) -> None:
         repo_real = os.path.realpath(repo_path) if os.path.exists(repo_path) else repo_path
-        for directory in self.root.iterdir():
-            if not directory.is_dir(follow_symlinks=False):
+        for entry in os.scandir(self.root):
+            if not entry.is_dir(follow_symlinks=False):
                 continue
+            directory = Path(entry.path)
             rpath = directory / "receipt.json"
             qpath = directory / "request.json"
             if not rpath.is_file() or not qpath.is_file():
@@ -1931,7 +1980,18 @@ class ExecutionQueue:
                     and checked_at >= 0 and cache_age >= 0):
                 answer["drift_checked_at"] = checked_at
                 answer["drift_cache_age_seconds"] = cache_age
-                answer["drift_hold_reason"] = "provider_changed:" + dependency
+                reason = receipt.get("drift_hold_reason")
+                if isinstance(reason, str) and reason in DRIFT_HOLD_REASONS:
+                    answer["drift_hold_reason"] = f"{reason}:{dependency}"
+                    if reason == "provider_probe_failed":
+                        probe = receipt.get("drift_hold_probe")
+                        if isinstance(probe, str) and probe in DRIFT_HOLD_PROBES:
+                            answer["drift_hold_probe"] = probe
+                        cause = receipt.get("drift_hold_cause")
+                        if isinstance(cause, str) and cause in DRIFT_HOLD_CAUSES:
+                            answer["drift_hold_cause"] = cause
+                else:
+                    answer["drift_hold_reason"] = "provider_changed:" + dependency
         return answer
 
     def hold_dependencies(self, dependencies: dict[str, str], *,
@@ -1975,8 +2035,18 @@ class ExecutionQueue:
                             receipt["drift_checked_at"] = checked_at
                             receipt["drift_cache_age_seconds"] = cache_age
                             changed = True
+                    hold_fields = _drift_hold_fields(drift_status, receipt.get("provider"), dependency)
+                    for field in ("drift_hold_reason", "drift_hold_probe", "drift_hold_cause"):
+                        if field in hold_fields:
+                            if receipt.get(field) != hold_fields[field]:
+                                receipt[field] = hold_fields[field]
+                                changed = True
+                        elif field in receipt:
+                            receipt.pop(field, None)
+                            changed = True
                 else:
-                    for field in ("waiting_on_dependency", "drift_checked_at", "drift_cache_age_seconds"):
+                    for field in ("waiting_on_dependency", "drift_checked_at", "drift_cache_age_seconds",
+                                  "drift_hold_reason", "drift_hold_probe", "drift_hold_cause"):
                         if field in receipt:
                             receipt.pop(field, None)
                             changed = True

@@ -482,10 +482,26 @@ selection descends from top to standard to light, keeping the effort.
 Exhaustion returns `auto_model_unavailable` before a job is created.
 There is no switch to another provider, paid lane or API key.
 
+The shipped Gemini preferences use exact family name tokens, with catalog
+order used within each family.
+
+| Work profile | Family order | Default effort |
+| --- | --- | --- |
+| Lookup, routine or hard | Helium, Hydrogen | low |
+| Production, review or visual, routine | Helium, Hydrogen | medium |
+| Production or review, hard | Neon, Helium, Hydrogen | high |
+| Visual, hard | Neon, Helium, Hydrogen | medium |
+| All design work and any named-risk work | Carbon, Neon | high |
+
+For hard production, review and visual work, Helium and Hydrogen are light-tier
+fallbacks. For design and named-risk work, Carbon is top tier and Neon is
+standard tier. These profiles return `auto_model_unavailable` if both families
+are ineligible.
+
 The request, receipt, `execution_status` and `execution_result` include
 `model_selection` (`auto` or `caller_pinned`), `work_profile`, `tier`,
 `model_requested`, `model_resolved`, `model`, `effort` and `step_down_reason`
-(null without a downgrade). For pins, the tier is null.
+(null unless a tier or a refined candidate was skipped). For pins, the tier is null.
 For automatic choices it identifies the tier that supplied the model.
 Design work and named-risk work never step below standard; if neither top nor
 standard has an eligible candidate, admission fails with `auto_model_unavailable`.

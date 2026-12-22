@@ -98,8 +98,9 @@ class Config:
         if "dispatch_selection" not in self.raw:
             # Complete snapshots from before automatic dispatch have no section.
             value = store.read_json(DEFAULT_CONFIG_PATH)["dispatch_selection"]
-        if not isinstance(value, dict) or set(value) != {"table", "candidates"}:
-            raise ValueError("dispatch_selection requires table and candidates")
+        required = {"table", "candidates"}
+        if not isinstance(value, dict) or not required <= set(value) <= required | {"profile_candidates"}:
+            raise ValueError("dispatch_selection requires table and candidates and supports optional profile_candidates")
         table = value["table"]
         keys = {f"{kind}.{level}" for kind in WORK_KINDS for level in DIFFICULTIES}
         if not isinstance(table, dict) or set(table) != keys:
@@ -119,6 +120,23 @@ class Config:
                         not isinstance(name, str) or not MODEL_ID.fullmatch(name)
                         or name.lower() in ("auto", "default") for name in names):
                     raise ValueError(f"dispatch_selection.candidates.{provider}.{tier} requires a list of model IDs or families")
+        refinements = value.get("profile_candidates", {})
+        if not isinstance(refinements, dict) or set(refinements) - set(PEERS):
+            raise ValueError("dispatch_selection.profile_candidates requires an object keyed by provider")
+        for provider, profiles in refinements.items():
+            path = f"dispatch_selection.profile_candidates.{provider}"
+            if not isinstance(profiles, dict) or set(profiles) - keys:
+                raise ValueError(f"{path} requires an object keyed by work profile")
+            for profile, tiers in profiles.items():
+                if not isinstance(tiers, dict) or not tiers or set(tiers) - set(TIERS):
+                    raise ValueError(f"{path}.{profile} requires an object keyed by tier")
+                pattern = r"[a-z0-9]+" if provider == "gemini" else MODEL_ID
+                for tier, names in tiers.items():
+                    if not isinstance(names, list) or any(
+                            not isinstance(name, str) or not re.fullmatch(pattern, name)
+                            or name.lower() in ("auto", "default") for name in names):
+                        raise ValueError(f"{path}.{profile}.{tier} requires a list of candidate names"
+                                         " (Gemini refinements use lowercase family tokens)")
         return value
 
     @property

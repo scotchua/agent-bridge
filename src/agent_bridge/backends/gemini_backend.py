@@ -39,6 +39,11 @@ from .base import PeerOutcome, auth_failure_reason
 
 PEER = "gemini"
 
+
+class GeminiEffortConflict(ValueError):
+    """The configured model and reasoning effort cannot be combined."""
+
+
 BANNED_GEMINI_ENV_KEYS = (
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
@@ -223,9 +228,9 @@ def build_argv(
         is_orch = "orchestrator" in re.findall(r"[a-z0-9]+", model_low)
         if pinned_suffix is not None:
             if effort.lower() != pinned_suffix:
-                raise ValueError(f"Gemini model {model!r} conflicts with effort {effort!r}")
+                raise GeminiEffortConflict(f"Gemini model {model!r} conflicts with effort {effort!r}")
         elif is_orch:
-            raise ValueError(f"Gemini model {model!r} does not support effort {effort!r}")
+            raise GeminiEffortConflict(f"Gemini model {model!r} does not support effort {effort!r}")
         else:
             argv += ["--effort", effort]
     if resume and conversation_id:
@@ -428,7 +433,7 @@ def run_consultation(
             timeout_seconds=max(1.0, cli_timeout),
             agent_name=agent_name,
         )
-    except ValueError:
+    except GeminiEffortConflict as exc:
         return PeerOutcome(
             category=ErrorCategory.PEER_MODEL_UNAVAILABLE,
             argv=[],
@@ -439,7 +444,7 @@ def run_consultation(
             group_kill={},
             raw_stdout=b"",
             raw_stderr=b"",
-            notes={"effort_conflict": True},
+            notes={"effort_conflict": True, "detail": str(exc)},
         )
     env = _scrub_gemini_env(cfg)
     env = runner.env_with_script_runtime(argv[0], env)
@@ -482,7 +487,8 @@ def run_consultation(
 
     requested_model = spec.get("model")
     if result.aborted:
-        abort_reason = result.abort_detail.get("reason") if isinstance(result.abort_detail, dict) else None
+        abort_detail = getattr(result, "abort_detail", None)
+        abort_reason = abort_detail.get("reason") if isinstance(abort_detail, dict) else None
         if abort_reason in {"unparseable_record", "record_before_init"}:
             rejection = model_rejection.gemini(result.stdout, result.stderr, result.returncode, requested_model)
             if rejection:
@@ -490,8 +496,8 @@ def run_consultation(
                 outcome.notes["model_rejection"] = rejection
                 return outcome
         outcome.category = ErrorCategory.PEER_TOOL_USE_REFUSED
-        if isinstance(result.abort_detail, dict):
-            outcome.notes["tool_use_refused"] = result.abort_detail
+        if isinstance(abort_detail, dict):
+            outcome.notes["tool_use_refused"] = abort_detail
         return outcome
     if result.spawn_failed:
         outcome.category = ErrorCategory.PEER_SPAWN_FAILURE
@@ -507,8 +513,9 @@ def run_consultation(
         return outcome
 
     parsed = _parse_stream_json(result.stdout, agent_name)
-    if parsed["tool_events"]:
-        reasons = {ev.get("reason") for ev in parsed["tool_events"] if isinstance(ev, dict)}
+    tool_events = parsed.get("tool_events")
+    if tool_events:
+        reasons = {ev.get("reason") for ev in tool_events if isinstance(ev, dict)}
         if reasons <= {"unparseable_record", "record_before_init"}:
             rejection = model_rejection.gemini(result.stdout, result.stderr, result.returncode, requested_model)
             if rejection:
@@ -516,7 +523,7 @@ def run_consultation(
                 outcome.notes["model_rejection"] = rejection
                 return outcome
         outcome.category = ErrorCategory.PEER_TOOL_USE_REFUSED
-        outcome.notes["tool_use_refused"] = parsed["tool_events"][0]
+        outcome.notes["tool_use_refused"] = tool_events[0]
         return outcome
 
     rejection = model_rejection.gemini(result.stdout, result.stderr, result.returncode, requested_model)

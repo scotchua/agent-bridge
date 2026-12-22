@@ -400,8 +400,10 @@ overlay (`config/local.json` for a checkout).
     "table": {"production.hard": ["top", "high"]},
     "candidates": {
       "claude": {"top": ["opus", "sonnet"]},
-      "codex": {"standard": ["gpt-5", "gpt-codex"]},
-      "gemini": {"light": ["flash"]}
+      "codex": {"standard": ["gpt-5", "gpt-codex"]}
+    },
+    "profile_candidates": {
+      "gemini": {"production.hard": {"top": ["neon"]}}
     }
   }
 }
@@ -417,10 +419,16 @@ Use Claude aliases (`haiku`, `sonnet`, `opus`), catalog IDs, or family tokens.
 For example, `gpt-codex` matches versioned IDs such as `gpt-5-codex`,
 and Gemini `pro` and `flash` select compatible effort variants.
 Candidate order wins, then CLI catalog order within a family.
+Optional `profile_candidates` entries replace the provider's tier lists for
+the specified work profile. Each entry maps tiers to ordered lists. The bridge
+skips omitted or empty tiers and still applies the work profile's tier floor.
+Gemini profile lists use exact lowercase name tokens such as `neon`.
+Providers and profiles without an entry use the regular `candidates` lists.
 The existing `no_auto_models` list in `operator-settings.json` excludes IDs
 from automatic selection. Operator model reservations still apply. When a
 tier has no eligible candidate, the bridge tries lower tiers at the same
-effort and records why. If none qualify, it refuses the dispatch with
+effort and records why. A fallback within a refined tier also records the
+unavailable preferences. If none qualify, it refuses the dispatch with
 `auto_model_unavailable`. Consultation settings above are independent.
 
 ## 4d. Web access (research mode)
