@@ -21,6 +21,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 DEFAULT_CONFIG_PATH = os.path.join(REPO_ROOT, "config", "broker.json")
 SUPPORTED_CONFIG_VERSIONS = ("1",)
 PEERS = ("claude", "codex", "gemini")
+DEFAULT_PEER_TIMEOUT_SECONDS = 900
 WORK_KINDS = ("lookup", "production", "visual", "design", "review")
 DIFFICULTIES = ("routine", "hard", "named_risk")
 TIERS = ("light", "standard", "top")
@@ -30,7 +31,7 @@ _DEFAULT_GEMINI_PEER: dict[str, Any] = {
     "allowed_versions": [],
     "version_argv": ["--version"],
     "model": None,
-    "timeout_seconds": 300,
+    "timeout_seconds": DEFAULT_PEER_TIMEOUT_SECONDS,
     "grace_seconds": 5,
     "reasoning_effort": None,
 }
@@ -168,7 +169,7 @@ class Config:
         return max(0, min(value, self.limit("prompt_max_chars") - 1))
 
     def request_timeout(self, peer: str) -> float:
-        value = float(self.peer(peer).get("timeout_seconds", 300 if peer in ("claude", "gemini") else 420))
+        value = float(self.peer(peer).get("timeout_seconds", DEFAULT_PEER_TIMEOUT_SECONDS))
         if not math.isfinite(value):
             raise ValueError(f"peers.{peer}.timeout_seconds must be finite")
         return max(0.0, value)

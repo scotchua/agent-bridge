@@ -67,7 +67,7 @@
       ],
       "model": "sonnet",
       "max_budget_usd": 0.5,
-      "timeout_seconds": 300,
+      "timeout_seconds": 900,
       "grace_seconds": 5,
       "reasoning_effort": null
     },
@@ -80,7 +80,7 @@
       "model": null,
       "codex_home": "~/.agent-bridge/codex-home",
       "sandbox_mode": "read-only",
-      "timeout_seconds": 420,
+      "timeout_seconds": 900,
       "grace_seconds": 5,
       "reasoning_effort": null
     },
@@ -91,7 +91,7 @@
         "--version"
       ],
       "model": null,
-      "timeout_seconds": 300,
+      "timeout_seconds": 900,
       "grace_seconds": 5,
       "reasoning_effort": null
     }

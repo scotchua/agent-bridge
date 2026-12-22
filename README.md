@@ -470,8 +470,8 @@ guarantee. External termination also cannot prove that remote model work stopped
 `peers.<name>.timeout_seconds` is one whole-request budget, measured from the
 start or continue call. Admission, queueing, worker preparation, every attempt,
 validation, termination grace and leader reaping consume the same deadline;
-retries do not reset it. The defaults are 300 seconds for Claude and 420 for
-Codex, with `grace_seconds` set to 5. Each external invocation receives only
+retries do not reset it. The defaults are 900 seconds (15 minutes) for
+Claude, Codex and Gemini, with `grace_seconds` set to 5. Each external invocation receives only
 the remaining time. Grace is reserved inside it, capped at half the remaining
 time, with up to 0.1 seconds reserved for reaping. A nonpositive or already
 exhausted budget launches no peer. OS scheduling, locks and durable filesystem
