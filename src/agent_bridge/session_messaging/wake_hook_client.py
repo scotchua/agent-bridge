@@ -29,9 +29,10 @@ def _shared(value, cwd, shared):
 
 
 def _confined(pattern):
-    # Braces can hide an absolute path or a parent folder, so refuse them too.
-    return (isinstance(pattern, str) and not pattern.startswith(('/', '~')) and '{' not in pattern
-            and '..' not in re.split(r'[/\\]', pattern))
+    # Escapes, braces, brackets and groups can hide an absolute path or a
+    # parent folder, and so can wildcards next to a leading dot: refuse all.
+    return (isinstance(pattern, str) and not pattern.startswith(('/', '~'))
+            and not re.search(r'[\\{\[(]|(?:^|/)[.?][.?*]+(?:/|$)', pattern))
 
 
 def permitted(tool, arguments, cwd, shared):

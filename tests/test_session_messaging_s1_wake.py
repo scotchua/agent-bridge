@@ -2,9 +2,7 @@ import tempfile
 import threading
 import unittest
 import sqlite3
-from contextlib import ExitStack
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from agent_bridge.session_messaging.spawn import NotStarted
@@ -469,18 +467,44 @@ class WakeTests(unittest.TestCase):
                 self.assertFalse(self.delivered())
                 self.assertIs(self.held(), not enabled)
 
-    def test_failed_binding_closes_the_handle(self):
-        closed = []
-        for step in ('launched', 'bind'):  # a failed bind keeps the session held
-            with self.subTest(step=step), ExitStack() as owned:
-                self.switches.set_session('target', True, 'yes')
-                self.messages.release_held('target')
-                owned.callback(closed.append, step)
-                self.adapter.start = Mock(return_value=SimpleNamespace(resources=owned.pop_all()))
-                self.coordinator.bind = Mock(side_effect=OSError('synthetic') if step == 'bind' else None)
-                with patch.object(self.lifecycle, 'launched', side_effect=OSError('synthetic')):
-                    self.deliver()
-                self.assertEqual(closed[-1:], [step])
+    def test_a_started_child_that_wait_never_takes_is_ended(self):
+        handle = object()
+        self.adapter.start = Mock(return_value=handle)
+        self.adapter.abandon, self.adapter.wait = Mock(), Mock()
+        self.coordinator.bind = Mock()
+        self.coordinator.cancel_path = self.lifecycle.path
+        with patch.object(self.coordinator, '_cancel_pending', return_value=False), \
+                patch.object(self.coordinator, '_launch_gate', return_value=False), \
+                patch('agent_bridge.session_messaging.wake.threading.Thread.start',
+                      side_effect=RuntimeError('synthetic')):
+            self.assertEqual(self.deliver().outcome, 'reply_failed')
+        self.adapter.wait.assert_not_called()
+        self.adapter.abandon.assert_called_once_with(handle)
+
+    def test_a_waited_child_is_not_abandoned(self):
+        self.adapter.start = Mock(return_value=object())
+        self.adapter.abandon = Mock()
+        self.coordinator.bind = Mock()
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+        self.adapter.abandon.assert_not_called()
+
+    def test_a_launch_that_fails_after_creation_ends_the_child(self):
+        for step in ('launched', 'bind', 'unbindable', 'unmark'):  # a failed bind keeps the session held
+            with self.subTest(step=step):
+                self.setUp()
+                handle = object()
+                self.adapter.start = Mock(return_value=handle)
+                self.adapter.abandon = Mock()
+                self.coordinator.bind = (None if step == 'unbindable' else
+                                         Mock(side_effect=OSError('synthetic') if step == 'bind' else None))
+                unmark = Mock(side_effect=OSError('synthetic')) if step == 'unmark' else self.messages.unmark
+                with patch.object(self.lifecycle, 'launched', side_effect=OSError('synthetic')), \
+                        patch.object(self.messages, 'unmark', unmark):
+                    result = self.deliver()
+                self.adapter.abandon.assert_called_once_with(handle)
+                if step == 'unmark':
+                    continue  # restart recovery requeues the message
+                self.assertEqual((result.outcome, result.released), ('refused', step == 'launched'))
                 self.assertFalse(self.delivered())
 
     def test_manual_read_during_preparation_is_not_undone(self):

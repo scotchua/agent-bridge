@@ -185,6 +185,7 @@ class WakeCoordinator:
         prepared = None
         size = None
         stamp, requeued, counted = None, False, False
+        handle = None  # a started process that wait() does not own yet
         try:
             if not self.switches.is_enabled(target_session_id):
                 outcome = 'cancelled'
@@ -299,7 +300,6 @@ class WakeCoordinator:
                     resources.close()
                     return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
                 run_started = True
-                handle = None
                 bound = False
                 try:
                     handle = (self.adapter.start_prepared(prepared) if prepared is not None
@@ -307,9 +307,6 @@ class WakeCoordinator:
                     if handle is not None:
                         if self.bind is None:
                             raise RuntimeError('Process binding unavailable')
-                        # wait() closes these too; it may never be reached.
-                        if getattr(handle, 'resources', None) is not None:
-                            resources.push(handle.resources)
                         self.bind(wake_id, handle)
                         bound = True
                     self.lifecycle.launched(wake_id)
@@ -336,7 +333,8 @@ class WakeCoordinator:
                 watcher = threading.Thread(target=self._watch_cancel, args=(wake_id, target_session_id, watch_done), daemon=True)
                 watcher.start()
             try:
-                adapter_outcome, reply, usages = self.adapter.wait(handle, self.timeout)
+                child, handle = handle, None
+                adapter_outcome, reply, usages = self.adapter.wait(child, self.timeout)
                 resources.close()
             finally:
                 watch_done.set()
@@ -378,6 +376,11 @@ class WakeCoordinator:
         except Exception:
             outcome = 'reply_failed'
         finally:
+            try:
+                if handle is not None:
+                    self.adapter.abandon(handle)
+            except Exception:
+                pass
             try:
                 resources.close()
             except Exception:

@@ -341,16 +341,24 @@ class ProcessRunner:
             except Exception:
                 # A failed bind cannot establish ancestry. The coordinator
                 # holds the lease for recovery in that case. Nothing else can
-                # find this process later, so end it now: it is our unreaped
-                # child, so its pid cannot belong to anything else.
-                try:
-                    self.kill(pid, signal.SIGKILL)
-                    self.reap(pid, block=True)
-                except OSError:
-                    pass
+                # find this process later, so end it now.
+                self._end_child(pid)
                 raise
             return WakeHandle(wake_id, pid, provider, directory, resources.pop_all(), tuple(streams),
                               prepared.tool_checks, prepared.proxy, stdin, prompt)
+
+    def _end_child(self, pid):
+        # Only for our own unreaped child: its pid cannot belong to anything else.
+        try:
+            self.kill(pid, signal.SIGKILL)
+            self.reap(pid, block=True)
+        except OSError:
+            pass
+
+    def abandon(self, handle):
+        """End a started wake that will never reach wait()."""
+        with handle.resources:
+            self._end_child(handle.pid)
 
     def _stop(self, handle, outcome, status):
         wake_id = handle.wake_id

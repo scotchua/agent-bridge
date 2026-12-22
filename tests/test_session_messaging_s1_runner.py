@@ -215,6 +215,18 @@ class RunnerTests(unittest.TestCase):
             self.launch('codex', child)
         child.kill.assert_called_once_with(42, signal.SIGKILL)
 
+    def test_abandoned_child_is_killed_and_reaped_without_its_input(self):
+        child = FakeChild(fixture('codex'))
+        adapter, handle = self.launch('codex', child)
+        child.reap = Mock(return_value=(42, 9))
+        adapter.runner.reap = child.reap
+        child.kill.side_effect = lambda *args: self.assertFalse(handle.stdin.closed)
+        adapter.runner.abandon(handle)
+        child.kill.assert_called_once_with(42, signal.SIGKILL)
+        child.reap.assert_called_once_with(42, block=True)
+        self.assertTrue(handle.stdin.closed)
+        self.assertEqual(child.read_input() or child.launches[0][3], b'')
+
     def test_timeout_terminates_and_confirms(self):
         child = FakeChild(fixture('codex'))
         child.done = False

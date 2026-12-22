@@ -125,5 +125,8 @@ class ProviderAdapters:
     def start_prepared(self, prepared):
         return self.runner.start_prepared(prepared)
 
+    def abandon(self, handle):
+        self.runner.abandon(handle)
+
     def wait(self, handle, timeout):
         return self.runner.wait(handle, timeout)

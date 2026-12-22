@@ -57,6 +57,16 @@ class SharedReadTests(unittest.TestCase):
             with self.subTest(tool=tool, arguments=arguments):
                 self.assertIs(permitted(tool, arguments, str(self.project), [docs]), expected)
         self.assertFalse(permitted('Read', {'file_path': docs + '/a.txt'}, None, [docs]))
+        for tool, key, base in (('Glob', 'pattern', {}), ('Grep', 'glob', {'pattern': 'x'})):
+            for value, expected in (
+                    ('*', True), ('**/*.txt', True), ('*.*', True), ('./a.txt', True), ('.env', True),
+                    ('a..b/c', True), ('..', False), ('../*', False), ('a/../../*', False),
+                    (r'\.\./*', False), (r'\/etc/*', False), (r'\~/*', False), ('[.][.]/*', False),
+                    ('.[.]/*', False), ('[/]etc/*', False), ('{..,a}/*', False), ('@(..)/*', False),
+                    ('.?/*', False), ('.*/*', False), ('??/*', False), ('a/.?/*', False)):
+                with self.subTest(tool=tool, value=value):
+                    self.assertIs(permitted(tool, {**base, key: value, 'path': docs}, str(self.project), [docs]),
+                                  expected)
 
 
 @unittest.skipUnless(os.name == 'posix', 'wakes require POSIX')
