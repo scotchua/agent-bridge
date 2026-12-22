@@ -1822,9 +1822,10 @@ class ExecutionQueue:
         resume_session_id: str | None,
     ) -> None:
         repo_real = os.path.realpath(repo_path) if os.path.exists(repo_path) else repo_path
-        for directory in self.root.iterdir():
-            if not directory.is_dir(follow_symlinks=False):
+        for entry in os.scandir(self.root):
+            if not entry.is_dir(follow_symlinks=False):
                 continue
+            directory = Path(entry.path)
             rpath = directory / "receipt.json"
             qpath = directory / "request.json"
             if not rpath.is_file() or not qpath.is_file():

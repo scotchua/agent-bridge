@@ -41,7 +41,7 @@ class QueueMutationTests(unittest.TestCase):
         return self.queue.submit(**values)
 
     def submit_at(self, job_number, submitted_at, **changes):
-        with mock.patch.object(eq, "uuid", SimpleNamespace(uuid4=lambda: UUID(int=job_number))), \
+        with mock.patch.object(eq, "random_hex_id", return_value=UUID(int=job_number).hex), \
                 mock.patch.object(self.queue, "clock", return_value=submitted_at):
             return self.submit(item_id=f"item-{job_number}", **changes)["job_id"]
 
