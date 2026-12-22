@@ -1,12 +1,14 @@
-"""The verification-command policy shared by both harnesses and the queue."""
+"""The verification policy shared by the provider harnesses and the queue."""
 
 import os
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
 import unittest
+from contextlib import ExitStack
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -430,9 +432,154 @@ class VerificationDefaultsTests(unittest.TestCase):
             bridge_verify.BrokerSuite("test_broker_suite").test_broker_suite()
 
     def test_verification_environment_uses_portable_repo_paths_and_removes_pytest_injection(self):
-        env = codex_task._verification_env({"PATH": "synthetic", "PYTEST_ADDOPTS": "--override", "PYTHONPATH": "outside"})
+        with mock.patch.dict(os.environ, {"PYTEST_ADDOPTS": "--override", "PYTHONPATH": "outside"}):
+            env = verify_policy.verification_env()
         self.assertEqual(env["PYTHONPATH"], os.pathsep.join(("src", "tests")))
         self.assertNotIn("PYTEST_ADDOPTS", env)
+
+    def test_sandbox_environment_drops_provider_credential_settings(self):
+        banned = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME")
+        env = verify_policy.sandbox_verification_env(
+            {"PATH": "synthetic", **dict.fromkeys(banned, "synthetic")}, Path("scratch"))
+        self.assertEqual(env["PATH"], "synthetic")
+        self.assertFalse(set(banned).intersection(env))
+
+    def test_windows_verification_environment_uses_system_variables_and_scratch_home(self):
+        scratch = Path("scratch")
+        system = {"SYSTEMROOT": "system", "COMSPEC": "shell", "PATHEXT": ".EXE"}
+        with mock.patch.dict(os.environ, {**system, "USERPROFILE": "parent"}), \
+             mock.patch.object(os, "name", "nt"), mock.patch.object(os, "pathsep", ";"):
+            env = verify_policy.sandbox_verification_env(verify_policy.verification_env(), scratch)
+        self.assertEqual({key: env[key] for key in system}, system)
+        self.assertEqual(env["USERPROFILE"], str(scratch))
+        self.assertEqual(env["PYTHONPATH"], "src;tests")
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX implementation harnesses")
+class ProviderVerificationEnvironmentTests(unittest.TestCase):
+    def test_verification_environment_and_consultation_startup(self):
+        from test_codex_task import FAKE_CODEX_TEMPLATE
+        from test_gemini_execution import FAKE_AGY_SCRIPT, _git, _init_repo
+        from agent_bridge.execution import gemini_task, hostenv, verification_diagnostics
+
+        banned = set(gemini_task.BANNED_ENV_KEYS) | {
+            "AGENT_BRIDGE_DEPTH", "AGENT_BRIDGE_GEMINI_WORKTREE", "AGENT_BRIDGE_GEMINI_READONLY",
+            "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME", "OPENAI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_OAUTH_ACCESS_TOKEN",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN", "AZURE_OPENAI_API_KEY", "GITHUB_TOKEN",
+        }
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as patches:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            store = home / ".agent-bridge" / "claude-home"
+            store.mkdir(mode=0o700, parents=True)
+            patches.enter_context(mock.patch.dict(os.environ, {
+                **dict.fromkeys(banned, "synthetic"),
+                "HOME": str(home), "USERPROFILE": str(home),
+            }))
+            patches.enter_context(mock.patch.object(
+                claude_task.claude_token, "child_auth_env",
+                return_value={"CLAUDE_CODE_OAUTH_TOKEN": "synthetic"},
+            ))
+            patches.enter_context(mock.patch.object(codex_task.codex_promotion, "account_home", return_value=home))
+            repo, _ = _init_repo(root)
+            source = Path(__file__).resolve().parents[1]
+            shutil.copytree(source / "src" / "agent_bridge", repo / "src" / "agent_bridge",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copyfile(source / "config" / "broker.json", repo / "broker.json")
+            (repo / "test_consultation.py").write_text(r"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+class ConsultationTest(unittest.TestCase):
+    def test_initialize(self):
+        cfg = json.loads(Path("broker.json").read_text(encoding="utf-8"))
+        scratch = Path(os.environ["HOME"])
+        cfg["state_root"] = str(scratch / "state")
+        config = scratch / "broker.json"
+        config.write_text(json.dumps(cfg), encoding="utf-8")
+        request = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": "2024-11-05"}}
+        result = subprocess.run(
+            [sys.executable, "-m", "agent_bridge.mcp_server", "--caller", "claude",
+             "--config", str(config)],
+            input=json.dumps(request) + "\n", text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("result", json.loads(result.stdout))
+""", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "verification fixture")
+            base = _git(repo, "rev-parse", "HEAD")
+            brief = root / "brief.md"
+            brief.write_text("Update the fixture.\n", encoding="utf-8")
+            log = root / "gemini.jsonl"
+            claude = root / "claude"
+            claude.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in *\"auth status\"*) "
+                "echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"team\"}'; exit;; esac\n"
+                "echo updated > app.py\necho '{\"result\":\"done\",\"is_error\":false}'\n",
+                encoding="utf-8",
+            )
+            codex = root / "codex"
+            codex.write_text(FAKE_CODEX_TEMPLATE.format(mode="ok", login="chatgpt", corrupt_target=None)
+                             .replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1), encoding="utf-8")
+            gemini = root / "gemini"
+            gemini.write_text(FAKE_AGY_SCRIPT.replace("__LOG_PATH__", str(log))
+                              .replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1), encoding="utf-8")
+            for executable in (claude, codex, gemini):
+                executable.chmod(0o700)
+
+            # Stub the OS launcher so this test needs no nested namespace.
+            patches.enter_context(mock.patch.object(
+                hostenv, "confinement", return_value=hostenv.LINUX_CONFINEMENT,
+            ))
+            patches.enter_context(mock.patch.object(
+                hostenv, "confined_argv", side_effect=lambda command, **_: command,
+            ))
+            environments = []
+
+            def capture(run):
+                def run_and_record(argv, **kwargs):
+                    child = kwargs["env"]
+                    if verification_diagnostics.JOB_VERIFICATION_MARKER in child:
+                        environments.append(child.copy())
+                    return run(argv, **kwargs)
+                return run_and_record
+
+            for lane in (claude_task, codex_task):
+                patches.enter_context(mock.patch.object(lane, "_run", side_effect=capture(lane._run)))
+            common = dict(brief=brief, repo=repo, base=base, classification="synthetic",
+                          verify_argv=[["python3", "-m", "unittest", "test_consultation"]])
+            results = [
+                claude_task.run_task(**common, task_root=root / "claude-tasks", claude_bin=claude,
+                                     claude_config_dir=store, model="fake", effort="low"),
+                codex_task.run_task(**common, task_root=root / "codex-tasks", codex_bin=codex,
+                                    codex_home=root / "codex-home", model="default", reasoning_effort="low",
+                                    promotion_dir=root / "promotion"),
+                gemini_task.run_task(**common, task_root=root / "gemini-tasks", gemini_bin=gemini),
+            ]
+            for result in results:
+                self.assertEqual(result["status"], "complete",
+                                 (Path(result["job_dir"]) / "verify-1.stderr").read_text())
+            self.assertEqual(json.loads(log.read_text())["depth"], "1")
+            self.assertEqual(len(environments), 3)
+            normalized = []
+            for env in environments:
+                self.assertFalse(banned.intersection(env))
+                scratch = env["HOME"]
+                for key in ("TMPDIR", "TMP", "TEMP"):
+                    self.assertEqual(env[key], scratch)
+                self.assertEqual(Path(env[verification_diagnostics.SKIP_RECORD_PATH]).parent, Path(scratch))
+                normalized.append({key: value.replace(scratch, "<scratch>") for key, value in env.items()})
+            self.assertEqual(normalized, [normalized[0]] * 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -38,6 +39,71 @@ class QueueMutationTests(unittest.TestCase):
                   "stage": "implement", "owner_id": "owner-1", "stage_revision": 1}
         values.update(changes)
         return self.queue.submit(**values)
+
+    def submit_at(self, job_number, submitted_at, **changes):
+        with mock.patch.object(eq, "uuid", SimpleNamespace(uuid4=lambda: UUID(int=job_number))), \
+                mock.patch.object(self.queue, "clock", return_value=submitted_at):
+            return self.submit(item_id=f"item-{job_number}", **changes)["job_id"]
+
+    def test_run_once_claims_the_oldest_submission_first(self):
+        oldest = self.submit_at(2, 100)
+        newest = self.submit_at(1, 200)
+
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], oldest)
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], newest)
+
+    def test_run_once_breaks_submission_time_ties_by_job_id(self):
+        higher = self.submit_at(2, 100)
+        lower = self.submit_at(1, 100)
+
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], lower)
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], higher)
+
+    def test_run_once_claims_malformed_submission_times_after_valid_times(self):
+        missing = object()
+        malformed = []
+        for job_number, value in enumerate((missing, True, "100", float("nan"),
+                                            float("inf"), float("-inf")), start=1):
+            job_id = self.submit_at(job_number, 100)
+            path = self.queue.root / job_id / "receipt.json"
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            if value is missing:
+                del receipt["submitted_at"]
+            else:
+                receipt["submitted_at"] = value
+            path.write_text(json.dumps(receipt), encoding="utf-8")
+            malformed.append(job_id)
+        valid = self.submit_at(20, 200)
+
+        for expected in [valid, *malformed]:
+            with self.subTest(job_id=expected):
+                self.assertEqual(self.queue.run_once("worker-1")["job_id"], expected)
+
+    def test_run_once_skips_an_older_dependency_hold(self):
+        held = self.submit_at(2, 100)
+        eligible = self.submit_at(1, 200, caller="codex", provider="claude",
+                                  verify_argv=[["git", "status"]])
+        self.queue.hold_dependencies({"codex": "capacity-pause"})
+
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], eligible)
+        self.assertEqual(self.queue.status(held)["state"], "queued")
+
+    def test_run_once_reconciles_an_older_claim_and_preserves_its_submission_time(self):
+        interrupted = self.submit_at(3, 100)
+        next_job = self.submit_at(2, 200)
+        newest = self.submit_at(1, 300)
+        directory = self.queue.root / interrupted
+        claim = directory / "claim.lock"
+        claim.touch()
+        eq._append_step(directory, "claimed", "commit", 150, 0)
+
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], next_job)
+        self.assertFalse(claim.exists())
+        receipt = json.loads((directory / "receipt.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipt["resume_count"], 1)
+        self.assertEqual(receipt["submitted_at"], 100)
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], interrupted)
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], newest)
 
     def test_read_json_missing_file_has_named_refusal(self):
         with self.assertRaisesRegex(eq.ExecutionAdmissionError, "execution_receipt_unreadable"):
@@ -132,12 +198,12 @@ class QueueMutationTests(unittest.TestCase):
                          "waiting_on_dependency:provider_readiness_unavailable")
 
     def test_run_once_does_not_claim_a_provider_outside_readiness_set(self):
-        codex = self.submit(provider="codex")
-        claude = self.submit(caller="codex", provider="claude", item_id="item-2",
-                             verify_argv=[["git", "status"]])
+        codex = self.submit_at(2, 100)
+        claude = self.submit_at(1, 200, caller="codex", provider="claude",
+                               verify_argv=[["git", "status"]])
         completed = self.queue.run_once("worker-1", allowed_providers={"claude"})
-        self.assertEqual(completed["job_id"], claude["job_id"])
-        self.assertEqual(self.queue.status(codex["job_id"])["state"], "queued")
+        self.assertEqual(completed["job_id"], claude)
+        self.assertEqual(self.queue.status(codex)["state"], "queued")
 
     def test_drift_hold_status_has_only_fixed_reason_and_timing(self):
         job = self.submit()

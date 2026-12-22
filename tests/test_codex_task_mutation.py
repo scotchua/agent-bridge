@@ -98,7 +98,7 @@ class CachePreventionEnvironmentTests(unittest.TestCase):
                          task.CACHE_PREVENTION_ENV)
 
     def test_verification_keeps_pytest_cache_plugin_available(self):
-        environment = task._verification_env(task._env())
+        environment = task.verify_policy.verification_env()
         self.assertNotIn("PYTEST_ADDOPTS", environment)
         self.assertEqual(environment["PYTHONDONTWRITEBYTECODE"], "1")
 
