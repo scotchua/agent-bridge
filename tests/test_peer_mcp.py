@@ -4,9 +4,108 @@ import unittest
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from test_peer_rounds import RoundTests
 from agent_bridge.peer_mcp import PeerServer
+
+
+class EntryPointTests(unittest.TestCase):
+    entry_point = Path(__file__).resolve().parents[1] / 'peer_bridge.py'
+
+    def invoke(self, depth, caller, *, action=None, requests=(), enabled=False):
+        with tempfile.TemporaryDirectory() as home:
+            config_path = Path(home) / 'config.json'
+            config_path.write_text(json.dumps({
+                'session_messaging': {'enabled': enabled, 'socket': str(Path(home) / 'broker.sock')},
+            }), encoding='utf-8')
+            env = dict(os.environ, HOME=home, USERPROFILE=home, AGENT_BRIDGE_CONFIG=str(config_path))
+            env.pop('AGENT_BRIDGE_DEPTH', None)
+            if depth is not None:
+                env['AGENT_BRIDGE_DEPTH'] = depth
+            command = [sys.executable]
+            if depth not in (None, '0'):
+                env['PYTHONPATH'] = str(self.entry_point.parent / 'src')
+                # Run the real bootstrap with tripwires that also catch access
+                # attempts whose exceptions the server would otherwise swallow.
+                command.extend(['-c', """
+import runpy
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from agent_bridge import config, peer_mcp
+from agent_bridge.session_messaging import launcher
+
+with (patch.object(config, 'load', side_effect=AssertionError) as load,
+      patch.object(peer_mcp, 'RoomClient', side_effect=AssertionError) as room,
+      patch.object(Path, 'read_text', side_effect=AssertionError) as read,
+      patch.object(launcher, 'request', side_effect=AssertionError) as request,
+      patch('socket.socket', side_effect=AssertionError) as socket):
+    sys.argv.pop(0)
+    try:
+        runpy.run_path(sys.argv[0], run_name='__main__')
+    finally:
+        for access in (load, room, read, request, socket):
+            access.assert_not_called()
+"""])
+            command.extend([str(self.entry_point), '--caller', caller])
+            if action is not None:
+                command.append(action)
+            incoming = ''.join(json.dumps(dict(request, jsonrpc='2.0', id=i)) + '\n'
+                               for i, request in enumerate(requests, 1))
+            return subprocess.run(command, input=incoming, capture_output=True,
+                                  encoding='utf-8', env=env, timeout=10)
+
+    def test_depth_zero_keeps_tool_lists(self):
+        peer_tools = {'peers_prepare', 'peers_read', 'peers_status'}
+        messaging_tools = {'register_session', 'deregister_session', 'send_session_message',
+                           'read_session_inbox', 'read_session_thread', 'reply_session_message'}
+        for depth in (None, '0'):
+            for caller in ('claude', 'codex'):
+                for enabled in (False, True):
+                    with self.subTest(depth=depth, caller=caller, enabled=enabled):
+                        result = self.invoke(depth, caller, enabled=enabled, requests=[
+                            {'method': 'initialize'}, {'method': 'tools/list'},
+                        ])
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        init, listing = map(json.loads, result.stdout.splitlines())
+                        self.assertEqual(init['result']['protocolVersion'], '2025-06-18')
+                        names = {tool['name'] for tool in listing['result']['tools']}
+                        self.assertEqual(names, peer_tools | messaging_tools if enabled else peer_tools)
+
+    def test_depth_zero_refuses_gemini_caller(self):
+        result = self.invoke('0', 'gemini', enabled=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('Unknown caller', result.stderr)
+
+    def test_nested_stdio_initializes_and_refuses_calls_before_and_after_listing(self):
+        for depth in ('1', '', 'invalid'):
+            for caller in ('claude', 'codex', 'gemini'):
+                with self.subTest(depth=depth, caller=caller):
+                    result = self.invoke(depth, caller, enabled=True, requests=[
+                        {'method': 'initialize'},
+                        {'method': 'tools/call', 'params': {'name': 'peers_status'}},
+                        {'method': 'tools/list'},
+                        {'method': 'tools/call', 'params': {'name': 'read_session_inbox'}},
+                        {'method': 'tools/call', 'params': {'name': 'unknown'}},
+                    ])
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    init, first, listing, second, unknown = map(json.loads, result.stdout.splitlines())
+                    self.assertEqual(init['result']['protocolVersion'], '2025-06-18')
+                    self.assertEqual(listing['result']['tools'], [])
+                    for response in (first, second, unknown):
+                        self.assertTrue(response['result']['isError'])
+                        self.assertIn('AGENT_BRIDGE_DEPTH', response['result']['structuredContent']['error'])
+
+    def test_nested_cli_actions_refuse_before_dispatch(self):
+        for depth in ('1', '', 'invalid'):
+            for action in ('prepare', 'read', 'status'):
+                with self.subTest(depth=depth, action=action):
+                    result = self.invoke(depth, 'codex', action=action)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, '')
+                    self.assertIn('AGENT_BRIDGE_DEPTH', result.stderr)
 
 
 class LocalClient:
