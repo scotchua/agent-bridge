@@ -42,8 +42,8 @@ def permitted(tool, arguments, cwd, shared):
     pattern = 'pattern' if tool == 'Glob' else 'glob'
     if (tool == 'Glob' or pattern in arguments) and not _confined(arguments.get(pattern)):
         return False
-    # Without a path the search covers only the wake's own branch.
-    return 'path' not in arguments or _shared(arguments['path'], cwd, shared)
+    # Without a path the search would cover the wake's own private folder.
+    return _shared(arguments.get('path'), cwd, shared)
 
 
 def run(provider, path, source, shared=()):

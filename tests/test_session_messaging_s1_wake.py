@@ -2,7 +2,9 @@ import tempfile
 import threading
 import unittest
 import sqlite3
+from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from agent_bridge.session_messaging.spawn import NotStarted
@@ -429,6 +431,57 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(self.deliver().outcome, 'reply_posted')
         # The one that ran did use it.
         self.assertEqual(self.coordinator.caps.blocked_threads(), ['thread'])
+
+    def held(self):
+        with sqlite3.connect(self.messages.path) as db:
+            return db.execute('SELECT held FROM messages WHERE id=?', (self.mid,)).fetchone()[0] == 1
+
+    def test_stop_during_a_failed_launch_holds_the_message(self):
+        """S1R-36: the stop cannot hold it itself while it is marked delivered."""
+        for error in (NotStarted('synthetic'), RuntimeError('synthetic')):
+            with self.subTest(error=type(error).__name__):
+                self.switches.set_session('target', True, 'yes')
+                self.messages.release_held('target')
+
+                def start(*args):
+                    self.switches.set_session('target', False)
+                    self.assertEqual(self.messages.hold(target='target'), 0)
+                    raise error
+                self.adapter.start = start
+                self.assertEqual(self.deliver().outcome, 'refused')
+                self.assertFalse(self.delivered())
+                self.assertTrue(self.held())
+
+    def test_shutoff_after_a_failed_launch_holds_the_message(self):
+        self.adapter.start = Mock(side_effect=RuntimeError('synthetic'))
+        self.assertEqual(self.deliver().outcome, 'refused')
+        self.assertFalse(self.switches.is_enabled('target'))
+        self.assertFalse(self.delivered())
+        self.assertTrue(self.held())
+
+    def test_restart_holds_a_requeued_message_of_a_stopped_session(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                self.assertIsNotNone(self.messages.mark_delivered(self.mid, 'target', wake=f'crashed-{enabled}'))
+                self.switches.set_session('target', enabled, 'yes')
+                WakeCoordinator(self.registry, self.messages, self.lifecycle, self.caps, self.switches,
+                                self.adapter, self.audit, provenance=self.coordinator.provenance)
+                self.assertFalse(self.delivered())
+                self.assertIs(self.held(), not enabled)
+
+    def test_failed_binding_closes_the_handle(self):
+        closed = []
+        for step in ('launched', 'bind'):  # a failed bind keeps the session held
+            with self.subTest(step=step), ExitStack() as owned:
+                self.switches.set_session('target', True, 'yes')
+                self.messages.release_held('target')
+                owned.callback(closed.append, step)
+                self.adapter.start = Mock(return_value=SimpleNamespace(resources=owned.pop_all()))
+                self.coordinator.bind = Mock(side_effect=OSError('synthetic') if step == 'bind' else None)
+                with patch.object(self.lifecycle, 'launched', side_effect=OSError('synthetic')):
+                    self.deliver()
+                self.assertEqual(closed[-1:], [step])
+                self.assertFalse(self.delivered())
 
     def test_manual_read_during_preparation_is_not_undone(self):
         """S1R-3 (Codex r4): a person's read during preparation wins; the wake defers."""

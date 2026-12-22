@@ -70,7 +70,14 @@ class WakeCoordinator:
         self.lifecycle.recover()
         # A crash between marking a message and its wake receiving it would
         # otherwise lose the message silently.
-        self.messages.recover_undelivered(self.lifecycle.was_started)
+        for message_id, target in self.messages.recover_undelivered(self.lifecycle.was_started):
+            self._hold_if_stopped(message_id, target)
+
+    def _hold_if_stopped(self, message_id, target):
+        # S1R-36: a stop cannot hold a message marked delivered. Call this
+        # after the mark is undone: a later stop then holds it itself.
+        if not self.switches.is_enabled(target):
+            self.messages.hold(target=target, message_id=message_id)
 
     def _wake_lock(self, wake):
         with self._locks_guard:
@@ -269,8 +276,6 @@ class WakeCoordinator:
                     # It never ran, so it goes back in the queue; delivery
                     # retries it slowly until the cap frees up or it expires.
                     self.messages.unmark(message_id, target_session_id, stamp)
-                    if not self.switches.is_enabled(target_session_id):
-                        self.messages.hold(target=target_session_id, message_id=message_id)
                     resources.close()
                     return WakeResult('refused', self.lifecycle.finish(wake_id), wake_id)
                 counted = True
@@ -288,10 +293,8 @@ class WakeCoordinator:
                         or not self.switches.is_enabled(target_session_id))) \
                         or not self.lifecycle.launching(wake_id, target.provider, prepared is not None and (
                             getattr(self.adapter.runner, 'spawning', None) == self.lifecycle.spawning)):
-                    # Not launched: the message goes back, held if stopped.
+                    # Not launched: the message goes back.
                     self.messages.unmark(message_id, target_session_id, stamp)
-                    if not self.switches.is_enabled(target_session_id):
-                        self.messages.hold(target=target_session_id, message_id=message_id)
                     outcome = 'cancelled'
                     resources.close()
                     return WakeResult(outcome, self.lifecycle.finish(wake_id, outcome), wake_id)
@@ -304,6 +307,9 @@ class WakeCoordinator:
                     if handle is not None:
                         if self.bind is None:
                             raise RuntimeError('Process binding unavailable')
+                        # wait() closes these too; it may never be reached.
+                        if getattr(handle, 'resources', None) is not None:
+                            resources.push(handle.resources)
                         self.bind(wake_id, handle)
                         bound = True
                     self.lifecycle.launched(wake_id)
@@ -319,7 +325,7 @@ class WakeCoordinator:
                 except Exception:
                     # The provider gets its input only in wait(), so whatever
                     # was created here never received the message.
-                    self.messages.unmark(message_id, target_session_id, stamp)
+                    requeued = self.messages.unmark(message_id, target_session_id, stamp)
                     if not bound:
                         unbound = True
                         self.lifecycle.hold_unconfirmed(wake_id)
@@ -379,10 +385,8 @@ class WakeCoordinator:
             try:
                 # Any failure between the mark and the start leaves the message
                 # unread by the provider. Restart recovery covers a failure here.
-                requeued = (stamp is not None and not self.lifecycle.was_started(wake_id)
-                            and self.messages.unmark(message_id, target_session_id, stamp))
-                if requeued and not self.switches.is_enabled(target_session_id):
-                    self.messages.hold(target=target_session_id, message_id=message_id)
+                requeued = requeued or (stamp is not None and not self.lifecycle.was_started(wake_id)
+                                        and self.messages.unmark(message_id, target_session_id, stamp))
             except Exception:
                 pass
             try:
@@ -395,6 +399,11 @@ class WakeCoordinator:
                 # U5-1: the run did not return, so its usage is unknown.
                 self.ledger.record_call(wake_id, target.provider, None)
             self.ledger.finish_wake(wake_id, target_session_id)
+            try:
+                # Last, since missing usage may just have stopped the session.
+                self._hold_if_stopped(message_id, target_session_id)
+            except Exception:
+                pass
             self.lifecycle.accounting_done(wake_id)
             with self._wake_lock(wake_id):
                 released = False if unbound else self.lifecycle.finish(wake_id, outcome)
