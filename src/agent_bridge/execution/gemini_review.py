@@ -137,6 +137,7 @@ def run_review(
     dispatch_record: Path | Mapping[str, Any] | None = None,
     timeout: int = 900,
     allowed_account_domains: tuple[str, ...] = (),
+    client_derived_routes: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     if os.name == "nt":
         raise TaskError("Gemini POSIX hook quoting does not support Windows review lane")
@@ -174,7 +175,7 @@ def run_review(
     # bound here via the durable dispatch record (`provider == "gemini"`, repo,
     # non-null `brief_sha256`, and committed range).
     dispatch = codex_review._load_json(dispatch_record) if dispatch_record is not None else None
-    client_routes = operator_settings.client_derived_routes()
+    client_routes = operator_settings.client_derived_routes(legacy=[client_derived_routes])
     admitted_client_derived = (
         isinstance(dispatch, Mapping)
         and dispatch.get("kind") == "review"
@@ -207,7 +208,10 @@ def run_review(
 
     worktree = job / "worktree"
     rules = claude_task.rulebook_attach.read_dispatch(raw_brief)
-    prompt_bytes = rules + codex_review.build_prompt(brief_text, review)
+    client_derived = classification == "client_derived"
+    diff, omitted = codex_review._text_diff(repo, review, env) if client_derived else (review["diff"], [])
+    prompt_bytes = rules + codex_review.build_prompt(brief_text, {**review, "diff": diff},
+                                                    client_derived=client_derived, binary_omitted=bool(omitted))
     receipt: dict[str, Any] = {
         "schema": 1,
         "status": "running",
@@ -228,12 +232,16 @@ def run_review(
     }
     if rules:
         receipt['rulebook'] = {'attached': True}
-    claude_task._atomic_json(job / "receipt.json", receipt)
+    if client_derived:
+        receipt["omitted_binary_paths"] = omitted
 
     cleanup = False
     pending: Exception | None = None
     guard_state: dict[str, object] | None = None
     try:
+        stdin_payload = gemini_backend.stdin_message(prompt_bytes.decode("utf-8", "replace")).encode("utf-8")
+        release_send = codex_review.prepare_review_send(stdin_payload, "gemini", classification, job, client_routes)
+        claude_task._atomic_json(job / "receipt.json", receipt)
         version = claude_task._run([str(gemini_bin), "--version"], cwd=gemini_bin.parent, env=runtime_env, timeout=30)
         if version.returncode:
             raise TaskError("could not identify Gemini executable")
@@ -276,7 +284,7 @@ def run_review(
         child_env = runner.env_with_script_runtime(
             str(gemini_bin), gemini_task._env(worktree, readonly=True),
         )
-        stdin_payload = gemini_backend.stdin_message(prompt_bytes.decode("utf-8", "replace")).encode("utf-8")
+        release_send()
         result = claude_task._run(argv, cwd=worktree, env=child_env, timeout=timeout + 15, input_bytes=stdin_payload)
         for name, data in (("gemini.stdout", result.stdout), ("gemini.stderr", result.stderr)):
             redacted = gemini_task._redact_output(data, env)
@@ -345,6 +353,9 @@ def run_review(
         if claude_task._git(worktree, "rev-parse", "HEAD^{tree}", env=env) != review["tree"]:
             raise TaskError("review worktree tree changed during run")
         receipt["status"] = "complete"
+    except codex_review.ReviewSendRefused as exc:
+        exc.record(receipt)
+        pending = exc
     except Exception as exc:  # noqa: BLE001
         receipt.update(
             status="failed",
@@ -394,14 +405,17 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--tasks-dir", type=Path, default=DEFAULT_TASK_ROOT, dest="task_root")
     run.add_argument("--timeout", type=int, default=900)
     run.add_argument("--dispatch-record", type=Path)
+    run.add_argument("--client-derived-routes", action="append", default=[], choices=["execution"])
     run.add_argument("--allowed-account-domain", action="append", default=[], dest="allowed_account_domains")
     args = parser.parse_args(argv)
     try:
         values = vars(args)
         del values["command"]
         result = run_review(**values)
-    except (OSError, ValueError, TaskError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, TaskError, codex_review.TaskError, subprocess.SubprocessError) as exc:
         failure: dict[str, object] = {"ok": False, "error": type(exc).__name__, "error_detail": str(exc)}
+        if isinstance(exc, codex_review.ReviewSendRefused):
+            failure.update(exc.result(), receipt_path=str(exc.receipt_path))
         if isinstance(exc, claude_task.ModelUnavailable):
             failure["model_rejection"] = exc.model_rejection
         print(json.dumps(failure, sort_keys=True))

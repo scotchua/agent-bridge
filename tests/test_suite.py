@@ -4940,6 +4940,13 @@ def main() -> int:
     test_session_id_missing()
     test_read_before_complete()
     test_codex_review_regressions()
+    review_send = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", os.path.dirname(__file__),
+         "-p", "test_review_send_binding.py"],
+        capture_output=True, text=True,
+    )
+    check("client-derived review sends are checked before provider startup",
+          review_send.returncode == 0, review_send.stdout + review_send.stderr)
     test_round_two_regressions()
     test_self_found_round_three()
     test_round_three_regressions()
