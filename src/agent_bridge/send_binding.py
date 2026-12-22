@@ -48,6 +48,7 @@ refusals live in the broker and the execution lanes.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import datetime
 import hashlib
@@ -60,6 +61,7 @@ import secrets
 import stat
 import threading
 import time
+from bisect import bisect_right
 from dataclasses import asdict, dataclass, field
 from typing import Mapping
 
@@ -84,6 +86,12 @@ REFUSED_EXPIRED = "binding_expired"
 REFUSED_BODY = "body_changed"
 REFUSED_POLICY = "policy_changed"
 REFUSED_LOG = "log_untrusted"
+REFUSED_REVIEW_CHECK = "review_check_failed"
+REFUSAL_REASONS = frozenset({
+    REFUSED_ROUTE_DISABLED, REFUSED_SETTINGS, REFUSED_IDENTIFIERS, REFUSED_EXCEPTION,
+    REFUSED_DESTINATION, REFUSED_CAPABILITY, REFUSED_REPLAY, REFUSED_EXPIRED,
+    REFUSED_BODY, REFUSED_POLICY, REFUSED_LOG, REFUSED_REVIEW_CHECK,
+})
 
 
 class SendRefused(Exception):
@@ -93,6 +101,7 @@ class SendRefused(Exception):
         super().__init__(reason)
         self.reason = reason
         self.classes = classes
+        self.locations: list[dict] = []
 
 
 # ------------------------------------------------------------------ detection
@@ -146,6 +155,154 @@ def _found(name: str, pattern: re.Pattern[str], text: str) -> bool:
 def identifier_classes(text: str) -> tuple[str, ...]:
     """The identifier classes found in ``text``, sorted. Never the values."""
     return tuple(sorted(name for name, pattern in _PATTERNS if _found(name, pattern, text)))
+
+
+# Review scans the decoded user turn and locates the diff using its outer
+# framing. NUL masks preserve offsets and cannot bridge identifier patterns.
+_REVIEW_TOKEN = re.compile(
+    r"(?<![^\W_])(?:[a-fA-F0-9]{128}|[a-fA-F0-9]{96}|[a-fA-F0-9]{64}"
+    r"|[a-fA-F0-9]{56}|[a-fA-F0-9]{40}|[a-fA-F0-9]{32}"
+    r"|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})(?![^\W_])"
+)
+_DIFF_END = re.compile(r"\n</(UNTRUSTED_DIFF_[a-f0-9]{32})>\n\Z")
+_FILE_HEADER = re.compile(r'diff --git (?:"a/.+"|a/.+) (?:"b/.+"|b/.+)')
+_INDEX = re.compile(r"index ([a-f0-9]{4,64})\.\.([a-f0-9]{4,64})(?: [0-7]{6})?")
+_HUNK = re.compile(r"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@.*")
+# The usual account pattern stops at nineteen digits.
+_REVIEW_PATTERNS = (*_PATTERNS, ("account", re.compile(r"\d{20,}")))
+IDENTIFIER_CLASSES = frozenset(name for name, _ in _PATTERNS)
+
+
+def safe_review_path(path: str) -> str:
+    """Keep identifiers in a filename out of refusal diagnostics."""
+    try:
+        if not any(_found(name, pattern, path) for name, pattern in _REVIEW_PATTERNS):
+            return path
+    except Exception:
+        pass
+    return "<redacted path>"
+
+
+def _diff_path(value: str) -> str:
+    # Git terminates unquoted paths containing spaces with a tab.
+    value = value.removesuffix("\t")
+    if value.startswith('"'):
+        value = ast.literal_eval("b" + value).decode("utf-8", "replace")
+    return value[2:] if value.startswith(("a/", "b/")) else value
+
+
+def _review_diff_lines(diff: str):
+    header = False
+    old_path = new_path = None
+    old = new = old_left = new_left = 0
+    for number, line in enumerate(diff.split("\n"), 1):
+        if old_left or new_left:
+            marker, line = line[:1], line[1:]
+            if marker == "\\" and line == " No newline at end of file":
+                yield marker + line, "<diff>", number, "diff"
+                continue
+            if marker not in ("-", "+", " "):
+                raise ValueError("invalid review hunk")
+            if marker == "-":
+                yield line, old_path or "<diff>", old, "base"
+            else:
+                yield line, new_path or "<diff>", new, "head"
+            if marker != "+":
+                old += 1
+                old_left -= 1
+            if marker != "-":
+                new += 1
+                new_left -= 1
+            if min(old_left, new_left) < 0:
+                raise ValueError("invalid review hunk length")
+            continue
+        if line.startswith("diff --git "):
+            header = _FILE_HEADER.fullmatch(line) is not None
+            old_path = new_path = None
+        elif header and line.startswith("--- "):
+            old_path = _diff_path(line[4:])
+        elif header and line.startswith("+++ "):
+            new_path = _diff_path(line[4:])
+        elif header and old_path is None and new_path is None and (index := _INDEX.fullmatch(line)):
+            masked_ids = "\0" * len(index[1]) + ".." + "\0" * len(index[2])
+            line = line[:index.start(1)] + masked_ids + line[index.end(2):]
+        elif hunk := _HUNK.fullmatch(line):
+            old, old_left, new, new_left = (int(part or "1") for part in hunk.groups())
+            header = False
+        elif line == "GIT binary patch":
+            raise ValueError("binary review payload")
+        yield line, "<diff>", number, "diff"
+    if old_left or new_left:
+        raise ValueError("truncated review hunk")
+
+
+def _review_lines(text: str):
+    end = _DIFF_END.search(text)
+    if end is None:
+        raise ValueError("review delimiter missing")
+    delimiter = end[1]
+    brief_open = f"<{delimiter}>. Only the coordinator chose it.\n\n<TRUSTED_BRIEF>\n"
+    diff_open = f"\n</TRUSTED_BRIEF>\n\n<{delimiter}>\n"
+    prompt, brief_marker, rest = text[:end.start()].partition(brief_open)
+    brief, diff_marker, diff = rest.partition(diff_open)
+    if not brief_marker or not diff_marker or diff_open in diff:
+        raise ValueError("invalid review framing")
+    for chunk, path, side in ((prompt + brief_marker[:-1], "<prompt>", "prompt"),
+                              (brief, "<brief>", "brief"),
+                              (diff_marker[1:-1], "<prompt>", "prompt")):
+        for number, line in enumerate(chunk.split("\n"), 1):
+            yield line, path, number, side
+    yield from _review_diff_lines(diff)
+    yield end[0][1:-1], "<prompt>", 1, "prompt"
+
+
+def _review_identifiers(data: bytes, provider: str) -> tuple[tuple[str, ...], list[dict]]:
+    text = data.decode("utf-8", "replace")
+    if provider == "gemini":
+        turn = json.loads(text)
+        prompt = turn["message"]["content"]
+        expected = {"event": "user", "message": {"role": "user", "content": prompt}}
+        if not isinstance(prompt, str) or data != (json.dumps(expected) + "\n").encode("utf-8"):
+            raise ValueError("invalid review turn")
+        text = prompt
+    classes = set()
+    lines, origins, starts = [], [], []
+    offset = 0
+    for line, path, number, side in _review_lines(text):
+        starts.append(offset)
+        origins.append((path, number, side))
+        lines.append(line)
+        offset += len(line) + 1
+    unmasked = "\n".join(lines)
+    scan = _REVIEW_TOKEN.sub(
+        lambda m: "\0" * len(m[0]) if any(c in "abcdefABCDEF" for c in m[0]) else m[0],
+        unmasked,
+    )
+    locations = []
+    seen = set()
+    for name, pattern in _REVIEW_PATTERNS:
+        # A digest can be a constituent of an address, where it must not
+        # hide the surrounding address.
+        for match in pattern.finditer(unmasked if name == "email" else scan):
+            if name == "account" and _is_plain_date(scan, match):
+                continue
+            classes.add(name)
+            if len(locations) < 20:
+                path, number, side = origins[bisect_right(starts, match.start()) - 1]
+                key = (path, number, side, name)
+                if key not in seen:
+                    seen.add(key)
+                    locations.append({"path": safe_review_path(path), "line": number,
+                                      "side": side, "class": name})
+    if not classes:
+        if provider == "codex":
+            # Codex's stdin adapter requires strict UTF-8.
+            data.decode("utf-8")
+        elif "\ufffd" in text:
+            # Gemini transports replacement characters. A damaged value can
+            # straddle one, so the absence of a match cannot clear this turn.
+            raise ValueError("ambiguous review encoding")
+    return tuple(sorted(classes)), locations
 
 
 # -------------------------------------------------------------------- binding
@@ -344,7 +501,7 @@ def bind(body: str | bytes, *, route: str, provider: str, classification: str,
          exception_id: str | None = None, log_path: str | None = None,
          ttl_seconds: float = DEFAULT_TTL_SECONDS, now: float | None = None,
          home=None, environ: Mapping[str, str] | None = None,
-         legacy=None) -> Binding | None:
+         legacy=None, content: str | None = None) -> Binding | None:
     """Bind a client-derived cloud send, or refuse it. None outside this gate."""
     if classification.strip().lower() not in CLIENT_DERIVED:
         return None
@@ -363,11 +520,22 @@ def bind(body: str | bytes, *, route: str, provider: str, classification: str,
             raise SendRefused(REFUSED_SETTINGS)
         if route not in routes:
             raise SendRefused(REFUSED_ROUTE_DISABLED)
-        classes = identifier_classes(data.decode("utf-8", errors="replace"))
+        locations = []
+        if content == "review":
+            try:
+                if route != "execution" or provider not in {"codex", "gemini"}:
+                    raise ValueError("unsupported review destination")
+                classes, locations = _review_identifiers(data, provider)
+            except Exception:
+                raise SendRefused(REFUSED_REVIEW_CHECK) from None
+        else:
+            classes = identifier_classes(data.decode("utf-8", errors="replace"))
         exception = None
         if classes:
             if exception_id is None:
-                raise SendRefused(REFUSED_IDENTIFIERS, classes)
+                refusal = SendRefused(REFUSED_IDENTIFIERS, classes)
+                refusal.locations = locations
+                raise refusal
             exception = _load_exception(exception_id, body_sha256=body_sha256, route=route,
                                         provider=provider, classes=classes, now=now,
                                         home=home, environ=environ)
@@ -448,10 +616,10 @@ def release(binding: Binding | None, body: str | bytes, *, route: str, provider:
 def guard(body: str | bytes, *, route: str, provider: str, classification: str,
           exception_id: str | None = None, log_path: str | None = None,
           home=None, environ: Mapping[str, str] | None = None,
-         legacy=None) -> None:
+          legacy=None, content: str | None = None) -> None:
     """Bind and release in one step, for callers that send right after."""
     binding = bind(body, route=route, provider=provider, classification=classification,
                    exception_id=exception_id, log_path=log_path, home=home, environ=environ,
-                   legacy=legacy)
+                   legacy=legacy, content=content)
     release(binding, body, route=route, provider=provider, classification=classification,
             log_path=log_path, home=home, environ=environ, legacy=legacy)

@@ -587,8 +587,22 @@ Client-derived repositories are refused unless the operator settings file
 lists `execution` under `client_derived_routes`, the same setting used by the
 implementation lane. On an older install that still carries the key in the
 orchestration config and routing policy, both must opt in. A receipt retains the
-`client_derived` classification. `review_result` reads the durable receipt,
-and `review_verify` requires the exact reviewed head plus a disposition for
+`client_derived` classification. Before Codex or Gemini starts, the bridge
+checks the outbound review brief and diff for identifiers and records its
+decision in the job's `send-decisions.jsonl`. The review scan skips full-length
+hex digests and canonical UUIDs containing hex letters, Git index object IDs,
+and patch line markers. A refusal reports a fixed reason and identifier
+classes in `review_result`. The review receipt includes up to 20 locations
+without matched values or line text. Removed lines are numbered on the
+merge-base side. Added and context lines are numbered on the head side.
+Patch metadata and brief locations use line numbers within those sections.
+Ambiguous UTF-8 decoding fails the check because it can interrupt an identifier.
+
+For client-derived reviews, the prompt omits binary contents and the receipt
+lists the affected paths. The check covers what the bridge sends. A reviewer
+can still open other files in its read-only worktree, as execution jobs can.
+The full range, including binary changes, remains bound to the receipt.
+`review_verify` requires the exact reviewed head plus a disposition for
 every finding: `fixed`, `rejected` with a reason, or `waived` with an approval
 reference. A delta chain is accepted only when each reviewed range is
 contiguous and reaches the final head.

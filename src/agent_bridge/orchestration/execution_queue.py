@@ -510,7 +510,8 @@ class SubprocessHarnessExecutor:
         if provider == "gemini":
             for domain in self.harnesses.gemini_allowed_account_domains:
                 argv += ["--allowed-account-domain", domain]
-        if "execution" in self.client_derived_routes and not is_review and provider != "aider":
+        if ("execution" in self.client_derived_routes and provider != "aider"
+                and (not is_review or request["classification"] == CLIENT_DERIVED)):
             argv += ["--client-derived-routes", "execution"]
         if request.get("exception_id") is not None and not is_review:
             argv += ["--exception-id", request["exception_id"]]
@@ -770,6 +771,17 @@ def _harness_summary(stdout: bytes, *, expected_binding: object = None) -> dict[
             return _unreadable("receipt_not_an_object")
         status = parsed.get("status")
         diagnostics = _harness_diagnostics(parsed)
+        if status == "refused" and parsed.get("error") == "ReviewSendRefused" and parsed.get("ok") is False:
+            reason = parsed.get("reason")
+            classes = parsed.get("identifier_classes")
+            if (isinstance(reason, str) and reason in send_binding.REFUSAL_REASONS
+                    and isinstance(classes, list) and len(classes) <= len(send_binding.IDENTIFIER_CLASSES)
+                    and all(isinstance(name, str) and name in send_binding.IDENTIFIER_CLASSES for name in classes)):
+                status = HARNESS_FAILED
+                diagnostics = {
+                    "error": "ReviewSendRefused", "error_detail": f"review send refused: {reason}",
+                    "reason": reason, "identifier_classes": sorted(set(classes)),
+                }
         rejection = _safe_rejection(parsed.get("model_rejection"))
         if rejection and diagnostics.get("error") == "ModelUnavailable":
             diagnostics["model_rejection"] = rejection
