@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,8 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO = TESTS_DIR.parent
@@ -29,6 +32,7 @@ from agent_bridge.execution import (  # noqa: E402
     gemini_review,
     gemini_sessions,
     gemini_task,
+    hostenv,
 )
 from agent_bridge.orchestration import (  # noqa: E402
     autoroute,
@@ -634,8 +638,13 @@ class GeminiTaskAndQueueE2ETests(unittest.TestCase):
                         base=base, classification="synthetic", model="pro", effort="medium",
                         item_id="example", stage="build", owner_id="worker", stage_revision=0,
                         verify_argv=[], check_active_sessions=False)
-            parent = queue.submit(**args)
+            # Model a pre-upgrade queue entry whose UUID includes an account-like run.
+            legacy_id = "1234567890ab4def8abc" + "a" * 12
+            with mock.patch.object(execution_queue, "random_hex_id", return_value=legacy_id):
+                parent = queue.submit(**args)
+            self.assertEqual(parent["job_id"], legacy_id)
             queue.run_once("worker")
+            self.assertEqual(queue.result(legacy_id)["state"], "complete")
             child = queue.submit(**args, parent_job_id=parent["job_id"])
             queue.run_once("worker")
             result = queue.result(child["job_id"])
@@ -1683,8 +1692,8 @@ class GeminiEffortAndModelRejectionTests(unittest.TestCase):
 
 
 class GeminiContinuationTests(unittest.TestCase):
-    def run_scenario(self, expression, limit=6, timeout=60, expire=False, behavior=None):
-        from unittest import mock
+    def run_scenario(self, expression, limit=6, timeout=60, expire=False, behavior=None,
+                     classification="synthetic", queue_id=None, task_parent=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo, base = _init_repo(root)
@@ -1697,6 +1706,8 @@ class GeminiContinuationTests(unittest.TestCase):
             agy = root / "fake-agy"
             agy.write_text(script)
             agy.chmod(0o700)
+            task_root = root / task_parent if task_parent else root
+            task_root = task_root / queue_id / "harness" if queue_id else task_root / "tasks"
             real_release = gemini_task.claude_task._release_send
             real_run = gemini_task.claude_task._run
             last_cleanup = 0
@@ -1730,12 +1741,57 @@ class GeminiContinuationTests(unittest.TestCase):
                  mock.patch.object(gemini_task.claude_task, "_drop_caches", wraps=gemini_task.claude_task._drop_caches) as cache_cleanup, \
                  mock.patch.object(gemini_task.claude_task, "_run", side_effect=run), \
                  mock.patch.object(send_binding, "guard", wraps=send_binding.guard) as guard:
-                gemini_task.run_task(brief=brief, repo=repo, base=base, task_root=root / "tasks", gemini_bin=agy, classification="synthetic", verify_argv=[], max_continuations=limit, timeout=timeout)
-            receipt = json.loads(next((root / "tasks").glob("*/receipt.json")).read_text())
+                gemini_task.run_task(
+                    brief=brief, repo=repo, base=base, task_root=task_root, gemini_bin=agy,
+                    classification=classification, client_derived_routes=("execution",),
+                    allowed_account_domains=("example.test",), verify_argv=[],
+                    max_continuations=limit, timeout=timeout,
+                )
+            receipt = json.loads(next(task_root.glob("*/receipt.json")).read_text())
             if behavior == "timeout":
-                self.assertNotIn("partial round", next((root / "tasks").glob("*/changes.patch")).read_text())
+                self.assertNotIn("partial round", next(task_root.glob("*/changes.patch")).read_text())
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             return receipt, calls, release_mock.call_args_list, guard.call_args_list
+
+    def test_client_derived_send_retries_random_ids(self):
+        bad = "1234567890abcdef" * 2
+        queue_id = "ab" * 16
+        harness_id = "cd" * 16
+        candidates = iter((bad, queue_id, bad, harness_id))
+        random_hex = secrets.token_hex
+
+        def draw(nbytes):
+            if nbytes == 16:
+                return next(candidates, None) or random_hex(nbytes)
+            return random_hex(nbytes)
+
+        with mock.patch("secrets.token_hex", side_effect=draw), \
+             mock.patch("uuid.uuid4", return_value=SimpleNamespace(hex=bad)), \
+             mock.patch.object(gemini_task.claude_task, "_require_confinement",
+                               return_value=hostenv.LINUX_CONFINEMENT):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo, base = _init_repo(root)
+                brief = root / "brief.md"
+                brief.write_text("Update app.py")
+                queue = execution_queue.ExecutionQueue(root / "queue", None,
+                    client_derived_routes=frozenset({"execution"}), model_reserved=lambda _: None)
+                job = queue.submit(caller="codex", provider="gemini", repo=str(repo), base=base,
+                    brief=str(brief), classification="client_derived", model="pro", effort="medium",
+                    item_id="item", stage="impl", owner_id="worker", stage_revision=1,
+                    check_active_sessions=False)
+            receipt, _, _, guards = self.run_scenario("'BRIDGE-STATUS: complete'",
+                classification="client_derived", queue_id=job["job_id"])
+        self.assertEqual(receipt["job_id"], harness_id)
+        self.assertIn(f"/{queue_id}/harness/{harness_id}/".encode(), guards[0].args[0])
+        self.assertEqual(send_binding.identifier_classes(guards[0].args[0].decode()), ())
+
+    def test_client_derived_send_refuses_digit_run_in_operator_path(self):
+        with mock.patch.object(gemini_task.claude_task, "_require_confinement",
+                               return_value=hostenv.LINUX_CONFINEMENT), \
+             self.assertRaisesRegex(gemini_task.TaskError, "identifiers_need_exception"):
+            self.run_scenario("'BRIDGE-STATUS: complete'", classification="client_derived",
+                              task_parent="operator-1234567890")
 
     def test_incomplete_then_complete(self):
         receipt, calls, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete' if not conv_id else 'BRIDGE-STATUS: complete'")

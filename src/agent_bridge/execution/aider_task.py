@@ -20,11 +20,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
-import uuid
 from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from agent_bridge.random_id import random_hex_id
 from agent_bridge.execution import claude_task as common, hostenv
 from agent_bridge.platform import platform as agent_platform
 from agent_bridge.orchestration import windows_privacy as wpv
@@ -289,7 +289,10 @@ def run_task(*,brief:Path,repo:Path,task_root:Path,aider_bin:Path,
     # every job directory under it inherit whatever their parent grants there.
     try: wpv.require_private_directory(task_root,root=task_root)
     except wpv.PrivacyError as exc: raise TaskError(f"execution task root could not be protected [{exc.reason}]") from exc
-    job=task_root/uuid.uuid4().hex; job.mkdir(mode=0o700); gen=job/"generation-worktree"; fresh=job/"verification-worktree"
+    job = task_root / random_hex_id(32, prefix="/harness/", suffix="/generation-worktree")
+    job.mkdir(mode=0o700)
+    gen = job / "generation-worktree"
+    fresh = job / "verification-worktree"
     try: wpv.require_private_directory(job,root=task_root)
     except wpv.PrivacyError as exc: raise TaskError(f"execution job directory could not be protected [{exc.reason}]") from exc
     receipt={"schema":2,"job_id":job.name,"status":"running","route":"aider", "independent_reviewer":"claude","classification":classification,

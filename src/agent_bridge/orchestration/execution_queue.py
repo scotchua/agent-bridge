@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
-import uuid
+from ..random_id import random_hex_id
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -1735,7 +1735,7 @@ class ExecutionQueue:
                             self._admission_condition.wait()
                     if provider == "gemini" and kind == "execution" and check_active_sessions:
                         self._refuse_queued_gemini_conflict(str(repo_path), item_id, resume_session_id)
-                    job_id = uuid.uuid4().hex
+                    job_id = random_hex_id(32, prefix="/", suffix="/harness/")
                     directory = self.root / job_id
                     directory.mkdir(mode=0o700)
                     # Before the source or request, never after either.
@@ -1790,7 +1790,7 @@ class ExecutionQueue:
                     return self.status(existing)
             if provider == "gemini" and kind == "execution" and check_active_sessions:
                 self._refuse_queued_gemini_conflict(str(repo_path), item_id, resume_session_id)
-            job_id = uuid.uuid4().hex
+            job_id = random_hex_id(32, prefix="/", suffix="/harness/")
             directory = self.root / job_id
             directory.mkdir(mode=0o700)
             # Before the request, never after it. The request names the brief

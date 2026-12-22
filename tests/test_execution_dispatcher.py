@@ -7,7 +7,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -476,11 +475,10 @@ class ExecutionDispatcherTests(unittest.TestCase):
 
     def test_damaged_and_claimed_entries_do_not_block_a_later_job(self):
         """Unreadable and uncertain jobs remain held while healthy work runs."""
-        # Each admission also uses one UUID while streaming its private source.
-        identifiers = iter(tuple("0" * 31 + str(number) for number in range(1, 7)))
-        with mock.patch(
-                "agent_bridge.orchestration.execution_queue.uuid.uuid4",
-                side_effect=lambda: SimpleNamespace(hex=next(identifiers))):
+        # Seed legacy queue IDs, including a digit run that new IDs reject.
+        identifiers = ["1234567890ab4def8abc" + "a" * 11 + str(number) for number in range(1, 4)]
+        with mock.patch("agent_bridge.orchestration.execution_queue.random_hex_id",
+                        side_effect=identifiers):
             damaged = self.submit()
             claimed = self.submit()
             valid = self.submit()
