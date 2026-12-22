@@ -48,7 +48,9 @@ Covered, with the hook installed and trusted:
   refused when its mutation target is a directory above a protected path.
   Simple shell commands are parsed with argument boundaries: quoted prose
   is not another command, and copy sources and read-only commands do not
-  count as mutation targets. Moving or deleting a protected ancestor still
+  count as mutation targets. A reader told to run a program (`rg --pre`,
+  `git grep -O`, `git bisect run`, `less '+!...'`, `bat --pager`) keeps the
+  conservative check. Moving or deleting a protected ancestor still
   refuses; resolving symlinks and `..` happens before comparison. Opaque
   syntax retains the conservative operand check, and unresolved dynamic
   writes are denied (`shell_targets_unresolved`). A client

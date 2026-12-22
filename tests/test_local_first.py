@@ -1319,16 +1319,133 @@ class ProtectedLauncherTests(unittest.TestCase):
         self.assertFalse(gate.shell_writes("cat bin/agent-bridge-gate-hook"))
         self.assertFalse(gate.shell_writes("grep -n foo setup_bridge.py"))
 
-    def test_the_bare_verify_launcher_pattern_is_deliberately_broad(self):
-        """Unlike the other two, the verify launcher is blocked outright
-        regardless of subcommand (design section 2.4), so its pattern has no
-        second word to require and also matches a plain read of its own
-        source. That is an accepted, harmless over-match: the protected-path
-        rule only denies when a named path also reaches a protected root
-        (see test_the_full_gate_denies_a_write_naming_the_config_as_protected),
-        so reading the script's text still costs nothing but an extra,
-        accurate ledger line."""
-        self.assertTrue(gate.shell_writes("less bin/agent-bridge-orchestration-verify"))
+    def test_reading_the_verify_launcher_is_a_read(self):
+        """The verify launcher is blocked outright regardless of subcommand
+        (design section 2.4), so its pattern has no second word to require.
+        Commands are parsed with argument boundaries, so that applies to
+        running it, not to naming its file as a reader's argument."""
+        for command in (
+            "less bin/agent-bridge-orchestration-verify",
+            "cat ./bin/agent-bridge-orchestration-verify",
+            "head -5 bin/agent-bridge-orchestration-verify",
+            "grep -n PY bin/agent-bridge-orchestration-verify",
+            "git log -- bin/agent-bridge-orchestration-verify",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(gate.shell_writes(command))
+
+    def test_a_reader_told_to_run_a_program_is_not_a_read(self):
+        """Readers such as ``rg`` and ``git grep`` have options that execute
+        a program. That program is judged as a command, so neither a
+        launcher nor a plain write verb becomes a read by being run that
+        way, however the option is spelled."""
+        launcher = "agent-bridge-orchestration-verify"
+        for command in (
+            f"rg --pre {launcher} foo .",
+            f"rg --pre={launcher} foo .",
+            f"rg.exe --pre {launcher} foo .",
+            f"rg --hostname-bin {launcher} foo .",
+            f"cat x | rg --pre {launcher} foo",
+            f"git grep -O{launcher} foo",
+            f"git grep -nO{launcher} foo",
+            f"git grep --open-files-in-pager={launcher} foo",
+            f"git grep --open={launcher} foo",
+            f"git -C sub grep -O{launcher} foo",
+            f"git --no-pager grep -O{launcher} foo",
+            f"git difftool -y -x {launcher}",
+            f"git difftool --extcmd={launcher}",
+            f"git difftool -yx{launcher}",
+            f"git --attr-source HEAD grep -O{launcher} foo",
+            f"git bisect run {launcher}",
+            f"git ls-remote --upload-pack={launcher} .",
+            f"git ls-remote --u {launcher} .",
+            f"git archive --remote=. --exe={launcher} HEAD",
+            f"less '+10!{launcher}' x",
+            f"less '+#{launcher}' x",
+            f"more -p '!{launcher}' x",
+            f"rg --pre ./bin/{launcher} foo .",
+            f"less '+!{launcher}' x",
+            f"less '++!{launcher}' x",
+            f"less '+|^{launcher}' x",
+            f"more '+!{launcher}' x",
+            f"bat --pager {launcher} x",
+            f"bat --pager={launcher} x",
+            "rg --pre rm foo .",
+            "git bisect run rm x",
+            "git difftool -x 'rm -f' HEAD",
+            "bat --pager 'rm x' y",
+            "bat --pager=rm y",
+            "rg --pre=rm foo .",
+            "rg --pre=/bin/rm foo .",
+            "git grep -Orm foo",
+            "git difftool -x 'rm' HEAD",
+            "git difftool --extcmd=rm",
+            "git bisect run /bin/rm x",
+            "less '+!rm -f a' x",
+            "less -p foo '+!rm x' notes",
+            "less -Nkkeys rm",
+            "less --lesskey-src=keys rm",
+            "rg -Fn --pre rm foo",
+            "rg -e foo --pre rm .",
+            "git bisect run sh -c 'rm x'",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(gate.shell_writes(command))
+                self.assertIsNone(gate._shell_write_targets(command, "/work"))
+
+    def test_a_reader_running_a_program_does_not_hide_another_write(self):
+        """The conservative scan flags neither ``git -c`` nor ``/bin/rm``, so
+        it must add to the precise check rather than replace it."""
+        for command in (
+            "git -c a=b grep -Ofoo x",
+            "git -ca=b difftool",
+            "git --exec-path=/x bisect run foo",
+            "rg --pre foo x; git -c a=b log",
+            "rg --pre foo x > out",
+            "/bin/rm foo && bat --pager less x",
+            "rm.exe foo && bat --pager less x",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(gate.shell_writes(command))
+
+    def test_ordinary_uses_of_those_readers_stay_reads(self):
+        for command in (
+            "rg foo .",
+            "rg --pretty rm .",
+            "rg --pre-glob '*.gz' 'tee x' .",
+            "git grep rm",
+            "git grep -n 'rm x' -- src",
+            "git -C sub grep 'rm x'",
+            "git log --grep='bisect run rm x'",
+            "git bisect log",
+            "less +10 rm",
+            "less '+/rm x' notes",
+            "less '+/rm|mv' notes",
+            "less '+/# rm' notes",
+            "less '+/!rm' notes",
+            "less -p '!rm x' notes",
+            "less -p '+!rm x' notes",
+            "less -Np '+!rm x' notes",
+            "less -pcheck rm",
+            "less -twork rm",
+            "grep 'rm x' notes | less -pcheck",
+            "rg -Fe --pre rm",
+            "rg -A 3 -ie --pre rm",
+            "git grep -eTODO -e rm",
+            "git grep -e -Orm -e rm",
+            "git grep -- -Orm rm",
+            "git grep -A2 -Bn rm",
+            "rg -- --pre rm",
+            "rg -e --pre rm",
+            "git bisect view -- run rm",
+            "git ls-remote --exit-code origin",
+            "bat --pager less notes",
+            "git grep -O foo",
+            "bat --paging never rm",
+            "git ls-remote origin",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(gate.shell_writes(command))
 
     def test_the_full_gate_denies_a_write_naming_the_config_as_protected(self):
         with tempfile.TemporaryDirectory() as base:
