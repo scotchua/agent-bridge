@@ -422,6 +422,228 @@ class LogTests(StateCase):
         self.refused(sb.REFUSED_LOG, sb.bind, CLEAN, route="peer", provider="codex",
                      classification="client_derived", log_path=str(shared / "d.jsonl"))
 
+    @staticmethod
+    def _same_kind_byte(byte: int) -> int:
+        if ord("0") <= byte <= ord("9"):
+            return ord("1") if byte == ord("9") else byte + 1
+        if ord("a") <= byte <= ord("z"):
+            return ord("b") if byte == ord("a") else ord("a")
+        if ord("A") <= byte <= ord("Z"):
+            return ord("B") if byte == ord("A") else ord("A")
+        return byte ^ 1
+
+    def _assert_byte_sweep_refuses(self, raw: bytes, *, mode: str,
+                                   suffix: bytes = b"", limit: int | None = None) -> int:
+        path = Path(self.log)
+        path.touch(mode=0o600)
+        os.chmod(path, 0o600)
+        end = len(raw) if limit is None else limit
+        tried = 0
+        for index in range(end):
+            byte = raw[index]
+            if mode == "bang":
+                if byte == ord("!"):
+                    continue
+                replacement = ord("!")
+            else:
+                replacement = self._same_kind_byte(byte)
+            damaged = raw[:index] + bytes([replacement]) + raw[index + 1:] + suffix
+            path.write_bytes(damaged)
+            with self.assertRaises(sb.SendRefused, msg=f"byte {index} ({mode})") as caught:
+                sb._log(self.log, "bound", {"route": "peer"})
+            self.assertEqual(caught.exception.reason, sb.REFUSED_LOG, f"byte {index} ({mode})")
+            self.assertEqual(path.read_bytes(), damaged, f"byte {index} ({mode})")
+            tried += 1
+        return tried
+
+    def test_every_byte_change_in_log_refuses(self):
+        self.release(self.bind())
+        raw = Path(self.log).read_bytes()
+        self.assertGreater(len(raw), 0)
+        for mode in ("bang", "same_kind"):
+            tried = self._assert_byte_sweep_refuses(raw, mode=mode)
+            self.assertEqual(tried, len(raw))
+
+    def test_every_byte_change_then_growth_refuses(self):
+        self.release(self.bind())
+        raw = Path(self.log).read_bytes()
+        tried = self._assert_byte_sweep_refuses(raw, mode="bang", suffix=b"{}\n")
+        self.assertEqual(tried, len(raw))
+
+    def test_every_byte_change_in_single_record_log_refuses(self):
+        self.bind()
+        raw = Path(self.log).read_bytes()
+        self.assertEqual(raw.count(b"\n"), 1)
+        for mode in ("bang", "same_kind"):
+            tried = self._assert_byte_sweep_refuses(raw, mode=mode)
+            self.assertEqual(tried, len(raw))
+
+    def test_removed_middle_record_and_swapped_records_refuse(self):
+        self.release(self.bind())
+        self.release(self.bind())
+        lines = Path(self.log).read_bytes().splitlines(keepends=True)
+        self.assertEqual(len(lines), 4)
+        for damaged in (
+            lines[0] + lines[2] + lines[3],
+            lines[1] + lines[0] + lines[2] + lines[3],
+            lines[0] + lines[2] + lines[1] + lines[3],
+        ):
+            Path(self.log).write_bytes(damaged)
+            os.chmod(self.log, 0o600)
+            self.refused(sb.REFUSED_LOG, self.bind)
+            self.assertEqual(Path(self.log).read_bytes(), damaged)
+
+    def test_old_unsealed_log_accepted_then_covered_by_sealed_record(self):
+        old_lines = (
+            json.dumps({"event": "bound", "logged_at": 1.0, "route": "peer",
+                        "provider": "codex", "body_sha256": "0" * 64}, sort_keys=True) + "\n"
+            + json.dumps({"event": "released", "logged_at": 2.0, "route": "peer",
+                          "provider": "codex", "record_id": "abc123"}, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        Path(self.log).write_bytes(old_lines)
+        os.chmod(self.log, 0o600)
+        self.bind()
+        raw = Path(self.log).read_bytes()
+        self.assertTrue(raw.startswith(old_lines))
+        entries = self.entries()
+        self.assertEqual(len(entries), 3)
+        self.assertIn("log_sha256", entries[2])
+        for mode in ("bang", "same_kind"):
+            tried = self._assert_byte_sweep_refuses(raw, mode=mode, limit=len(old_lines))
+            self.assertEqual(tried, len(old_lines))
+
+    def test_unsealed_old_record_after_sealed_is_accepted(self):
+        self.release(self.bind())
+        old_line = (json.dumps({"event": "bound", "logged_at": 3.0, "route": "peer",
+                                "provider": "codex", "body_sha256": "1" * 64},
+                               sort_keys=True) + "\n").encode("utf-8")
+        with open(self.log, "ab") as handle:
+            handle.write(old_line)
+        self.release(self.bind())
+        entries = self.entries()
+        self.assertEqual([e["event"] for e in entries],
+                         ["bound", "released", "bound", "bound", "released"])
+        self.assertNotIn("log_sha256", entries[2])
+        self.assertIn("log_sha256", entries[3])
+        self.assertIn("log_sha256", entries[4])
+
+    def test_empty_object_unsealed_line_is_accepted(self):
+        Path(self.log).write_bytes(b"{}\n")
+        os.chmod(self.log, 0o600)
+        self.release(self.bind())
+        entries = self.entries()
+        self.assertEqual(entries[0], {})
+        self.assertEqual([e["event"] for e in entries[1:]], ["bound", "released"])
+
+    def test_unsealed_unknown_key_and_malformed_lines_refuse(self):
+        good_hash = "0" * 64
+        depth = 200_000
+        for damaged in (
+            b'{"event": "bound", "unknown_field": 1}\n',
+            b'{"foo": "bar"}\n',
+            f'{{"event": "bound", "log_sha256": "{good_hash}"}}\n'.encode("ascii"),
+            f'{{"log_sha256": "{good_hash}", "event": "bound"}}\n'.encode("ascii"),
+            b'{"event": "bound", "log_sha256": "not-a-hash"}\n',
+            f'{{"event": "bound", "log_sha257": "{good_hash}"}}\n'.encode("ascii"),
+            b'{"event": "bound", "event": "released"}\n',
+            b'\xff{"event": "bound"}\n',
+            b'{"event": ' + b'[' * depth + b']' * depth + b'}\n',
+        ):
+            with self.subTest(damaged=damaged[:60]):
+                Path(self.log).write_bytes(damaged)
+                os.chmod(self.log, 0o600)
+                self.refused(sb.REFUSED_LOG, self.bind)
+                self.assertEqual(Path(self.log).read_bytes(), damaged)
+
+    def test_non_finite_logged_value_refuses_without_poisoning_log(self):
+        self.refused(sb.REFUSED_LOG, self.bind, now=1.7e308, ttl_seconds=1.7e308)
+        self.assertFalse(Path(self.log).exists())
+        self.bind()
+        before = Path(self.log).read_bytes()
+        self.refused(sb.REFUSED_LOG, self.bind, now=1.7e308, ttl_seconds=1.7e308)
+        self.assertEqual(Path(self.log).read_bytes(), before)
+        self.release(self.bind())
+        self.assertEqual([e["event"] for e in self.entries()], ["bound", "bound", "released"])
+
+    def test_old_format_lines_pin_unsealed_log_keys(self):
+        cases = (
+            ("bound", {
+                "event": "bound",
+                "logged_at": 1700000000.0,
+                "schema_version": 1,
+                "record_id": "a" * 32,
+                "body_sha256": "0" * 64,
+                "body_length": 70,
+                "route": "peer",
+                "provider": "codex",
+                "classification": "client_derived",
+                "identifier_classes": ["email"],
+                "policy_revision": "b" * 64,
+                "exception_id": "exc-1",
+                "approval_ref_sha256": "c" * 64,
+                "created_at": 1700000000.0,
+                "expires_at": 1700000300.0,
+            }),
+            ("bound_v1_approval_ref", {
+                "event": "bound",
+                "logged_at": 1700000000.0,
+                "schema_version": 1,
+                "record_id": "a" * 32,
+                "body_sha256": "0" * 64,
+                "body_length": 70,
+                "route": "peer",
+                "provider": "codex",
+                "classification": "client_derived",
+                "identifier_classes": ["email"],
+                "policy_revision": "b" * 64,
+                "exception_id": "exc-1",
+                "approval_ref": "synthetic-approval",
+                "created_at": 1700000000.0,
+                "expires_at": 1700000300.0,
+            }),
+            ("refused", {
+                "event": "refused",
+                "logged_at": 1700000001.0,
+                "body_sha256": "0" * 64,
+                "body_length": 70,
+                "route": "peer",
+                "provider": "codex",
+                "reason": sb.REFUSED_IDENTIFIERS,
+                "identifier_classes": ["email"],
+            }),
+            ("released", {
+                "event": "released",
+                "logged_at": 1700000002.0,
+                "body_sha256": "0" * 64,
+                "route": "peer",
+                "provider": "codex",
+                "record_id": "a" * 32,
+            }),
+            ("release_refused", {
+                "event": "release_refused",
+                "logged_at": 1700000003.0,
+                "body_sha256": "0" * 64,
+                "route": "peer",
+                "provider": "codex",
+                "reason": sb.REFUSED_EXPIRED,
+                "record_id": "a" * 32,
+            }),
+        )
+        seen = set()
+        for name, record in cases:
+            seen.update(record)
+            with self.subTest(case=name):
+                line = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+                Path(self.log).write_bytes(line)
+                os.chmod(self.log, 0o600)
+                self.bind()
+                entries = self.entries()
+                self.assertEqual(len(entries), 2)
+                self.assertEqual(entries[0], record)
+                self.assertEqual(entries[1]["event"], "bound")
+                self.assertIn("log_sha256", entries[1])
+        self.assertEqual(seen, sb._UNSEALED_LOG_KEYS)
+
 
 if __name__ == "__main__":
     unittest.main()

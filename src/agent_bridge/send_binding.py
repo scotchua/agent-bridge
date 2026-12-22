@@ -378,31 +378,94 @@ def _owned(st: os.stat_result, mask: int) -> bool:
     return (getuid is None or st.st_uid == getuid()) and not st.st_mode & mask
 
 
-def _log_intact(fd: int, size: int) -> bool:
-    """True when every line of the log is one complete JSON object."""
+_UNSEALED_LOG_KEYS = frozenset({
+    "event", "logged_at", "reason", "body_sha256", "body_length", "route",
+    "provider", "classification", "identifier_classes", "schema_version",
+    "record_id", "policy_revision", "exception_id", "approval_ref",
+    "approval_ref_sha256", "created_at", "expires_at",
+})
+_SEALED_LINE = re.compile(rb'(\{.+), "log_sha256": "([0-9a-f]{64})"\}\Z')
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _log_intact(fd: int, size: int):
+    """Verify the send log and return its running SHA-256, or None if damaged.
+
+    Every line must be one UTF-8 JSON object with unique keys. Sealed lines end
+    with ``log_sha256``, the SHA-256 over all prior bytes of the log plus the
+    line up to that field. Unsealed lines from older bridge versions (using
+    only known pre-seal field names, or ``{}``) are still accepted and folded
+    into the running hash so the next sealed record covers them.
+
+    Limits: the hash is not keyed, so it does not stop a process running as the
+    same user that rewrites the log and recomputes the hashes. Emptying or
+    deleting the log, or cutting whole records off the end, is not detected.
+    Everything after the last remaining sealed record is also unprotected (the
+    cost of accepting lines from older versions): stripping the seal from the
+    last record and editing it, replacing it with ``{}``, or appending a forged
+    unsealed line are all accepted without recomputing a hash, and the next
+    append seals the altered history.
+    """
+    if size < 0:
+        return None
+    running = hashlib.sha256()
+    if size == 0:
+        return running
     os.lseek(fd, 0, os.SEEK_SET)
     chunks, remaining = [], size
     while remaining:
         chunk = os.read(fd, min(remaining, 1 << 16))
         if not chunk:
-            return False
+            return None
         chunks.append(chunk)
         remaining -= len(chunk)
     raw = b"".join(chunks)
     if not raw.endswith(b"\n"):
-        return False
-    try:
-        return all(isinstance(json.loads(line), dict) for line in raw[:-1].split(b"\n"))
-    except ValueError:
-        return False
+        return None
+    for line in raw[:-1].split(b"\n"):
+        try:
+            obj = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_object,
+                             parse_constant=_reject_constant)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return None
+        if not isinstance(obj, dict):
+            return None
+        sealed = _SEALED_LINE.fullmatch(line)
+        if sealed is not None:
+            check = running.copy()
+            check.update(sealed.group(1))
+            if not hmac.compare_digest(check.hexdigest().encode("ascii"), sealed.group(2)):
+                return None
+        elif not obj.keys() <= _UNSEALED_LOG_KEYS:
+            return None
+        running.update(line)
+        running.update(b"\n")
+    return running
 
 
 def _log(log_path: str | None, event: str, entry: Mapping) -> None:
     """Append one decision. A log that cannot be trusted refuses the send."""
     if not log_path:
         return
-    line = json.dumps({"event": event, "logged_at": time.time(), **entry},
-                      sort_keys=True) + "\n"
+    if "log_sha256" in entry:
+        raise SendRefused(REFUSED_LOG)
+    try:
+        prefix = json.dumps({"event": event, "logged_at": time.time(), **entry},
+                            sort_keys=True, allow_nan=False)[:-1].encode("utf-8")
+    except ValueError:
+        raise SendRefused(REFUSED_LOG) from None
     try:
         parent = os.stat(os.path.dirname(os.path.abspath(log_path)))
         fd = os.open(log_path, os.O_RDWR | os.O_CREAT | os.O_APPEND
@@ -415,13 +478,22 @@ def _log(log_path: str | None, event: str, entry: Mapping) -> None:
                 or not stat.S_ISDIR(parent.st_mode) or not _owned(parent, 0o022)):
             raise SendRefused(REFUSED_LOG)
         # One writer at a time, and only onto an intact log (F11): a fragment
-        # left by a failed append is cut back, and a log holding any damaged
-        # record refuses every later send until it is repaired.
+        # left by a failed append is cut back, and a damaged or edited record
+        # refuses every later send until the original bytes are restored or the
+        # log is moved aside. Each new line ends with an unkeyed running
+        # SHA-256 over prior bytes and the line so far; see _log_intact for the
+        # limits of this check.
         with platform.lock_exclusive(fd, log_path, 10.0):
             start = os.fstat(fd).st_size
-            if start and not _log_intact(fd, start):
-                raise SendRefused(REFUSED_LOG)
-            data = memoryview(line.encode("utf-8"))
+            if start:
+                running = _log_intact(fd, start)
+                if running is None:
+                    raise SendRefused(REFUSED_LOG)
+            else:
+                running = hashlib.sha256()
+            running.update(prefix)
+            line = prefix + f', "log_sha256": "{running.hexdigest()}"}}\n'.encode("ascii")
+            data = memoryview(line)
             try:
                 while data:
                     written = os.write(fd, data)
