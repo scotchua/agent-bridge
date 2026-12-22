@@ -20,7 +20,7 @@ from .broker import error_response
 from .capacity_router import RoutingError, StageRouter
 from .config import Config, load as load_config
 from .errors import BrokerError
-from .orchestration import config as orchestration_config
+from .orchestration import autoroute, config as orchestration_config
 from .orchestration.task_closure import task_record_state
 
 
@@ -560,6 +560,24 @@ def _archive_router(*, read_only: bool = False) -> StageRouter:
     return StageRouter(orchestration_config.load(path).capacity_db, read_only=read_only)
 
 
+def cmd_project_access(args: argparse.Namespace) -> int:
+    path = drift.discover_config(args.config)
+    if path is None:
+        print(json.dumps({"error": "orchestration_config_not_found"}))
+        return 2
+    try:
+        config = orchestration_config.load(path)
+        policy = autoroute.load_policy(str(config.state_root))
+        access = policy.for_explicit_repo(os.path.expanduser(args.path))
+    except (OSError, ValueError, RuntimeError):
+        print(json.dumps({"error": "project_access_policy_unreadable"}))
+        return 2
+    print(json.dumps({"classification": access.entry.classification,
+                      "allowed_routes": access.entry.allowed_routes,
+                      "rule": access.rule}))
+    return 0
+
+
 def cmd_stage_reconcile(_: Config, args: argparse.Namespace) -> int:
     """List expired owners or plan one explicitly checked release."""
     selectors = (args.item, args.stage, args.expected_revision, args.owner_inactive, args.evidence)
@@ -702,7 +720,6 @@ def legacy_sources(cfg: Config) -> dict[str, dict[str, Any]]:
     if not (isinstance(state_root, str) and os.path.isabs(state_root)):
         sources["orchestration_config"]["blocks"] = "routing_policy_location_unknown"
         return sources
-    from .orchestration import autoroute
     policy_file = autoroute.policy_path(state_root)
     policy_raw, failure = _read_raw(policy_file)
     if policy_raw is not None:
@@ -790,6 +807,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default=None)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="Show broker state.")
+    access = sub.add_parser("project-access", help="Show the routing policy entry for an explicit checkout.")
+    access.add_argument("path")
     token = sub.add_parser("claude-token", help="Show or maintain the non-secret Claude token date record.")
     token_sub = token.add_subparsers(dest="claude_token_command", required=True)
     token_sub.add_parser("status", help="Show credential source and token mint date.")
@@ -850,6 +869,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "archive" and args.stage and not args.item:
         parser.error("--stage applies only to --item")
+    if args.command == "project-access":
+        return cmd_project_access(args)
     try:
         cfg = load_config(args.config)
         from .health import cmd_health

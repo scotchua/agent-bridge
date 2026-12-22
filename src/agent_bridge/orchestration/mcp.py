@@ -93,24 +93,12 @@ def _trailer_author(repo: str, base: str, head: str) -> str | None:
     return next(iter(providers)) if len(providers) == 1 else None
 
 
-def _execution_route_classifications(policy: autoroute.Policy,
-                                     execution: ExecutionQueue) -> frozenset[str]:
-    """Return the operator-authorized peer classifications for execution.
-
-    Both values come from the operator settings loader. When the operator
-    settings file decides, the server configuration and routing-policy.json
-    read the same answer and cannot differ, so the check below passes. It
-    stays for the legacy fallback, where each file still carries its own
-    ``client_derived_routes``: a lone opt-in there is a configuration mistake,
-    not a permissive fallback an MCP caller may use. The intersection rule
-    does not replace it, because a loud refusal tells the operator which file
-    to fix, where an intersection would quietly turn the route off.
-    """
-    configured = "execution" in execution.client_derived_routes
-    policy_enabled = "execution" in policy.client_derived_routes
-    if configured != policy_enabled:
-        raise RoutingError("client_derived_routes_mismatch")
-    return (policy.peer_classifications | ({"client_derived"} if configured else set()))
+def _execution_route_classifications(policy: autoroute.Policy, execution: ExecutionQueue,
+                                     route: str | None = None) -> frozenset[str]:
+    try:
+        return policy.explicit_route_classifications(route or "", execution.client_derived_routes)
+    except autoroute.PolicyError as exc:
+        raise RoutingError(str(exc)) from exc
 
 
 def _commit(repo: str, revision: str) -> str | None:
@@ -173,6 +161,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             result = {"ok": False, "error": str(exc) or type(exc).__name__}
             if isinstance(exc, ExecutionAdmissionError) and exc.suggested_model:
                 result["suggested_model"] = exc.suggested_model
+            if isinstance(exc, ExecutionAdmissionError) and exc.project_refusal:
+                result.update(exc.project_refusal)
             if isinstance(exc, ExecutionAdmissionError) and exc.details:
                 result["conflict"] = {
                     k: exc.details[k]
@@ -877,20 +867,16 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     # against around the identical load call.
                     return {"ok": False, "error":
                             f"execution_dispatch_refused:policy_unreadable:{type(exc).__name__}"}
-                repo_policy = policy.for_repo(args.get("repo"))
-                # Same rule as autoroute.decide: a per-route list is used as
-                # written; only the global set gains client_derived.
-                configured_peer_classifications = _execution_route_classifications(policy, execution)
-                if provider == "aider":
-                    peer_classifications = autoroute.AIDER_CLASSIFICATIONS
-                elif provider in policy.route_classifications:
-                    peer_classifications = policy.route_classifications[provider]
-                else:
-                    peer_classifications = configured_peer_classifications
-                if (provider not in repo_policy.allowed_routes
-                        or repo_policy.classification not in peer_classifications):
+                if not Path(args["repo"]).is_absolute():
+                    return {"ok": False, "error": "repo_and_brief_must_be_absolute"}
+                args = {**args, "repo": os.path.realpath(args["repo"])}
+                access = policy.for_explicit_repo(args["repo"])
+                refusal = access.refusal(provider, _execution_route_classifications(policy, execution, provider))
+                if refusal:
                     return {"ok": False,
-                            "error": "execution_dispatch_refused:classification_not_eligible_for_route"}
+                            "error": "execution_dispatch_refused:classification_not_eligible_for_route",
+                            **refusal}
+                repo_policy = access.entry
                 # Models the operator keeps for themselves. Deliberately no
                 # bypass argument: a flag an assistant can set is not a
                 # reservation, it is a spelling of the same choice. The only
@@ -1011,7 +997,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             "execution_dispatch": {
                 "description": "Queue implementation on a bounded subscription harness or explicitly on paid aider (non-client only). "
                                "No paid fallback, apply, commit, push or merge. The classification dispatched "
-                               "is always the operator's routing-policy.json entry for this repository, never "
+                               "comes from the operator's project access policy, never "
                                "a caller-supplied value; a repository or route the policy does not admit is "
                                "refused, whatever this call claims.",
                 "inputSchema": dispatch,
@@ -1053,6 +1039,22 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     if str(exc) == "execution_stage_binding_invalid":
                         raise RoutingError("review_stage_binding_invalid") from None
                     raise
+                author = current.get("author_route")
+                if author == provider:
+                    return {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
+                try:
+                    policy = autoroute.load_policy(state_root)
+                except (OSError, ValueError) as exc:
+                    return {"ok": False, "error": f"review_dispatch_refused:policy_unreadable:{type(exc).__name__}"}
+                if not Path(args["repo"]).is_absolute():
+                    return {"ok": False, "error": "repo_and_brief_must_be_absolute"}
+                args = {**args, "repo": os.path.realpath(args["repo"])}
+                access = policy.for_explicit_repo(args["repo"])
+                refusal = access.refusal(provider, _execution_route_classifications(policy, execution, provider))
+                if refusal:
+                    return {"ok": False, "error": "review_dispatch_refused:classification_not_eligible_for_route",
+                            **refusal}
+                repo_policy = access.entry
                 base_sha, head_sha = _commit(args["repo"], args["base"]), _commit(args["repo"], args["head"])
                 if base_sha is None or head_sha is None:
                     return {"ok": False, "error": "review_dispatch_refused:range_invalid"}
@@ -1064,24 +1066,11 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     codex_review.compute_range(Path(args["repo"]), base_sha, head_sha)
                 except (OSError, ValueError, codex_review.TaskError):
                     return {"ok": False, "error": "review_dispatch_refused:range_invalid"}
-                author = current.get("author_route") or _trailer_author(
-                    args["repo"], args["base"], args["head"])
+                author = author or _trailer_author(args["repo"], args["base"], args["head"])
                 if author is None:
                     return {"ok": False, "error": "review_dispatch_refused:author_provider_unknown"}
                 if author == provider:
                     return {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
-                try:
-                    policy = autoroute.load_policy(state_root)
-                except (OSError, ValueError, autoroute.PolicyError) as exc:
-                    return {"ok": False, "error": f"review_dispatch_refused:policy_unreadable:{type(exc).__name__}"}
-                repo_policy = policy.for_repo(args["repo"])
-                configured_classifications = _execution_route_classifications(policy, execution)
-                if provider in policy.route_classifications:
-                    allowed = policy.route_classifications[provider]
-                else:
-                    allowed = configured_classifications
-                if provider not in repo_policy.allowed_routes or repo_policy.classification not in allowed:
-                    return {"ok": False, "error": "review_dispatch_refused:classification_not_eligible_for_route"}
                 reserved = autoroute.reserved_model_match(args.get("model"), policy.reserved_models)
                 if args.get("model") != "auto" and reserved is not None:
                     return {"ok": False, "error": f"review_dispatch_refused:model_reserved_to_operator:{reserved}"}

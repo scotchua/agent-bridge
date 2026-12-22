@@ -23,7 +23,7 @@ sys.path.insert(0, str(SRC))
 from agent_bridge import drift, runner, store
 from agent_bridge.capacity_router import CapacityObservation, StageRouter
 from agent_bridge.execution import gemini_sessions
-from agent_bridge.orchestration import execution_queue as eq, execution_worker as ew
+from agent_bridge.orchestration import autoroute, execution_queue as eq, execution_worker as ew
 from git_fixture import git_env, make_git_repo
 import platform_support
 
@@ -40,6 +40,10 @@ class LaneTests(unittest.TestCase):
         self.repo = make_git_repo(self.root / "repo")
         self.brief = self.root / "brief.md"
         self.brief.write_text("Original brief", encoding="utf-8")
+        policy = Path(autoroute.policy_path(str(self.root)))
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text(json.dumps({"version": 1, "repos": {str(self.repo): {
+            "classification": "synthetic", "allowed_routes": ["claude", "codex", "gemini"]}}}), encoding="utf-8")
         self.sent = events.Queue()
         self.queue = eq.ExecutionQueue(self.root / "execution-queue", self.send,
                                        model_reserved=eq.reserve_nothing, state_root=str(self.root))

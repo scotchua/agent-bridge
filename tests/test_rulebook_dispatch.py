@@ -13,7 +13,7 @@ from unittest.mock import patch
 from test_gemini_execution import FAKE_AGY_SCRIPT, _git, _init_repo
 from agent_bridge import config, send_binding
 from agent_bridge.backends import gemini_backend
-from agent_bridge.execution import aider_task, codex_review, codex_task, gemini_task
+from agent_bridge.execution import aider_task, codex_review, codex_task, gemini_task, job_source
 from agent_bridge.orchestration import autoroute, mcp
 from agent_bridge.orchestration.execution_queue import (
     ExecutionQueue, Harnesses, SubprocessHarnessExecutor, reserve_nothing,
@@ -67,6 +67,15 @@ lane._require_confinement = lambda *a, **kw: hostenv.LINUX_CONFINEMENT
 lane._sandboxed = lambda *a, **kw: SimpleNamespace(
     returncode=0, stdout=b"", stderr=b"", sandbox_backend="mocked",
     sandbox_profile_sha256="a"*64, duration_seconds=0.01)
+if {real_verify!r}:
+    def fixture_verify(command, tree, scratch, env, timeout, backend, **kwargs):
+        assert command == ["git", "diff", "--check"]
+        result = lane._run([str(lane._git_bin()), *command[1:]], cwd=tree, env=env, timeout=timeout)
+        result.sandbox_backend = "mocked"
+        result.sandbox_profile_sha256 = None
+        result.duration_seconds = 0.01
+        return result
+    lane._sandboxed = fixture_verify
 if {provider!r} == "codex":
     lane.codex_promotion.account_home = Path.home
 elif {provider!r} == "aider":
@@ -118,7 +127,7 @@ class DispatchTests(unittest.TestCase):
         self.overlay = self.root / "config.json"
         self.enterContext(patch.dict(os.environ, {config.CONFIG_ENV: str(self.overlay), "HOME": str(self.root)}))
 
-    def configure_lane(self, provider):
+    def configure_lane(self, provider, *, real_verify=False):
         self.provider = provider
         lane = Path(gemini_task.__file__).resolve()
         fake = self.root / provider
@@ -140,12 +149,66 @@ class DispatchTests(unittest.TestCase):
         fake.chmod(0o700)
         src = lane.parents[2]
         lane = self.root / "offline_harness.py"
-        lane.write_text(OFFLINE_HARNESS.format(src=str(src), provider=provider, fake=str(fake)))
+        lane.write_text(OFFLINE_HARNESS.format(src=str(src), provider=provider,
+                                               fake=str(fake), real_verify=real_verify))
         executor = SubprocessHarnessExecutor(Harnesses(
             python=Path(sys.executable), codex=lane, claude=lane, aider=lane, gemini=lane, codex_review=lane,
             claude_config_dir=store, gemini_review=lane,
             provider_executable=lambda _: str(fake)))
-        self.queue = ExecutionQueue(self.root / "queue", executor, model_reserved=reserve_nothing)
+        self.queue = ExecutionQueue(self.root / "queue", executor, model_reserved=reserve_nothing,
+                                    state_root=str(self.root))
+
+    def test_linked_checkout_dispatch_pins_and_verifies_its_own_base(self):
+        self.configure_lane("codex", real_verify=True)
+        linked = self.root / "linked"
+        _git(self.repo, "worktree", "add", "--quiet", "--detach", str(linked))
+        (linked / "app.py").write_text("linked base\n", encoding="utf-8")
+        _git(linked, "commit", "-qam", "linked base")
+        linked_base = _git(linked, "rev-parse", "HEAD")
+        self.assertNotEqual(linked_base, _git(self.repo, "rev-parse", "HEAD"))
+        registrations = _git(self.repo, "worktree", "list", "--porcelain")
+        self.overlay.write_text(json.dumps({"rulebook": {}}), encoding="utf-8")
+        path = Path(autoroute.policy_path(str(self.root)))
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"version": 1, "repos": {
+            str(self.repo): {"classification": "synthetic", "allowed_routes": ["codex"]},
+        }}), encoding="utf-8")
+        stage = {"state": "owned", "owner_id": "owner", "revision": 1,
+                 "owner_route": "codex", "item_id": "worktree", "stage": "implement"}
+        router = SimpleNamespace(get=lambda *_: stage, require_execution_presence=lambda _: None,
+                                 require_live_execution_binding=lambda *_, **__: stage,
+                                 clock=lambda: 100.0)
+        local = SimpleNamespace(allowed_task_types=(), backend_id="fixture")
+        tools = mcp.build_tools("claude", router, local, None, execution=self.queue, state_root=str(self.root))
+        job = tools["execution_dispatch"]["handler"]({
+            "provider": "codex", "repo": str(linked), "brief": str(self.brief), "base": "HEAD",
+            "model": "pro", "effort": "medium", "item_id": "worktree", "stage": "implement",
+            "owner_id": "owner", "stage_revision": 1, "verify_argv": [["git", "diff", "--check"]],
+        })
+        self.assertTrue(job["ok"], job)
+        directory = self.queue.root / job["job_id"]
+        request = json.loads((directory / "request.json").read_bytes())
+        self.assertEqual(request["repo"], str(linked))
+        self.assertEqual(request["base_commit"], linked_base)
+        manifest = json.loads((directory / "job-source-manifest.json").read_bytes())
+        self.assertEqual(manifest["commit"], linked_base)
+        self.assertEqual(job_source.verify_job_source(directory, manifest), [])
+
+        self.queue.run_once("worker")
+        result = self.queue.result(job["job_id"])
+        self.assertEqual(result["state"], "complete", result)
+        receipt = json.loads(next((directory / "harness").glob("*/receipt.json")).read_bytes())
+        self.assertTrue(receipt["source_integrity_match"])
+        self.assertEqual(receipt["job_source_checks"][-1], {"checkpoint": "after_cleanup", "reasons": []})
+        self.assertEqual([check["returncode"] for check in receipt["verification"]], [0])
+        patch = Path(result["patch"]["path"])
+        self.assertIn("-linked base", patch.read_text(encoding="utf-8"))
+        _git(linked, "apply", "--check", str(patch))
+        for kind in ("generation", "verification"):
+            self.assertTrue(receipt["cleanup"][f"{kind}_removed"])
+            self.assertFalse(Path(receipt["cleanup"][f"{kind}_worktree"]).exists())
+        self.assertEqual(_git(self.repo, "worktree", "list", "--porcelain"), registrations)
+        self.assertEqual(_git(linked, "status", "--porcelain"), "")
 
     def dispatch(self, kind, settings):
         self.overlay.write_text(json.dumps({"rulebook": settings}))

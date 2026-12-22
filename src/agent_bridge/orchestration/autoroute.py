@@ -8,7 +8,7 @@ for its own route and gets it.
 
 This module is the policy. It takes what the host can observe and what the
 operator has configured, and returns one route plus one reason code. It is
-pure: no database, no filesystem writes, no subprocess, no clock of its own.
+read-only: no database, no filesystem writes, no clock of its own.
 Everything it needs is passed in, so the same inputs always give the same
 decision and a receipt can be re-derived from the inputs recorded beside it.
 
@@ -34,8 +34,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import subprocess
 from dataclasses import dataclass, field, replace
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Mapping
 
 from .. import operator_settings
@@ -245,6 +247,32 @@ def _parse_local_first(document: object) -> LocalFirstConfig:
     return LocalFirstConfig(**kwargs)
 
 
+PROJECT_ACCESS_HINTS = {
+    "project_not_listed": "Verify the Git checkout and add its repository or parent folder to the routing policy.",
+    "route_not_allowed_for_project": "Add the requested route to this project's matching policy entry if appropriate.",
+    "classification_not_allowed_for_route": "Check this project's classification and the route's classification settings and opt-in.",
+}
+
+
+@dataclass(frozen=True)
+class ProjectAccess:
+    entry: RepoPolicy = RepoPolicy()
+    rule: str = "none"
+
+    def refusal(self, route: str, classifications: frozenset[str], *,
+                submitted_classification: str | None = None) -> dict[str, str]:
+        if self.rule == "none":
+            reason = "project_not_listed"
+        elif route not in self.entry.allowed_routes:
+            reason = "route_not_allowed_for_project"
+        elif (self.entry.classification not in classifications
+              or submitted_classification not in (None, self.entry.classification)):
+            reason = "classification_not_allowed_for_route"
+        else:
+            return {}
+        return {"reason": reason, "hint": PROJECT_ACCESS_HINTS[reason]}
+
+
 @dataclass(frozen=True)
 class Policy:
     """The operator's complete routing policy. Never agent-supplied.
@@ -329,6 +357,7 @@ class Policy:
     attended_apps: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: {
         "claude": ("/Applications/Claude.app",),
         "codex": ("/Applications/ChatGPT.app",)})
+    repo_roots: Mapping[Path, RepoPolicy] = field(default_factory=dict)
 
     def for_repo(self, repo: str) -> RepoPolicy:
         """The entry for ``repo``, matched on the real path, else the default."""
@@ -347,6 +376,69 @@ class Policy:
                 found = replace(inherited, allowed_routes=tuple(
                     route for route in inherited.allowed_routes if route == "local"))
         return found if found is not None else self.default
+
+    def for_explicit_repo(self, repo: str) -> ProjectAccess:
+        """Resolve access for a named Git checkout."""
+        try:
+            real = Path(os.path.realpath(repo))
+            main = _main_worktree(str(real))
+        except (OSError, ValueError):
+            return ProjectAccess()
+
+        project = Path(main) if main else real
+        if (not _verified_explicit_checkout(real, project)
+                or (main is not None and not _verified_explicit_checkout(project, project))):
+            return ProjectAccess()
+        project_entry = self.repos.get(str(project))
+        folder_entry = next((self.repo_roots[parent] for parent in project.parents
+                             if parent in self.repo_roots), None)
+        exact = self.repos.get(str(real))
+        if exact is not None:
+            main_entry = project_entry if project_entry is not None else folder_entry
+            if main and main_entry is not None and main_entry.classification == "client_derived" \
+                    and exact.classification in PEER_CLASSIFICATIONS:
+                exact = replace(exact, classification="client_derived")
+            return ProjectAccess(exact, "exact_entry")
+        if project_entry is not None:
+            return ProjectAccess(project_entry, "main_checkout")
+        if folder_entry is not None:
+            return ProjectAccess(folder_entry, "folder_rule")
+        return ProjectAccess()
+
+    def explicit_route_classifications(self, route: str,
+                                       client_derived_routes: frozenset[str]) -> frozenset[str]:
+        # Legacy opt-ins in the policy and execution config must agree.
+        enabled = "execution" in client_derived_routes
+        if enabled != ("execution" in self.client_derived_routes):
+            raise PolicyError("client_derived_routes_mismatch")
+        if route == "aider":
+            return AIDER_CLASSIFICATIONS
+        allowed = _peer_classifications(self, route, client_peer_enabled=enabled)
+        if not enabled:
+            allowed = allowed - {"client_derived"}
+        return allowed
+
+
+def _verified_explicit_checkout(repo: Path, main: Path) -> bool:
+    from ..execution import hostenv
+
+    marker = repo / ".git"
+    common = main / ".git"
+    # Git also accepts gitfiles that point to arbitrary repositories. The
+    # linked case must already have passed the registration check above.
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    try:
+        if marker.is_symlink() or common.is_symlink() or not common.is_dir():
+            return False
+        git = hostenv.resolve_git(env).resolve(strict=True)
+        output = subprocess.run(
+            [str(git), "--no-optional-locks", "rev-parse", "--show-toplevel", "--git-common-dir"],
+            cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            check=True, timeout=10, shell=False).stdout
+        top, git_common = map(Path, os.fsdecode(output).splitlines())
+        return top.resolve(strict=True) == repo and (repo / git_common).resolve(strict=True) == common
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def _main_worktree(repo: str) -> str | None:
@@ -853,6 +945,7 @@ def parse_policy(document: object) -> Policy:
             extract_globs=tuple(dict.fromkeys(extract_globs)),
             classify_globs=tuple(dict.fromkeys(classify_globs)),
             extract_document_separator=separator)
+    repo_roots = _parse_repo_roots(document.get("repo_roots", []))
     ceiling = document.get("max_local_load_ratio", DEFAULT_MAX_LOCAL_LOAD)
     if isinstance(ceiling, bool) or not isinstance(ceiling, (int, float)) or not 0 < ceiling <= 64:
         raise PolicyError("max_local_load_ratio must be a number above 0 and at most 64")
@@ -898,7 +991,7 @@ def parse_policy(document: object) -> Policy:
     # comment: the scaffold the installer writes uses ``_comment`` and
     # ``_example`` to show the shape, and JSON has nowhere else to put them.
     unknown_top = {key for key in document
-                   if not key.startswith("_")} - {"version", "repos",
+                   if not key.startswith("_")} - {"version", "repos", "repo_roots",
                                                   "max_local_load_ratio", "prefer",
                                                   "declared_available", "local_first",
                                                   "route_classifications",
@@ -928,7 +1021,7 @@ def parse_policy(document: object) -> Policy:
             raise PolicyError(f"attended_apps.{client} must be a list of at most 16 absolute app bundle paths")
         apps[client] = tuple(dict.fromkeys(values))
     local_first = _parse_local_first(document.get("local_first", {}))
-    return Policy(repos=repos, local_classifications=LOCAL_CLASSIFICATIONS,
+    return Policy(repos=repos, repo_roots=repo_roots, local_classifications=LOCAL_CLASSIFICATIONS,
                   peer_classifications=peer_classes,
                   client_derived_routes=frozenset(client_routes),
                   route_classifications=route_classifications,
@@ -937,6 +1030,33 @@ def parse_policy(document: object) -> Policy:
                   local_first=local_first, attended_apps=apps,
                   reserved_models=tuple(dict.fromkeys(
                       m.strip().casefold() for m in reserved)))
+
+
+def _parse_repo_roots(raw: object) -> dict[Path, RepoPolicy]:
+    if not isinstance(raw, list):
+        raise PolicyError("repo_roots must be a list")
+    roots: dict[Path, RepoPolicy] = {}
+    for rule in raw:
+        if not isinstance(rule, dict) or set(rule) != {"path", "classification", "allowed_routes"}:
+            raise PolicyError("each repo_roots rule requires path, classification and allowed_routes")
+        path = rule["path"]
+        if not isinstance(path, str) or "\0" in path:
+            raise PolicyError("repo_roots path must be an absolute path")
+        expanded = Path(os.path.expanduser(path))
+        if not expanded.is_absolute():
+            raise PolicyError("repo_roots path must be an absolute path")
+        folder = Path(os.path.realpath(expanded))
+        if folder == folder.parent or folder == Path(os.path.realpath(os.path.expanduser("~"))):
+            raise PolicyError("repo_roots cannot include a filesystem root or the home folder")
+        if folder in roots:
+            raise PolicyError("repo_roots contains a duplicate folder")
+        classification, routes = rule["classification"], rule["allowed_routes"]
+        if not isinstance(classification, str) or classification not in CLASSIFICATIONS:
+            raise PolicyError("repo_roots classification must be a known classification")
+        if not isinstance(routes, list) or any(not isinstance(r, str) or r not in ROUTES for r in routes):
+            raise PolicyError("repo_roots allowed_routes must be a list of known routes")
+        roots[folder] = RepoPolicy(classification, tuple(dict.fromkeys(routes)))
+    return roots
 
 
 def reserved_model_match(model: object, reserved: tuple[str, ...]) -> str | None:

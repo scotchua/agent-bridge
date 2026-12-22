@@ -108,10 +108,12 @@ class ExecutionAdmissionError(ValueError):
     """A dispatch request does not satisfy the execution-lane contract."""
 
     def __init__(self, reason: str, *, suggested_model: str | None = None,
-                 details: dict[str, Any] | None = None):
+                 details: dict[str, Any] | None = None,
+                 project_refusal: dict[str, str] | None = None):
         super().__init__(reason)
         self.suggested_model = suggested_model
         self.details = details
+        self.project_refusal = project_refusal
 
 
 def _work_profile(kind: str, value: object = _OMITTED) -> dict[str, str]:
@@ -1713,6 +1715,32 @@ class ExecutionQueue:
                 raise ExecutionAdmissionError("review_request_invalid")
             if author_provider == provider:
                 raise ExecutionAdmissionError("review_direction_invalid")
+        repo_path, brief_path = Path(repo), Path(brief)
+        if not repo_path.is_absolute() or not brief_path.is_absolute():
+            raise ExecutionAdmissionError("repo_and_brief_must_be_absolute")
+        # Bind the request to the resolved checkout so a later change to a
+        # caller's symlink cannot redirect the worker to a different checkout.
+        repo_path = Path(os.path.realpath(repo_path))
+        # Configured dispatchers must see the deny-by-default policy even
+        # when the file is missing. Standalone queues also use state_root
+        # for model selection and session metadata.
+        if self._resolver_state_root and (
+                self._stage_router is not None or self._require_stage_binding
+                or os.path.lexists(autoroute.policy_path(self._resolver_state_root))):
+            try:
+                policy = autoroute.load_policy(self._resolver_state_root)
+            except (OSError, ValueError) as exc:
+                raise ExecutionAdmissionError("classification_not_eligible") from exc
+            access = policy.for_explicit_repo(str(repo_path))
+            try:
+                allowed = policy.explicit_route_classifications(provider, self.client_derived_routes)
+            except autoroute.PolicyError as exc:
+                raise ExecutionAdmissionError(str(exc)) from exc
+            refusal = access.refusal(provider, allowed, submitted_classification=classification)
+            if refusal:
+                raise ExecutionAdmissionError("classification_not_eligible", project_refusal=refusal)
+        if not repo_path.is_dir() or not (repo_path / ".git").exists():
+            raise ExecutionAdmissionError("repo_invalid")
         if (classification not in ALLOWED_CLASSIFICATIONS
                 and not (classification == CLIENT_DERIVED
                          and "execution" in self.client_derived_routes)):
@@ -1720,24 +1748,6 @@ class ExecutionQueue:
         if (kind == "review" and classification == CLIENT_DERIVED
                 and client_derived_admitted is not True):
             raise ExecutionAdmissionError("client_derived_dispatch_not_admitted")
-        repo_path, brief_path = Path(repo), Path(brief)
-        if not repo_path.is_absolute() or not brief_path.is_absolute():
-            raise ExecutionAdmissionError("repo_and_brief_must_be_absolute")
-        if not repo_path.is_dir() or not (repo_path / ".git").exists():
-            raise ExecutionAdmissionError("repo_invalid")
-        # Resolved once, now, to the concrete directory: the value stored
-        # below is what run_once() eventually hands the harness subprocess as
-        # its cwd, on its own separate schedule well after this call returns.
-        # An adversarial review found that leaving repo unresolved let a
-        # caller point it through a symlink, get admitted (and classified)
-        # against the approved target, then repoint the symlink before the
-        # worker actually ran -- the classification check the caller went
-        # through (autoroute.Policy.for_repo, upstream in mcp.py) already
-        # resolves through realpath for this exact reason; resolving here too
-        # means both decisions name the same concrete directory, one an
-        # after-the-fact symlink swap cannot redirect. The brief is copied
-        # from the bytes read here and hashed for the launch-time check.
-        repo_path = Path(os.path.realpath(repo_path))
         if not brief_path.is_file() or brief_path.is_symlink():
             raise ExecutionAdmissionError("brief_invalid")
         brief_bytes = brief_path.read_bytes()
@@ -1779,16 +1789,6 @@ class ExecutionQueue:
         effort = self._clean_text(effort, "effort")
         profile = _work_profile(kind, work_profile)
         profile_key = f"{profile['kind']}.{profile['difficulty']}"
-        if provider == "gemini":
-            if self._resolver_state_root and (
-                    self._require_stage_binding
-                    or (Path(self._resolver_state_root) / "routing" / "routing-policy.json").is_file()):
-                try:
-                    policy = autoroute.load_policy(self._resolver_state_root)
-                except (OSError, ValueError, autoroute.PolicyError) as exc:
-                    raise ExecutionAdmissionError("classification_not_eligible") from exc
-                if provider not in policy.for_repo(str(repo_path)).allowed_routes:
-                    raise ExecutionAdmissionError("classification_not_eligible")
         requested_effort = effort
         replay = None
         if idempotency_key and model == "auto":

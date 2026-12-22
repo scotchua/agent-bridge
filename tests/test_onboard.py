@@ -31,6 +31,13 @@ def active_in(directory):
 
 
 class OnboardingTests(unittest.TestCase):
+    def test_routing_policy_scaffold_offers_gemini(self):
+        scaffold = json.loads(onboard._routing_policy_scaffold())
+        example = next(iter(scaffold["_example"].values()))
+        self.assertEqual(example["allowed_routes"], ["claude", "codex", "gemini"])
+        self.assertIn("allowed_routes: claude, codex, gemini", " ".join(scaffold["_comment"]))
+        self.assertEqual(scaffold["repos"], {})
+
     def test_shared_instructions_state_the_read_gate_before_the_local_worker(self):
         """Design section 2.7: the old single sentence ("use exact tools
         first, then an explicitly available local model...") is replaced by
