@@ -490,13 +490,29 @@ def _inspect_repo_worktrees(
         if not wt_path:
             continue
         wt_real = os.path.realpath(wt_path)
+        wt_dir = Path(wt_path)
         is_primary = wt_real == main_real
+        # Review harnesses use this exact worktree layout. It also identifies
+        # a worktree left behind before the review finished writing evidence.
+        if (not is_primary and wt_dir.name == "worktree"
+                and re.fullmatch(r"review-[0-9a-f]{32}", wt_dir.parent.name)):
+            continue
+        detached_under_job_root = wt_branch is None and any(_under_root(wt_real, root) for root in roots)
+        job_receipt = None
+        if wt_dir.name in {"generation-worktree", "verification-worktree"} or detached_under_job_root:
+            job_receipt = store.read_json_or_none(str(wt_dir.parent / "receipt.json"))
+        is_gemini_job = (isinstance(job_receipt, dict)
+                         and job_receipt.get("route") == "gemini-subscription-cli")
+        if (wt_branch is None and isinstance(job_receipt, dict)
+                and job_receipt.get("route") in ("codex-subscription-cli", "claude-subscription-cli",
+                                                 "codex", "claude", "aider")):
+            continue
         if any(_under_root(wt_real, ex) for ex in exclude_paths):
             continue
         is_detached_gemini = (
             not is_primary
             and wt_branch is None
-            and any(_under_root(wt_real, root) for root in roots)
+            and (is_gemini_job or detached_under_job_root)
         )
         is_relevant = (
             (wt_branch is not None and wt_branch.startswith("gemini/"))
@@ -505,7 +521,6 @@ def _inspect_repo_worktrees(
         )
         if not is_relevant:
             continue
-        wt_dir = Path(wt_path)
         dirty_paths: list[str] = []
         install_output: list[str] = []
         dirty_unknown = False
@@ -526,6 +541,7 @@ def _inspect_repo_worktrees(
             "path": wt_path,
             "is_primary": is_primary,
             "detached_gemini_worktree": is_detached_gemini,
+            "gemini_job_running": is_gemini_job and job_receipt.get("status") == "running",
             "branch": wt_branch,
             "head": head,
             "commits_ahead": commits_ahead,
@@ -751,7 +767,15 @@ def check_active_conflict(
     for reg in report.get("registered_sessions", []):
         if not isinstance(reg, Mapping):
             continue
-        if exclude_job_id and reg.get("last_job_id") == exclude_job_id:
+        last_job = reg.get("last_job_id")
+        if exclude_job_id and last_job == exclude_job_id:
+            continue
+        kind = reg.get("last_job_kind")
+        if kind is None and state_root and isinstance(last_job, str) and re.fullmatch(r"[0-9a-f]{32}", last_job):
+            request = store.read_json_or_none(str(Path(state_root) / "execution-queue" / last_job / "request.json"))
+            if isinstance(request, dict):
+                kind = request.get("kind")
+        if kind == "review":
             continue
         last_status = str(reg.get("last_status") or reg.get("state") or "").lower()
         sid = reg.get("session_id")
@@ -770,7 +794,7 @@ def check_active_conflict(
             continue
         # Uncommitted (or unreadable) work anywhere in a Gemini worktree means a
         # writer may be mid-edit, so it always blocks.
-        in_progress = wt["dirty_unknown"] or wt["dirty_count"] > 0
+        in_progress = wt.get("gemini_job_running") or wt["dirty_unknown"] or wt["dirty_count"] > 0
         # Committed work blocks only where the new job would compete with it:
         # the same target branch, or a detached bridge job worktree (whose
         # job may still be running). A clean, named branch that is ahead of

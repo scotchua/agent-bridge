@@ -86,6 +86,8 @@ _SAFE_EXECUTION_CODES = frozenset({
     "windows_wsl_configuration_missing",
     # The worker's own check of a harness patch (D2).
     "patch_hash_mismatch", "patch_outside_job", "patch_too_large", "patch_unreadable",
+    # Provider lanes and the per-job copy of the brief.
+    "brief_snapshot_invalid", "execution_provider_mismatch", "execution_slot_home_unavailable",
     # Worker status and restart requests in PR #69 (I2).
     "execution_worker_restart_request_unavailable",
     "execution_worker_status_unavailable",

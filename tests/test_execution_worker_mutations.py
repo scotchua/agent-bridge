@@ -121,7 +121,8 @@ class ConfiguredQueueMutationTests(unittest.TestCase):
         cfg = SimpleNamespace(execution_queue_root=Path("invented-queue"),
                               state_root=Path("invented-state"),
                               capacity_db=Path("invented-capacity.sqlite3"),
-                              client_derived_routes=frozenset())
+                              client_derived_routes=frozenset(),
+                              execution_jobs_per_provider={"claude": 2, "codex": 3, "gemini": 2})
         with mock.patch.object(worker, "load", return_value=cfg), \
              mock.patch.object(worker, "select_executor", return_value=object()), \
              mock.patch.object(worker.autoroute, "model_reserved_for", return_value=lambda _: False), \
@@ -130,9 +131,10 @@ class ConfiguredQueueMutationTests(unittest.TestCase):
              mock.patch.object(worker, "ExecutionQueue") as queue_type:
             self.assertIs(worker._configured_queue("invented-config.json"),
                           queue_type.return_value)
+        self.assertEqual(queue_type.call_args.kwargs["jobs_per_provider"], cfg.execution_jobs_per_provider)
         self.assertTrue(queue_type.call_args.kwargs["recover_interrupted"])
         # The configured worker always rechecks the live stage binding.
-        router_type.assert_called_once_with(cfg.capacity_db)
+        router_type.assert_called_once_with(cfg.capacity_db, existing_only=True)
         self.assertIs(queue_type.call_args.kwargs["stage_router"], router_type.return_value)
         self.assertTrue(queue_type.call_args.kwargs["require_stage_binding"])
 
@@ -147,12 +149,15 @@ class RunMutationTests(unittest.TestCase):
         cfg = SimpleNamespace(execution_queue_root=queue_root or Path("invented-queue"),
                               **config_values)
         queue.queued_providers.return_value = set()
+        queue.claim_next.return_value = mock.Mock(provider="codex")
+        queue.execute_claim.return_value = {"job_id": "job-invented", "state": "done"}
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(mock.patch.object(worker, "load", return_value=cfg))
         stack.enter_context(mock.patch.object(worker, "WorkerLock", return_value=contextlib.nullcontext()))
         stack.enter_context(mock.patch.object(worker.store, "file_lock", return_value=contextlib.nullcontext()))
         stack.enter_context(mock.patch.object(worker, "_configured_queue", return_value=queue))
+        stack.enter_context(mock.patch.object(worker.revision, "record"))
         quick = stack.enter_context(mock.patch.object(
             drift, "quick_check", return_value=status or {
                 "changed": list(changed), "blocking_changed": list(changed), "checked_at": 100.0,
@@ -170,31 +175,33 @@ class RunMutationTests(unittest.TestCase):
 
     def test_once_reports_drift_holds_and_dispatches_under_worker_id(self):
         queue = mock.Mock()
-        queue.run_once.side_effect = [
-            {"job_id": "job-invented", "state": "done"},
-            AssertionError("once mode dispatched twice")]
         quick, attention, signals = self._context(queue, ("codex", "claude"))
+        queue.queued_providers.return_value = {"codex", "claude", "aider"}
         output = io.StringIO()
-        with mock.patch.object(drift, "requalify_on_detect") as requalify, contextlib.redirect_stdout(output):
+        with (mock.patch.object(worker, "readiness_holds", return_value={}),
+              mock.patch.object(drift, "requalify_on_detect") as requalify,
+              contextlib.redirect_stdout(output)):
             result = worker.run("invented-config.json", once=True, interval=1,
                                 worker_id="worker-invented")
         self.assertEqual(result, 0)
         self.assertEqual(output.getvalue(), "job-invented done\n")
-        quick.assert_called_once_with("invented-config.json", force_refresh=False)
+        providers = {"codex", "claude", "aider"}
+        self.assertEqual(quick.call_args_list, [
+            mock.call("invented-config.json", force_refresh=False),
+            mock.call("invented-config.json", force_refresh=False, providers=providers),
+        ])
         attention.assert_called_once()
         requalify.assert_called_once()
         queue.hold_dependencies.assert_called_once_with(
-            {"codex": "codex", "claude": "claude"}, drift_status={
-                "changed": ["codex", "claude"], "blocking_changed": ["codex", "claude"], "checked_at": 100.0,
-                "cache_age_seconds": 0.0})
-        queue.run_once.assert_called_once_with("worker-invented",
-                                               allowed_providers=set())
+            {"codex": "codex", "claude": "claude"}, providers=providers, drift_status=mock.ANY)
+        queue.claim_next.assert_called_once_with("worker-invented", allowed_providers={"aider"})
+        queue.execute_claim.assert_called_once_with(queue.claim_next.return_value)
         self.assertEqual(signals.call_count, 4)
 
     def test_compatible_bump_dispatches_and_requalifies(self):
         queue = mock.Mock()
         queue.queued_providers.return_value = {"codex"}
-        queue.run_once.return_value = {"job_id": "job-invented", "state": "done"}
+        queue.execute_claim.return_value = {"job_id": "job-invented", "state": "done"}
         status = {"changed": ["codex"], "blocking_changed": [], "attention": []}
         self._context(queue, status=status)
         queue.queued_providers.return_value = {"codex"}
@@ -202,8 +209,8 @@ class RunMutationTests(unittest.TestCase):
              mock.patch.object(drift, "requalify_on_detect") as requalify, \
              contextlib.redirect_stdout(io.StringIO()):
             worker.run("invented-config.json", once=True, interval=1, worker_id="worker-invented")
-        queue.hold_dependencies.assert_called_once_with({}, drift_status=status)
-        queue.run_once.assert_called_once_with("worker-invented", allowed_providers={"codex"})
+        queue.hold_dependencies.assert_called_once_with({}, drift_status=status, providers=queue.queued_providers.return_value)
+        queue.claim_next.assert_called_once_with("worker-invented", allowed_providers={"codex"})
         requalify.assert_called_once_with("invented-config.json", status)
 
     def test_missing_isolation_flag_holds_queued_provider(self):
@@ -214,12 +221,13 @@ class RunMutationTests(unittest.TestCase):
         with mock.patch.object(worker, "readiness_holds", return_value={}), \
              mock.patch.object(drift, "requalify_on_detect"), contextlib.redirect_stdout(io.StringIO()):
             worker.run("invented-config.json", once=True, interval=1)
-        queue.hold_dependencies.assert_called_once_with({"codex": "codex"}, drift_status=status)
-        queue.run_once.assert_not_called()
+        queue.hold_dependencies.assert_called_once_with(
+            {"codex": "codex"}, drift_status=status, providers={"codex"})
+        queue.claim_next.assert_not_called()
 
     def test_moved_only_status_does_not_hold_or_block_dispatch(self):
         queue = mock.Mock()
-        queue.run_once.return_value = {"job_id": "job-invented", "state": "done"}
+        queue.execute_claim.return_value = {"job_id": "job-invented", "state": "done"}
         status = {"ok": True, "changed": [], "moved": ["codex"], "attention": []}
         self._context(queue, status=status)
         queue.queued_providers.return_value = {"codex"}
@@ -229,8 +237,8 @@ class RunMutationTests(unittest.TestCase):
             result = worker.run("invented-config.json", once=True, interval=1,
                                 worker_id="worker-invented")
         self.assertEqual(result, 0)
-        queue.hold_dependencies.assert_called_once_with({}, drift_status=status)
-        queue.run_once.assert_called_once_with("worker-invented", allowed_providers={"codex"})
+        queue.hold_dependencies.assert_called_once_with({}, drift_status=status, providers=queue.queued_providers.return_value)
+        queue.claim_next.assert_called_once_with("worker-invented", allowed_providers={"codex"})
 
     def test_foreign_config_cannot_start_requalification_from_worker_loop(self):
         home = self.root / "home"; home.mkdir()
@@ -242,13 +250,15 @@ class RunMutationTests(unittest.TestCase):
         status = {"changed": ["claude"], "inventory": {
             "executables": {"claude": {"path": "/tmp/claude", "version": "new", "sha256": "new"}},
             "ollama": {}, "gemma": {"delegate": {}, "validator": {}}}}
-        queue = mock.Mock(); queue.run_once.return_value = None
+        queue = mock.Mock()
         self._context(queue, status=status)
+        queue.queued_providers.return_value = {"claude"}
         outcomes: list[dict] = []
         original = drift.requalify_on_detect
         def observe(*args, **kwargs):
             result = original(*args, **kwargs); outcomes.append(result); return result
-        with mock.patch.dict(os.environ, {"HOME": str(home)}, clear=False), \
+        with mock.patch.object(worker, "readiness_holds", return_value={}), \
+             mock.patch.dict(os.environ, {"HOME": str(home)}, clear=False), \
              mock.patch.dict(os.environ, {}, clear=False), \
              mock.patch.object(drift, "requalify_on_detect", side_effect=observe), \
              mock.patch.object(drift.subprocess, "Popen") as spawn, \
@@ -263,6 +273,7 @@ class RunMutationTests(unittest.TestCase):
         queue = mock.Mock()
         status = {"changed": [], "checked_at": 200.0, "cache_age_seconds": 0.0}
         quick, attention, _ = self._context(queue, status=status)
+        queue.queued_providers.return_value = {"aider"}
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             result = worker.run("invented-config.json", once=False, interval=1,
@@ -271,8 +282,8 @@ class RunMutationTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "drift_refresh_complete\n")
         quick.assert_called_once_with("invented-config.json", force_refresh=True)
         attention.assert_called_once_with(None, status)
-        queue.hold_dependencies.assert_called_once_with({}, drift_status=status)
-        queue.run_once.assert_not_called()
+        queue.hold_dependencies.assert_called_once_with({}, drift_status=status, providers=queue.queued_providers.return_value)
+        queue.claim_next.assert_not_called()
 
     def test_refresh_keeps_a_readiness_hold_while_login_is_unproved(self):
         queue = mock.Mock()
@@ -287,8 +298,8 @@ class RunMutationTests(unittest.TestCase):
         self.assertEqual(result, 0)
         probe.assert_called_once_with(mock.ANY, {"claude"})
         queue.hold_dependencies.assert_called_once_with(
-            {"claude": worker.READINESS_UNAVAILABLE}, drift_status=status)
-        queue.run_once.assert_not_called()
+            {"claude": worker.READINESS_UNAVAILABLE}, drift_status=status, providers={"claude"})
+        queue.claim_next.assert_not_called()
 
     def test_refresh_requests_running_worker_without_dispatching(self):
         queue = mock.Mock()
@@ -307,11 +318,10 @@ class RunMutationTests(unittest.TestCase):
         marker = queue_root / worker.REFRESH_REQUEST_NAME
         self.assertTrue(marker.is_file())
         self.assertEqual(os.stat(marker).st_mode & 0o777, 0o600)
-        queue.run_once.assert_not_called()
+        queue.claim_next.assert_not_called()
 
     def test_marker_forces_refresh_and_clears_hold_in_one_worker_pass(self):
         queue = mock.Mock()
-        queue.run_once.return_value = None
         queue_root = self.root / "queue"
         queue_root.mkdir(mode=0o700)
         marker = queue_root / worker.REFRESH_REQUEST_NAME
@@ -319,10 +329,11 @@ class RunMutationTests(unittest.TestCase):
         marker.chmod(0o600)
         status = {"changed": [], "checked_at": 200.0, "cache_age_seconds": 0.0}
         quick, _, _ = self._context(queue, status=status, queue_root=queue_root)
+        queue.queued_providers.return_value = {"aider"}
         self.assertEqual(worker.run("invented-config.json", once=True,
                                     interval=1, worker_id="worker-invented"), 0)
         quick.assert_called_once_with("invented-config.json", force_refresh=True)
-        queue.hold_dependencies.assert_called_once_with({}, drift_status=status)
+        queue.hold_dependencies.assert_called_once_with({}, drift_status=status, providers=queue.queued_providers.return_value)
         self.assertFalse(marker.exists())
 
     def test_symlinked_refresh_marker_is_not_followed(self):
@@ -354,21 +365,17 @@ class RunMutationTests(unittest.TestCase):
     def test_stop_signal_ends_loop_and_restores_handlers(self):
         queue = mock.Mock()
         _, _, signals = self._context(queue)
+        queue.queued_providers.return_value = {"aider"}
 
-        def run_once(_identity, **_kwargs):
-            if queue.run_once.call_count > 1:
-                self.fail("worker ran after stop signal")
+        def claim_next(_identity, **_kwargs):
             handler = signals.call_args_list[0].args[1]
             handler(worker.signal.SIGTERM, None)
             return None
 
-        queue.run_once.side_effect = run_once
-        with mock.patch.object(worker.time, "sleep",
-                               side_effect=[None, AssertionError("worker did not stop")]) as sleep:
-            self.assertEqual(worker.run("invented-config.json", once=False,
-                                        interval=1, worker_id="worker-invented"), 0)
-        self.assertEqual(queue.run_once.call_count, 1)
-        sleep.assert_called_once_with(1)
+        queue.claim_next.side_effect = claim_next
+        self.assertEqual(worker.run("invented-config.json", once=False,
+                                    interval=1, worker_id="worker-invented"), 0)
+        queue.claim_next.assert_called_once()
         self.assertEqual(signals.call_args_list[-2].args,
                          (worker.signal.SIGTERM, "previous"))
         self.assertEqual(signals.call_args_list[-1].args,
@@ -378,7 +385,7 @@ class RunMutationTests(unittest.TestCase):
         """The same queued route is held before claim, then released on login."""
 
         queue = mock.Mock()
-        queue.run_once.return_value = {"job_id": "same-job", "state": "complete"}
+        queue.execute_claim.return_value = {"job_id": "same-job", "state": "complete"}
         self._context(queue, claude_config_dir=Path("/invented/claude-home"))
         queue.queued_providers.return_value = {"claude"}
         signed_in = {"state": "signed_in", "authMethod": "claude.ai",
@@ -391,32 +398,30 @@ class RunMutationTests(unittest.TestCase):
                 first = worker.run("invented-config.json", once=True, interval=1,
                                    worker_id="worker-invented")
             self.assertEqual(first, 0)
-            # ``run_once`` is the only worker path that can invoke the
-            # provider harness. It was never reached while auth was absent.
-            queue.run_once.assert_not_called()
+            # No claim is made while auth is absent.
+            queue.claim_next.assert_not_called()
             queue.hold_dependencies.assert_called_once_with(
-                {"claude": worker.READINESS_UNAVAILABLE}, drift_status=mock.ANY)
+                {"claude": worker.READINESS_UNAVAILABLE}, drift_status=mock.ANY, providers={"claude"})
 
             with contextlib.redirect_stdout(io.StringIO()):
                 second = worker.run("invented-config.json", once=True, interval=1,
                                     worker_id="worker-invented")
         self.assertEqual(second, 0)
-        queue.run_once.assert_called_once_with("worker-invented",
+        queue.claim_next.assert_called_once_with("worker-invented",
                                                allowed_providers={"claude"})
         self.assertEqual(queue.hold_dependencies.call_args_list[-1].args[0], {})
 
-    def test_late_unprobed_provider_is_held_and_cannot_be_claimed(self):
+    def test_late_unprobed_provider_cannot_be_claimed_in_this_pass(self):
         queue = mock.Mock()
         queue.queued_providers.side_effect = [{"claude"}, {"claude", "codex"}]
-        queue.run_once.return_value = {"job_id": "claude-job", "state": "complete"}
+        queue.execute_claim.return_value = {"job_id": "claude-job", "state": "complete"}
         self._context(queue)
         with mock.patch.object(worker, "readiness_holds", return_value={}):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(worker.run("invented-config.json", once=True,
                                             interval=1, worker_id="worker-invented"), 0)
-        queue.hold_dependencies.assert_called_once_with(
-            {"codex": worker.READINESS_UNAVAILABLE}, drift_status=mock.ANY)
-        queue.run_once.assert_called_once_with("worker-invented",
+        queue.hold_dependencies.assert_called_once_with({}, drift_status=mock.ANY, providers={"claude"})
+        queue.claim_next.assert_called_once_with("worker-invented",
                                                allowed_providers={"claude"})
 
     def test_refused_codex_admission_holds_the_queued_job(self):
@@ -435,8 +440,8 @@ class RunMutationTests(unittest.TestCase):
                                                 interval=1, worker_id="worker-invented"), 0)
         auth.assert_not_called()
         queue.hold_dependencies.assert_called_once_with(
-            {"codex": worker.READINESS_UNAVAILABLE}, drift_status=mock.ANY)
-        queue.run_once.assert_not_called()
+            {"codex": worker.READINESS_UNAVAILABLE}, drift_status=mock.ANY, providers={"codex"})
+        queue.claim_next.assert_not_called()
 
 
 class ReadinessMutationTests(unittest.TestCase):

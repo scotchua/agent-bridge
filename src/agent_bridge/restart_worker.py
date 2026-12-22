@@ -23,6 +23,8 @@ def _running_jobs(queue_root: str) -> int | None:
     try:
         report = ExecutionQueue(queue_root, None, recover_interrupted=False,
                                 model_reserved=reserve_nothing).state_report()
+        if report.get("queue_health_receipt_unreadable"):
+            return None
         return int(report.get("running", 0))
     except (OSError, ValueError, TypeError):
         return None
@@ -53,7 +55,7 @@ def _is_new_worker(previous: dict[str, object] | None,
 def restart(config_path: str | None = None, *, home: str | None = None,
             wait: float | None = None, sleep: Callable[[float], None] = time.sleep,
             clock: Callable[[], float] = time.monotonic) -> str:
-    """Restart only an installed, idle worker. It never signals a running job."""
+    """Request an installed worker to exit after its active jobs finish."""
     if wait is not None and (not math.isfinite(wait) or wait < 0):
         return "restart_worker_refused:wait_invalid"
     resolved = drift.discover_config(config_path, home=home)
@@ -73,33 +75,25 @@ def restart(config_path: str | None = None, *, home: str | None = None,
     restart_lock = str(cfg.execution_queue_root / ".execution-restart.lock")
     status_path = str(cfg.execution_queue_root / "execution-worker-status.json")
     previous = _worker_status(status_path)
-    while True:
-        try:
-            with store.file_lock(restart_lock, timeout=0):
-                running = _running_jobs(str(cfg.execution_queue_root))
-                if running == 0:
-                    store.atomic_write_json(str(request_path), {"restart": True})
-                    break
-        except TimeoutError:
-            # A worker pass has the short hand-off lock.  Do not wait for a
-            # provider run, and do not turn lock contention into an unsafe
-            # "queue unavailable" verdict.
-            running = 1
-        except OSError:
-            return "restart_worker_refused:queue_status_unavailable"
-        if running is None:
-            return "restart_worker_refused:queue_status_unavailable"
-        if wait is None or clock() >= deadline:
-            return "restart_worker_refused:execution_running"
-        sleep(min(0.2, max(0.0, deadline - clock())))
-    # A request is not a restart.  The old worker exits only at its next idle
-    # pass, and KeepAlive starts the replacement.  Confirm that replacement
-    # from its own fresh marker before saying it happened.
+    try:
+        with store.file_lock(restart_lock, timeout=0 if wait is None else 10):
+            running = _running_jobs(str(cfg.execution_queue_root)) if wait is None else 0
+            if running is None:
+                return "restart_worker_refused:queue_status_unavailable"
+            if running:
+                return "restart_worker_refused:execution_running"
+            store.atomic_write_json(str(request_path), {"restart": True})
+    except TimeoutError:
+        return "restart_worker_refused:execution_running"
+    except OSError:
+        return "restart_worker_refused:queue_status_unavailable"
+    # KeepAlive starts the replacement after the old worker drains. Confirm
+    # the new process marker before reporting a completed restart.
     remaining = max(0.0, deadline - clock()) if wait is not None else 0.0
     confirmation_deadline = clock() + _CONFIRM_SECONDS + remaining
     nudged = False
     while clock() < confirmation_deadline:
-        if _is_new_worker(previous, _worker_status(status_path)):
+        if not request_path.exists() and _is_new_worker(previous, _worker_status(status_path)):
             return "restart_worker_restarted"
         if not request_path.exists() and not nudged:
             status = delegation.launch_agent_status(os.path.abspath(home or os.path.expanduser("~")))
@@ -126,7 +120,7 @@ def main(argv: list[str] | None = None, *, out: Callable[[str], None] = print) -
     outcome = restart(args.config, home=args.home, wait=args.wait)
     messages = {
         "restart_worker_restarted": "Execution worker restarted.",
-        "restart_worker_requested": "Execution worker restart was requested; it will exit at its next idle pass.",
+        "restart_worker_requested": "Execution worker restart was requested; it will exit after its active jobs finish.",
         "restart_worker_not_installed": "Execution worker is not installed; nothing was restarted.",
         "restart_worker_refused:execution_running": "Execution worker was not restarted because an execution job is running.",
         "restart_worker_refused:queue_status_unavailable": "Execution worker was not restarted because queue status is unavailable.",

@@ -43,6 +43,7 @@ except ImportError:  # Invoked directly by the execution worker.
     from agent_bridge.backends import gemini_backend
     from agent_bridge.execution import claude_task, codex_task, gemini_exec_tool_gate, verify_policy
 
+from agent_bridge.execution import slot_home
 from agent_bridge.random_id import random_hex_id
 
 
@@ -127,6 +128,7 @@ def _env(worktree: Path | None = None, *, readonly: bool = False) -> dict[str, s
         ):
             if os.environ.get(key):
                 env[key] = os.environ[key]
+    env.update(slot_home.child_env("gemini"))
     for banned in BANNED_ENV_KEYS:
         env.pop(banned, None)
     if worktree is not None:

@@ -3233,6 +3233,13 @@ def _attended_ceiling_override(client: str, repo: str, task_type: str, state_roo
             if lease > now:
                 if (stage.get("owner_route") != client
                         or stage.get("owner_id") != autodecide.owner_id_for(client)):
+                    # An earlier decision of this client stays open only for
+                    # the job queued on it. That is not a handoff, and it must
+                    # not lock the attended session out until the job ends.
+                    if (stage.get("owner_id") == autodecide.owner_id_for(client)
+                            and stage.get("handoff_assignment") != stage.get("assignment")
+                            and router.holds_queued_job(item, candidate)):
+                        continue
                     return None
                 own_stage = candidate
     return Decision("allow", "own_ceiling_override_attended",

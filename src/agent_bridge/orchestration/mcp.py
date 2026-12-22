@@ -155,10 +155,14 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             return {"ok": False, "error": "owner_reserved"}
         return call(method, args)
 
+    def assign_stage(**binding):
+        evidence = execution.stage_job_evidence if execution else None
+        return router.assign(**binding, execution_jobs=evidence)
+
     def claim_stage(args: dict[str, Any]) -> dict[str, Any]:
         if args.get("paid_fallback", False) is not False:
             return {"ok": False, "error": "paid_fallback_forbidden"}
-        return stage_call(router.assign, {**args, "paid_fallback": False}, claim_assign, reserve=True)
+        return stage_call(assign_stage, {**args, "paid_fallback": False}, claim_assign, reserve=True)
 
     def call(method: Callable[..., dict[str, Any] | None], args: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -738,8 +742,11 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                                       "local_queue": queue.state_report(),
                                       "disabled_for_quality": sorted(quality.disabled_types(queue.state_root, queue.backend_id)),
                                       "execution_queue": execution.state_report() if execution else {"disabled": 1},
+                                      "execution_lanes": execution.lane_status() if execution else {},
+                                      **(execution.wait_report() if execution else {}),
                                       "execution_worker": revision.read_record(
                                           str(execution.root / "execution-worker-status.json"))
+                                      | {"state": execution.worker_state()}
                                       if execution else {"code_revision": "unavailable", "code_stale": True},
                                       **(revision_status() if revision_status is not None else {})},
         },
@@ -851,12 +858,10 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             if state_root is None:
                 return {"ok": False, "error": "execution_dispatch_unavailable:no_state_root"}
             try:
-                current = router.get(args.get("item_id"), args.get("stage"))
                 provider = args.get("provider")
-                if (current["state"] != "owned" or current["owner_id"] != args.get("owner_id")
-                        or current["owner_route"] != provider
-                        or current["revision"] != args.get("stage_revision")):
-                    raise RoutingError("execution_stage_binding_invalid")
+                current = router.require_live_execution_binding(
+                    args.get("item_id"), args.get("stage"), owner_id=args.get("owner_id"),
+                    route=provider, revision=args.get("stage_revision"))
                 try:
                     policy = autoroute.load_policy(state_root)
                 except (OSError, ValueError, autoroute.PolicyError) as exc:
@@ -1038,12 +1043,15 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             if state_root is None:
                 return {"ok": False, "error": "review_dispatch_unavailable:no_state_root"}
             try:
-                current = router.get(args.get("item_id"), args.get("stage"))
                 provider = args.get("provider")
-                if (current["state"] != "owned" or current["owner_id"] != args.get("owner_id")
-                        or current["owner_route"] != provider
-                        or current["revision"] != args.get("stage_revision")):
-                    raise RoutingError("review_stage_binding_invalid")
+                try:
+                    current = router.require_live_execution_binding(
+                        args.get("item_id"), args.get("stage"), owner_id=args.get("owner_id"),
+                        route=provider, revision=args.get("stage_revision"))
+                except RoutingError as exc:
+                    if str(exc) == "execution_stage_binding_invalid":
+                        raise RoutingError("review_stage_binding_invalid") from None
+                    raise
                 base_sha, head_sha = _commit(args["repo"], args["base"]), _commit(args["repo"], args["head"])
                 if base_sha is None or head_sha is None:
                     return {"ok": False, "error": "review_dispatch_refused:range_invalid"}
@@ -1083,7 +1091,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 result = call(execution.submit, {
                     "caller": caller, "classification": repo_policy.classification,
                     "verify_argv": [], "paid_fallback": False, "kind": "review",
-                    "author_provider": author,
+                    "author_provider": author, "stage_assignment": current.get("assignment"),
                     "client_derived_admitted": repo_policy.classification == "client_derived", **args,
                     "reserved_models": policy.reserved_models})
             except (RoutingError, TypeError, ValueError) as exc:

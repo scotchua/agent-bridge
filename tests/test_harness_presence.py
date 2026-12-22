@@ -269,6 +269,7 @@ class HarnessPresenceTests(unittest.TestCase):
         service = Service(self.root / "local")
         execution = SimpleNamespace(client_derived_routes=frozenset(), root=self.root / "execution",
                                     submit=mock.Mock(return_value={"job_id": "synthetic"}),
+                                    stage_job_evidence=mock.Mock(return_value=(False, [])),
                                     status=mock.Mock(), result=mock.Mock())
         state = self.root / "state"
         state.mkdir()

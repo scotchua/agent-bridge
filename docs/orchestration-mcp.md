@@ -33,17 +33,20 @@ only worker is the on-device model, so it accepts `client_derived` text, but
 only when the operator has set up a client-data health check (see
 [Client-derived text and the local lane](#client-derived-text-and-the-local-lane)).
 Caller identity comes from `--caller`; it is not accepted from tool input.
-Expired stage leases require reconciliation outside this MCP surface, so a
-caller cannot seize a stage merely because time passed.
+An expired lease requires reconciliation. A queued or running execution job
+less than 24 hours old protects its current assignment from expiration-based
+takeover.
 
 ## Operator stage reconciliation
 
 The automatic gate denies writes touching a repository whose live automatic
 stage is in `reconcile_required` with `stage_reconciliation_required`. Its
 reason names the repository, item and stage and directs the operator here.
-Retrying or signing in will not release the hold, and an assistant must not
-release it itself. The audit counts this as an expected operator hold rather
-than a mechanism failure.
+An expired or reconciling stage can be reclaimed with `stage_claim` when the
+queue identifies at least one job for that assignment, every job bound to the
+stage is terminal, and all provider processes are accounted for. The ledger
+records the job IDs as release evidence. Other cases still require operator
+reconciliation.
 
 Run `agent-bridge-admin stage-reconcile` to list live stages requiring
 reconciliation, without task text. Before releasing one, confirm that its
@@ -252,14 +255,80 @@ bin/agent-bridge-execution-worker --config /absolute/private/orchestration.json
 
 For an explicit foreground check, `--once` processes at most one queued job and
 exits. It is safe to run on an empty queue. A queue-wide advisory lock prevents
-a foreground check and a background worker from running together. On restart,
-any job whose provider send may have started is marked `blocked` for manual
-reconciliation and is never automatically sent again.
+a foreground check and a background worker from running together. On macOS
+and Linux, Claude, Codex, Gemini and Aider can run independently. Reviews use
+the reviewer's lane. Within a provider the worker claims the oldest eligible
+job first, breaking ties by job ID. A job held at launch by an active Gemini
+session gets a durable 60-second retry time so other jobs can proceed. After
+an unreadable stage ledger the job is retried every 5 seconds and keeps its
+place in the lane. After three such retries it also waits 60 seconds and lets
+other jobs proceed.
+
+Set `execution_jobs_per_provider` in the orchestration configuration to
+control simultaneous jobs. For example, `{"codex": 3, "gemini": 2}` permits
+three Codex jobs, two Gemini jobs and one each for Claude and Aider. Each
+value must be an integer from 1 through 3 and defaults to 1. Windows runs
+one job in total. Restart the worker after changing the limits.
+
+Slot 1 keeps the existing login. Before enabling slots 2 or 3, provision
+the same authorized subscription independently in each extra CLI home.
+Use `~/.agent-bridge/execution-slots/<provider>/<number>` as the CLI's
+`HOME` for that sign-in only. Create these directories with mode `0700`.
+Keep the worker's own account home unchanged. The worker creates missing
+directories empty and never copies tokens or session files. It checks each
+free store before claiming work. If no eligible store can prove login,
+queued work stays on a dependency hold.
+
+* Codex uses `CODEX_HOME=$HOME/.agent-bridge/codex-home` relative to each
+  CLI home. Slot 1 still shares this store with consultation. All slots use
+  the same verified launcher and promotion lock.
+* Claude uses `CLAUDE_CONFIG_DIR=$HOME/.agent-bridge/claude-home` under each
+  CLI home and disables session persistence. If configured, each harness
+  reads the same subscription setup token from the account keychain.
+* Gemini uses `agy login` in each CLI home. The bridge's locked session
+  registry records which slot owns a conversation. Follow-ups wait for that
+  store even if the concurrency limit later drops.
+* Aider uses a fresh home and history per job. Its existing spend lock
+  serializes paid generation and metering for the shared key.
+
+Every job has private worktrees and a short private temporary folder, removed
+when the job's processes are gone. A process whose exit cannot
+be confirmed keeps its store unavailable. Independent jobs can use a free
+store, which also needs a working login. Slot selection isolates the CLI
+paths supplied by the bridge. Vendor use of system keychains, background
+services or files outside these paths has not been verified offline.
+
+Dispatch and `execution_status` report a queued job's one-based
+`lane_position`, `running_ahead`, `queued_ahead`, `wait_seconds` and
+`wait_reason`. The position counts queued jobs in the same lane. The reason
+is one of `lane_busy`, `dependency_hold`, `active_session_conflict`,
+`draining` or `worker_not_running`. A claim deferred at launch also shows
+`retry_at`. These counts and timings omit other jobs' task details.
+`orchestration_status` reports active jobs by lane, the longest wait per
+provider, and an attention line for each provider with a wait over 60 minutes.
+
+Dispatch requires a live stage lease. At launch, the worker can extend the
+lease of a numbered assignment to cover the total job and cleanup time.
+The stage must still be owned by the same owner and route, with the same
+assignment, no archive marker, and a job age under 24 hours. Requests without
+an assignment number retain the exact revision and live-lease checks.
+The extension leaves the stage revision unchanged. New jobs use a private,
+hashed snapshot of the brief.
+
+A restart request, SIGTERM, or SIGINT stops new claims and lets active jobs
+finish. `restart-worker --wait SECONDS` writes the drain request immediately.
+The worker stays in `draining` until every active job has finished, and a
+replacement honors a request left by an interrupted worker. Without
+`--wait`, a restart request is refused while jobs are running. Recovery holds
+any job whose provider send may have started. If process cleanup is uncertain,
+the affected job reports `orphaned_harness_unresolved`.
 
 A compatible CLI update is advisory and queued jobs can continue. A missing
 executable, failed version check, or missing or unverifiable isolation flags
 holds jobs for that provider. Login readiness and admission checks still apply.
-The worker also schedules requalification when enabled.
+The worker keeps its full drift and shared attention checks on their regular
+interval even when idle. Provider-scoped results only update queue holds. The
+worker also schedules requalification when enabled.
 
 To refresh a drift hold after repairing a dependency, run the worker with
 `--refresh`. It repeats the free version and help checks and updates holds, but
@@ -290,8 +359,8 @@ operator reconciliation instead of submitting another job under a new key.
 After a merge, fast-forward the checkout first. Then run
 `python setup_bridge.py doctor`: it reports the revision loaded by the
 execution worker and lists any stale client-owned MCP servers. Run
-`python setup_bridge.py restart-worker` once the execution queue is idle; it
-refuses rather than interrupting a running job. Finally restart the sessions
+`python setup_bridge.py restart-worker` when idle, or add `--wait SECONDS`
+to drain active jobs before restarting. Finally restart the sessions
 doctor lists, or use `/reload-plugins` where the client supports it. Stdio MCP
 servers belong to those clients and are only reported here, never restarted by
 the bridge.

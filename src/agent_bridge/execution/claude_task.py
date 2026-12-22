@@ -15,6 +15,7 @@ except ImportError:  # The orchestration worker invokes this file directly.
     from agent_bridge.orchestration import windows_privacy as wpv
     from agent_bridge.execution import claude_config, hostenv, job_source, verification_diagnostics, verify_policy
 
+from agent_bridge.execution import slot_home
 from agent_bridge.random_id import random_hex_id
 
 from agent_bridge.rulebook import attach as rulebook_attach
@@ -179,10 +180,11 @@ def _env(claude_config_dir:Path|None=None):
         # Keep bare _env() useful for git-only helpers without consulting the
         # Keychain (and without adding credentials to those helpers).
         e.update(claude_token.child_auth_env())
+    e.update(slot_home.child_env("claude"))
     return e
 
 def _checked_config_dir(value:Path|None):
-    try: return claude_config.checked_config_dir(value)
+    try: return claude_config.checked_config_dir(value,home=slot_home.child_home("claude"))
     except claude_config.ConfigDirError as exc: raise TaskError(str(exc)) from None
 
 def _git(repo:Path,*args:str,timeout:int=30,env=None):

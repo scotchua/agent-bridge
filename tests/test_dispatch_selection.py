@@ -205,6 +205,8 @@ class DispatchTests(unittest.TestCase):
         self.stage = dict(state="owned", owner_id="owner", revision=1,
                           owner_route="codex", author_route="claude")
         router = SimpleNamespace(get=lambda *_: self.stage, require_execution_presence=lambda *_: None,
+                                 require_live_execution_binding=lambda *_, **__: {
+                                     **self.stage, "assignment": 1},
                                  clock=lambda: 100)
         local = SimpleNamespace(allowed_task_types=(), backend_id="fixture")
         self.tools = mcp.build_tools("claude", router, local, None,
@@ -328,6 +330,9 @@ class DispatchTests(unittest.TestCase):
         self.assertTrue(job["ok"], job)
         self.assertEqual((job["model"], job["tier"]), ("second", "standard"))
         self.assertIn("top", job["step_down_reason"])
+        # Without its assignment a waiting review's claim can expire in the queue.
+        request = json.loads((self.queue.root / job["job_id"] / "request.json").read_text(encoding="utf-8"))
+        self.assertEqual(request["stage_assignment"], 1)
 
     def test_omission_both_tools_and_durable_receipts(self):
         for tool, kind, extra in (("execution_dispatch", "production", {}),

@@ -164,7 +164,8 @@ class DispatchTests(unittest.TestCase):
                                  "mechanical_ok": False}}}))
             stage = {"state": "owned", "owner_id": "owner", "revision": 1,
                      "owner_route": self.provider, "author_route": caller}
-            router = SimpleNamespace(get=lambda item, stage_name: stage)
+            router = SimpleNamespace(get=lambda item, stage_name: stage,
+                                     require_live_execution_binding=lambda *args, **kwargs: stage)
             local = SimpleNamespace(allowed_task_types=(), backend_id="fixture")
             tools = mcp.build_tools(caller, router, local, None, execution=self.queue, state_root=str(self.root))
             # Seed a rejected draw in the non-pinned (review) queue branch.

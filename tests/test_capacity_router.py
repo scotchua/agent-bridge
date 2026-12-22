@@ -203,6 +203,29 @@ class CapacityRouterTests(unittest.TestCase):
                                     expected_revision=renewed["revision"])
         self.assertEqual(done["state"], "complete")
 
+    def test_launched_lease_survives_renewal_and_expiry_cleanup(self):
+        self.capacity("claude")
+        self.router.register("a", "build", allowed_routes=["claude"])
+        row = self.router.assign("a", "build", owner_id="owner", lease_seconds=10, expected_revision=0)
+        renewed = self.router.renew("a", "build", owner_id="owner", lease_seconds=5,
+                                    expected_revision=row["revision"])
+        self.assertEqual(renewed["lease_until"], self.clock() + 5)  # Shortening is allowed before launch.
+        self.router.require_live_execution_binding(
+            "a", "build", owner_id="owner", route="claude", revision=renewed["revision"],
+            assignment=row["assignment"], launch=(self.clock(), 500))
+        deadline = self.clock() + 500
+        renewed = self.router.renew("a", "build", owner_id="owner", lease_seconds=5,
+                                    expected_revision=renewed["revision"])
+        self.assertEqual(renewed["lease_until"], deadline)
+        with self.assertRaisesRegex(RoutingError, "lease_unexpired"):
+            self.router.complete("a", "build", owner_id="owner",
+                                 expected_revision=renewed["revision"], require_expired=True)
+        self.assertEqual(self.router.get("a", "build")["state"], "owned")
+        self.clock.now = deadline
+        done = self.router.complete("a", "build", owner_id="owner",
+                                    expected_revision=renewed["revision"], require_expired=True)
+        self.assertEqual(done["state"], "complete")
+
     def test_assignment_advances_for_every_nonrenewal_transition(self):
         self.capacity("claude")
         registered = self.router.register("a", "build", allowed_routes=["claude"])

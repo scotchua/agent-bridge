@@ -223,6 +223,7 @@ jobs:
           # assertions inside go through the platform ACL check there rather
           # than being skipped.
           python3 -m unittest discover -s tests -p "test_execution_worker.py"
+          python3 -m unittest discover -s tests -p "test_execution_lanes.py"
 
       # These used to be macOS-only, because both harnesses hard-coded the
       # standalone Command Line Tools git path and refused any non-Darwin host

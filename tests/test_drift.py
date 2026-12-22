@@ -654,6 +654,21 @@ class IsolatedDriftTests(unittest.TestCase):
         self.assertEqual(report["attention"], ["Run setup_bridge.py doctor once to record a baseline."])
         self.assertTrue(report["ok"])
 
+    def test_refresh_clears_every_scope_of_the_same_setup(self) -> None:
+        drift._quick_cache.clear()
+        gone = self.inventory()
+        found = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        with mock.patch.object(drift, "discover_config", return_value=str(self.config)), \
+             mock.patch.object(drift, "_help_has_flags", return_value={"ok": True}), \
+             mock.patch.object(drift, "_claude_help_has_flags", return_value={"ok": True}):
+            with mock.patch.object(drift, "inventory", return_value=gone):
+                held = drift.quick_check(str(self.config), home=str(self.home), providers={"codex"})
+            self.assertEqual(held["blocking_changed"], ["codex"])
+            with mock.patch.object(drift, "inventory", return_value=found):
+                drift.quick_check(str(self.config), home=str(self.home), force_refresh=True)
+                after = drift.quick_check(str(self.config), home=str(self.home), providers={"codex"})
+        self.assertNotEqual(after["blocking_reasons"].get("codex"), {"reason": "provider_missing"})
+
     def quick_with_baseline(self, current: dict, baseline: dict, *, config: str) -> dict:
         drift._quick_cache.clear()
         with mock.patch.object(drift, "inventory", return_value=current), \

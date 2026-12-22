@@ -535,6 +535,13 @@ def eligible_handoff_peers(signal: Signal, policy: Policy) -> list[str]:
 _eligible_handoff_peers = eligible_handoff_peers
 
 
+def allowed_job_routes(repo: str, policy: Policy) -> frozenset[str]:
+    """Routes the policy still lets a queued job for ``repo`` use, whatever their capacity."""
+    entry = policy.for_repo(repo)
+    return frozenset(route for route in entry.allowed_routes
+                     if entry.classification in _peer_classifications(policy, route))
+
+
 def handoff_peer_allowed(signal: Signal, policy: Policy) -> bool:
     """Whether any peer may receive an over-ceiling handoff now."""
     return bool(eligible_handoff_peers(signal, policy))

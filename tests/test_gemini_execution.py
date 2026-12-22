@@ -794,6 +794,8 @@ class GeminiTaskAndQueueE2ETests(unittest.TestCase):
                 self.assertIsNotNone(sess)
                 self.assertEqual(sess["last_job_id"], job1)
 
+                # Launch can extend the lease and advance its revision.
+                claim = router.get("item-1", "impl")
                 # Follow-up dispatch via parent_job_id automatically resumes gem-sess-001
                 brief2 = tpath / "brief2.md"
                 brief2.write_text("Follow up edit.", encoding="utf-8")
@@ -1190,6 +1192,7 @@ class Round2RegressionTests(unittest.TestCase):
             self.assertTrue(forced_true["ok"], forced_true)
             self.assertTrue(json.loads((q_root / forced_true["job_id"] / "request.json").read_text(encoding="utf-8"))["check_active_sessions"])
             eq.run_once("w-drain")
+            clm = router.get("item-g1", "impl")
             ok_mcp = tools["execution_dispatch"]["handler"]({
                 "provider": "gemini", "repo": str(repo), "brief": str(brief), "base": base_sha,
                 "model": "pro", "effort": "medium", "target_branch": "gemini/g6",

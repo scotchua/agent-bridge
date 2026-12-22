@@ -37,6 +37,7 @@ from .orchestration.ceiling_override import OVERRIDE_LEAD_SECONDS
 
 
 ROUTES = frozenset({"claude", "codex", "gemini", "local", "aider"})
+MAX_QUEUED_JOB_AGE_SECONDS = 24 * 3600
 TERMINAL_STATES = frozenset({"complete", "blocked"})
 
 #: The longest window one capacity observation may claim.  Matched to the
@@ -93,19 +94,19 @@ class CapacityObservation:
 class StageRouter:
     """SQLite-backed assignment ledger with one owner per item/stage.
 
-    Lease expiry is only a signal to reconcile.  It never releases ownership.
-    A caller must make and record a liveness-safe inactive-owner assertion
-    before the stage can be assigned again.
+    Expiry requires reconciliation unless the execution queue proves that
+    the previous assignment has only terminal jobs and no surviving process.
     """
 
     def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time,
                  harness_probe: Callable[[str], bool] | None = None,
-                 read_only: bool = False,
+                 read_only: bool = False, existing_only: bool = False,
                  override_dir: Path | str | None = None,
                  override_owner_uid: int = 0,
                  override_trust_root: Path | str | None = None):
         self.path = Path(path)
         self.read_only = read_only
+        self.existing_only = existing_only
         self.clock = clock
         # Injected only by the broker's composition root, never from a tool.
         self._harness_probe = harness_probe
@@ -113,13 +114,14 @@ class StageRouter:
         self._override_dir = None if override_dir is None else Path(override_dir)
         self._override_owner_uid = override_owner_uid
         self._override_trust_root = None if override_trust_root is None else Path(override_trust_root)
-        if not read_only:
+        if not read_only and not existing_only:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        if self.read_only:
-            target = self.path.resolve().as_uri() + "?mode=ro"
+        if self.read_only or self.existing_only:
+            mode = "ro" if self.read_only else "rw"
+            target = self.path.resolve().as_uri() + f"?mode={mode}"
             db = sqlite3.connect(target, timeout=5.0, isolation_level=None, uri=True)
         else:
             db = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
@@ -592,7 +594,8 @@ class StageRouter:
 
     def assign(self, item_id: str, stage: str, *, owner_id: str,
                lease_seconds: float, expected_revision: int,
-               paid_fallback: bool = False) -> dict:
+               paid_fallback: bool = False,
+               execution_jobs: Callable[[Mapping, float], tuple[bool, list[str]]] | None = None) -> dict:
         if paid_fallback:
             raise RoutingError("paid_fallback_forbidden")
         if not owner_id or lease_seconds <= 0:
@@ -601,14 +604,16 @@ class StageRouter:
         # transaction. Terminal stages remain terminal without any probe.
         snapshot = self.get(item_id, stage)
         failures = {}
-        if (snapshot["state"] == "pending" and snapshot["revision"] == expected_revision
-                and snapshot["archived_at"] is None):
+        if (snapshot["revision"] == expected_revision and snapshot["archived_at"] is None
+                and (snapshot["state"] == "pending"
+                     or (execution_jobs is not None and self._needs_reconciliation(snapshot, self.clock())
+                         and execution_jobs(snapshot, self.clock())[1]))):
             routes = [route for route in snapshot["preferred_routes"]
                       if not snapshot["is_review"] or route != snapshot["author_route"]]
             failures = self._refresh_harness_presence(routes)
-        now = self.clock()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
             row = self._row(db, item_id, stage)
             if row["archived_at"] is not None:
                 db.execute("ROLLBACK")
@@ -619,8 +624,18 @@ class StageRouter:
             if row["state"] in TERMINAL_STATES:
                 db.execute("ROLLBACK")
                 raise RoutingError("stage_terminal")
-            if row["state"] == "owned":
-                if row["lease_until"] is not None and row["lease_until"] < now:
+            protected, evidence = False, []
+            if execution_jobs is not None and self._needs_reconciliation(row, now):
+                protected, evidence = execution_jobs(row, now)
+            if evidence:
+                db.execute("""UPDATE stages SET state='pending',owner_id=NULL,owner_route=NULL,
+                    lease_until=NULL,revision=revision+1,assignment=assignment+1,
+                    updated_at=? WHERE item_id=? AND stage=?""", (now, item_id, stage))
+                self._event(db, item_id, stage, "reconciled_release", owner_id,
+                            {"owner_id": row["owner_id"], "owner_route": row["owner_route"],
+                             "execution_job_ids": evidence})
+            elif row["state"] == "owned":
+                if self._needs_reconciliation(row, now) and not protected:
                     db.execute("""UPDATE stages SET state='reconcile_required',revision=revision+1,
                         assignment=assignment+1,
                         updated_at=? WHERE item_id=? AND stage=?""", (now, item_id, stage))
@@ -628,10 +643,8 @@ class StageRouter:
                                 owner_id, {"previous_owner": row["owner_id"]})
                     db.execute("COMMIT")
                     raise RoutingError("liveness_reconciliation_required")
-                db.execute("ROLLBACK")
                 raise RoutingError("already_owned")
-            if row["state"] == "reconcile_required":
-                db.execute("ROLLBACK")
+            elif row["state"] == "reconcile_required":
                 raise RoutingError("liveness_reconciliation_required")
             fresh, enforced = self._route_availability(db, now)
             allowed = json.loads(row["allowed_routes"])
@@ -685,8 +698,16 @@ class StageRouter:
             if row["state"] != "owned" or row["owner_id"] != owner_id:
                 db.execute("ROLLBACK")
                 raise RoutingError("not_owner")
+            lease_until = now + lease_seconds
+            # A renewal may shorten a lease, but not below a launched job's deadline.
+            launched = db.execute("""SELECT detail FROM events WHERE item_id=? AND stage=?
+                AND event='execution_lease_extended' ORDER BY id DESC LIMIT 1""", (item_id, stage)).fetchone()
+            if launched:
+                detail = json.loads(launched["detail"])
+                if detail["assignment"] == row["assignment"]:
+                    lease_until = max(lease_until, detail["lease_until"])
             db.execute("UPDATE stages SET lease_until=?,revision=revision+1,updated_at=? WHERE item_id=? AND stage=?",
-                       (now + lease_seconds, now, item_id, stage))
+                       (lease_until, now, item_id, stage))
             self._event(db, item_id, stage, "renewed", owner_id, {})
             db.execute("COMMIT")
         return self.get(item_id, stage)
@@ -717,7 +738,8 @@ class StageRouter:
         return self.get(item_id, stage)
 
     def complete(self, item_id: str, stage: str, *, owner_id: str,
-                 expected_revision: int) -> dict:
+                 expected_revision: int, require_expired: bool = False,
+                 keep_queued: bool = False) -> dict:
         now = self.clock()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -731,6 +753,12 @@ class StageRouter:
             if row["state"] != "owned" or row["owner_id"] != owner_id:
                 db.execute("ROLLBACK")
                 raise RoutingError("not_owner")
+            if require_expired and row["lease_until"] is not None and row["lease_until"] > now:
+                db.execute("ROLLBACK")
+                raise RoutingError("lease_unexpired")
+            if keep_queued and self._holds_queued_job(db, row, now):
+                db.execute("ROLLBACK")
+                raise RoutingError("stage_has_queued_job")
             db.execute("""UPDATE stages SET state='complete',lease_until=NULL,
                 revision=revision+1,assignment=assignment+1,updated_at=? WHERE item_id=? AND stage=?""",
                        (now, item_id, stage))
@@ -747,6 +775,10 @@ class StageRouter:
                     AND event='blocked' ORDER BY id DESC LIMIT 1""", (item_id, stage)).fetchone()
                 if event:
                     result["blocked_reason_detail"] = json.loads(event["detail"]).get("blocked_reason_detail", {})
+        return self._stage_view(result)
+
+    @staticmethod
+    def _stage_view(result: dict) -> dict:
         result["allowed_routes"] = json.loads(result["allowed_routes"])
         result["preferred_routes"] = json.loads(result["preferred_routes"])
         result["is_review"] = bool(result["is_review"])
@@ -808,17 +840,71 @@ class StageRouter:
             db.execute("COMMIT")
         return plan
 
-    def require_live_execution_binding(self, item_id: object, stage: object, *,
-                                       owner_id: object, route: object,
-                                       revision: object,
-                                       assignment: object | None = None) -> dict:
-        """Return one current execution binding, or refuse without changing it.
+    @staticmethod
+    def _needs_reconciliation(row: Mapping, now: float) -> bool:
+        return (row["state"] == "reconcile_required"
+                or (row["state"] == "owned" and row["lease_until"] is not None
+                    and row["lease_until"] < now))
 
-        A queued execution request is only an observation of a stage binding.
-        It cannot renew a lease, reconcile an expired owner, or otherwise
-        change stage ownership merely because a worker happened to reach it.
-        The execution worker calls this directly before it starts a provider.
+    @staticmethod
+    def _holds_queued_job(db: sqlite3.Connection, row: Mapping, now: float) -> bool:
+        """Whether a job published on this exact assignment is still queued or running.
+
+        A record that exists but cannot be read counts as a live job: keeping
+        the stage costs one more stage, and losing it costs the job.
         """
+        for event in db.execute("""SELECT detail FROM events WHERE item_id=? AND stage=?
+                AND event='execution_job_queued' AND at>?""",
+                                (row["item_id"], row["stage"], now - MAX_QUEUED_JOB_AGE_SECONDS)):
+            detail = json.loads(event["detail"])
+            if detail["assignment"] != row["assignment"]:
+                continue
+            try:
+                receipt = json.loads(Path(detail["receipt"]).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                return True
+            if not isinstance(receipt, dict) or receipt.get("state") in ("queued", "running"):
+                return True
+        return False
+
+    def holds_queued_job(self, item_id: str, stage: str) -> bool:
+        with self._db() as db:
+            return self._holds_queued_job(db, self._row(db, item_id, stage), self.clock())
+
+    @contextmanager
+    def execution_admission(self, item_id: object, stage: object, *, receipt: Path, **binding):
+        """Serialize final queue publication with assignment and reconciliation."""
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = self._check_execution_binding(db, item_id, stage, **binding)
+            if binding.get("assignment") is not None:
+                self._event(db, current["item_id"], current["stage"], "execution_job_queued",
+                            current["owner_id"], {"assignment": current["assignment"],
+                                                  "receipt": str(receipt)})
+            yield
+            db.execute("COMMIT")
+
+    def require_live_execution_binding(self, item_id: object, stage: object, *,
+                                       owner_id: object, route: object, revision: object,
+                                       assignment: object | None = None,
+                                       launch: tuple[float, int] | None = None) -> dict:
+        """Validate a binding and, for numbered launches, extend its lease."""
+        with self._db() as db:
+            if launch is not None and assignment is not None:
+                db.execute("BEGIN IMMEDIATE")
+            current = self._check_execution_binding(
+                db, item_id, stage, owner_id=owner_id, route=route, revision=revision,
+                assignment=assignment, launch=launch)
+            if launch is not None and assignment is not None:
+                db.execute("COMMIT")
+            return self._stage_view(current)
+
+    def _check_execution_binding(self, db: sqlite3.Connection, item_id: object,
+                                 stage: object, *, owner_id: object, route: object,
+                                 revision: object, assignment: object | None = None,
+                                 launch: tuple[float, int] | None = None) -> dict:
         if (not isinstance(item_id, str) or not item_id
                 or not isinstance(stage, str) or not stage
                 or not isinstance(owner_id, str) or not owner_id
@@ -829,25 +915,32 @@ class StageRouter:
                     (isinstance(assignment, bool) or not isinstance(assignment, int)
                      or assignment < 0))):
             raise RoutingError("execution_stage_binding_invalid")
-        current = self.get(item_id, stage)
-        lease_until = current.get("lease_until")
+        current = dict(self._row(db, item_id, stage))
+        lease_until = current["lease_until"]
         now = self.clock()
-        if (current.get("item_id") != item_id or current.get("stage") != stage
-                or current.get("state") != "owned"
-                or current.get("owner_id") != owner_id
-                or current.get("owner_route") != route
-                # Old queued requests lack an assignment generation.  They
-                # fail closed with the original exact-revision rule.  New
-                # requests bind to the assignment, so same-owner renewals do
-                # not invalidate them while every ownership transition does.
-                or (current.get("revision") != revision if assignment is None
-                    else current.get("assignment") != assignment)
-                or isinstance(lease_until, bool)
-                or not isinstance(lease_until, (int, float))
-                or not math.isfinite(lease_until)
-                or not isinstance(now, (int, float)) or isinstance(now, bool)
-                or not math.isfinite(now) or lease_until < now):
+        if (current["state"] != "owned" or current["archived_at"] is not None
+                or current["owner_id"] != owner_id or current["owner_route"] != route
+                or (current["revision"] != revision if assignment is None
+                    else current["assignment"] != assignment)
+                or not _finite_number(lease_until) or not _finite_number(now)):
             raise RoutingError("execution_stage_binding_invalid")
+        if launch is None or assignment is None:
+            if lease_until < now:
+                raise RoutingError("execution_stage_binding_invalid")
+            return current
+        submitted_at, duration = launch
+        if (not _finite_number(submitted_at) or not 0 <= now - submitted_at < MAX_QUEUED_JOB_AGE_SECONDS
+                or type(duration) is not int or duration <= 0):
+            raise RoutingError("execution_stage_binding_invalid")
+        deadline = now + duration
+        if deadline > lease_until:
+            # The revision stays put: ownership did not change, and the owner
+            # must still be able to complete the stage it dispatched from.
+            db.execute("""UPDATE stages SET lease_until=?,updated_at=?
+                WHERE item_id=? AND stage=?""", (deadline, now, item_id, stage))
+            self._event(db, item_id, stage, "execution_lease_extended", owner_id,
+                        {"assignment": assignment, "lease_until": deadline}, at=now)
+            current.update(lease_until=deadline, updated_at=now)
         return current
 
     def report(self) -> dict:
@@ -896,6 +989,10 @@ class StageRouter:
                 "SELECT item_id,stage,blocked_reason FROM stages WHERE state='blocked' "
                 "AND archived_at IS NULL ORDER BY item_id,stage")]
         return {"states": states, "capacity": capacities, "blocked": blocked}
+
+
+def _finite_number(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def validate_observation(observation: CapacityObservation, now: float) -> None:
