@@ -750,6 +750,262 @@ class IsolatedDriftTests(unittest.TestCase):
             report = self.quick_with_baseline(current, baseline, config=str(self.config))
             self.assertIn("codex", report["blocking_changed"])
 
+    def test_quick_check_retries_timed_out_codex_exec_help_once_with_retry_timeout(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current = json.loads(json.dumps(baseline))
+        calls: list[tuple[list[str], int]] = []
+        exec_attempts = 0
+
+        def fake_run(argv, *, cwd, text, timeout=20, env=None):
+            nonlocal exec_attempts
+            calls.append((list(argv), timeout))
+            if argv[-2:] == ["exec", "--help"]:
+                exec_attempts += 1
+                if exec_attempts == 1:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return completed(" ".join(drift.CODEX_FLAGS))
+            if argv[-3:] == ["exec", "resume", "--help"]:
+                return completed(" ".join(drift.CODEX_FLAGS))
+            if argv[-1:] == ["--help"]:
+                return completed(" ".join(drift.CLAUDE_FLAGS))
+            return completed()
+
+        drift._quick_cache.clear()
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "_read_baseline", return_value=baseline), \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)), \
+             mock.patch.object(drift, "_bridge", return_value=None), \
+             mock.patch.object(drift, "_run", side_effect=fake_run):
+            report = drift.quick_check(str(self.config), home=str(self.home))
+        self.assertEqual(report["blocking_changed"], [])
+        self.assertEqual(report["blocking_reasons"], {})
+        exec_calls = [timeout for argv, timeout in calls if argv[-2:] == ["exec", "--help"]]
+        self.assertEqual(exec_calls, [drift.QUICK_CHECK_TIMEOUT, drift.PROBE_RETRY_TIMEOUT])
+        self.assertEqual(drift.PROBE_RETRY_TIMEOUT, 10)
+
+    def test_quick_check_codex_exec_help_both_timeouts_blocks_and_uses_short_cache(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current = json.loads(json.dumps(baseline))
+        now = [100.0]
+        exec_calls: list[int] = []
+
+        def fake_run(argv, *, cwd, text, timeout=20, env=None):
+            if argv[-2:] == ["exec", "--help"]:
+                exec_calls.append(timeout)
+                raise subprocess.TimeoutExpired(argv, timeout)
+            if argv[-1:] == ["--help"]:
+                return completed(" ".join(drift.CLAUDE_FLAGS))
+            return completed()
+
+        drift._quick_cache.clear()
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "_read_baseline", return_value=baseline), \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)), \
+             mock.patch.object(drift, "_bridge", return_value=None), \
+             mock.patch.object(drift, "_run", side_effect=fake_run), \
+             mock.patch.object(drift.time, "monotonic", side_effect=lambda: now[0]):
+            first = drift.quick_check(str(self.config), home=str(self.home))
+            now[0] = 129.0
+            cached = drift.quick_check(str(self.config), home=str(self.home))
+            now[0] = 131.0
+            reprobed = drift.quick_check(str(self.config), home=str(self.home))
+        self.assertEqual(first["blocking_changed"], ["codex"])
+        self.assertEqual(first["blocking_reasons"], {
+            "codex": {"reason": "provider_probe_failed", "probe": "exec_help", "cause": "timeout"},
+        })
+        self.assertEqual(cached["blocking_reasons"], first["blocking_reasons"])
+        self.assertEqual(cached["cache_age_seconds"], 29.0)
+        self.assertEqual(reprobed["cache_age_seconds"], 0.0)
+        self.assertEqual(exec_calls, [
+            drift.QUICK_CHECK_TIMEOUT, drift.PROBE_RETRY_TIMEOUT,
+            drift.QUICK_CHECK_TIMEOUT, drift.PROBE_RETRY_TIMEOUT,
+        ])
+        self.assertEqual(drift.PROBE_FAILURE_CACHE_SECONDS, 30.0)
+
+    def test_quick_check_version_probe_retry_recovers_before_changes(self) -> None:
+        codex = self.home / "codex"
+        claude = self.home / "claude"
+        codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        claude.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        def clean_runner(argv, **kwargs):
+            if argv == [str(codex), "--version"]:
+                return completed("codex-cli 1.0\n")
+            if argv == [str(claude), "--version"]:
+                return completed("1.0\n")
+            return completed()
+
+        with mock.patch.object(drift, "_executable", side_effect=lambda name, _: str(codex) if name == "codex" else str(claude) if name == "claude" else None), \
+             mock.patch.object(drift, "_codex_native_identity", return_value=("vendor_tree_v1", "tree")), \
+             mock.patch.object(drift, "_ollama", return_value={}), \
+             mock.patch.object(drift, "_hook_state", return_value={}), \
+             mock.patch.object(drift, "_bridge", return_value=None):
+            baseline = drift.inventory(str(self.config), home=str(self.home), bridge=None, runner=clean_runner)
+
+        codex_version_timeouts: list[int] = []
+
+        def flaky_run(argv, *, cwd, text, timeout=20, env=None):
+            if argv == [str(codex), "--version"]:
+                codex_version_timeouts.append(timeout)
+                if len(codex_version_timeouts) == 1:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return completed("codex-cli 1.0\n")
+            if argv == [str(claude), "--version"]:
+                return completed("1.0\n")
+            if argv in ([str(codex), "exec", "--help"], [str(codex), "exec", "resume", "--help"]):
+                return completed(" ".join(drift.CODEX_FLAGS))
+            if argv == [str(claude), "--help"]:
+                return completed(" ".join(drift.CLAUDE_FLAGS))
+            return completed()
+
+        drift._quick_cache.clear()
+        with mock.patch.object(drift, "_executable", side_effect=lambda name, _: str(codex) if name == "codex" else str(claude) if name == "claude" else None), \
+             mock.patch.object(drift, "_codex_native_identity", return_value=("vendor_tree_v1", "tree")), \
+             mock.patch.object(drift, "_ollama", return_value={}), \
+             mock.patch.object(drift, "_hook_state", return_value={}), \
+             mock.patch.object(drift, "_bridge", return_value=None), \
+             mock.patch.object(drift, "_read_baseline", return_value=baseline), \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)), \
+             mock.patch.object(drift, "_run", side_effect=flaky_run):
+            report = drift.quick_check(str(self.config), home=str(self.home))
+        self.assertEqual(codex_version_timeouts, [drift.QUICK_CHECK_TIMEOUT, drift.PROBE_RETRY_TIMEOUT])
+        self.assertNotIn("codex", report["changed"])
+        self.assertNotIn("codex", report["blocking_changed"])
+        self.assertEqual(report["blocking_reasons"], {})
+        self.assertEqual(report["inventory"]["executables"]["codex"]["version"], "codex-cli 1.0")
+
+    def test_quick_check_missing_flag_has_no_retry_and_uses_normal_cache(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current = json.loads(json.dumps(baseline))
+        now = [100.0]
+        help_calls: list[tuple[list[str], int]] = []
+        partial_codex = " ".join(flag for flag in drift.CODEX_FLAGS if flag != "--ignore-rules")
+
+        def fake_run(argv, *, cwd, text, timeout=20, env=None):
+            if argv[-2:] == ["exec", "--help"] or argv[-3:] == ["exec", "resume", "--help"]:
+                help_calls.append((list(argv), timeout))
+                return completed(partial_codex)
+            if argv[-1:] == ["--help"]:
+                return completed(" ".join(drift.CLAUDE_FLAGS))
+            return completed()
+
+        drift._quick_cache.clear()
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "_read_baseline", return_value=baseline), \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)), \
+             mock.patch.object(drift, "_bridge", return_value=None), \
+             mock.patch.object(drift, "_run", side_effect=fake_run), \
+             mock.patch.object(drift.time, "monotonic", side_effect=lambda: now[0]):
+            first = drift.quick_check(str(self.config), home=str(self.home))
+            now[0] = 131.0
+            cached = drift.quick_check(str(self.config), home=str(self.home))
+            now[0] = 700.0
+            reprobed = drift.quick_check(str(self.config), home=str(self.home))
+        self.assertEqual(first["blocking_changed"], ["codex"])
+        self.assertEqual(first["blocking_reasons"], {"codex": {"reason": "provider_flags_missing"}})
+        self.assertEqual(cached["cache_age_seconds"], 31.0)
+        self.assertEqual(reprobed["cache_age_seconds"], 0.0)
+        self.assertEqual([timeout for _, timeout in help_calls], [drift.QUICK_CHECK_TIMEOUT] * 4)
+
+    def test_quick_check_missing_executable_reports_provider_missing_with_no_retry(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current = self.inventory(codex=None, claude=self.home / "claude")
+        calls: list[list[str]] = []
+
+        def fake_run(argv, *, cwd, text, timeout=20, env=None):
+            calls.append(list(argv))
+            if argv[-1:] == ["--help"]:
+                return completed(" ".join(drift.CLAUDE_FLAGS))
+            return completed()
+
+        drift._quick_cache.clear()
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "_read_baseline", return_value=baseline), \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)), \
+             mock.patch.object(drift, "_bridge", return_value=None), \
+             mock.patch.object(drift, "_run", side_effect=fake_run):
+            report = drift.quick_check(str(self.config), home=str(self.home))
+        self.assertEqual(report["blocking_changed"], ["codex"])
+        self.assertEqual(report["blocking_reasons"], {"codex": {"reason": "provider_missing"}})
+        self.assertFalse(any("codex" in argv[0] for argv in calls))
+
+    def test_quick_check_changed_version_with_good_help_changes_without_blocking(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current = json.loads(json.dumps(baseline))
+        current["executables"]["codex"]["version"] = "2"
+
+        def fake_run(argv, *, cwd, text, timeout=20, env=None):
+            if "codex" in argv[0]:
+                return completed(" ".join(drift.CODEX_FLAGS))
+            return completed(" ".join(drift.CLAUDE_FLAGS))
+
+        drift._quick_cache.clear()
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "_read_baseline", return_value=baseline), \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)), \
+             mock.patch.object(drift, "_bridge", return_value=None), \
+             mock.patch.object(drift, "_run", side_effect=fake_run):
+            report = drift.quick_check(str(self.config), home=str(self.home))
+        self.assertEqual(report["changed"], ["codex"])
+        self.assertEqual(report["blocking_changed"], [])
+        self.assertEqual(report["blocking_reasons"], {})
+
+    def test_quick_check_claude_timeout_retry_and_short_cache(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current = json.loads(json.dumps(baseline))
+        claude_timeouts: list[int] = []
+
+        def recover_run(argv, *, cwd, text, timeout=20, env=None):
+            if "claude" in argv[0] and argv[-1:] == ["--help"]:
+                claude_timeouts.append(timeout)
+                if len(claude_timeouts) == 1:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return completed(" ".join(drift.CLAUDE_FLAGS))
+            return completed(" ".join(drift.CODEX_FLAGS))
+
+        drift._quick_cache.clear()
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "_read_baseline", return_value=baseline), \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)), \
+             mock.patch.object(drift, "_bridge", return_value=None), \
+             mock.patch.object(drift, "_run", side_effect=recover_run):
+            recovered = drift.quick_check(str(self.config), home=str(self.home))
+        self.assertEqual(recovered["blocking_changed"], [])
+        self.assertEqual(recovered["blocking_reasons"], {})
+        self.assertEqual(claude_timeouts, [drift.QUICK_CHECK_TIMEOUT, drift.PROBE_RETRY_TIMEOUT])
+
+        now = [100.0]
+        both_timeouts: list[int] = []
+
+        def always_timeout(argv, *, cwd, text, timeout=20, env=None):
+            if "claude" in argv[0] and argv[-1:] == ["--help"]:
+                both_timeouts.append(timeout)
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return completed(" ".join(drift.CODEX_FLAGS))
+
+        drift._quick_cache.clear()
+        with mock.patch.object(drift, "inventory", return_value=current), \
+             mock.patch.object(drift, "_read_baseline", return_value=baseline), \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)), \
+             mock.patch.object(drift, "_bridge", return_value=None), \
+             mock.patch.object(drift, "_run", side_effect=always_timeout), \
+             mock.patch.object(drift.time, "monotonic", side_effect=lambda: now[0]):
+            first = drift.quick_check(str(self.config), home=str(self.home))
+            now[0] = 129.0
+            cached = drift.quick_check(str(self.config), home=str(self.home))
+            now[0] = 131.0
+            reprobed = drift.quick_check(str(self.config), home=str(self.home))
+        self.assertEqual(first["blocking_changed"], ["claude"])
+        self.assertEqual(first["blocking_reasons"], {
+            "claude": {"reason": "provider_probe_failed", "probe": "help", "cause": "timeout"},
+        })
+        self.assertEqual(cached["cache_age_seconds"], 29.0)
+        self.assertEqual(reprobed["cache_age_seconds"], 0.0)
+        self.assertEqual(both_timeouts, [
+            drift.QUICK_CHECK_TIMEOUT, drift.PROBE_RETRY_TIMEOUT,
+            drift.QUICK_CHECK_TIMEOUT, drift.PROBE_RETRY_TIMEOUT,
+        ])
+
     def test_failed_and_successful_version_probes_do_not_flap_or_write_baseline(self) -> None:
         from agent_bridge import qualification, store
         baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")

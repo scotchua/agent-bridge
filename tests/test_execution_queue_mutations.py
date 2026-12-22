@@ -217,6 +217,95 @@ class QueueMutationTests(unittest.TestCase):
             "checked_at": 101.0, "cache_age_seconds": 0.0})
         self.assertNotIn("drift_checked_at", self.queue.status(job["job_id"]))
 
+    def test_drift_hold_reason_probe_and_cause_lifecycle(self):
+        job = self.submit()
+        job_id = job["job_id"]
+        receipt_path = self.queue.root / job_id / "receipt.json"
+
+        self.queue.hold_dependencies({"codex": "codex"}, drift_status={
+            "checked_at": 100.0,
+            "cache_age_seconds": 5.0,
+            "blocking_reasons": {
+                "codex": {
+                    "reason": "provider_probe_failed",
+                    "probe": "exec_help",
+                    "cause": "timeout",
+                },
+            },
+        })
+        status = self.queue.status(job_id)
+        self.assertEqual(status["drift_hold_reason"], "provider_probe_failed:codex")
+        self.assertEqual(status["drift_hold_probe"], "exec_help")
+        self.assertEqual(status["drift_hold_cause"], "timeout")
+
+        self.queue.hold_dependencies({"codex": "codex"}, drift_status={
+            "checked_at": 110.0,
+            "cache_age_seconds": 0.0,
+            "blocking_reasons": {
+                "codex": {"reason": "provider_flags_missing"},
+            },
+        })
+        status = self.queue.status(job_id)
+        self.assertEqual(status["drift_hold_reason"], "provider_flags_missing:codex")
+        self.assertNotIn("drift_hold_probe", status)
+        self.assertNotIn("drift_hold_cause", status)
+
+        self.queue.hold_dependencies({"codex": "codex"}, drift_status={
+            "checked_at": 120.0,
+            "cache_age_seconds": 0.0,
+            "blocking_reasons": {
+                "codex": {
+                    "reason": "provider_probe_failed",
+                    "probe": "unknown_probe",
+                    "cause": "timeout",
+                },
+            },
+        })
+        status = self.queue.status(job_id)
+        self.assertEqual(status["drift_hold_reason"], "provider_probe_failed:codex")
+        self.assertNotIn("drift_hold_probe", status)
+        self.assertEqual(status["drift_hold_cause"], "timeout")
+
+        self.queue.hold_dependencies({"codex": "codex"}, drift_status={
+            "checked_at": 125.0,
+            "cache_age_seconds": 0.0,
+            "blocking_reasons": {
+                "codex": {
+                    "reason": "unknown_reason",
+                    "probe": "exec_help",
+                    "cause": "timeout",
+                },
+            },
+        })
+        status = self.queue.status(job_id)
+        self.assertEqual(status["drift_hold_reason"], "provider_changed:codex")
+        self.assertNotIn("drift_hold_probe", status)
+        self.assertNotIn("drift_hold_cause", status)
+
+        self.queue.hold_dependencies({}, drift_status={
+            "checked_at": 130.0,
+            "cache_age_seconds": 0.0,
+        })
+        status = self.queue.status(job_id)
+        self.assertNotIn("waiting_on_dependency", status)
+        self.assertNotIn("drift_hold_reason", status)
+        self.assertNotIn("drift_hold_probe", status)
+        self.assertNotIn("drift_hold_cause", status)
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        for key in ("drift_hold_reason", "drift_hold_probe", "drift_hold_cause"):
+            self.assertNotIn(key, receipt)
+
+        receipt.update(
+            waiting_on_dependency="codex",
+            drift_checked_at=200.0,
+            drift_cache_age_seconds=1.0,
+        )
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        legacy = self.queue.status(job_id)
+        self.assertEqual(legacy["drift_hold_reason"], "provider_changed:codex")
+        self.assertNotIn("drift_hold_probe", legacy)
+        self.assertNotIn("drift_hold_cause", legacy)
+
     def test_identical_content_move_from_quick_check_releases_provider_hold(self):
         from agent_bridge import drift
         first, second = (self.root / prefix / "vendor" / "synthetic-target" / "bin" / "codex"
@@ -238,6 +327,7 @@ class QueueMutationTests(unittest.TestCase):
         self.addCleanup(drift._quick_cache.clear)
         with mock.patch.object(drift, "inventory", return_value=current), \
              mock.patch.object(drift, "_read_baseline", return_value=baseline), \
+             mock.patch.object(drift, "_help_has_flags", return_value={"ok": True}), \
              mock.patch.object(drift, "discover_config", return_value=str(self.root / "config.json")):
             report = drift.quick_check(home=str(self.root))
         self.assertTrue(report["ok"])
