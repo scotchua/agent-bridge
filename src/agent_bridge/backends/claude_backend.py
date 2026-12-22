@@ -27,7 +27,7 @@ from typing import Any
 
 from .. import claude_token, preflight, runner, token_usage
 from .. import model_rejection
-from ..config import Config
+from ..config import Config, DEFAULT_PEER_TIMEOUT_SECONDS
 from ..errors import ErrorCategory
 from .base import PeerOutcome, auth_failure_reason, parse_single_object
 
@@ -132,7 +132,7 @@ def run_consultation(
         cwd=workspace,
         env=env,
         stdin_data=prompt,
-        timeout=float(spec.get("timeout_seconds", 300)),
+        timeout=float(spec.get("timeout_seconds", DEFAULT_PEER_TIMEOUT_SECONDS)),
         deadline=deadline,
         grace=float(spec.get("grace_seconds", 5)),
         stdout_cap=cfg.limit("peer_stdout_max_bytes"),

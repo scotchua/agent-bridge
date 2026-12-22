@@ -33,7 +33,7 @@ from typing import Any
 
 from ..random_id import random_hex_id
 from .. import model_rejection, preflight, runner, store, token_usage
-from ..config import Config
+from ..config import Config, DEFAULT_PEER_TIMEOUT_SECONDS
 from ..errors import BrokerError, ErrorCategory
 from .base import PeerOutcome, auth_failure_reason
 
@@ -410,7 +410,7 @@ def run_consultation(
     write_agent_definition(peer_workspace, agent_name)
     write_tool_gate(peer_workspace)
 
-    configured_timeout = float(spec.get("timeout_seconds", 300))
+    configured_timeout = float(spec.get("timeout_seconds", DEFAULT_PEER_TIMEOUT_SECONDS))
     grace = float(spec.get("grace_seconds", 5))
     # Review GP2-C6: give agy its own --print-timeout inside the runner's read
     # window (budget less kill grace, reap and a drain margin), so agy times
