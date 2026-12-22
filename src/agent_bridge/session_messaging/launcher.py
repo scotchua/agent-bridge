@@ -236,6 +236,7 @@ def _coordinator(broker, root, cfg, enabled):
     from .claude_config import verify_real_config
     from .egress import Policy, proxy
     from .lifecycle import Lifecycle
+    from .profile import check_shared_folders
     from .provenance import ProvenanceGate
     from .runner import ProcessRunner
     from .tracker import WakeProcessTree, enumerate_pids, read_env
@@ -294,7 +295,8 @@ def _coordinator(broker, root, cfg, enabled):
         runner = ProcessRunner(processes, branches=branches, transcripts=transcripts,
                                executables={name: entry.get('executable') for name, entry in enabled.items()},
                                egress=egress, home=home, filter_accounts_usage=True, audit=audit,
-                               input_cap=input_cap,
+                               input_cap=input_cap, shared=check_shared_folders(
+                                   enabled.get('claude', {}).get('shared_folders', [])),
                                policy_identity=json.dumps(
                                    {name: entry.get('egress') for name, entry in enabled.items()}, sort_keys=True))
         for name, entry in enabled.items():
@@ -332,6 +334,8 @@ def _coordinator(broker, root, cfg, enabled):
                 raise ValueError('Wake binding mismatch')
 
     lifecycle = Lifecycle(root / 'lifecycle.db', audit, processes, branches)
+    if adapter is not None:
+        adapter.runner.spawning = lifecycle.spawning
     try:
         os.chmod(root / 'lifecycle.db', 0o600)
         caps = Caps(root / 'caps.db', audit)

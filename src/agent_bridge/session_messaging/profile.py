@@ -21,10 +21,37 @@ def _path(value):
 SECURITY_BIN = '/usr/bin/security'
 
 
+def check_shared_folders(folders):
+    """The operator's list of folders a Claude wake may read and share."""
+    if not isinstance(folders, (list, tuple)) or not all(
+            isinstance(f, str) and os.path.isabs(f) and f != '/' and os.path.normpath(f) == f
+            and not any(c in f for c in '\\"\n\r\x00') for f in folders):
+        raise ValueError('Shared folders must be a list of absolute folder paths')
+    for folder in folders:
+        if os.path.exists(folder) and (os.path.realpath(folder) != folder or not os.path.isdir(folder)):
+            raise ValueError('A shared folder must be a real folder, named by its real path')
+    return tuple(folders)
+
+
+def shared_folders(folders, cwd):
+    """The part of the operator's list inside this session's project. A folder
+    that is missing or now leads elsewhere is left out."""
+    cwd = os.path.realpath(cwd)
+    found = set()
+    for folder in folders:
+        if os.path.realpath(folder) != folder or not os.path.isdir(folder):
+            continue
+        if folder == cwd or folder.startswith(cwd + os.sep):
+            found.add(folder)
+        elif cwd.startswith(folder + os.sep):
+            found.add(cwd)
+    return tuple(sorted(found))
+
+
 def generate_profile(*, cwd, branch, temp, read_files=(), read_dirs=(), port,
                      record_dir=None, hook_socket=None, deny_reads=(), provider=None,
-                     keychain_dir=None, approved_reads=(), exec_files=()):
-    """approved_reads and exec_files bound a Claude wake; Codex reads its cwd."""
+                     keychain_dir=None, shared=(), exec_files=()):
+    """shared folders and exec_files bound a Claude wake; Codex reads its cwd."""
     cwd, branch, temp = map(_path, (cwd, branch, temp))
     if any(Path(p) == Path(cwd) or Path(cwd) in Path(p).parents or Path(p) in Path(cwd).parents for p in (branch, temp)):
         raise ValueError('writable paths overlap session directory')
@@ -37,14 +64,13 @@ def generate_profile(*, cwd, branch, temp, read_files=(), read_dirs=(), port,
     if provider == 'claude':
         # Loading an @-mention or running a tool can reach only these paths,
         # whatever the model or the hook decides.
-        for approved in map(str, approved_reads):
-            entry, folder = _path(approved), approved.endswith('/')
-            if Path(cwd) not in Path(entry).parents:
-                raise ValueError('Approved read is outside the session directory')
-            if entry != approved.rstrip('/') or not (os.path.isdir if folder else os.path.isfile)(entry):
-                raise ValueError('Approved read changed after it was approved')
-            reads.append(('subpath' if folder else 'literal', entry))
-            metadata.update(map(str, Path(entry).parents))
+        for folder in shared:
+            if folder != cwd and Path(cwd) not in Path(folder).parents:
+                raise ValueError('Shared folder is outside the session directory')
+            if _path(folder) != folder or not os.path.isdir(folder):
+                raise ValueError('Shared folder changed')
+            reads.append(('subpath', folder))
+            metadata.update(map(str, Path(folder).parents))
         metadata.update((cwd, *map(str, Path(cwd).parents)))
     else:
         reads.insert(0, ('subpath', cwd))
@@ -74,6 +100,10 @@ def generate_profile(*, cwd, branch, temp, read_files=(), read_dirs=(), port,
         rules.insert(rules.index('(allow file-write* ' + ' '.join(f'(subpath "{p}")' for p in writes) + ')'),
                      '(allow file-read-metadata ' + ' '.join(f'(literal "{d}")' for d in parents) + ')')
     if provider == 'claude':
+        # subpath also matches the folder's own path, so a file that later
+        # takes the folder's place would otherwise be readable.
+        rules += [f'(deny file-read* (require-all (literal "{folder}") (require-not (vnode-type DIRECTORY))))'
+                  for folder in shared]
         rules.append('(deny process-exec*)')
         if exec_files:
             rules.append('(allow process-exec* ' + ' '.join(f'(literal "{_path(p)}")' for p in exec_files) + ')')

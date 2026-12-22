@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from agent_bridge.session_messaging import approved_reads, launcher, profile, runner
+from agent_bridge.session_messaging import history, launcher, profile, runner
 from agent_bridge.session_messaging.adapters import ClaudeAdapter, CodexAdapter
 from agent_bridge.session_messaging.audit import Audit
 from agent_bridge.session_messaging.branches import WakeBranchStore
@@ -79,7 +79,7 @@ class FakeChild:
                     reports.dispatch(42, os.geteuid(), {'hook': hook, 'call': 'synthetic-tool',
                                                         'tool': 'Read', 'decision': self.tool_decision})
             path = directory / 'hook.sock'
-            yield path, install(launch.provider, directory / 'branch', path, launch.approved_reads)
+            yield path, install(launch.provider, directory / 'branch', path, launch.shared)
 
         @contextmanager
         def egress(provider, wake, directory):
@@ -112,7 +112,7 @@ class RunnerTests(unittest.TestCase):
         codex = self.root / 'rollout-2026-01-02T03-04-05-synthetic-session.jsonl'
         claude = self.root / 'synthetic-session.jsonl'
         # The session's own record comes first: an export is a later copy of it.
-        self.live_record = approved_reads.live_transcript(self.home, self.project, 'synthetic-session')
+        self.live_record = history.live_transcript(self.home, self.project, 'synthetic-session')
         self.live_record.parent.mkdir(parents=True)
         self.live_record.write_text('{"synthetic":true}\n')
         for export in (codex, claude):
@@ -216,7 +216,7 @@ class RunnerTests(unittest.TestCase):
     def test_session_that_moves_on_during_preparation_is_not_started(self):
         checks = iter((True, False))
         child = FakeChild(fixture('claude'))
-        with patch.object(approved_reads, 'export_is_current', lambda *args: next(checks)):
+        with patch.object(history, 'export_is_current', lambda *args: next(checks)):
             with self.assertRaises(NotStarted):
                 self.launch('claude', child)
         self.assertEqual(child.launches, [])

@@ -3,7 +3,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 import unittest
-from agent_bridge.session_messaging.profile import generate_profile, validate_profile
+from agent_bridge.session_messaging.profile import generate_profile, shared_folders, validate_profile
 
 
 class ProfileTest(unittest.TestCase):
@@ -31,39 +31,50 @@ class ProfileTest(unittest.TestCase):
         self.assertNotIn('(allow mach-lookup', codex)
         self.assertEqual([line for line in claude.splitlines() if line.startswith('(allow mach-lookup')], [lookup])
 
-    def test_an_approved_path_that_changes_kind_or_target_is_refused(self):
+    def test_shared_folders_are_limited_to_the_session_project(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve()
             cwd = root / 'cwd'
-            for p in (cwd, cwd / 'docs', cwd / 'was-file'):
-                p.mkdir()
-            (cwd / 'sample.txt').write_text('content')
-            (cwd / 'swapped').symlink_to(cwd / 'sample.txt')
+            for p in (cwd / 'docs', root / 'cwd-other'):
+                p.mkdir(parents=True)
+            (cwd / 'file').write_text('content')
+            (cwd / 'link').symlink_to(cwd / 'docs')
+            for folders, expected in ((['cwd/docs'], ['cwd/docs']), (['cwd'], ['cwd']), (['.'], ['cwd']),
+                                      (['cwd-other', 'cwd/missing', 'cwd/file', 'cwd/link'], [])):
+                with self.subTest(folders=folders):
+                    self.assertEqual(shared_folders([str(root / f) for f in folders], cwd),
+                                     tuple(str(root / f) for f in expected))
             args = dict(cwd=cwd, branch=root / 'branch', temp=root / 'temp', port=1234, provider='claude')
-            text = generate_profile(**args, approved_reads=[f'{cwd}/sample.txt', f'{cwd}/docs/'])
-            self.assertIn(f'(literal "{cwd}/sample.txt") (subpath "{cwd}/docs")', text)
-            for path in ('was-file', 'sample.txt/', 'swapped', 'missing'):
-                with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'changed after it was approved'):
-                    generate_profile(**args, approved_reads=[f'{cwd}/{path}'])
+            for folder in (cwd, cwd / 'docs'):
+                self.assertIn(f'(subpath "{folder}")', generate_profile(**args, shared=[str(folder)]))
+            for folder, reason in (('cwd/file', 'changed'), ('cwd/link', 'changed'), ('cwd/missing', 'changed'),
+                                   ('cwd-other', 'outside')):
+                with self.subTest(folder=folder), self.assertRaisesRegex(ValueError, reason):
+                    generate_profile(**args, shared=[str(root / folder)])
 
     @unittest.skipUnless(os.environ.get('SESSION_MESSAGING_PROFILE_TESTS') == '1' and os.path.isfile('/usr/bin/sandbox-exec'), 'requires sandbox-exec and SESSION_MESSAGING_PROFILE_TESTS=1')
-    def test_claude_reads_only_approved_paths_and_runs_only_listed_programs(self):
+    def test_claude_reads_only_shared_folders_and_runs_only_listed_programs(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve()
             cwd, branch, temp = (root / x for x in ('cwd', 'branch', 'temp'))
-            for p in (cwd, branch, temp, cwd / 'docs', cwd / 'docs-private'):
+            for p in (cwd, branch, temp, cwd / 'docs', cwd / 'docs' / 'sub', cwd / 'swapped', cwd / 'docs-private'):
                 p.mkdir()
-            readable = [cwd / 'sample.txt', cwd / 'docs' / 'a.txt']
-            unreadable = [cwd / 'private.txt', cwd / 'docs-private' / 'a.txt', cwd / 'sample.txt.bak',
+            readable = [cwd / 'docs' / 'a.txt', cwd / 'docs' / 'sub' / 'b.txt']
+            unreadable = [cwd / 'private.txt', cwd / 'docs-private' / 'a.txt', cwd / 'docs.bak',
                           root / '.claude.json', branch / 'export.jsonl']
             for p in readable + unreadable:
                 p.write_text('content')
             profile = generate_profile(
                 cwd=cwd, branch=branch, temp=temp, port=1234, provider='claude',
                 read_files=['/bin/sh', '/bin/bash', '/bin/cat', '/bin/ls', '/private/var/select/sh'],
-                read_dirs=['/usr/lib', '/System', '/dev'], approved_reads=[f'{cwd}/sample.txt', f'{cwd}/docs/'],
+                read_dirs=['/usr/lib', '/System', '/dev'], shared=[f'{cwd}/docs', f'{cwd}/swapped'],
                 exec_files=['/bin/sh', '/bin/bash', '/bin/cat'],
                 deny_reads=[root / '.claude.json', branch / 'export.jsonl'])
+            # A file takes a shared folder's place after the wake was set up.
+            (cwd / 'swapped').rmdir()
+            (cwd / 'swapped').write_text('content')
+            (cwd / 'docs' / 'escape').symlink_to(cwd / 'private.txt')
+            unreadable += [cwd / 'swapped', cwd / 'docs' / 'escape']
 
             def run(*argv):
                 return subprocess.run(['/usr/bin/sandbox-exec', '-p', profile, *map(str, argv)], capture_output=True)

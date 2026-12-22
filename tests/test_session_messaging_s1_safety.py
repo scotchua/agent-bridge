@@ -391,7 +391,10 @@ class InspectionTests(unittest.TestCase):
                                      (529, b'{}', False), (529, b'not json', False),
                                      (402, error('billing_error'), False), (500, error('api_error'), False),
                                      (429, error('overloaded_error'), False),
-                                     (429, error('rate_limit_error', usage={'input_tokens': 5}), False)):
+                                     (429, error('rate_limit_error', usage={'input_tokens': 5}), False),
+                                     (429, error('rate_limit_error', x=[{'usage': None}]), False),
+                                     (429, error('rate_limit_error', usage=1).replace(b'usage', b'us\\u0061ge'), False),
+                                     (429, error('rate_limit_error')[:-1] + b',"type":"error"}', False)):
             with self.subTest(status=status, body=body):
                 self.usage.reset_mock()
                 response = Mock(status=status, length=0, headers={'Content-Type': 'application/json'})
@@ -510,12 +513,12 @@ class HookTests(unittest.TestCase):
         with patch('agent_bridge.session_messaging.wake_hook_client.report', return_value=True) as send:
             self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode())), 2)
             self.assertEqual([call.args[1]['decision'] for call in send.call_args_list], ['deny', 'deny'])
-            payload.update(tool_name='Read', cwd='/wake', tool_input={'file_path': '/project/sample.txt'})
-            approved = ['/project/sample.txt']
-            self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode()), approved), 0)
+            shared = [os.path.realpath(tempfile.gettempdir())]
+            payload.update(tool_name='Read', cwd='/wake', tool_input={'file_path': shared[0] + '/sample.txt'})
+            self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode()), shared), 0)
             self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode())), 2)
             send.return_value = False
-            self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode()), approved), 2)
+            self.assertEqual(run('claude', 'socket', io.BytesIO(json.dumps(payload).encode()), shared), 2)
 
     def test_wake_owned_hook_configs(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -12,6 +12,7 @@ from agent_bridge.session_messaging.lifecycle import Lifecycle
 from agent_bridge.session_messaging.messages import MessageStore, WITHHELD
 from agent_bridge.session_messaging.registry import Registry, SessionRecord
 from agent_bridge.session_messaging.switches import Switches
+from agent_bridge.session_messaging.tracker import MarkerUnavailable
 from agent_bridge.session_messaging.wake import FakeAdapter, WakeCoordinator
 from agent_bridge.session_messaging.provenance import ProvenanceGate
 from test_session_messaging_s1_lifecycle import Processes, Branches
@@ -370,6 +371,42 @@ class WakeTests(unittest.TestCase):
                     step(wake)
                 self.messages.recover_undelivered(lifecycle.was_started)
                 self.assertEqual(self.delivered(), reached == len(steps))
+
+    def test_restart_releases_a_launch_that_never_reached_process_creation(self):
+        """Without a marker, only a runner that reports the spawn can prove it."""
+        lifecycle = self.coordinator.lifecycle
+        lifecycle.processes.find = Mock(side_effect=MarkerUnavailable('synthetic'))
+        for reports, spawning, released in ((True, False, True), (True, True, False), (False, False, False)):
+            with self.subTest(reports=reports, spawning=spawning):
+                wake = f'crashed-{reports}-{spawning}'
+                session = f'other-{reports}-{spawning}'
+                self.assertTrue(lifecycle.acquire(session, wake))
+                self.assertIsNotNone(self.messages.mark_delivered(self.mid, 'target', wake=wake))
+                lifecycle.running(wake)
+                self.assertTrue(lifecycle.launching(wake, 'claude', reports))
+                if spawning:
+                    lifecycle.spawning(wake)
+                lifecycle.recover()
+                self.messages.recover_undelivered(lifecycle.was_started)
+                self.assertFalse(self.delivered())
+                self.assertEqual(lifecycle.active_wakes(session), [] if released else [wake])
+                self.assertEqual(lifecycle.acquire(session, wake + '-next'), released)
+
+    def test_failed_audit_write_leaves_the_message_queued(self):
+        append = self.audit.append
+        for event in ('message_deliver', 'cap'):
+            with self.subTest(event=event):
+                def fail(name, *args, **kwargs):
+                    if name == event:
+                        raise OSError('synthetic audit failure')
+                    return append(name, *args, **kwargs)
+                broken = (patch.object(self.audit, 'append', fail) if event == 'message_deliver' else
+                          patch.object(self.coordinator.caps, 'check_and_consume', side_effect=OSError('synthetic')))
+                with broken:
+                    self.deliver()
+                self.assertIsNone(self.adapter.prompt)
+                self.assertFalse(self.delivered())
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
 
     def test_launch_that_creates_no_process_requeues_and_releases(self):
         self.adapter.start = Mock(side_effect=NotStarted('synthetic'))

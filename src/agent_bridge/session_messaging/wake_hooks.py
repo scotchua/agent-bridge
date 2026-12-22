@@ -127,11 +127,11 @@ def listen(path, reports, *, peers=None):
             path.unlink(missing_ok=True)
 
 
-def install(provider, branch, path, approved=()):
+def install(provider, branch, path, shared=()):
     branch = private_directory(branch)
     script = branch / 'wake-hook.py'
     command = shlex.join((str(Path(sys.executable).resolve()), '-I', '-S', str(script), provider, str(path),
-                          json.dumps(list(approved))))
+                          json.dumps(list(shared))))
     hook = {'type': 'command', 'command': command, 'timeout': 5}
     if provider == 'claude':
         # A hook that cannot start, crashes or times out must block the read.
@@ -155,5 +155,5 @@ def hook_socket(launch, directory, reports):
     # Keep the AF_UNIX path short even when the state root is deeply nested.
     with tempfile.TemporaryDirectory(prefix='bridge-hook-', dir='/tmp') as temp:
         with listen(Path(temp).resolve() / 'h', reports) as path:
-            args = install(launch.provider, directory / 'branch', path, launch.approved_reads)
+            args = install(launch.provider, directory / 'branch', path, launch.shared)
             yield path, args

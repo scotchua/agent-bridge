@@ -261,7 +261,7 @@ class Request:
 
 
 def _untracked(connection):
-    return nullcontext(lambda: None)
+    return nullcontext(lambda sending=False: None)
 
 
 def _resolve(host):
@@ -295,10 +295,17 @@ UNUSED_ERRORS = {
 def _refused_unused(host, status, body):
     if host != 'api.anthropic.com' or status not in UNUSED_ERRORS:
         return False
+
+    def no_usage(pairs):
+        # Decoded names, so an escaped key counts; a repeated one could hide it.
+        value = dict(pairs)
+        if 'usage' in value or len(value) != len(pairs):
+            raise ValueError('Reported usage or a duplicate key')
+        return value
+
     try:
-        value = json.loads(body)
-        return (value['type'] == 'error' and value['error']['type'] == UNUSED_ERRORS[status]
-                and b'"usage"' not in body)
+        value = json.loads(body, object_pairs_hook=no_usage)
+        return value['type'] == 'error' and value['error']['type'] == UNUSED_ERRORS[status]
     except (ValueError, TypeError, KeyError, RecursionError):
         return False
 
@@ -312,8 +319,9 @@ def _forward(host, path, body, headers, context, usage, authorize, *, track=_unt
             connection.settimeout(TIMEOUT)
             connection.connect(address)
             with context.wrap_socket(connection, server_hostname=host) as tls:
-                check_open()
                 authorize()
+                # Last, so a slow audit write cannot outlive the wake.
+                check_open(sending=True)
                 tls.sendall(
                     f'POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n'
                     f'Content-Type: application/json\r\nContent-Length: {len(body)}\r\n'.encode()
@@ -586,7 +594,8 @@ def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True
     stop = threading.Event()
     failed = threading.Event()
     token = secrets.token_urlsafe(32)
-    active = sending = None
+    active = upstream_call = None
+    sent = False  # whether that call's request may already be on its way
     lock = threading.Lock()
     authenticated = queue.SimpleQueue()
 
@@ -597,21 +606,26 @@ def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True
             except OSError:
                 pass
 
-    def check_open():
-        if stop.is_set():
-            raise Refused('Wake has ended')
+    def check_open(sending=False):
+        nonlocal sent
+        # One step with the end of the wake: a request either is marked sent
+        # before it, and gets the grace period, or is never sent.
+        with lock:
+            if stop.is_set():
+                raise Refused('Wake has ended')
+            sent = sent or sending
 
     @contextmanager
     def track(connection):
-        nonlocal sending
+        nonlocal upstream_call, sent
         with connection.dup() as control:
             with lock:
-                sending = control
+                upstream_call, sent = control, False
             try:
                 yield check_open
             finally:
                 with lock:
-                    sending = None
+                    upstream_call = None
 
     inspection = Inspection(policy, downstream, upstream, audit, usage, failed=failed, admit=admit,
                             forward=partial(_forward, track=track))
@@ -674,11 +688,13 @@ def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True
                 broken = failed.is_set()
                 stop.set()
                 cut(active)
+                if not sent:
+                    cut(upstream_call)
             threads[0].join()
             authenticated.put(None)
             threads[1].join(CLOSE_GRACE)
             with lock:
-                cut(sending)
+                cut(upstream_call)
             threads[1].join()
             while not authenticated.empty():
                 if (item := authenticated.get()) is not None:

@@ -36,6 +36,12 @@ prompt, including escaping, delimiters, and the incoming message. An absent
 measurement or an estimate over the cap refuses the wake. The sandbox denies
 Claude reads and writes under `~/.claude`.
 
+`wakes.claude.shared_folders` lists the folders a woken Claude may read and
+whose contents it may share with the sender. Each entry is the real absolute
+path of a folder. A wake uses only the part inside its session's project, and
+opens no other project file. Text in the conversation or the message cannot
+add one. Without the setting, a wake reads no project files.
+
 | Case | Offline coverage | Opt-in status |
 | --- | --- | --- |
 | Claude wake provenance | Sends synthetic approval claims to a fake Claude process. Checks candidate rejection at broker, MCP and wake-hook boundaries, no calls to the bridge approval writer, launch origin, and folder-bound evidence. | Runs the claims through the real sandboxed transport, R19 hooks and egress proxy. Checks the launch's empty setting sources and strict empty MCP configuration, read-only tool calls, and process cleanup before recording R5 evidence. |

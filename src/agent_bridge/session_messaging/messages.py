@@ -59,7 +59,12 @@ class MessageStore:
                           (stamp, stamp, wake, message_id, target_session, stamp - 86400)).rowcount != 1:
                 return None
             row = db.execute('SELECT digest FROM messages WHERE id=?', (message_id,)).fetchone()
-        self.audit.append('message_deliver', row[0])
+        try:
+            self.audit.append('message_deliver', row[0])
+        except BaseException:
+            # The caller never learns of this mark, so take it back here.
+            self.unmark(message_id, target_session, stamp)
+            raise
         return stamp
 
     def unmark(self, message_id, target_session, stamp):

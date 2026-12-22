@@ -29,7 +29,7 @@ class Launch:
     stdin: str
     provider: str | None = None
     session: object = None
-    approved_reads: tuple = ()  # set by the runner from the staged transcript
+    shared: tuple = ()  # set by the runner from the operator's folder list
 
 
 class CodexAdapter:
