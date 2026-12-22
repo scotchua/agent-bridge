@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import platform_support
 from agent_bridge.capacity_router import CapacityObservation, RoutingError, StageRouter
+from agent_bridge.execution import job_source
 from agent_bridge.localq.spool import FakeBackend, LocalQueue, ResourceSnapshot
 from agent_bridge.orchestration import autodecide, autoroute
 from agent_bridge.orchestration.execution_queue import (
@@ -23,7 +24,7 @@ from agent_bridge.orchestration.execution_queue import (
     reserve_nothing,
 )
 from agent_bridge.orchestration.server import Server
-from git_fixture import make_git_repo
+from git_fixture import commit_all, head_commit, make_git_repo
 from sqlite_teardown import cleanup_temporary_directory
 
 
@@ -149,6 +150,7 @@ class ExecutionDispatcherTests(unittest.TestCase):
         path = self.repo / ".agent-bridge-verification.json"
         checks = [["python3", "-m", "unittest", "discover", "-s", "tests"], ["git", "diff", "--check"]]
         path.write_text(json.dumps({"verify_argv": checks}), encoding="utf-8")
+        commit_all(self.repo)
         job = self.submit(caller="claude", provider="codex", model="gpt-5.6-terra", verify_argv=None)
         directory = self.queue.root / job["job_id"]
         request = json.loads((directory / "request.json").read_text())
@@ -170,6 +172,7 @@ class ExecutionDispatcherTests(unittest.TestCase):
     def test_repository_timeout_is_in_the_deadline_and_explicit_timeout_wins(self):
         path = self.repo / ".agent-bridge-verification.json"
         path.write_text(json.dumps({"verify_argv": [["git", "status"]], "verify_timeout_seconds": 1800}))
+        commit_all(self.repo)
         for overrides, seconds in (({}, 1800), ({"verify_timeout_seconds": 60}, 60)):
             job = self.submit(caller="claude", provider="codex", model="gpt-5.6-terra", verify_argv=None, **overrides)
             request = json.loads((self.queue.root / job["job_id"] / "request.json").read_text())
@@ -178,8 +181,69 @@ class ExecutionDispatcherTests(unittest.TestCase):
 
     def test_codex_invalid_default_refuses_before_admission(self):
         (self.repo / ".agent-bridge-verification.json").write_text('{"verify_argv": [["sh", "-c", "exit 0"]]}')
+        commit_all(self.repo)
         with self.assertRaisesRegex(ExecutionAdmissionError, "verification_default_invalid"):
             self.submit(caller="claude", provider="codex", model="gpt-5.6-terra", verify_argv=None)
+        self.assertEqual(self.queue.state_report(), {})
+
+    def write_default(self, checks, **extra):
+        (self.repo / ".agent-bridge-verification.json").write_text(
+            json.dumps({"verify_argv": checks, **extra}), encoding="utf-8")
+
+    def submit_defaulted(self, **changes):
+        job = self.submit(**{"caller": "claude", "provider": "codex", "model": "gpt-5.6-terra",
+                             "verify_argv": None, **changes})
+        return json.loads((self.queue.root / job["job_id"] / "request.json").read_text())
+
+    def test_defaults_come_from_the_base_commit_not_the_checkout(self):
+        before = head_commit(self.repo)
+        self.write_default([["git", "status"]], verify_timeout_seconds=700)
+        base = commit_all(self.repo)
+        self.write_default([["git", "diff"]], verify_timeout_seconds=800)
+        commit_all(self.repo)
+        self.write_default([["pytest", "-q"]], verify_timeout_seconds=900)
+
+        request = self.submit_defaulted(base=before)
+        self.assertEqual((request["verify_argv"], request["verification_default"]), ([], "none"))
+        self.assertEqual(request["verify_timeout_seconds"], 300)
+
+        request = self.submit_defaulted(base=base)
+        self.assertEqual((request["verify_argv"], request["verification_default"]),
+                         ([["git", "status"]], "repo"))
+        self.assertEqual(request["verify_timeout_seconds"], 700)
+        self.assertEqual(request["base"], base)
+
+    @unittest.skipUnless(os.name == "posix", "only POSIX jobs pin a source at admission")
+    def test_base_that_moves_during_admission_is_refused(self):
+        self.write_default([["git", "status"]])
+        commit_all(self.repo)
+        before = set(self.queue.root.iterdir())
+        real = job_source.prepare_job_source
+
+        def move_then_pin(*args, **kwargs):
+            self.write_default([["git", "diff"]])
+            commit_all(self.repo)
+            return real(*args, **kwargs)
+
+        with mock.patch.object(job_source, "prepare_job_source", side_effect=move_then_pin):
+            with self.assertRaisesRegex(ExecutionAdmissionError, "^base_moved_during_admission$"):
+                self.submit_defaulted(idempotency_key="moving-base")
+        self.assertEqual(self.queue.state_report(), {})
+        self.assertEqual(set(self.queue.root.iterdir()), before)
+        # The reservation is released, so the same key can be used again.
+        self.assertEqual(self.submit_defaulted(idempotency_key="moving-base")["verify_argv"],
+                         [["git", "diff"]])
+
+        # Explicit checks do not come from the base, so a move is harmless.
+        with mock.patch.object(job_source, "prepare_job_source", side_effect=lambda *a, **k: (
+                (self.repo / "later.txt").write_text("later\n"), move_then_pin(*a, **k))[1]):
+            self.assertEqual(self.submit_defaulted(verify_argv=[["git", "status"]])
+                             ["verification_default"], "explicit")
+
+    def test_unresolvable_base_with_omitted_checks_keeps_its_refusal(self):
+        with self.assertRaisesRegex(ExecutionAdmissionError,
+                                    "^job_source_refused:base_commit_unresolved$"):
+            self.submit_defaulted(base="no-such-branch")
         self.assertEqual(self.queue.state_report(), {})
 
     def test_legacy_explicit_request_still_deduplicates_after_upgrade(self):
@@ -797,6 +861,7 @@ class CoherentDeadlineHarnessTests(unittest.TestCase):
     def test_defaulted_build_requires_matching_evidence_from_the_harness(self):
         checks = [["git", "diff", "--check"]]
         (self.repo / ".agent-bridge-verification.json").write_text(json.dumps({"verify_argv": checks}))
+        commit_all(self.repo)
         queued = self._submit(verify_argv=None)
         self.queue.run_once("offline-worker")
         result = self.queue.result(queued["job_id"])

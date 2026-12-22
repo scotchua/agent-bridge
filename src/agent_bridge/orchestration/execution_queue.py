@@ -1688,16 +1688,23 @@ class ExecutionQueue:
                 "source": "parent_job_id" if inherited_from_parent else "session_registry",
                 "session_id": resume_session_id, "repo": str(repo_path), "classification": classification,
             }
+        policy_commit: str | None = None
         try:
             # The harness's own policy, applied at admission. A command the
             # harness would refuse is refused here, now, with the harness's
             # words, instead of after a claim, a worker slot and a receipt
             # that said only "TaskError".
             if provider in {"codex", "gemini"} and kind == "execution":
+                # Repository defaults come from the job's base commit, not
+                # from whatever the operator checkout holds right now.
+                if not checks:
+                    policy_commit = job_source.resolve_commit(repo_path, base)
                 checks, verification_default, verify_timeout_seconds = verify_policy.resolve_verification(
-                    repo_path, verify_argv, timeout=requested_verify_timeout)
+                    repo_path, verify_argv, commit=policy_commit, timeout=requested_verify_timeout)
             else:
                 checks = verify_policy.check_verify_argv(checks)
+        except job_source.JobSourceError as exc:
+            raise ExecutionAdmissionError(f"job_source_refused:{exc.reason}") from None
         except verify_policy.VerifyPolicyError as exc:
             if str(exc) == verify_policy.MESSAGE_SHAPE:
                 raise ExecutionAdmissionError("verify_argv_invalid") from None
@@ -1805,6 +1812,10 @@ class ExecutionQueue:
                 # Keep the queue lock free while Git packs the source.  A
                 # directory without request.json is deliberately not a job.
                 manifest = job_source.prepare_job_source(repo_path, base, directory)
+                # ``base`` may be a moving name. Checks read from one commit
+                # must not be attached to a job pinned at another.
+                if policy_commit is not None and manifest["commit"] != policy_commit:
+                    raise ExecutionAdmissionError("base_moved_during_admission")
                 request = {"schema": 1, "job_id": job_id, **identity, **resume_metadata,
                            "base_commit": manifest["commit"],
                            "job_source_manifest_sha256": manifest["manifest_sha256"],
