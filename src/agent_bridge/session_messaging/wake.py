@@ -16,6 +16,7 @@ from .wake_hooks import HookTrustUnavailable
 class Adapter(Protocol):
     def start(self, wake_id, session_record, prompt, ceiling): ...
     def wait(self, handle, timeout) -> tuple[str, str, list[tuple[int, int] | None]]: ...
+    def abandon(self, handle) -> None: ...  # end a started wake that wait() never took
 
 
 class FakeAdapter:
@@ -186,6 +187,7 @@ class WakeCoordinator:
         size = None
         stamp, requeued, counted = None, False, False
         handle = None  # a started process that wait() does not own yet
+        watch_done, watcher = threading.Event(), None
         try:
             if not self.switches.is_enabled(target_session_id):
                 outcome = 'cancelled'
@@ -309,6 +311,13 @@ class WakeCoordinator:
                             raise RuntimeError('Process binding unavailable')
                         self.bind(wake_id, handle)
                         bound = True
+                    # Before launched(): once that commits, the message counts
+                    # as received, so nothing may fail between it and wait().
+                    # The watcher acts only after this wake lock is released.
+                    if self.cancel_path is not None:
+                        thread = threading.Thread(target=self._watch_cancel, args=(wake_id, target_session_id, watch_done), daemon=True)
+                        thread.start()
+                        watcher = thread
                     self.lifecycle.launched(wake_id)
                 except NotStarted:
                     # No process exists: put the message back and let go.
@@ -327,11 +336,6 @@ class WakeCoordinator:
                         unbound = True
                         self.lifecycle.hold_unconfirmed(wake_id)
                     raise
-            watch_done = threading.Event()
-            watcher = None
-            if self.cancel_path is not None:
-                watcher = threading.Thread(target=self._watch_cancel, args=(wake_id, target_session_id, watch_done), daemon=True)
-                watcher.start()
             try:
                 child, handle = handle, None
                 adapter_outcome, reply, usages = self.adapter.wait(child, self.timeout)
@@ -381,6 +385,9 @@ class WakeCoordinator:
                     self.adapter.abandon(handle)
             except Exception:
                 pass
+            watch_done.set()
+            if watcher is not None:
+                watcher.join()
             try:
                 resources.close()
             except Exception:

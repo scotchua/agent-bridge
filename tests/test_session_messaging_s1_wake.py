@@ -467,7 +467,7 @@ class WakeTests(unittest.TestCase):
                 self.assertFalse(self.delivered())
                 self.assertIs(self.held(), not enabled)
 
-    def test_a_started_child_that_wait_never_takes_is_ended(self):
+    def test_a_watcher_that_cannot_start_requeues_the_message(self):
         handle = object()
         self.adapter.start = Mock(return_value=handle)
         self.adapter.abandon, self.adapter.wait = Mock(), Mock()
@@ -477,9 +477,34 @@ class WakeTests(unittest.TestCase):
                 patch.object(self.coordinator, '_launch_gate', return_value=False), \
                 patch('agent_bridge.session_messaging.wake.threading.Thread.start',
                       side_effect=RuntimeError('synthetic')):
-            self.assertEqual(self.deliver().outcome, 'reply_failed')
+            self.assertEqual(self.deliver().outcome, 'refused')
         self.adapter.wait.assert_not_called()
         self.adapter.abandon.assert_called_once_with(handle)
+        self.assertFalse(self.delivered())
+
+    def test_a_failed_launch_ends_its_watcher(self):
+        self.adapter.start = Mock(return_value=object())
+        self.adapter.abandon = Mock()
+        self.coordinator.bind = Mock()
+        self.coordinator.cancel_path = self.lifecycle.path
+        done = []
+        with patch.object(self.coordinator, '_cancel_pending', return_value=False), \
+                patch.object(self.coordinator, '_launch_gate', return_value=False), \
+                patch.object(self.coordinator, '_watch_cancel',
+                             side_effect=lambda wake, session, event: done.append(event.wait(10))), \
+                patch.object(self.lifecycle, 'launched', side_effect=OSError('synthetic')):
+            self.assertEqual(self.deliver().outcome, 'refused')
+        self.assertEqual(done, [True])
+        self.assertFalse(self.delivered())
+
+    def test_every_adapter_can_abandon_a_child(self):
+        from agent_bridge.session_messaging.adapters import ClaudeAdapter, CodexAdapter, ProviderAdapters
+        for build in (lambda runner: ClaudeAdapter('/tmp/synthetic', runner=runner),
+                      lambda runner: CodexAdapter('/tmp/synthetic', 'synthetic', runner=runner),
+                      lambda runner: ProviderAdapters({}, runner)):
+            runner, handle = Mock(), object()
+            build(runner).abandon(handle)
+            runner.abandon.assert_called_once_with(handle)
 
     def test_a_waited_child_is_not_abandoned(self):
         self.adapter.start = Mock(return_value=object())

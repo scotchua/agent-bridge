@@ -53,6 +53,9 @@ class CodexAdapter:
     def wait(self, handle, timeout):
         return self.runner.wait(handle, timeout)
 
+    def abandon(self, handle):
+        self.runner.abandon(handle)
+
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         # Legacy callable contract for offline tests.
         if self.runner is None:
@@ -100,6 +103,9 @@ class ClaudeAdapter:
 
     def wait(self, handle, timeout):
         return self.runner.wait(handle, timeout)
+
+    def abandon(self, handle):
+        self.runner.abandon(handle)
 
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         launch = self.build(session_record, prompt, ceiling)
