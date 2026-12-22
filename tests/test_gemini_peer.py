@@ -832,7 +832,21 @@ class GeminiPeerLifecycleTests(unittest.TestCase):
                 )
             self.assertEqual(conflict_outcome.category, ErrorCategory.PEER_MODEL_UNAVAILABLE)
             self.assertTrue(conflict_outcome.notes.get("effort_conflict"))
+            message = "conflicts with" if bad_effort == "low" else "does not support"
+            self.assertEqual(conflict_outcome.notes.get("detail"),
+                             f"Gemini model {bad_model!r} {message} effort {bad_effort!r}")
             self.assertNotIn("model_rejection", conflict_outcome.notes)
+
+    def test_unrelated_argv_value_error_propagates(self) -> None:
+        error = ValueError("synthetic argv failure")
+        with mock.patch.object(gemini_backend, "build_argv", side_effect=error):
+            with self.assertRaises(ValueError) as caught:
+                gemini_backend.run_consultation(
+                    self.sb.cfg, prompt="hi", schema_file=os.path.join(self.sb.root, "schema.json"),
+                    conversation_id=None, resume=False, workspace=self.sb.root,
+                    attempt_dir=os.path.join(self.sb.root, "attempt-argv-error"),
+                )
+        self.assertIs(caught.exception, error)
 
 
 if __name__ == "__main__":

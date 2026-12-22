@@ -30,7 +30,7 @@ INSTRUCTIONS = (
     "work_checkpoint and work_route_local with its true classification; the on-device "
     "lane accepts client_derived. Peer and execution routes refuse client-derived input "
     "unless the operator enables their matching client_derived_routes setting. "
-    "Coordinator chores default to local even when short: log_triage for test/CI logs; "
+    "Coordinator chores default to local even when short: {log_triage}"
     "summarize for execution receipts, Codex last messages, and short PR/commit/checkpoint "
     "drafts from diff stats and bullet facts. Use work_checkpoint/work_route_local; "
     "backend contracts and opt-ins still apply. If doing a chore in cloud, record "
@@ -165,7 +165,10 @@ class Server:
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": f"agent-bridge-orchestration ({self.caller} caller)",
                                "version": SERVER_VERSION},
-                "instructions": INSTRUCTIONS,
+                "instructions": INSTRUCTIONS.format(
+                    log_triage="log_triage for test/CI logs; "
+                    if "log_triage" in self.service.queue.allowed_task_types else ""
+                ),
             }
         elif method == "ping":
             result = {}

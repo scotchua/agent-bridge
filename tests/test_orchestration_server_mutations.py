@@ -18,7 +18,8 @@ from agent_bridge.orchestration import server as module
 
 
 def make_server(*, dependency_check=None):
-    queue = SimpleNamespace(hold_dependency=mock.Mock())
+    queue = SimpleNamespace(hold_dependency=mock.Mock(),
+                            allowed_task_types=frozenset({"summarize", "log_triage"}))
     service = SimpleNamespace(queue=queue, once=mock.Mock())
     tools = {"sample": {"description": "Synthetic sample", "inputSchema": {},
                         "handler": mock.Mock(return_value={"ok": True, "amount": 42})}}
@@ -125,7 +126,14 @@ class ProtocolMutationTests(unittest.TestCase):
     def test_handle_initialize_includes_capability_and_instructions(self):
         result = self.server.handle(request("initialize"))["result"]
         self.assertEqual(result["capabilities"]["tools"]["listChanged"], False)
-        self.assertEqual(result["instructions"], module.INSTRUCTIONS)
+        self.assertEqual(result["instructions"], module.INSTRUCTIONS.format(
+            log_triage="log_triage for test/CI logs; "))
+
+    def test_handle_initialize_omits_log_triage_when_not_allowed(self):
+        self.server.service.queue.allowed_task_types = frozenset({"summarize"})
+        instructions = self.server.handle(request("initialize"))["result"]["instructions"]
+        self.assertNotIn("log_triage", instructions)
+        self.assertIn("even when short: summarize for execution receipts", instructions)
 
     def test_handle_ping_result_is_empty_object(self):
         self.assertEqual(self.server.handle(request("ping"))["result"], {})

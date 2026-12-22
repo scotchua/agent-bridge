@@ -629,6 +629,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     output["output_truncated"] = truncated
         return result
 
+    log_triage_chore = ("log_triage for test/CI logs (retain pass/fail and failing test names); "
+                        if "log_triage" in queue.allowed_task_types else "")
     tools = {
         "work_checkpoint": {
             "description": ("Record a content-free checkpoint: bounded task id, task type, "
@@ -660,8 +662,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             "handler": lambda args: call(intake.audit, {}),
         },
         "work_route_local": {
-            "description": ("Default for coordinator chores even when short: log_triage for test/CI logs "
-                            "(retain pass/fail and failing test names); summarize for execution receipts, "
+            "description": (f"Default for coordinator chores even when short: {log_triage_chore}"
+                            "summarize for execution receipts, "
                             "Codex last messages, and short PR/commit/checkpoint drafts from diff stats "
                             "and bullet facts. Other mechanical work retains its size floor. "
                             "Pass a prior work_checkpoint checkpoint_id for the same unit, or omit it and this call "
