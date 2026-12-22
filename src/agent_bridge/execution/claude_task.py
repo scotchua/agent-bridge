@@ -532,11 +532,7 @@ def _netns_confined(command:list[str],tree:Path,scratch:Path,env:dict[str,str],t
     verification result, because a command that did not run under the
     confinement it claims has told us nothing."""
     scratch.mkdir(mode=0o700)
-    sandbox_env={**env,"HOME":str(scratch),"TMPDIR":str(scratch),"TMP":str(scratch),"TEMP":str(scratch),
-                 verification_diagnostics.JOB_VERIFICATION_MARKER:"1",
-                 verification_diagnostics.SKIP_RECORD_PATH:str(scratch / verification_diagnostics.SKIP_RECORD_NAME)}
-    sandbox_env.pop("CLAUDE_CONFIG_DIR",None)
-    sandbox_env.pop("CLAUDE_CODE_OAUTH_TOKEN",None)
+    sandbox_env=verify_policy.sandbox_verification_env(env,scratch)
     if command[0]=="git": command=_git_argv(*command[1:])
     started=time.monotonic()
     result=_run(hostenv.confined_argv(command,tree=tree,scratch=scratch,
@@ -626,14 +622,7 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
                        f'(allow file-write* (literal "/dev/null") (subpath "{quoted(tree)}") (subpath "{quoted(tree.resolve())}") '
                        f'(subpath "{quoted(scratch)}") (subpath "{quoted(scratch.resolve())}"))\n')
     os.chmod(profile,0o600)
-    sandbox_env={**env,"HOME":str(scratch),"TMPDIR":str(scratch),"TMP":str(scratch),"TEMP":str(scratch),
-                 verification_diagnostics.JOB_VERIFICATION_MARKER:"1",
-                 verification_diagnostics.SKIP_RECORD_PATH:str(scratch / verification_diagnostics.SKIP_RECORD_NAME)}
-    # Verification runs project code from the brief's repository. It has no use
-    # for the lane's credential store, and pointing it at one would hand every
-    # verify command a path to a live subscription session.
-    sandbox_env.pop("CLAUDE_CONFIG_DIR",None)
-    sandbox_env.pop("CLAUDE_CODE_OAUTH_TOKEN",None)
+    sandbox_env=verify_policy.sandbox_verification_env(env,scratch)
     if command[0]=="git": command=_git_argv(*command[1:])
     started=time.monotonic()
     result=_run([hostenv.SANDBOX_EXEC,"-f",str(profile),*command],cwd=tree,env=sandbox_env,timeout=timeout)
@@ -847,14 +836,15 @@ def run_task(*,brief:Path,repo:Path,task_root:Path,claude_bin:Path,claude_config
         try: applied=_patch(fresh,base_sha,env)
         except NoPatchError: raise TaskError("fresh patch differs from generated patch") from None
         if hashlib.sha256(applied).digest()!=hashlib.sha256(patch).digest(): raise TaskError("fresh patch differs from generated patch")
+        verification_env=verify_policy.verification_env()
         evidence=[]; capability_skips={}
         for i,c in enumerate(checks,1):
             scratch=job/f"verify-{i}-scratch"
             if manifest is not None:
-                v=_sandboxed(c,fresh,scratch,env,verify_timeout,backend,
+                v=_sandboxed(c,fresh,scratch,verification_env,verify_timeout,backend,
                              extra_canaries=(str(repo),))
             else:
-                v=_sandboxed(c,fresh,scratch,env,verify_timeout,backend)
+                v=_sandboxed(c,fresh,scratch,verification_env,verify_timeout,backend)
             outlog=job/f"verify-{i}.stdout"; errlog=job/f"verify-{i}.stderr"
             outlog.write_bytes(v.stdout); errlog.write_bytes(v.stderr); os.chmod(outlog,0o600); os.chmod(errlog,0o600)
             skipped=verification_diagnostics.skip_counts(

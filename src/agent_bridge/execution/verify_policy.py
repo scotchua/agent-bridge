@@ -1,7 +1,7 @@
-"""The verification-command policy both bounded harnesses enforce.
+"""The verification policy shared by the bounded provider harnesses.
 
-One definition, imported by ``claude_task``, ``codex_task`` and the execution
-queue's admission check, so that a request the harness would refuse is
+One definition, imported by the Claude, Codex and Gemini harnesses and the
+execution queue's admission check, so that a request the harness would refuse is
 refused at submission with the same words, instead of being admitted, run,
 and reported as a bare ``TaskError`` twenty seconds later (jobs d8e5763d,
 7a79ae7f and 19869b0e in the live queue all failed this way).
@@ -20,6 +20,52 @@ import shutil
 import subprocess
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable
+
+from . import verification_diagnostics
+
+
+def verification_env() -> dict[str, str]:
+    """Build from an allowlist independent of any provider's runtime.
+
+    macOS adds its Xcode shim and cache settings after this step. Windows
+    process startup uses the allowlisted system variables and a scratch
+    USERPROFILE. Python search paths use the host's path separator.
+    """
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        "AGENT_BRIDGE_UNATTENDED": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "PYTHONPATH": os.pathsep.join(("src", "tests")),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    # Inherit only these keys, keeping pytest's cache plugin available.
+    inherited = ("USER", "LOGNAME")
+    if os.name == "nt":
+        inherited += ("SYSTEMROOT", "COMSPEC", "PATHEXT")
+    env.update({key: os.environ[key] for key in inherited if os.environ.get(key)})
+    return env
+
+
+def sandbox_verification_env(env: dict[str, str], scratch: Path) -> dict[str, str]:
+    """Put the subprocess home, temporary files and diagnostics in scratch."""
+    result = {
+        **env,
+        **dict.fromkeys(("HOME", "TMPDIR", "TMP", "TEMP"), str(scratch)),
+        verification_diagnostics.JOB_VERIFICATION_MARKER: "1",
+        verification_diagnostics.SKIP_RECORD_PATH: str(scratch / verification_diagnostics.SKIP_RECORD_NAME),
+    }
+    # verification_env() never carries these. Drop them here too, so a caller
+    # with a richer environment cannot hand project code a credential store.
+    for key in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME"):
+        result.pop(key, None)
+    if os.name == "nt":
+        # Windows home lookup uses USERPROFILE.
+        result["USERPROFILE"] = str(scratch)
+    return result
 
 
 APPLE_PRIVATE_FRAMEWORKS = Path("/Library/Apple/System/Library/PrivateFrameworks")

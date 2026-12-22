@@ -947,12 +947,15 @@ def run_task(
         if hashlib.sha256(applied).digest() != hashlib.sha256(patch).digest():
             raise TaskError("fresh patch differs from generated patch")
 
+        verification_env = verify_policy.verification_env()
         evidence = []
         capability_skips: dict[str, int] = {}
         for idx, cmd in enumerate(checks, 1):
             scratch = job / f"verify-{idx}-scratch"
             extra = (str(repo),) if manifest is not None else ()
-            v = claude_task._sandboxed(cmd, fresh, scratch, env, verify_timeout, backend, extra_canaries=extra)
+            v = claude_task._sandboxed(
+                cmd, fresh, scratch, verification_env, verify_timeout, backend, extra_canaries=extra,
+            )
             outlog = job / f"verify-{idx}.stdout"
             errlog = job / f"verify-{idx}.stderr"
             outlog.write_bytes(v.stdout)

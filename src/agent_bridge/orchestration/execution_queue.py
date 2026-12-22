@@ -13,6 +13,7 @@ import hashlib
 import functools
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -2060,37 +2061,46 @@ class ExecutionQueue:
 
     def run_once(self, worker_id: str, *,
                  allowed_providers: set[str] | None = None) -> dict[str, Any] | None:
-        """Claim one unheld job, optionally only from readiness-proven routes.
+        """Claim the oldest unheld job, optionally only from readiness-proven routes.
 
         The worker supplies the providers whose same-lane readiness probes
         completed successfully in its current pass.  Keeping this check under
         the queue lock closes the interval between that pass's queue snapshot
         and the claim: newly submitted work cannot be claimed on a route that
         was not probed.
+
+        Missing or invalid submission times sort after all valid times.
+        Jobs with the same submission time sort by job ID.
         """
         self._clean_text(worker_id, "worker_id")
         if self.executor is None:
             raise ExecutionAdmissionError("execution_worker_not_configured")
         with self._lock:
-            selected = None
-            for directory in sorted(self.root.iterdir()):
+            candidates = []
+            for directory in self.root.iterdir():
                 receipt_path = directory / "receipt.json"
-                receipt = self._receipt_for_scan(receipt_path) if receipt_path.is_file() else {}
-                if receipt is None:
+                if not receipt_path.is_file():
                     continue
-                if (receipt.get("state") == "queued"
+                receipt = self._receipt_for_scan(receipt_path)
+                if (receipt is not None and receipt.get("state") == "queued"
                         and not receipt.get("waiting_on_dependency")
                         and (allowed_providers is None
                              or receipt.get("provider") in allowed_providers)):
-                    # A claim is evidence that a previous worker may already
-                    # have sent this job.  Do not let it starve later jobs,
-                    # but never infer success or send it again.
-                    if (directory / "claim.lock").exists():
-                        self._reconcile_interrupted(directory, receipt)
-                        continue
-                    selected = directory
-                    break
-            if selected is None:
+                    submitted_at = receipt.get("submitted_at")
+                    if (type(submitted_at) is not int
+                            and not (isinstance(submitted_at, float) and math.isfinite(submitted_at))):
+                        submitted_at = math.inf
+                    candidates.append((submitted_at, directory, receipt))
+
+            for _, selected, receipt in sorted(candidates, key=lambda job: (job[0], job[1].name)):
+                # A claim is evidence that a previous worker may already
+                # have sent this job.  Do not let it starve later jobs,
+                # but never infer success or send it again.
+                if (selected / "claim.lock").exists():
+                    self._reconcile_interrupted(selected, receipt)
+                    continue
+                break
+            else:
                 return None
             lock_path = selected / "claim.lock"
             try:
