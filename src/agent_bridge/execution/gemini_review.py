@@ -18,7 +18,6 @@ import shutil
 import subprocess
 import sys
 import time
-import uuid
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -31,6 +30,8 @@ except ImportError:  # Direct invocation by execution worker.
     from agent_bridge import model_rejection, operator_settings, runner
     from agent_bridge.backends import gemini_backend
     from agent_bridge.execution import claude_task, codex_review, gemini_exec_tool_gate, gemini_task
+
+from agent_bridge.random_id import random_hex_id
 
 
 TaskError = claude_task.TaskError
@@ -196,7 +197,8 @@ def run_review(
         claude_task.wpv.require_private_directory(task_root, root=task_root)
     except claude_task.wpv.PrivacyError as exc:
         raise TaskError(f"review task root could not be protected [{exc.reason}]") from exc
-    job = task_root / ("review-" + uuid.uuid4().hex)
+    job_prefix = "review-"
+    job = task_root / (job_prefix + random_hex_id(32, prefix=job_prefix, suffix="/"))
     job.mkdir(mode=0o700)
     try:
         claude_task.wpv.require_private_directory(job, root=task_root)
@@ -253,7 +255,8 @@ def run_review(
         if claude_task._git(worktree, "status", "--porcelain", env=env):
             raise TaskError("review worktree is not clean")
 
-        agent_name = "agent-bridge-rev-" + secrets.token_hex(8)
+        agent_prefix = "agent-bridge-rev-"
+        agent_name = agent_prefix + random_hex_id(16, prefix=agent_prefix)
         gate_nonce = secrets.token_hex(16)
         gate_log = job / "gate-invocations.jsonl"
         guard_state = gemini_task._install_worktree_guards(

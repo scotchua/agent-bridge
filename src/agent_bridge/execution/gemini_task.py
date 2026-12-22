@@ -30,7 +30,6 @@ import subprocess
 import sys
 import time
 import unicodedata
-import uuid
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -43,6 +42,8 @@ except ImportError:  # Invoked directly by the execution worker.
     from agent_bridge import model_rejection, operator_settings, runner, token_usage
     from agent_bridge.backends import gemini_backend
     from agent_bridge.execution import claude_task, codex_task, gemini_exec_tool_gate, verify_policy
+
+from agent_bridge.random_id import random_hex_id
 
 
 TaskError = claude_task.TaskError
@@ -656,7 +657,7 @@ def run_task(
         claude_task.wpv.require_private_directory(task_root, root=task_root)
     except claude_task.wpv.PrivacyError as exc:
         raise TaskError(f"execution task root could not be protected [{exc.reason}]") from exc
-    job = task_root / uuid.uuid4().hex
+    job = task_root / random_hex_id(32, prefix="/harness/", suffix="/generation-worktree")
     job.mkdir(mode=0o700)
     gen = job / "generation-worktree"
     fresh = job / "verification-worktree"
@@ -741,7 +742,8 @@ def run_task(
             claude_task._git(repo, "worktree", "add", "--detach", str(gen), base_sha, timeout=120, env=env)
         marker = (gen / ".git").read_bytes()
 
-        agent_name = "agent-bridge-exec-" + secrets.token_hex(8)
+        agent_prefix = "agent-bridge-exec-"
+        agent_name = agent_prefix + random_hex_id(16, prefix=agent_prefix)
         gate_nonce = secrets.token_hex(16)
         gate_log = job / "gate-invocations.jsonl"
         guard_state = _install_worktree_guards(

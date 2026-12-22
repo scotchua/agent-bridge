@@ -26,12 +26,12 @@ import json
 import math
 import os
 import re
-import secrets
 import shlex
 import sys
 import time
 from typing import Any
 
+from ..random_id import random_hex_id
 from .. import model_rejection, preflight, runner, store, token_usage
 from ..config import Config
 from ..errors import BrokerError, ErrorCategory
@@ -74,7 +74,7 @@ AGENT_NAME_RE = re.compile(r"^agent-bridge-consult-[0-9a-f]{16}$")
 
 
 def new_agent_name() -> str:
-    return AGENT_PREFIX + secrets.token_hex(8)
+    return AGENT_PREFIX + random_hex_id(16, prefix=AGENT_PREFIX)
 
 
 def agent_definition(name: str) -> str:
