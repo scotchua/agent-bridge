@@ -485,11 +485,14 @@ class SettingsWait:
     """Keeps the prompt back until agy's own log says its settings arrived.
 
     Only a hint: StepRecordGuard still stops a run whose check did not load.
-    So when the log is missing or worded differently, the prompt is sent.
+    So when the log is missing or worded differently, the prompt is sent. It is
+    also sent after a ``limit`` shorter than the usual wait, because then there
+    is no time left for another start.
     """
 
-    def __init__(self, log: Path) -> None:
+    def __init__(self, log: Path, limit: float | None = None) -> None:
         self.log = log
+        self.limit = SETTINGS_SECONDS if limit is None else limit
         self.started = time.monotonic()
         self.looked = 0.0
 
@@ -506,9 +509,11 @@ class SettingsWait:
         if "Experiments refreshed after login" in text:
             return True
         if not text:
-            return True if waited >= LOG_START_SECONDS else None
-        if waited < SETTINGS_SECONDS:
+            return True if waited >= min(LOG_START_SECONDS, self.limit) else None
+        if waited < self.limit:
             return None
+        if self.limit < SETTINGS_SECONDS:
+            return True
         signing_in = "trying silent auth" in text and "silent auth succeeded" not in text
         return {"reason": "settings_not_loaded"} if signing_in or "experiment" in text.lower() else True
 
@@ -523,12 +528,17 @@ def _run_checked(
     argv = [argv[0], "--log-file", str(log), *argv[1:]]
     deadline = time.monotonic() + timeout
     budget = min(SETTINGS_BUDGET_SECONDS, timeout / 2)
+    # agy's own limit starts when it gets the prompt. It must end before ours,
+    # or a run out of time is killed and its output is lost.
+    own_limit = argv.index("--print-timeout") + 1
+    margin = timeout - int(argv[own_limit].removesuffix("s"))
     try:
         while True:
             log.unlink(missing_ok=True)
             began = time.monotonic()
             waited = receipt.get("settings_wait_seconds", 0)
-            hold = SettingsWait(log) if waited < budget and runner.can_hold_stdin() else None
+            hold = (SettingsWait(log, min(SETTINGS_SECONDS, budget - waited))
+                    if waited < budget and runner.can_hold_stdin() else None)
             try:
                 return claude_task._run(argv, cwd=cwd, env=env, timeout=deadline - began, input_bytes=input_bytes,
                                         line_check=guard, hold=hold)
@@ -538,6 +548,7 @@ def _run_checked(
                 # Nothing was sent, so a new process can take the same prompt.
                 receipt["settings_waits"] = receipt.get("settings_waits", 0) + 1
                 receipt["settings_wait_seconds"] = round(waited + time.monotonic() - began, 1)
+                argv[own_limit] = f"{max(1, int(deadline - time.monotonic() - margin))}s"
             finally:
                 if log.exists():
                     os.chmod(log, 0o600)

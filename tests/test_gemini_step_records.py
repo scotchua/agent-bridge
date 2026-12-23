@@ -350,8 +350,19 @@ if raw_in:
     @unittest.skipUnless(runner.can_hold_stdin(), "this system cannot hold the prompt back")
     def test_the_prompt_waits_for_the_settings(self):
         self.slow_settings(2)
-        with mock.patch.object(gemini_task, "SETTINGS_SECONDS", 1):
+        margins, real_run = [], gemini_task.claude_task._run
+
+        def run(argv, **kwargs):
+            if "--print-timeout" in argv:
+                margins.append(kwargs["timeout"] - int(argv[argv.index("--print-timeout") + 1][:-1]))
+            return real_run(argv, **kwargs)
+
+        with mock.patch.object(gemini_task, "SETTINGS_SECONDS", 1), \
+             mock.patch.object(gemini_task.claude_task, "_run", run):
             self.build()
+        # Each start leaves agy the same time to stop by itself before it is killed.
+        self.assertEqual(len(margins), 3)
+        self.assertGreater(min(margins), 13.5)
         receipt = self.receipt()
         self.assertEqual((receipt["status"], receipt["gemini_starts"], receipt["settings_waits"]), ("complete", 1, 2))
         self.assertEqual((self.starts.read_text(), self.sent()), ("xxx", "x"))
@@ -375,10 +386,28 @@ if raw_in:
     def test_waiting_for_the_settings_has_a_limit(self):
         self.slow_settings(99)
         with mock.patch.object(gemini_task, "SETTINGS_SECONDS", 1), \
-             mock.patch.object(gemini_task, "SETTINGS_BUDGET_SECONDS", 2):
+             mock.patch.object(gemini_task, "SETTINGS_BUDGET_SECONDS", 1.5):
             self.build()
         self.assertEqual((self.receipt()["status"], self.sent()), ("complete", "x"))
-        self.assertGreaterEqual(self.receipt()["settings_wait_seconds"], 2)
+        self.assertEqual((self.receipt()["settings_waits"], self.starts.read_text()), (1, "xx"))
+
+    @unittest.skipUnless(runner.can_hold_stdin(), "this system cannot hold the prompt back")
+    def test_a_short_call_still_sends_the_prompt(self):
+        self.slow_settings(99)
+        with mock.patch.object(gemini_task, "SETTINGS_BUDGET_SECONDS", 1):
+            self.build()
+        self.assertEqual((self.receipt()["status"], self.sent(), self.starts.read_text()), ("complete", "x", "x"))
+        self.assertNotIn("settings_waits", self.receipt())
+
+    @unittest.skipUnless(runner.can_hold_stdin(), "this system cannot hold the prompt back")
+    def test_any_other_answer_ends_a_held_run(self):
+        for answer in (False, 0, "", {}, "stop"):
+            with self.subTest(answer=answer):
+                done = runner.run([sys.executable, "-c", "import sys; print(sys.stdin.read())"], cwd=str(self.root),
+                                  env=dict(os.environ), stdin_data="secret", timeout=20, grace=1, stdout_cap=1000,
+                                  stderr_cap=1000, abort_on_stdout_line=lambda line: None, hold_stdin=lambda: answer)
+                self.assertFalse(done.timed_out)
+                self.assertEqual((done.stdout, done.abort_detail), (b"", answer))
 
     def test_when_the_prompt_is_sent(self):
         log = self.root / "agy.log"
@@ -397,6 +426,15 @@ if raw_in:
                 wait = gemini_task.SettingsWait(log)
                 wait.started -= waited
                 self.assertEqual(wait(), {"reason": "settings_not_loaded"} if answer == "stop" else answer)
+        for text, waited, answer in ((None, 3, None), (None, 6, True), ("trying silent auth", 4, None),
+                                     ("trying silent auth", 6, True)):
+            with self.subTest(text=text, waited=waited, limit=5):
+                log.unlink(missing_ok=True)
+                if text is not None:
+                    log.write_text(text, encoding="utf-8")
+                wait = gemini_task.SettingsWait(log, 5)
+                wait.started -= waited
+                self.assertEqual(wait(), answer)
 
 
 if __name__ == "__main__":

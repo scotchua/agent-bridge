@@ -302,7 +302,7 @@ class PosixPlatform:
                     if answer is True:
                         held = False
                         register(proc.stdin, selectors.EVENT_WRITE, "stdin")
-                    elif answer:
+                    elif answer is not None:
                         aborted, abort_detail = True, answer
                         break
                 reading = any(
