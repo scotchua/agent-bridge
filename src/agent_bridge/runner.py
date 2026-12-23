@@ -213,6 +213,10 @@ def run(
         )
 
     pgid = platform.isolated_process_group(proc.pid)
+    if pgid is None and execution_marker:
+        # macOS cannot name the group of a process that already exited. It was
+        # started as its own group and is not reaped yet, so the group is its pid.
+        pgid = proc.pid
     if pgid_file:
         # Enrich the pre-spawn marker with spawn identity. A bare PGID is not
         # identity: it can be recycled, and signalling a recycled group would be

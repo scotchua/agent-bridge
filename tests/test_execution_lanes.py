@@ -1218,6 +1218,26 @@ print(json.dumps({"ok": True, "status": "complete"}))
         self.assertFalse(result.aborted, result.abort_detail)
         self.assertFalse(record.exists())
 
+    @unittest.skipIf(os.name != "posix", "POSIX process-group records")
+    def test_a_provider_that_exits_at_once_leaves_no_record(self):
+        """macOS cannot name the group of a finished process, so a quick call must not look unresolved."""
+        record = self.root / runner.EXECUTION_PROCESS_FILENAME
+        original_spawn = runner.platform.spawn_isolated
+
+        def spawn(*args, **kwargs):
+            process = original_spawn(*args, **kwargs)
+            os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+            return process
+
+        with (mock.patch.dict(os.environ, {runner.EXECUTION_PROCESS_ENV: str(record)}),
+              mock.patch.object(runner.platform, "isolated_process_group", return_value=None),
+              mock.patch.object(runner.platform, "spawn_isolated", side_effect=spawn)):
+            for _ in range(2):
+                result = runner.run(["/bin/sh", "-c", "exit 0"], cwd=str(self.root), env=dict(os.environ),
+                                    stdin_data="", timeout=10, grace=1, stdout_cap=1024, stderr_cap=1024)
+                self.assertEqual((result.returncode, result.spawn_failed), (0, False))
+                self.assertFalse(record.exists())
+
     @unittest.skipIf(os.name != "posix", "POSIX process-group recovery")
     def test_killed_worker_recovers_three_claims_without_resending_spawned_jobs(self):
         codex = self.submit()
