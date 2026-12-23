@@ -38,6 +38,32 @@ Covered, with the hook installed and trusted:
   shared owner. Unresolved directory changes, including variable expansions,
   cannot be located; the gate retains its existing working-directory charge.
   Relative directory changes resolve against the tracked directory and ignore CDPATH.
+  When *charging* repositories that share a Git directory, the gate uses an
+  add-only forward lookup from `.git` (directory, symlink, or `gitdir:` file),
+  `commondir`, enclosing repositories, `core.worktree`, and explicit
+  `--git-dir` targets without requiring Git's back-link, falling back to
+  repositories known from receipts and the routing policy when the common
+  directory is not named `.git` (failing closed with `gate_state_unavailable`
+  if that state is unreadable). This covers moved or case-variant worktrees,
+  submodule worktrees, symlinked `.git`, separate Git directories, and
+  space-separated Git global options (`--git-dir`, `--work-tree`,
+  `--namespace`, `--config-env`, `--attr-source`). Strict two-way Git
+  worktree verification remains required everywhere an *exemption* is granted
+  (outer-repository exclusion, execution-job landing, and worktree prune).
+  The known-repository lookup also runs when an enclosing repository does not
+  itself own that Git directory. A separate Git directory named `.git` is not
+  looked up, so its owner is charged only if it encloses the directory or
+  `core.worktree` names it. A separate-git-dir owner with neither a receipt
+  nor a policy entry cannot be identified, and only the worktree is charged.
+  A file inside a repository can also be a hard link to a file in another
+  repository. Because the gate cannot determine which other repository holds
+  that inode, it charges only the repositories that hold the path it was
+  given and their shared owners. This is an accepted limit, not a covered case.
+  A command or edit that writes directly to files inside a separate Git
+  directory is not charged to that directory's owner. For a separate Git
+  directory whose owner cannot be identified, a direct `--git-dir` command
+  charges only any enclosing or targeted repository (so none from an unrelated
+  directory when routing state is readable).
 * The gate's own state and the hook files. An editing tool, or a shell
   command the heuristic reads as a write, aimed under the state root, at
   the orchestration config, at the stage router's database (and its
