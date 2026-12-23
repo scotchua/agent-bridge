@@ -350,7 +350,7 @@ class DispatchTests(unittest.TestCase):
                     self.assertTrue(job["ok"], job)
                     requests.append(json.loads((self.queue.root / job["job_id"] / "request.json")
                                                .read_text(encoding="utf-8")))
-                for key in ("stage_assignment", "caller", "classification", "kind", "author_provider",
+                for key in ("stage_assignment", "caller", "classification", "kind", "head", "author_provider",
                             "client_derived_admitted"):
                     self.assertEqual(requests[1].get(key), requests[0].get(key), key)
                 self.assertEqual(requests[1]["stage_assignment"], 1)

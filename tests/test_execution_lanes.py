@@ -94,6 +94,7 @@ class LaneTests(unittest.TestCase):
                 results.put(exc)
 
         thread = threading.Thread(target=run)
+        self.stop_worker = stop.set
         thread.start()
         self.addCleanup(thread.join, WAIT)
         self.addCleanup(stop.set)
@@ -772,7 +773,8 @@ print(json.dumps({"ok": True, "status": "complete"}))
         head = git("rev-parse", "HEAD")
         git("reset", "--hard", base)
 
-        review = self.submit("gemini", kind="review", base=base, head=head,
+        # The gate uses one item for a repository, so the two share it here.
+        review = self.submit("gemini", kind="review", base=base, head=head, item_id="shared",
                              author_provider="claude", verify_argv=[])
         entered, release = self.block_jobs(review)
         thread, results = self.start_worker()
@@ -785,8 +787,11 @@ print(json.dumps({"ok": True, "status": "complete"}))
             (worktree / ".agents" / "guard.json").write_text("{}", encoding="utf-8")
             with mock.patch.object(gemini_sessions, "_query_antigravity_ls",
                                    return_value=([], {"status": "ok"})), \
+                    mock.patch.object(gemini_sessions, "_scan_brain_root", return_value={}), \
                     mock.patch.object(self.queue, "_gemini_executable", return_value=None):
-                build = self.submit("gemini", base=base, check_active_sessions=True)
+                build = self.submit("gemini", base=base, item_id="shared", check_active_sessions=True)
+                # Stop claims while the mocks hold, so the build never looks for real sessions.
+                self.stop_worker()
             self.assertEqual(self.queue.status(review)["state"], "running")
             self.assertEqual(self.queue.status(build)["state"], "queued")
         finally:

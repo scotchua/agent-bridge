@@ -7,7 +7,7 @@ from unittest import mock
 
 from test_automatic_gate import AutoCase
 from agent_bridge.capacity_router import RoutingError, StageRouter
-from agent_bridge.orchestration import autodecide, gate
+from agent_bridge.orchestration import autodecide, gate, mcp
 from agent_bridge.orchestration.capacity_feed import FEED_SOURCE
 from agent_bridge.orchestration.execution_queue import ExecutionQueue, reserve_nothing
 
@@ -878,6 +878,82 @@ class QueuedJobKeepsStage(AutoCase):
         self.assertEqual(self.current()["state"], "owned")
         self.run_job()
         self.assertEqual(self.sent, [job])
+
+    def leave_client_stage(self):
+        """Queue a job, let the client open its own stage, then route the work away again."""
+        self.submit()
+        self.assertEqual(self.peer_goes_stale().permission, "allow")
+        own = self.receipt_for(self.repo)
+        self.assertEqual((own["stage"], own["owner_route"]), ("implementation#2", "claude"))
+        self.observe_at("codex", seconds=60)
+        self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        return own
+
+    def test_a_receipt_for_a_stage_routed_away_no_longer_allows_edits(self):
+        own = self.leave_client_stage()
+        self.assertEqual(gate.stage_binding(str(self.db), own, self.now), "stage_not_owned")
+        tools = mcp.build_tools("claude", self.router, mock.MagicMock(), mock.MagicMock(),
+                                state_root=str(self.state))
+        refused = tools["routing_decide"]["handler"](
+            {"item_id": own["item_id"], "stage": own["stage"], "owner_id": own["owner_id"],
+             "stage_revision": self.current(own["stage"])["revision"], "repo": str(self.repo),
+             "reason": "continue"})
+        self.assertEqual(refused, {"ok": False, "error": "execution_stage_binding_invalid"})
+        # Even a receipt already on disk for that stage is replaced, not followed.
+        gate.record_decision(str(self.state), caller="claude", stage_record=self.current(own["stage"]),
+                             repo=str(self.repo), reason="continue", ttl_seconds=3600, clock=self.clock)
+        self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        self.assertEqual(self.receipt_for(self.repo)["owner_route"], "codex")
+
+    def test_a_handoff_taken_up_again_closes_the_clients_later_stage(self):
+        self.write_policy({str(self.repo): {"classification": "internal_nonclient",
+                                            "allowed_routes": ["claude", "codex"]}}, prefer=["claude"])
+        self.observe_at("claude", False, source=FEED_SOURCE)
+        self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        self.stage = self.current()
+        self.assertEqual(self.stage["handoff_assignment"], self.stage["assignment"])
+        self.submit()
+        # The handoff's lease runs out while its job waits, so the client works on.
+        self.now = self.stage["lease_until"] + 1
+        self.observe_at("claude")
+        self.assertEqual(self.judge_at("claude").permission, "allow")
+        self.assertEqual(self.receipt_for(self.repo)["stage"], "implementation#2")
+        # The job launches, which makes the handoff live again.
+        self.router.require_live_execution_binding(
+            self.stage["item_id"], self.stage["stage"], owner_id=self.stage["owner_id"], route="codex",
+            revision=self.stage["revision"], assignment=self.stage["assignment"], launch=(self.now, 600))
+        self.observe_at("codex", seconds=60)
+        self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        self.assertEqual(self.receipt_for(self.repo)["stage"], "implementation")
+        # Its lease ends again. Over the ceiling with no fresh peer, nothing is left to edit under.
+        self.now += 601
+        self.observe_at("claude", False, source=FEED_SOURCE)
+        self.assertEqual(self.judge_at("claude").permission, "deny")
+
+    def test_a_kept_receipt_takes_its_stage_up_again_before_it_is_used(self):
+        def gemini_keeps_its_own_work():
+            autodecide.ensure_decision(client="gemini", repo=str(self.repo), state_root=str(self.state),
+                                       capacity_db=str(self.db), clock=self.clock,
+                                       load=autodecide.autoroute.Load(ratio=0, known=True))
+            self.assertEqual(self.receipt_for(self.repo)["caller"], "gemini")
+
+        self.allow("codex")
+        self.submit()
+        self.now += 61
+        gemini_keeps_its_own_work()
+        self.assertEqual(self.judge_at("claude").permission, "allow")
+        own = gate.read_receipt(str(self.state), str(self.repo), "claude", grace=False)
+        self.assertEqual(own["owner_route"], "claude")
+        self.observe_at("codex", seconds=60)
+        self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        self.assertTrue(self.router.superseded(own["item_id"], own["stage"]))
+        self.now += 61
+        gemini_keeps_its_own_work()
+        self.assertEqual(self.judge_at("claude").permission, "allow")
+        self.assertFalse(self.router.superseded(own["item_id"], own["stage"]))
+        # Work it holds again may go on once it is over its ceiling.
+        self.observe_at("claude", False, source=FEED_SOURCE)
+        self.assertEqual(self.judge_at("claude").permission, "allow")
 
     def test_client_stage_left_beside_a_queued_job_does_not_allow_later_edits(self):
         job = self.submit()
