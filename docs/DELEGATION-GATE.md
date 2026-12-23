@@ -290,12 +290,22 @@ a `classification` and an `allowed_routes` list.
 ```
 
 Rules cover Git checkouts strictly inside the folder at any depth. The
-nearest matching ancestor wins. Paths are resolved before matching, and a
-linked worktree uses the location of its main checkout. An exact entry can
+nearest matching ancestor wins. A checkout nested inside another one below
+that folder gets only what both the rule and the checkout around it allow.
+Give the nested checkout its own entry to change that. Paths are resolved
+before matching, and a linked worktree uses the location of its main
+checkout. An exact entry can
 reserve a project for local work or leave its route list empty. A main
 checkout's `client_derived` classification also applies to its worktrees
 when an exact worktree entry specifies a less restrictive classification.
-Projects without a matching rule have no explicit access. The provider's
+Projects without a matching rule have no explicit access. A submodule or a
+worktree of a bare repository needs its own entry. A checkout made with
+`--separate-git-dir` is refused, because nothing in it proves which project
+the data belongs to.
+
+The policy is read again just before a queued job starts. A job whose project
+no longer allows it fails with `project_access_changed`. While the policy
+cannot be read, the job waits. The provider's
 classification restrictions and the client-derived opt-in still apply.
 
 Run `agent-bridge-admin project-access <path>` to read the classification,

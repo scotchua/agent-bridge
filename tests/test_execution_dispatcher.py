@@ -1653,6 +1653,201 @@ class ExplicitProjectAccessTests(unittest.TestCase):
         self.assertEqual(policy.for_explicit_repo(str(linked)).entry.classification, "client_derived")
         self.check_dispatch(linked, reason=reason)
 
+    def test_client_derived_folder_covers_a_listed_worktree_of_its_project(self):
+        repo = make_git_repo(self.projects / "main")
+        linked = self.link(repo, self.root / "linked")
+        policy = self.write_policy(repos={str(linked): self.entry()},
+                                   repo_roots=[self.folder(classification="client_derived")])
+        self.assertEqual(policy.for_explicit_repo(str(linked)).entry.classification, "client_derived")
+        self.check_dispatch(linked, reason="classification_not_allowed_for_route")
+
+    def test_folder_rules_never_reach_automatic_routing(self):
+        repo = make_git_repo(self.projects / "main")
+        policy = self.write_policy(repo_roots=[self.folder()])
+        self.assertEqual(policy.for_explicit_repo(str(repo)).rule, "folder_rule")
+        self.assertEqual(policy.for_repo(str(repo)), policy.default)
+        for listed, route in ((False, autoroute.RETAIN), (True, "codex")):
+            policy = self.write_policy(repo_roots=[self.folder()],
+                                       repos={str(repo): self.entry(routes=("codex",))} if listed else {})
+            decision = autoroute.decide(autoroute.Signal(client="claude", repo=str(repo)), policy,
+                                        fresh_routes=frozenset({"codex", "gemini"}),
+                                        load=autoroute.Load(0, True))
+            self.assertEqual(decision.route, route)
+
+    def test_checkout_inside_a_restricted_one_gains_nothing_from_the_folder(self):
+        outer = make_git_repo(self.projects / "outer")
+        (outer / "group").mkdir()
+        nested = make_git_repo(outer / "group" / "nested")
+        deepest = make_git_repo(nested / "deepest")
+        inward = self.link(make_git_repo(self.root / "outside"), self.projects / "inward")
+        inside_link = make_git_repo(inward / "nested")
+        folder = [self.folder()]
+        for entry, reason in ((self.entry(routes=()), "route_not_allowed_for_project"),
+                              (self.entry("client_derived"), "classification_not_allowed_for_route")):
+            self.write_policy(repo_roots=folder, repos={str(outer): entry})
+            for checkout in (nested, deepest):
+                self.check_dispatch(checkout, reason=reason)
+        self.write_policy(repo_roots=folder)
+        self.check_dispatch(deepest)
+        self.check_dispatch(inside_link, reason="project_not_listed")
+        # The operator's own entry for the nested checkout still decides.
+        self.write_policy(repo_roots=folder, repos={
+            str(outer): self.entry(routes=()), str(nested): self.entry()})
+        self.check_dispatch(nested)
+
+    def test_other_letter_case_reaches_the_same_entry(self):
+        (self.projects / "Clients").mkdir()
+        repo = make_git_repo(self.projects / "Clients" / "Repo")
+        other = self.projects / "clients" / "repo"
+        if not other.is_dir():
+            self.skipTest("this disk tells letter case apart")
+        linked = self.link(repo, self.root / "Linked")
+        folder = self.folder()
+        self.write_policy(repo_roots=[folder])
+        self.check_dispatch(other)
+        for listed, asked in ((other, repo), (repo, other)):
+            self.write_policy(repo_roots=[folder], repos={str(listed): self.entry(routes=())})
+            self.check_dispatch(asked, reason="route_not_allowed_for_project")
+            self.assertEqual(autoroute.load_policy(str(self.state)).for_repo(str(asked)).classification,
+                             "synthetic")
+        self.write_policy(repo_roots=[folder, self.folder(self.projects / "clients", routes=())])
+        self.check_dispatch(repo, reason="route_not_allowed_for_project")
+        self.write_policy(repos={str(other): self.entry("client_derived"),
+                                 str(self.root / "linked"): self.entry()})
+        self.check_dispatch(linked, reason="classification_not_allowed_for_route")
+        with self.assertRaises(autoroute.PolicyError):
+            self.write_policy(repo_roots=[folder, self.folder(self.root / "PROJECTS")])
+
+    def test_listed_submodule_and_bare_worktree_are_accepted(self):
+        source = make_git_repo(self.root / "source")
+        parent = make_git_repo(self.projects / "parent")
+        self.git(parent, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(source), "sub")
+        bare = self.root / "bare.git"
+        self.git(self.root, "clone", "--quiet", "--bare", str(source), str(bare))
+        hub = self.root / "hub"
+        hub.mkdir()
+        self.git(self.root, "clone", "--quiet", "--bare", str(source), str(hub / ".git"))
+        checkouts = [parent / "sub", self.link(bare, self.root / "tree"), self.link(hub, hub / "tree")]
+        self.write_policy(repos={str(path): self.entry() for path in checkouts})
+        for checkout in checkouts:
+            self.check_dispatch(checkout)
+        # A folder rule still needs to know which project it covers.
+        self.write_policy(repo_roots=[self.folder(self.root / "projects")])
+        self.check_dispatch(parent / "sub", reason="project_not_listed")
+
+    def test_listed_folder_pointed_at_another_projects_data_is_refused(self):
+        source = make_git_repo(self.root / "source")
+        parent = make_git_repo(self.root / "parent")
+        self.git(parent, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(source), "sub")
+        bare = self.root / "bare.git"
+        self.git(self.root, "clone", "--quiet", "--bare", str(source), str(bare))
+        self.link(bare, self.root / "tree")
+        for name, target in (("plain", source / ".git"), ("module", parent / ".git" / "modules" / "sub"),
+                             ("bare", bare), ("registered", bare / "worktrees" / "tree")):
+            checkout = self.projects / name
+            checkout.mkdir()
+            (checkout / ".git").write_text(f"gitdir: {target}\n", encoding="utf-8")
+            self.write_policy(repos={str(checkout): self.entry()})
+            self.check_dispatch(checkout, reason="project_not_listed")
+
+    def queue_job(self, repo, kind, **options):
+        ran = []
+
+        def executor(request, _directory):
+            ran.append(request["job_id"])
+            return {"status": "complete", "returncode": 0, "stdout": "", "stderr": ""}
+
+        self.queue = ExecutionQueue(self.root / f"queue-{len(os.listdir(self.root))}", executor,
+                                    model_reserved=reserve_nothing, state_root=str(self.state), **options)
+        extra = {"head": "HEAD", "author_provider": "claude"} if kind == "review" else {}
+        job = self.queue.submit(caller="claude", provider="gemini", repo=str(repo), brief=str(self.brief),
+                                base="HEAD", classification="synthetic", model="pro", effort="medium",
+                                item_id="item", stage="stage", owner_id="owner", stage_revision=1,
+                                verify_argv=[] if kind == "review" else [["git", "diff", "--check"]],
+                                kind=kind, check_active_sessions=False, **extra)
+        self.assertEqual(job["state"], "queued")
+        return job["job_id"], ran
+
+    def receipt(self, job_id):
+        return json.loads((self.queue.root / job_id / "receipt.json").read_bytes())
+
+    def test_access_is_checked_again_before_a_queued_job_starts(self):
+        allowed = {"repo_roots": [self.folder()]}
+        for number, (kind, change) in enumerate((kind, change) for kind in ("execution", "review") for change in (
+                "route", "classification", "unlisted", "replaced", "nothing")):
+            repo = make_git_repo(self.projects / f"repo-{number}")
+            client = make_git_repo(self.root / f"client-{number}")
+            self.write_policy(**allowed)
+            job_id, ran = self.queue_job(repo, kind)
+            if change == "route":
+                self.write_policy(**allowed, repos={str(repo): self.entry(routes=("codex",))})
+            elif change == "classification":
+                self.write_policy(**allowed, repos={str(repo): self.entry("internal_nonclient")})
+            elif change == "unlisted":
+                self.write_policy()
+            elif change == "replaced":
+                # Same rule, same classification, another project's data.
+                self.write_policy(repo_roots=[self.folder(), self.folder(self.root / "clients")])
+                moved = self.root / "clients" / f"client-{number}"
+                moved.parent.mkdir(exist_ok=True)
+                client.rename(moved)
+                repo.rename(self.root / f"aside-{number}")
+                self.link(moved, repo)
+            with self.subTest(kind=kind, change=change):
+                self.queue.run_once("worker")
+                receipt = self.receipt(job_id)
+                if change == "nothing":
+                    self.assertEqual(ran, [job_id])
+                else:
+                    self.assertEqual((ran, receipt["state"], receipt.get("error_detail")),
+                                     ([], "failed", "project_access_changed"))
+
+    def test_job_waits_while_the_policy_cannot_be_read(self):
+        repo = make_git_repo(self.projects / "main")
+        self.write_policy(repo_roots=[self.folder()])
+        now = [100.0]
+        job_id, ran = self.queue_job(repo, "execution", clock=lambda: now[0])
+        good = self.policy_file.read_bytes()
+        self.policy_file.write_bytes(good[:-5])
+        self.queue.run_once("worker")
+        self.assertEqual((ran, self.receipt(job_id)["state"]), ([], "queued"))
+        self.assertEqual(self.receipt(job_id)["launch_wait_reason"], "project_policy_unavailable")
+        self.assertEqual(self.queue.status(job_id)["wait_reason"], "dependency_hold")
+        self.policy_file.write_bytes(good)
+        now[0] += 3600
+        self.queue.run_once("worker")
+        self.assertEqual(ran, [job_id])
+
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
+    def test_pinned_job_survives_its_worktree_being_removed(self):
+        repo = make_git_repo(self.projects / "main")
+        for allowed in (True, False):
+            linked = self.link(repo, self.root / f"linked-{allowed}")
+            self.write_policy(repo_roots=[self.folder()])
+            job_id, ran = self.queue_job(linked, "execution")
+            self.git(repo, "worktree", "remove", "--force", str(linked))
+            if not allowed:
+                self.write_policy()
+            with self.subTest(allowed=allowed):
+                self.queue.run_once("worker")
+                self.assertEqual(ran, [job_id] if allowed else [])
+
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
+    def test_access_is_checked_again_once_the_source_is_packed(self):
+        repo = make_git_repo(self.projects / "main")
+        self.write_policy(repo_roots=[self.folder()])
+        pack = job_source.prepare_job_source
+
+        def packed(*args):
+            manifest = pack(*args)
+            self.write_policy()
+            return manifest
+
+        with (mock.patch.object(job_source, "prepare_job_source", side_effect=packed),
+              self.assertRaisesRegex(ExecutionAdmissionError, "^classification_not_eligible$")):
+            self.queue_job(repo, "execution")
+        self.assertEqual([path for path in self.queue.root.glob("*/request.json")], [])
+
     def test_per_route_classification_is_enforced_at_both_entry_points(self):
         repo = make_git_repo(self.projects / "main")
         self.write_policy(repo_roots=[self.folder()], route_classifications={

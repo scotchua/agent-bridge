@@ -66,7 +66,8 @@ PROVIDERS_FOR_CALLER = {
 }
 EXECUTION_PROVIDERS = ("claude", "codex", "gemini", "aider")
 BRIEF_SNAPSHOT = "brief.snapshot"
-WAIT_AT_LAUNCH = frozenset({"execution_stage_ledger_unavailable", "active_session_conflict"})
+WAIT_AT_LAUNCH = frozenset({"execution_stage_ledger_unavailable", "active_session_conflict",
+                            "project_policy_unavailable"})
 LAUNCH_RETRY_SECONDS = 60
 # The stage ledger is shared, so a short outage is retried soon and in order.
 # After this many tries the job steps aside like any other that cannot launch.
@@ -1665,6 +1666,45 @@ class ExecutionQueue:
         except Exception as exc:
             raise ExecutionAdmissionError("execution_stage_ledger_unavailable") from exc
 
+    def _project_access(self, provider: str, repo: str, classification: str) -> str | None:
+        """Refuse a project the policy does not allow, else name its main checkout."""
+        # Configured dispatchers must see the deny-by-default policy even
+        # when the file is missing. Standalone queues also use state_root
+        # for model selection and session metadata.
+        if not self._resolver_state_root or not (
+                self._stage_router is not None or self._require_stage_binding
+                or os.path.lexists(autoroute.policy_path(self._resolver_state_root))):
+            return None
+        try:
+            policy = autoroute.load_policy(self._resolver_state_root)
+        except (OSError, ValueError) as exc:
+            raise ExecutionAdmissionError("classification_not_eligible") from exc
+        access = policy.for_explicit_repo(repo)
+        try:
+            allowed = policy.explicit_route_classifications(provider, self.client_derived_routes)
+        except autoroute.PolicyError as exc:
+            raise ExecutionAdmissionError(str(exc)) from exc
+        refusal = access.refusal(provider, allowed, submitted_classification=classification)
+        if refusal:
+            raise ExecutionAdmissionError("classification_not_eligible", project_refusal=refusal)
+        return access.project
+
+    def _recheck_project_access(self, request: Mapping[str, Any]) -> None:
+        """Apply the policy again before anything is sent; a job can wait for hours."""
+        repo, project = request["repo"], request.get("access_project")
+        if project is not None and "base_commit" in request and not os.path.lexists(repo):
+            # The job works from its own pinned copy, so a worktree removed
+            # since then is fine. Its project must still be allowed.
+            repo = project
+        try:
+            current = self._project_access(request["provider"], repo, request["classification"])
+        except ExecutionAdmissionError as exc:
+            # Settings that cannot be read, or are half changed, decide nothing.
+            raise ExecutionAdmissionError(
+                "project_access_changed" if exc.project_refusal else "project_policy_unavailable") from exc
+        if project is not None and current != project:
+            raise ExecutionAdmissionError("project_access_changed")
+
     def _publish_job(self, directory: Path, request: dict, receipt: dict) -> None:
         try:
             admission = (self._stage_router.execution_admission(
@@ -1720,25 +1760,8 @@ class ExecutionQueue:
             raise ExecutionAdmissionError("repo_and_brief_must_be_absolute")
         # Bind the request to the resolved checkout so a later change to a
         # caller's symlink cannot redirect the worker to a different checkout.
-        repo_path = Path(os.path.realpath(repo_path))
-        # Configured dispatchers must see the deny-by-default policy even
-        # when the file is missing. Standalone queues also use state_root
-        # for model selection and session metadata.
-        if self._resolver_state_root and (
-                self._stage_router is not None or self._require_stage_binding
-                or os.path.lexists(autoroute.policy_path(self._resolver_state_root))):
-            try:
-                policy = autoroute.load_policy(self._resolver_state_root)
-            except (OSError, ValueError) as exc:
-                raise ExecutionAdmissionError("classification_not_eligible") from exc
-            access = policy.for_explicit_repo(str(repo_path))
-            try:
-                allowed = policy.explicit_route_classifications(provider, self.client_derived_routes)
-            except autoroute.PolicyError as exc:
-                raise ExecutionAdmissionError(str(exc)) from exc
-            refusal = access.refusal(provider, allowed, submitted_classification=classification)
-            if refusal:
-                raise ExecutionAdmissionError("classification_not_eligible", project_refusal=refusal)
+        repo_path = Path(autoroute.disk_path(repo_path))
+        access_project = self._project_access(provider, str(repo_path), classification)
         if not repo_path.is_dir() or not (repo_path / ".git").exists():
             raise ExecutionAdmissionError("repo_invalid")
         if (classification not in ALLOWED_CLASSIFICATIONS
@@ -1951,7 +1974,7 @@ class ExecutionQueue:
             if rec_repo_real != str(repo_path.resolve()) or rec_cls != classification:
                 raise ExecutionAdmissionError("resume_session_mismatch")
         # Keep the checked facts separate from the caller's idempotency identity.
-        resume_metadata = {}
+        resume_metadata = {} if access_project is None else {"access_project": access_project}
         if resume_session_id is not None:
             origin = parent_receipt if inherited_from_parent else recorded
             resume_slot = origin.get("provider_slot", 1)
@@ -2088,6 +2111,8 @@ class ExecutionQueue:
                 # must not be attached to a job pinned at another.
                 if policy_commit is not None and manifest["commit"] != policy_commit:
                     raise ExecutionAdmissionError("base_moved_during_admission")
+                if self._project_access(provider, str(repo_path), classification) != access_project:
+                    raise ExecutionAdmissionError("project_access_changed")
                 store.atomic_write_bytes(str(directory / BRIEF_SNAPSHOT), brief_bytes)
                 request = {"schema": 1, "job_id": job_id, **identity, **resume_metadata,
                            "brief_snapshot": BRIEF_SNAPSHOT,
@@ -2227,7 +2252,8 @@ class ExecutionQueue:
                 worker = self.worker_state()
                 if worker == "draining":
                     reason = "draining"
-                elif receipt.get("waiting_on_dependency") or receipt.get("launch_wait_reason") == "execution_stage_ledger_unavailable":
+                elif receipt.get("waiting_on_dependency") or receipt.get("launch_wait_reason") in {
+                        "execution_stage_ledger_unavailable", "project_policy_unavailable"}:
                     reason = "dependency_hold"
                 elif receipt.get("launch_wait_reason") == "active_session_conflict":
                     reason = "active_session_conflict"
@@ -2626,6 +2652,7 @@ class ExecutionQueue:
         attempt = receipt.get("resume_count", 0)
 
         def before_spawn() -> None:
+            self._recheck_project_access(request)
             self._require_live_stage_binding(request, launch=True)
             _append_step(selected, "stage_rechecked", "commit", self.clock(), attempt)
 

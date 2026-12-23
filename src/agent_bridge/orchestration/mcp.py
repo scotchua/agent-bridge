@@ -869,7 +869,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                             f"execution_dispatch_refused:policy_unreadable:{type(exc).__name__}"}
                 if not Path(args["repo"]).is_absolute():
                     return {"ok": False, "error": "repo_and_brief_must_be_absolute"}
-                args = {**args, "repo": os.path.realpath(args["repo"])}
+                args = {**args, "repo": autoroute.disk_path(args["repo"])}
                 access = policy.for_explicit_repo(args["repo"])
                 refusal = access.refusal(provider, _execution_route_classifications(policy, execution, provider))
                 if refusal:
@@ -1048,7 +1048,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     return {"ok": False, "error": f"review_dispatch_refused:policy_unreadable:{type(exc).__name__}"}
                 if not Path(args["repo"]).is_absolute():
                     return {"ok": False, "error": "repo_and_brief_must_be_absolute"}
-                args = {**args, "repo": os.path.realpath(args["repo"])}
+                args = {**args, "repo": autoroute.disk_path(args["repo"])}
                 access = policy.for_explicit_repo(args["repo"])
                 refusal = access.refusal(provider, _execution_route_classifications(policy, execution, provider))
                 if refusal:
