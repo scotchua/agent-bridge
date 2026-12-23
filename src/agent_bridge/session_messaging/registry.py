@@ -19,6 +19,21 @@ class SessionRecord:
     provider_start: str = ""
 
 
+@dataclass(frozen=True)
+class Announcement:
+    """A verified process said it is switching to a session that its own record
+    does not name yet. It grants nothing: it only holds wakes back."""
+    provider: str
+    session_id: str
+    provider_pid: int
+    hook_pid: int
+    provider_start: str
+    announced: float
+
+
+ANNOUNCEMENT_CAP = 256
+
+
 def pid_absent(pid):
     if os.name != 'posix':
         return False  # signal 0 would end a Windows process
@@ -47,6 +62,30 @@ class Registry:
             for name, definition in (('opted_in', 'INTEGER NOT NULL DEFAULT 0'), ('label', 'TEXT'), ('task_record', 'TEXT'), ('ceiling_request', 'TEXT')):
                 if name not in columns:
                     db.execute(f'ALTER TABLE sessions ADD COLUMN {name} {definition}')
+            # Kept here so the listener and the delivery worker both see it.
+            db.execute('CREATE TABLE IF NOT EXISTS announcements (provider_pid INTEGER PRIMARY KEY, provider TEXT, session_id TEXT, hook_pid INTEGER, provider_start TEXT, announced REAL)')
+
+    def announce(self, note):
+        """Keep the latest announcement of each process, newest first to the cap."""
+        if not isinstance(note.session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', note.session_id):
+            return False
+        with sqlite3.connect(self.path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('INSERT OR REPLACE INTO announcements(provider,session_id,provider_pid,hook_pid,provider_start,announced) VALUES (?, ?, ?, ?, ?, ?)', tuple(note.__dict__.values()))
+            db.execute('DELETE FROM announcements WHERE provider_pid NOT IN (SELECT provider_pid FROM announcements ORDER BY announced DESC LIMIT ?)', (ANNOUNCEMENT_CAP,))
+        return True
+
+    def announcements(self, provider_pid=None):
+        query = 'SELECT provider, session_id, provider_pid, hook_pid, provider_start, announced FROM announcements'
+        with sqlite3.connect(self.path) as db:
+            rows = (db.execute(query) if provider_pid is None
+                    else db.execute(query + ' WHERE provider_pid=?', (provider_pid,))).fetchall()
+        return [Announcement(*row) for row in rows]
+
+    def drop_announcement(self, note):
+        """Remove exactly this one; a newer one from the same process stays."""
+        with sqlite3.connect(self.path) as db:
+            db.execute('DELETE FROM announcements WHERE provider=? AND session_id=? AND provider_pid=? AND hook_pid=? AND provider_start=? AND announced=?', tuple(note.__dict__.values()))
 
     def _caller(self, record):
         return isinstance(record, SessionRecord) and self.lookup_caller(record.provider_pid) == record
@@ -75,7 +114,9 @@ class Registry:
             row = db.execute('SELECT opted_in FROM sessions WHERE session_id=?', (session_id,)).fetchone()
         return bool(row and row[0])
 
-    def register(self, record, *, verified_mode=None):
+    def register(self, record, *, verified_mode=None, replaces=None):
+        """``replaces`` is this same process's row under its previous session
+        id. It goes in the same transaction, so a refusal keeps it."""
         digest = hashlib.sha256(str(getattr(record, 'session_id', '')).encode()).hexdigest()
         if not isinstance(record, SessionRecord) or record.provider not in self.providers or not isinstance(record.session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', record.session_id) or type(record.provider_pid) is not int or record.provider_pid <= 0 or type(record.hook_pid) is not int or record.hook_pid <= 0 or not isinstance(record.launch_path, str) or not isinstance(record.cwd, str) or not record.cwd or not isinstance(record.provider_start, str) or not record.provider_start:
             self.audit.append('registration_refuse', digest, 'invalid')
@@ -86,6 +127,8 @@ class Registry:
         try:
             with sqlite3.connect(self.path) as db:
                 db.execute('BEGIN IMMEDIATE')
+                if replaces is not None:
+                    db.execute('DELETE FROM sessions WHERE provider=? AND session_id=? AND provider_pid=? AND provider_start=?', (replaces.provider, replaces.session_id, replaces.provider_pid, replaces.provider_start))
                 old = db.execute('SELECT provider_pid, provider_start FROM sessions WHERE provider=? AND session_id=?', (record.provider, record.session_id)).fetchone()
                 # A resumed session is a new process under the same id. Its old
                 # row would block it from opting out, so replace it, opted out,
@@ -93,6 +136,7 @@ class Registry:
                 if old and self._ended(*old):
                     db.execute('DELETE FROM sessions WHERE provider_pid=? AND provider_start=?', old)
                 db.execute('INSERT INTO sessions(provider,session_id,provider_pid,hook_pid,launch_path,cwd,provider_start,ceiling,act,wake_tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)', (record.provider, record.session_id, record.provider_pid, record.hook_pid, record.launch_path, record.cwd, record.provider_start, self.providers[record.provider][0], '[]'))
+                db.execute('DELETE FROM announcements WHERE provider_pid=?', (record.provider_pid,))
         except sqlite3.IntegrityError:
             self.audit.append('registration_refuse', digest, 'duplicate')
             return False

@@ -182,6 +182,9 @@ class WakeProcessTree:
         self.store, self.clock, self.sleep, self.grace, self.interval = store, clock, sleep, grace, interval
         self.marker_source = marker_source or (ResponsibleMarkerSource(table) if sys.platform == 'darwin' else EnvMarkerSource(read_env))
         self.bound, self.markers = {}, {}
+        # (pid, start) -> wake for the roots this instance launched. Kept in
+        # memory only: a stored pair is not proof after a restart.
+        self.launched = {}
         with closing(sqlite3.connect(self.store)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS tracker_bound (wake TEXT NOT NULL, pid INTEGER NOT NULL, start TEXT NOT NULL, PRIMARY KEY(wake,pid,start))')
             db.execute('CREATE TABLE IF NOT EXISTS tracker_unconfirmed (wake TEXT NOT NULL, pid INTEGER NOT NULL, start TEXT NOT NULL, PRIMARY KEY(wake,pid,start))')
@@ -216,6 +219,11 @@ class WakeProcessTree:
             db.execute('INSERT OR IGNORE INTO tracker_bound VALUES (?,?,?)', (wake, pid, str(process.start)))
         self.markers[wake] = marker
         self.bound[wake].add((pid, str(process.start)))
+        self.launched[pid, str(process.start)] = wake
+
+    def launched_by_us(self, pid, start):
+        """True only for a wake root this tracker itself launched."""
+        return (pid, str(start)) in self.launched
 
     def scan(self, wake, marker):
         self._ensure(wake)
@@ -347,5 +355,9 @@ class WakeProcessTree:
                 self.sleep(self.interval)
             clean = 0 if self.find(wake) else clean + 1
             if clean == 2:
+                # Nothing of this wake is alive, so its root cannot be either.
+                for pair, owner in list(self.launched.items()):
+                    if owner == wake:
+                        self.launched.pop(pair, None)
                 return True
         return False

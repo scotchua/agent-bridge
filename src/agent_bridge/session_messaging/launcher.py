@@ -179,7 +179,7 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
     else:
         table = {name: (PROVIDER_CONFIG[name] if not entry and name in PROVIDER_CONFIG else entry)
                  for name, entry in table.items() if entry or name in PROVIDER_CONFIG}
-        providers, ceilings, routes = configured_providers(table, cfg.get('store_checks', {}))
+        providers, ceilings, routes = configured_providers(table, cfg.get('store_checks', {}), processes)
     registry = Registry(root / 'registry.db', audit, providers=ceilings, process_info=lambda pid: (p.start if (p := processes.get(pid)) else None))
     os.chmod(root / 'registry.db', 0o600)
     verified = cfg.get('verified_launch_paths', {})
@@ -261,6 +261,9 @@ def _coordinator(broker, root, cfg, enabled):
         processes = WakeProcessTree(broker.processes, enumerate_pids, read_env, os.kill,
                                     store=tracker_path, clock=time.monotonic, sleep=time.sleep)
         os.chmod(tracker_path, 0o600)
+        # A wake this tracker launched has no session record of its own, and
+        # must not make every other session's owner unknown.
+        broker.wake_exempt = processes.launched_by_us
     if enabled:
         import pwd
 

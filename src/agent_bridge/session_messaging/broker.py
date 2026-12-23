@@ -4,15 +4,19 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sqlite3
 import struct
 import ctypes
 import sys
 import threading
+import time
 import inspect
 
 MODES = frozenset(('desktop', 'tui', 'headless', 'resume', 'nested'))
+# How long an unconfirmed announcement holds its session open.
+ANNOUNCEMENT_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -31,13 +35,52 @@ class _DarwinBSDInfo(ctypes.Structure):
                 ('sec', ctypes.c_uint64), ('usec', ctypes.c_uint64)]
 
 
-def _darwin_bsd_info(lib, pid):
+def _darwin_bsd_info(lib, pid, find_zombie=0):
     lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
     lib.proc_pidinfo.restype = ctypes.c_int
     info = _DarwinBSDInfo()
-    if lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) == ctypes.sizeof(info) and info.prefix[3] == pid:
+    if lib.proc_pidinfo(pid, 3, find_zombie, ctypes.byref(info), ctypes.sizeof(info)) == ctypes.sizeof(info) and info.prefix[3] == pid:
         return info
     return None
+
+
+# 64-bit macOS struct kinfo_proc, whose kp_proc (extern_proc) comes first.
+_KINFO_BYTES, _KINFO_STAT, _KINFO_PID = 648, 36, 40
+
+
+def _darwin_kinfo_stat(lib, pid):
+    """p_stat from sysctl KERN_PROC_PID, which answers for any account, or None
+    unless the kernel returned exactly this one process."""
+    lib.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    lib.sysctl.restype = ctypes.c_int
+    mib = (ctypes.c_int * 4)(1, 14, 1, pid)  # CTL_KERN, KERN_PROC, KERN_PROC_PID
+    buf = ctypes.create_string_buffer(2 * _KINFO_BYTES)
+    size = ctypes.c_size_t(len(buf))
+    if lib.sysctl(mib, 4, buf, ctypes.byref(size), None, 0) or size.value != _KINFO_BYTES:
+        return None
+    if struct.unpack_from('i', buf.raw, _KINFO_PID)[0] != pid:
+        return None
+    return buf.raw[_KINFO_STAT]
+
+
+def _darwin_procargs(lib, pid):
+    """(argc, path recorded at exec, argv and environment parts), or None."""
+    lib.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    lib.sysctl.restype = ctypes.c_int
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t()
+    if lib.sysctl(mib, 3, None, ctypes.byref(size), None, 0) or size.value < 4 or size.value > 16 * 1024 * 1024:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if lib.sysctl(mib, 3, buf, ctypes.byref(size), None, 0):
+        return None
+    data = buf.raw[:size.value]
+    argc = struct.unpack_from('i', data)[0]
+    end = data.index(b'\0', 4) + 1
+    exec_path = data[4:end - 1]
+    while end < len(data) and data[end] == 0:
+        end += 1
+    return argc, exec_path, data[end:].split(b'\0')
 
 
 class ProcessTable:
@@ -45,7 +88,9 @@ class ProcessTable:
         """Inspect the executable alone when scanning for session owners."""
         try:
             if sys.platform.startswith('linux'):
-                return os.readlink(Path('/proc') / str(pid) / 'exe')
+                link = os.readlink(Path('/proc') / str(pid) / 'exe')
+                # A removed program is a missing path, judged by exec_identity.
+                return None if link.endswith(' (deleted)') else link
             if sys.platform == 'darwin':
                 lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
                 lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
@@ -80,6 +125,56 @@ class ProcessTable:
                 return True
         return True
 
+    def is_zombie(self, pid):
+        """True only when the kernel positively reports a zombie, which runs
+        nothing and so holds no session. Any doubt is False."""
+        try:
+            if sys.platform == 'darwin':
+                lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+                info = _darwin_bsd_info(lib, pid, find_zombie=1)
+                # SZOMB is 5. proc_pidinfo refuses another account's process.
+                return (info.prefix[1] if info is not None else _darwin_kinfo_stat(lib, pid)) == 5
+            if sys.platform.startswith('linux'):
+                fields = (Path('/proc') / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+                # An exited leader also reads Z while its other threads run.
+                return fields[0] == 'Z' and fields[17] == '1'
+        except (OSError, ValueError, IndexError, OverflowError, AttributeError):
+            pass
+        return False
+
+    def exec_identity(self, pid):
+        """(path recorded at exec, argv[0], short names) of one process whose
+        program file may be gone, or None.
+
+        Only for deciding that a process is not a provider. The recorded path
+        is not a verified one, so nothing may be registered or launched on it."""
+        try:
+            if sys.platform == 'darwin':
+                lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+                before = _darwin_bsd_info(lib, pid)
+                args = None if before is None else _darwin_procargs(lib, pid)
+                after = None if args is None else _darwin_bsd_info(lib, pid)
+                if after is None or (before.sec, before.usec) != (after.sec, after.usec):
+                    return None
+                argc, exec_path, parts = args
+                if argc <= 0 or not exec_path or not parts or not parts[0]:
+                    return None
+                names = {info_name for info in (before, after) for info_name in (info.comm, info.name) if info_name}
+                return os.fsdecode(exec_path), os.fsdecode(parts[0]), tuple(os.fsdecode(x) for x in sorted(names))
+            if sys.platform.startswith('linux'):
+                root = Path('/proc') / str(pid)
+                start = lambda: (root / 'stat').read_text().rsplit(')', 1)[1].split()[19]
+                before = start()
+                exec_path = os.readlink(root / 'exe').removesuffix(' (deleted)')
+                argv0 = os.fsdecode((root / 'cmdline').read_bytes().split(b'\0')[0])
+                name = (root / 'comm').read_text().rstrip('\n')
+                if start() != before or not exec_path or not argv0:
+                    return None
+                return exec_path, argv0, (name,)
+        except (OSError, ValueError, IndexError, OverflowError, AttributeError, struct.error):
+            pass
+        return None
+
     def get(self, pid):
         try:
             if sys.platform.startswith('linux'):
@@ -96,8 +191,6 @@ class ProcessTable:
         lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
         lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
         lib.proc_pidpath.restype = ctypes.c_int
-        lib.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
-        lib.sysctl.restype = ctypes.c_int
         info = _darwin_bsd_info(lib, pid)
         if info is None:
             return None
@@ -109,19 +202,10 @@ class ProcessTable:
         if lib.proc_pidinfo(pid, 9, 0, vnode, len(vnode)) != len(vnode):
             return None
         cwd = os.fsdecode(vnode.raw[152:1176].split(b'\0', 1)[0])
-        mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
-        size = ctypes.c_size_t()
-        if lib.sysctl(mib, 3, None, ctypes.byref(size), None, 0) or size.value < 4 or size.value > 16 * 1024 * 1024:
+        args = _darwin_procargs(lib, pid)
+        if args is None:
             return None
-        buf = ctypes.create_string_buffer(size.value)
-        if lib.sysctl(mib, 3, buf, ctypes.byref(size), None, 0):
-            return None
-        data = buf.raw[:size.value]
-        argc = struct.unpack_from('i', data)[0]
-        end = data.index(b'\0', 4) + 1
-        while end < len(data) and data[end] == 0:
-            end += 1
-        parts = data[end:].split(b'\0')
+        argc, _, parts = args
         if argc <= 0 or len(parts) <= argc or any(not x for x in parts[:argc]):
             return None
         return Process(pid, info.prefix[4], f'{info.sec}.{info.usec:06d}', os.fsdecode(path.value), tuple(os.fsdecode(x) for x in parts[:argc]), cwd)
@@ -149,6 +233,9 @@ class Provider:
     matches: object  # callable(executable) -> bool
     store: object  # callable(session_id, record) -> bool; must confirm the session belongs to record's provider process
     classifier: object  # callable(process, ancestor processes) -> iterable of modes
+    # Optional callable(process) -> the session id the provider itself records
+    # for that live process, or None when it cannot say.
+    session_of: object = None
 
 
 def bind_permissions_plan(path, socket_group=None):
@@ -171,6 +258,11 @@ class IdentityBroker:
         self.lock = threading.RLock()
         self.wake_lease = wake_lease or (lambda session_id: False)
         self.cancel_sink = None  # callable(session_id): durable cancel request for the coordinator
+        # callable(pid, start) -> True only for a wake the tracker launched.
+        self.wake_exempt = lambda pid, start: False
+        # (pid or None, fixed reason code) behind the last 'unknown' owner.
+        self.last_block = None
+        self.clock = time.time
         from .providers import non_interactive
         self.non_interactive = non_interactive
         self._cancel_requested = set()
@@ -213,21 +305,26 @@ class IdentityBroker:
             if not process.cwd or not os.path.isabs(process.cwd) or os.path.normpath(process.cwd) == '/':
                 return self._refuse('invalid', session_id)
             old = self.registry.lookup_session_by_pid(process.pid)
-            if old and old.provider_start == process.start:
+            provider = self.providers[name]
+            current = self._session_of(provider, process)
+            # /resume keeps the process, and its record still names the old
+            # session while the hook runs.
+            unconfirmed = provider.session_of is not None and current != session_id
+            same = old is not None and old.provider_start == process.start
+            # The same process under a new id (/clear, /resume) is possible only
+            # where the provider records which session a process holds.
+            if same and (old.provider != name or provider.session_of is None
+                         or (not unconfirmed and old.session_id == session_id)):
                 return self._refuse('suspected_forgery', session_id)
+            replaces = old if same else None
             try:
-                classifier = self.providers[name].classifier
-                ancestors = tuple(chain[index + 1:])
-                if 'is_provider' in inspect.signature(classifier).parameters:
-                    modes = set(classifier(process, ancestors, is_provider=lambda p: any(config.matches(p.executable) for config in self.providers.values())))
-                else:
-                    modes = set(classifier(process, ancestors))
-                if len(modes) != 1 or not modes <= MODES:
+                mode = self._verified_mode(name, process, tuple(chain[index + 1:]))
+                if mode is None:
                     return self._refuse('unverified_launch_mode', session_id)
-                mode = next(iter(modes))
-                matchers = self.verified.get((name, mode), ())
-                if not any(m(process.executable) if callable(m) else m == process.executable for m in matchers):
-                    return self._refuse('unverified_launch_mode', session_id)
+                if unconfirmed:
+                    self._refuse('suspected_forgery' if same else 'unknown_session', session_id)
+                    self._announce(name, process, hook_pid, session_id)
+                    return False
                 record = SessionRecord(name, session_id, process.pid, hook_pid, process.executable, process.cwd, process.start)
                 # Security: the store check receives the provider process and
                 # must confirm the session belongs to it, not merely exists.
@@ -236,71 +333,229 @@ class IdentityBroker:
                     return self._refuse('unknown_session', session_id)
             except Exception:
                 return self._refuse('invalid', session_id)
-            if old:
+            if old and replaces is None:
                 self.registry.remove_stale_pid(process.pid, old.provider_start)
-            registered = self.registry.register(record, verified_mode=(name, mode))
+            registered = self.registry.register(record, verified_mode=(name, mode), replaces=replaces)
             # S1R-3: probe the lease for any verified provider process, even
             # when the wake's own session row blocks this registration. A
             # human opening the session cancels the automatic wake.
-            self._last_lease = False
-            try:
-                # S1R-38: a wake's own non-interactive launch never cancels it.
-                automated = bool(self.non_interactive(name, process))
-            except Exception:
-                automated = False
-            try:
-                leased = not automated and bool(self.wake_lease(session_id))
-            except Exception:
-                leased = True  # S1R-41: an unreadable lease fails toward the person
-            if leased:
-                self._cancel_requested.add(session_id)
-                self._last_lease = True
-                if self.cancel_sink is not None:
-                    try:
-                        self.cancel_sink(session_id)
-                    except Exception:
-                        self.registry.audit.append('registration_refuse', hashlib.sha256(session_id.encode()).hexdigest(), 'invalid')
+            self._probe_wake(name, process, session_id)
             return registered
+
+    def _verified_mode(self, name, process, ancestors):
+        """The launch mode, only when its path is verified; otherwise None."""
+        classifier = self.providers[name].classifier
+        if 'is_provider' in inspect.signature(classifier).parameters:
+            modes = set(classifier(process, ancestors, is_provider=lambda p: any(config.matches(p.executable) for config in self.providers.values())))
+        else:
+            modes = set(classifier(process, ancestors))
+        if len(modes) != 1 or not modes <= MODES:
+            return None
+        mode = next(iter(modes))
+        matchers = self.verified.get((name, mode), ())
+        if not any(m(process.executable) if callable(m) else m == process.executable for m in matchers):
+            return None
+        return mode
+
+    def _probe_wake(self, name, process, session_id):
+        self._last_lease = False
+        try:
+            # S1R-38: a wake's own non-interactive launch never cancels it.
+            automated = bool(self.non_interactive(name, process))
+        except Exception:
+            automated = False
+        try:
+            leased = not automated and bool(self.wake_lease(session_id))
+        except Exception:
+            leased = True  # S1R-41: an unreadable lease fails toward the person
+        if leased:
+            self._cancel_requested.add(session_id)
+            self._last_lease = True
+            if self.cancel_sink is not None:
+                try:
+                    self.cancel_sink(session_id)
+                except Exception:
+                    self.registry.audit.append('registration_refuse', hashlib.sha256(session_id.encode()).hexdigest(), 'invalid')
+
+    def _announce(self, name, process, hook_pid, session_id):
+        """Note a session the record does not name yet. This grants nothing: it
+        holds wakes for that session back and cancels a running one."""
+        from .registry import Announcement
+        if not isinstance(session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', session_id):
+            return
+        try:
+            self.registry.announce(Announcement(name, session_id, process.pid, hook_pid, process.start, self.clock()))
+        finally:
+            self._probe_wake(name, process, session_id)
+
+    def _confirm(self, name, chain):
+        """Register an announced session once the provider's record names it.
+        ``chain`` starts at the provider process."""
+        from .registry import SessionRecord
+        provider, process = self.providers[name], chain[0]
+        if provider.session_of is None:
+            return
+        for note in self.registry.announcements(process.pid):
+            if (note.provider != name or note.provider_start != process.start
+                    or self._session_of(provider, process) != note.session_id):
+                continue
+            old = self.registry.lookup_session_by_pid(process.pid)
+            same = old is not None and old.provider_start == process.start
+            if same and old.session_id == note.session_id:
+                self.registry.drop_announcement(note)
+                continue
+            if not process.cwd or not os.path.isabs(process.cwd) or os.path.normpath(process.cwd) == '/':
+                continue
+            mode = self._verified_mode(name, process, tuple(chain[1:]))
+            if mode is None:
+                continue
+            record = SessionRecord(name, note.session_id, process.pid, note.hook_pid, process.executable, process.cwd, process.start)
+            if not provider.store(note.session_id, record):
+                continue
+            if old and not same:
+                self.registry.remove_stale_pid(process.pid, old.provider_start)
+            # Also removes the announcement, in the same transaction.
+            self.registry.register(record, verified_mode=(name, mode), replaces=old if same else None)
+
+    def _announced(self, target):
+        """'open' or 'unknown' while a fresh announcement names the target,
+        else None. Drops announcements that no longer mean anything."""
+        result = None
+        for note in self.registry.announcements():
+            provider = self.providers.get(note.provider)
+            if provider is None:
+                continue
+            fresh = self.clock() - note.announced < ANNOUNCEMENT_SECONDS
+            named = note.provider == target.provider and note.session_id == target.session_id
+            process = self.processes.get(note.provider_pid)
+            if process is None:
+                if self.registry.pid_absent(note.provider_pid):
+                    self.registry.drop_announcement(note)
+                elif fresh and named:
+                    result = result or self._blocked(note.provider_pid, 'unreadable_process')
+            elif process.start != note.provider_start:
+                self.registry.drop_announcement(note)
+            elif fresh:
+                if named:
+                    result = 'open'
+            elif self._session_of(provider, process) not in (None, note.session_id):
+                self.registry.drop_announcement(note)
+        return result
 
     def cancel_requested(self, session_id):
         with self.lock:
             return session_id in self._cancel_requested
 
+    @staticmethod
+    def _session_of(provider, process):
+        if provider.session_of is None:
+            return None
+        try:
+            session_id = provider.session_of(process)
+        except Exception:
+            return None
+        return session_id if isinstance(session_id, str) and session_id else None
+
+    def _harmless_without_path(self, provider, pid):
+        """For a live process with no executable path: True only when it is a
+        zombie, or what the kernel recorded at exec is clearly not the provider."""
+        try:
+            if self.processes.is_zombie(pid) is True:
+                return True
+        except Exception:
+            pass
+        try:
+            exec_path, argv0, short_names = self.processes.exec_identity(pid)
+            if not exec_path:
+                return False
+            candidates = (exec_path, os.path.basename(exec_path), os.path.basename(argv0), *short_names)
+            return not any(provider.matches(name) for name in candidates if name)
+        except Exception:
+            return False
+
+    def _blocked(self, pid, reason):
+        self.last_block = (pid, reason)
+        return 'unknown'
+
     def session_ownership(self, target, enumerate_pids):
-        """A closed session requires a verified record and a clean provider scan."""
+        """A closed session requires a verified record and a clean provider scan.
+
+        The target's row is not checked live: a closed session has no live
+        process, and the row was written only after a live check."""
+        self.last_block = None
         provider = self.providers.get(target.provider)
-        if (provider is None or self.registry.lookup_session(target.session_id) != target
-                or not provider.store(target.session_id, target)):
-            return 'unknown'
+        if provider is None or self.registry.lookup_session(target.session_id) != target:
+            return self._blocked(None, 'target_unverified')
+        try:
+            announced = self._announced(target)
+        except Exception:
+            return self._blocked(None, 'check_failed')
+        if announced is not None:
+            return announced
         for pid in enumerate_pids():
             path = self.processes.executable(pid)
             if path is None:
-                if self.processes.may_be_local(pid):
-                    return 'unknown'
+                if self.processes.may_be_local(pid) and not self._harmless_without_path(provider, pid):
+                    return self._blocked(pid, 'unreadable_executable')
                 continue
             if not provider.matches(path):
                 continue
             process = self.processes.get(pid)
+            if process is None or process.executable != path or process.pid != pid:
+                return self._blocked(pid, 'unreadable_process')
+            session_id = self._session_of(provider, process)
+            if session_id is not None:
+                again = self.processes.get(pid)
+                if again is None or (again.pid, again.start, again.executable) != (pid, process.start, path):
+                    return self._blocked(pid, 'process_changed')
+                if session_id == target.session_id:
+                    return 'open'
+                continue
             record = self.registry.lookup_session_by_pid(pid)
-            if (process is None or process.executable != path or process.pid != pid or record is None
-                    or record.provider != target.provider or record.provider_start != process.start
-                    or record.launch_path != path or not provider.store(record.session_id, record)):
-                return 'unknown'
-            if record.session_id == target.session_id:
-                return 'open'
+            reason = None
+            if record is None:
+                reason = 'unregistered'
+            elif (record.provider != target.provider or record.provider_start != process.start
+                    or record.launch_path != path):
+                reason = 'registration_mismatch'
+            else:
+                try:
+                    if not provider.store(record.session_id, record):
+                        reason = 'session_unconfirmed'
+                except Exception:
+                    reason = 'check_failed'
+            if reason is None:
+                if record.session_id == target.session_id:
+                    return 'open'
+                continue
+            try:
+                exempt = self.wake_exempt(pid, process.start) is True
+            except Exception:
+                exempt = False
+            if not exempt:
+                return self._blocked(pid, reason)
         return 'closed'
 
     def identity(self, caller_pid):
-        for process in self._chain(caller_pid):
+        chain = list(self._chain(caller_pid))
+        for index, process in enumerate(chain):
             name = self._provider(process)
             if name is False:
                 return None
             if name:
+                try:
+                    with self.lock:
+                        self._confirm(name, chain[index:])
+                except Exception:
+                    pass  # the checks below still refuse a stale row
                 record = self.registry.lookup_caller(process.pid)
                 if not (record and record.provider == name and record.provider_start == process.start):
                     return None
                 # Security: re-confirm the process binding on every use, so a
                 # record stored under an older or weaker check is not trusted.
+                # A process whose own record names another session has moved on.
+                if self._session_of(self.providers[name], process) not in (None, record.session_id):
+                    return None
                 try:
                     return record if self.providers[name].store(record.session_id, record) else None
                 except Exception:

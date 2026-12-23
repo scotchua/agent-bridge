@@ -201,6 +201,7 @@ class ProcessRunner:
                      'branches.py', 'claude_config.py', 'egress.py', 'wake_hooks.py',
                      'wake_hook_client.py', 'launcher.py', 'wake.py', 'messages.py',
                      'screen.py', 'secrets.py', 'broker.py', 'lifecycle.py', 'provenance.py',
+                     'session_store.py', 'providers.py', 'registry.py',
                      '../schema_validate.py'):
             with (Path(__file__).parent / name).open('rb') as source:
                 digest.update(hashlib.file_digest(source, 'sha256').digest())
