@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 
-from . import installer, safe_edit, services
+from . import database, installer, safe_edit, services
 from .messages import MessageStore
 from .profile import check_shared_folders
 from .safe_edit import Refused
@@ -143,7 +143,7 @@ def _switch_off_only(path):
     if not _ours(path):
         return  # no database: never switched on
     try:
-        with sqlite3.connect(path.absolute().as_uri() + '?mode=rw', uri=True) as db:
+        with database.connect(path.absolute().as_uri() + '?mode=rw', uri=True) as db:
             db.execute("UPDATE switches SET enabled=0 WHERE scope='global'")
     except sqlite3.Error as exc:
         raise Refused(f'the switch could NOT be changed: {path} is damaged or cannot be written ({exc})') from None
@@ -161,7 +161,7 @@ def stop_queued_and_running(root, audit):
 def _cancel_running(root):
     if (root / 'lifecycle.db').exists():
         from .lifecycle import request_cancel
-        with sqlite3.connect((root / 'lifecycle.db').as_uri() + '?mode=ro', uri=True) as db:
+        with database.connect((root / 'lifecycle.db').as_uri() + '?mode=ro', uri=True) as db:
             active = db.execute("SELECT session, wake FROM wakes WHERE state NOT IN "
                                 "('released', 'released with possible child')").fetchall()
         for session, wake in active:

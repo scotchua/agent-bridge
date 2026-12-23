@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from . import account, install_paths, safe_edit
+from . import account, install_paths, linux_sandbox, safe_edit
 from .profile import check_shared_folders
 
 # Set by the assistant programs in the shells they run.
@@ -88,6 +88,7 @@ class Host:
     durable: object = None
     tools: object = None  # claude_tools.ClaudeTools, or None to leave Claude's tools alone
     packaged: bool = False
+    sandbox_problem: object = linux_sandbox.problem  # asked on Linux only
 
     def __post_init__(self):
         self.home = Path(os.path.realpath(self.home))
@@ -204,7 +205,8 @@ class Host:
                      ('.claude', '.codex', '.gemini', '.ssh', '.config', '.agent-bridge', 'Library/Keychains',
                       '.aws', '.azure', '.gnupg', '.kube', '.docker', '.netrc', '.local/share/claude',
                       '.git-credentials', '.npmrc', '.pypirc', 'Library/Application Support/Claude',
-                      'Library/Cookies', 'AppData/Roaming', 'AppData/Local/Microsoft')]
+                      'Library/Cookies', 'AppData/Roaming', 'AppData/Local/Microsoft',
+                      '.local/share/keyrings', '.mozilla', '.pki', '.password-store', 'snap', '.var/app')]
         # The checkout's config folder holds the settings this check protects.
         protected += [self.repo / 'config', self.state_dir(block), self.socket(block).parent]
         for private in protected:
@@ -218,12 +220,15 @@ class Host:
 
 def real_host():
     from .. import config, packaged
-    from .services import LaunchctlManager, TaskManager
+    from .services import LaunchctlManager, SystemdManager, TaskManager
     from .claude_tools import ClaudeTools
     home = install_paths.account_home()
+    if sys.platform == 'win32':
+        manager = TaskManager()
+    else:
+        manager = (SystemdManager if sys.platform.startswith('linux') else LaunchctlManager)(os.geteuid())
     return Host(home=home, repo=config.REPO_ROOT, tools=ClaudeTools(home),
                 config_path=config.local_config_path(),
                 # A Windows virtual environment's python only starts this one.
                 python=account.python() if sys.platform == 'win32' else sys.executable,
-                manager=TaskManager() if sys.platform == 'win32' else LaunchctlManager(os.geteuid()),
-                packaged=packaged.enabled())
+                manager=manager, packaged=packaged.enabled())

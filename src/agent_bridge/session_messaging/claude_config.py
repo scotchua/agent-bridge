@@ -7,8 +7,10 @@ import sys
 
 
 def signin_files(home):
-    """What a wake must read on Windows, where there is no keychain."""
-    return Path(home) / '.claude' / '.credentials.json', Path(home) / '.claude.json'
+    """What a wake must read where Claude keeps its sign-in in a file: on
+    Windows, which also needs its settings, and on Linux."""
+    signin = Path(home) / '.claude' / '.credentials.json'
+    return (signin, Path(home) / '.claude.json') if sys.platform == 'win32' else (signin,)
 
 
 def verify_real_config(home, *, uid=None):
@@ -24,7 +26,8 @@ def verify_real_config(home, *, uid=None):
     if uid is None:
         uid = os.geteuid()
     for path, kind in ((home, stat.S_ISDIR), (home / '.claude', stat.S_ISDIR),
-                       (home / '.claude.json', stat.S_ISREG)):
+                       (home / '.claude.json', stat.S_ISREG),
+                       *((path, stat.S_ISREG) for path in signin_files(home) if sys.platform != 'darwin')):
         try:
             info = path.lstat()
         except OSError:

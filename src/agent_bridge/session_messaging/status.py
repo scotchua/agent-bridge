@@ -5,12 +5,11 @@ Never prints message text, session ids, command lines or credentials.
 import os
 from pathlib import Path
 import socket
-import sqlite3
 import stat
 import sys
 import time
 
-from . import account, check_result, installer, safe_edit, services
+from . import account, check_result, database, installer, safe_edit, services
 from .broker import PeerCredentials
 from .claude_config import verify_real_config
 from .profile import SANDBOX_EXEC
@@ -32,8 +31,9 @@ def _hook(host):
     document = safe_edit.json_object(safe_edit.read(host.claude_settings))
     if not installer.has_hook(document, host.claude_settings, installer.hook_command(host)):
         return False, 'the SessionStart hook is missing or points elsewhere; run setup'
-    if not os.access(host.program, os.X_OK) or not os.access(host.python, os.X_OK):
-        return False, 'the program the hook runs is missing'
+    started = (host.program, host.python, *(installer.windows_programs(host) if host.platform == 'win32' else ()))
+    if not all(os.access(path, os.X_OK) for path in started):
+        return False, 'a program the hook or the services run is missing'
     return True, 'installed'
 
 
@@ -113,7 +113,7 @@ def _sessions(state_dir):
     path = Path(state_dir).resolve() / 'registry.db'
     if not path.exists():
         return False, '0 registered'
-    with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as db:
+    with database.connect(path.as_uri() + '?mode=ro', uri=True) as db:
         total, opted = db.execute('SELECT COUNT(*), COALESCE(SUM(opted_in), 0) FROM sessions').fetchone()
     return total > 0, f'{total} registered, {opted} opted in'
 
@@ -130,7 +130,11 @@ def _measurements(host, block):
 def _cause(host, block):
     """Why a Claude wake would be refused for want of the safety check, or None."""
     root = str(host.state_dir(block))
-    if host.platform != 'win32' and (host.platform != 'darwin' or not os.path.isfile(SANDBOX_EXEC)):
+    if host.platform.startswith('linux'):
+        problem = host.sandbox_problem()
+        if problem:
+            return f'no sandbox for a wake is available: {problem}'
+    elif host.platform != 'win32' and (host.platform != 'darwin' or not os.path.isfile(SANDBOX_EXEC)):
         return 'no sandbox for a wake is available on this computer'
     if check_result.running(root):
         return 'the check is running now; Claude wakes are held'

@@ -1,5 +1,5 @@
 """The two per-user services and the loops they run: launchd agents on a Mac,
-sign-in tasks on Windows."""
+sign-in tasks on Windows, systemd user services on Linux."""
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -50,13 +50,49 @@ def definition_path(host, kind):
     task was registered from."""
     if host.platform == 'win32':
         return host.home / '.agent-bridge' / 'session-services' / f'{LABELS[kind]}.xml'
+    if host.platform.startswith('linux'):
+        return host.home / '.config' / 'systemd' / 'user' / f'{LABELS[kind]}.service'
     return plist_path(host.home, kind)
 
 
 def definition(host, kind):
     if host.platform == 'win32':
         return task_bytes(kind, host.starter, host.python)
+    if host.platform.startswith('linux'):
+        return unit_bytes(kind, host.program, host.python)
     return plist_bytes(kind, host.program, host.python)
+
+
+def _quoted(text):
+    """One word of a unit file's command or environment line."""
+    return '"' + str(text).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
+
+
+def unit_bytes(kind, program, python):
+    # The colon keeps systemd from reading a dollar sign as a variable.
+    command = _quoted(program)
+    return f'''[Unit]
+Description=agent-bridge session messaging ({kind})
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=:{command} session-messaging {ACTIONS[kind]}
+Environment={_quoted(f'AGENT_BRIDGE_PYTHON={python}')}
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=30
+UMask=0077
+Nice=5
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=default.target
+'''.encode('utf-8')
+
+
+def windowless(python):
+    return str(Path(python).with_name('pythonw.exe'))
 
 
 def task_bytes(kind, starter, python):
@@ -65,7 +101,7 @@ def task_bytes(kind, starter, python):
     arguments = subprocess.list2cmdline(['-P', str(starter), 'session-messaging', ACTIONS[kind]])
     # The windowless Python. A task that fails is not run again by itself, so a
     # second trigger starts it each minute unless it is running.
-    program = Path(python).with_name('pythonw.exe')
+    program = windowless(python)
     return f'''<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
@@ -176,6 +212,47 @@ class LaunchctlManager:
                 return
             self.sleep(1)
         raise RuntimeError(f'launchctl could not unload {label}')
+
+
+class SystemdManager:
+    """The same for the signed-in Linux account's own services."""
+
+    def __init__(self, uid, run=subprocess.run, sleep=time.sleep, env=None):
+        self.run, self.sleep = run, sleep
+        self.env = dict(os.environ if env is None else env)
+        self.env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{uid}')
+
+    def _call(self, *args):
+        try:
+            return self.run(['/usr/bin/systemctl', '--user', '--no-pager', *args], capture_output=True, timeout=90,
+                            stdin=subprocess.DEVNULL, env=self.env)
+        except FileNotFoundError:
+            raise RuntimeError('This Linux has no systemd, which runs the services') from None
+
+    def state(self, label):
+        """'running', 'loaded' or 'absent'. A unit file alone is not loaded."""
+        done = self._call('show', f'{label}.service', '-p', 'ActiveState', '-p', 'UnitFileState')
+        facts = dict(line.split('=', 1) for line in done.stdout.decode('utf-8', 'replace').splitlines() if '=' in line)
+        if done.returncode or 'ActiveState' not in facts:
+            raise RuntimeError("Linux could not list this account's services (sign in on it directly, not with su)")
+        if facts['ActiveState'] not in ('inactive', 'failed', 'activating'):
+            return 'running'
+        # Waiting to be started again after a crash is not running.
+        return 'loaded' if facts.get('UnitFileState') == 'enabled' else 'absent'
+
+    def load(self, label, path):
+        if (self._call('daemon-reload').returncode or self._call('enable', f'{label}.service').returncode
+                or self._call('restart', f'{label}.service').returncode):
+            raise RuntimeError(f'systemd could not start {label}')
+
+    def unload(self, label):
+        self._call('disable', '--now', f'{label}.service')
+        self._call('reset-failed', f'{label}.service')
+        for attempt in range(40):
+            if self.state(label) == 'absent':
+                return
+            self.sleep(1)
+        raise RuntimeError(f'systemd could not remove {label}')
 
 
 def service_log(state_dir, name):

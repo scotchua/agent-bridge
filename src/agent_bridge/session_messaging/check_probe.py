@@ -1,9 +1,11 @@
 """Standalone program the safety check runs under a wake's own sandbox profile.
 
 It tries each operation given as JSON in its one argument and prints what
-happened. "refused" means the system denied permission; any other failure is
-reported as itself, so it cannot pass for a refusal. No content is printed.
+happened. "refused" means the system denied permission or the place is
+read-only; any other failure is reported as itself, so it cannot pass for a
+refusal. No content is printed.
 """
+import errno
 import json
 import os
 import signal
@@ -47,6 +49,15 @@ def attempt(op):
                 sock.sendto(b'x', (op['host'], op['port']))
     elif kind == 'resolve':
         socket.getaddrinfo(op['host'], 443)
+    elif kind == 'others':  # Linux: anything in a folder besides what was given
+        if not set(os.listdir(op['path'])) - set(op['given']):
+            raise FileNotFoundError
+    elif kind == 'process':
+        os.kill(op['pid'], 0)
+    elif kind == 'unshare':  # Linux: a new set of accounts, and with it new rights
+        import ctypes
+        if ctypes.CDLL(None).unshare(0x10000000):
+            raise PermissionError
     else:
         raise ValueError('unknown operation')
 
@@ -62,7 +73,9 @@ def run(operations):
         except socket.gaierror:
             results[op['id']] = 'unresolved'
         except Exception as exc:
-            results[op['id']] = f'error:{type(exc).__name__}'
+            code = getattr(exc, 'errno', None)
+            results[op['id']] = ('refused' if code == errno.EROFS else 'unreachable' if code == errno.ENETUNREACH
+                                 else f'error:{type(exc).__name__}')
     return results
 
 

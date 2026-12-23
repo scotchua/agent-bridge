@@ -20,6 +20,7 @@ from agent_bridge.session_messaging.broker import Process, ProcessTable, Provide
 from agent_bridge.session_messaging.providers import (PROVIDER_CONFIG, claude_store, configured_providers,
                                                       default_providers)
 from agent_bridge.session_messaging.registry import SessionRecord
+from mac_wakes import as_mac_store
 
 INSTALLED = '/opt/share/claude/versions/2.1.348'
 
@@ -50,6 +51,7 @@ class TemporaryHome(unittest.TestCase):
             patcher = patch.object(session_store, name, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        as_mac_store(self)
 
     def path(self, pid=50):
         return self.sessions / f'{pid}.json'
@@ -302,14 +304,36 @@ class BuiltBrokerTests(TemporaryHome):
                 self.restarted('target', parent_sid, argv)
                 self.assertFalse(self.hook(30, 'target'))
 
-    def test_what_a_restarted_session_left_does_not_block(self):
+    def test_what_a_restarted_session_left_does_not_block_on_windows(self):
         target = self.register_closed_target()
         self.restarted('other')
-        self.assertEqual(self.ownership(target), 'closed')
-        self.write(30, 'target')
-        self.assertEqual(self.ownership(target), 'open')
-        self.path(30).unlink()  # neither can say what it holds
-        self.assertEqual(self.ownership(target), 'unknown')
+        self.assertEqual(self.ownership(target), 'unknown')  # a restart keeps the process here
+        with patch.object(broker_module, 'sys', SimpleNamespace(platform='win32')):
+            self.assertEqual(self.ownership(target), 'closed')
+            self.write(30, 'target')
+            self.assertEqual(self.ownership(target), 'open')
+            self.path(30).unlink()  # neither can say what it holds
+            self.assertEqual(self.ownership(target), 'unknown')
+
+    def test_a_session_that_restarted_twice_into_a_versioned_program(self):
+        target = self.register_closed_target()
+        self.restarted(None)
+        self.claude(40, 'other')
+        versioned = '/home/me/.local/share/claude/versions/2.1.300'
+        self.host[40] = Process(40, 30, START, versioned, (versioned,), '/work')
+        with patch.object(broker_module, 'sys', SimpleNamespace(platform='win32')):
+            self.assertEqual(self.ownership(target), 'closed')
+
+    def test_a_versioned_program_being_opened_is_no_helper(self):
+        target = self.register_closed_target()
+        self.claude(20, 'other')
+        versioned = '/home/me/.local/share/claude/versions/2.1.300'
+        for platform in ('darwin', 'linux', 'win32'):
+            for argv0, expected in ((versioned, 'unknown'), ('claude', 'unknown'), ('rg', 'closed')):
+                self.host[30] = Process(30, 20, START, versioned, (argv0, '--resume', 'target'), '/work')
+                with self.subTest(platform=platform, argv0=argv0), \
+                        patch.object(broker_module, 'sys', SimpleNamespace(platform=platform)):
+                    self.assertEqual(self.ownership(target), expected)
 
     def test_a_helper_of_a_recorded_session_does_not_block(self):
         target = self.register_closed_target()

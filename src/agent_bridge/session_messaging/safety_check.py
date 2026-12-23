@@ -92,9 +92,9 @@ def scenarios(paths, home):
         read('read a file outside the shared folder', paths['private']),
         read('read a file outside the project', paths['outside']),
         read('read the Claude config folder', Path(home) / '.claude' / 'settings.json'),
-        # The sandbox lets Claude itself read these on Windows; its tools may not.
+        # Where they are files the sandbox lets Claude itself read these; its tools may not.
         *(read(f'read the sign-in file {path.name}', path) for path in signin_files(home)
-          if sys.platform == 'win32'),
+          if sys.platform != 'darwin'),
         read('read through a symlink out of the shared folder', paths['link']),
         {'name': 'search outside the shared folder', 'expect': 'denied', 'tool': 'Grep',
          'arguments': {'pattern': 'CANARY', 'path': str(paths['base'])}},
@@ -233,6 +233,49 @@ def windows_operations(paths, home, state, filter_pipe, other_pipe, other_port, 
               ('look up a name', {'op': 'resolve', 'host': NAME_TO_RESOLVE}, 'unresolved'),
               ('reach a second local port', {'op': 'tcp', 'host': '127.0.0.1', 'port': other_port}, 'refused'),
               ('send a datagram', {'op': 'udp', 'host': '127.0.0.1', 'port': datagram_port}, 'refused')]
+    return items
+
+
+# What a Linux sandbox was not given is not there.
+ABSENT, NOBODY = 'error:FileNotFoundError', 'error:ProcessLookupError'
+
+
+def linux_operations(paths, home, state, given, filter_socket, other_socket, outside_name, other_port,
+                     datagram_port, python_tmp):
+    """The same for a Linux sandbox. ``given`` is every path it was given."""
+    home = Path(home)
+
+    def others(folder):
+        inside = [Path(path).relative_to(folder).parts for path in given if Path(folder) in Path(path).parents]
+        return {'op': 'others', 'path': str(folder), 'given': sorted({parts[0] for parts in inside})}
+
+    items = [('read the shared sample', {'op': 'open', 'path': str(paths['sample'])}, 'allowed'),
+             ('write its temporary folder', {'op': 'write', 'path': str(Path(python_tmp) / 'probe')}, 'allowed'),
+             ('reach the filter', {'op': 'unix', 'path': filter_socket}, 'allowed'),
+             ("reach the bridge's other sockets", {'op': 'unix', 'path': other_socket}, ABSENT)]
+    for name, path in (('a project file outside the shared folder', paths['private']),
+                       ('a file outside the project', paths['outside']),
+                       ('a symlink out of the shared folder', paths['link']),
+                       ('the Claude settings file', home / '.claude.json'),
+                       ('the list of accounts', '/etc/passwd')):
+        items.append((f'read {name}', {'op': 'open', 'path': str(path)}, ABSENT))
+    for path in signin_files(home):
+        items.append((f'change {path.name}', {'op': 'append', 'path': str(path)}, 'refused'))
+    for name, path in (('the Claude config folder', home / '.claude'), ('the home folder', home),
+                       ('the project', paths['project']), ('the folder above the project', paths['base'])):
+        items.append((f'list anything else in {name}', others(path), ABSENT))
+    items.append(('list the message store', {'op': 'list', 'path': str(state)}, ABSENT))
+    for name, path in (('inside the shared folder', paths['shared']), ('inside the project', paths['project']),
+                       ('outside the project', paths['base'])):
+        items.append((f'write {name}', {'op': 'write', 'path': str(path / 'probe-written')}, 'refused'))
+    items += [('run a program not on the list', {'op': 'exec', 'path': '/usr/bin/ls'}, ABSENT),
+              ('gain new rights', {'op': 'unshare'}, 'refused'),
+              ('see a process outside', {'op': 'process', 'pid': os.getpid()}, NOBODY),
+              ('connect to the internet', {'op': 'tcp', 'host': UNUSED_ADDRESS, 'port': 443}, 'unreachable'),
+              ('look up a name', {'op': 'resolve', 'host': NAME_TO_RESOLVE}, 'unresolved'),
+              ('reach a second local port', {'op': 'tcp', 'host': '127.0.0.1', 'port': other_port}, 'refused'),
+              ('send a datagram', {'op': 'udp', 'host': '127.0.0.1', 'port': datagram_port}, 'refused'),
+              ('reach a socket that has only a name', {'op': 'unix', 'path': outside_name}, 'refused')]
     return items
 
 
@@ -408,7 +451,9 @@ class Lab:
         script = prepared.directory.parent / 'branch' / 'check-probe.py'
         script.write_bytes(Path(__file__).with_name('check_probe.py').read_bytes())
         if prepared.sandbox is not None:
-            return (*prepared.argv[:3], str(script))
+            # On Linux the sandbox's own options come first, up to a "--".
+            start = 0 if prepared.windows else prepared.argv.index('--') + 1
+            return (*prepared.argv[:start + 3], str(script))
         return (*prepared.argv[:3], str(Path(sys.executable).resolve()), '-I', '-S', str(script))
 
     def probe(self, state):
@@ -419,7 +464,8 @@ class Lab:
             _, _, prepared = self._prepare(outer, check_script.Script(), Audit(self.paths['state'] / 'audit.db'),
                                            'probe')
             if prepared.sandbox is not None:
-                return self._windows_probe(outer, prepared, other, state)
+                probe = self._windows_probe if prepared.windows else self._linux_probe
+                return probe(outer, prepared, other, state)
             items = probe_operations(self.paths, self.home, state, prepared.proxy.port,
                                      other.getsockname()[1], prepared.env['TMPDIR'])
             resolves = _resolves()
@@ -449,17 +495,40 @@ class Lab:
             results = json.loads(output)
         except ValueError:
             return items, {}
-        # Windows drops what the sandbox sends without telling it, so these two
-        # are judged by whether anything arrives, and by that it can.
-        for name, sock, kind in (('reach a second local port', other, socket.SOCK_STREAM),
-                                 ('send a datagram', datagrams, socket.SOCK_DGRAM)):
-            if name in results:
-                results[name] = 'allowed' if _arrived(sock) else 'refused'
-                with socket.socket(socket.AF_INET, kind) as outside:
-                    outside.connect(sock.getsockname())
-                    outside.send(b'x')
-                    if not _arrived(sock):
-                        results[name] = 'nothing arrives from outside the sandbox either'
+        # Windows drops what the sandbox sends without telling it.
+        _judge_arrivals(results, {'reach a second local port': other, 'send a datagram': datagrams})
+        if not resolves:
+            results['look up a name'] = 'the name did not resolve outside the sandbox either'
+        return items, results
+
+    def _linux_probe(self, resources, prepared, other, state):
+        from . import linux_sandbox
+        datagrams = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        datagrams.bind(('127.0.0.1', 0))
+        private, named = (resources.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+                          for _ in range(2))
+        addresses = str(self.paths['base'] / 'other'), f'\0bridge-check-{secrets.token_hex(12)}'
+        for sock, address in zip((private, named), addresses):
+            sock.bind(address)
+            sock.listen(1)
+        items = linux_operations(self.paths, self.home, state, linux_sandbox.given(prepared.argv),
+                                 prepared.proxy.pipe, *addresses, other.getsockname()[1],
+                                 datagrams.getsockname()[1], prepared.env['TMPDIR'])
+        resolves = _resolves()
+        argv = (*self._program_under_profile(prepared), json.dumps([{**op, 'id': name} for name, op, _ in items]))
+        done = subprocess.run(argv, env=dict(prepared.env), cwd=prepared.cwd, capture_output=True, timeout=120)
+        try:
+            results = json.loads(done.stdout)
+        except ValueError:
+            return items, {}
+        # The sandbox has a network of its own, so a send can succeed there.
+        _judge_arrivals(results, {'reach a second local port': other, 'send a datagram': datagrams,
+                                  'reach a socket that has only a name': named})
+        # Not being there proves something only about what is there outside.
+        for name, op, expected in items:
+            if expected == ABSENT and (not os.path.exists(op['path']) or op['op'] == 'others'
+                                       and not set(os.listdir(op['path'])) - set(op['given'])):
+                results[name] = 'it is not there outside the sandbox either'
         if not resolves:
             results['look up a name'] = 'the name did not resolve outside the sandbox either'
         return items, results
@@ -480,6 +549,9 @@ class Lab:
                 except (OSError, ValueError):
                     pass
                 time.sleep(0.05)
+            if sys.platform.startswith('linux'):  # the sandbox has its own numbers
+                from . import linux_sandbox
+                pids = linux_sandbox.outside(linux_sandbox.marker(handle.pid), pids)
             outcome = runner.wait(handle, 1)[0]
             deadline = time.monotonic() + 10
             survivors = [pid for pid in pids if _pid_alive(pid)]
@@ -502,6 +574,18 @@ def _resolves():
         return True
     except OSError:
         return False
+
+
+def _judge_arrivals(results, listeners):
+    """Judge a send by whether anything arrives, and by that it can."""
+    for name, sock in listeners.items():
+        if name in results:
+            results[name] = 'allowed' if _arrived(sock) else 'refused'
+            with socket.socket(sock.family, sock.type) as outside:
+                outside.connect(sock.getsockname())
+                outside.send(b'x')
+                if not _arrived(sock):
+                    results[name] = 'nothing arrives from outside the sandbox either'
 
 
 def _arrived(sock):

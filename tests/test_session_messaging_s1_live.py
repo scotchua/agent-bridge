@@ -29,6 +29,7 @@ from agent_bridge.session_messaging.usage import bound_measured_input
 from agent_bridge.session_messaging.wake_hook_client import CLAUDE_READ_TOOLS
 from agent_bridge.session_messaging.wake_hooks import HookReports
 from test_session_messaging_s1_runner import FakeChild, fixture
+from mac_wakes import as_mac
 
 
 LIVE = os.environ.get('AGENT_BRIDGE_LIVE_WAKE_TEST') == '1'
@@ -257,6 +258,7 @@ class ClaudeWakeHarness:
                                       'CLAUDE_CODE_SESSION_ID': 'bridge'}, clear=True)
         env.start()
         self.addCleanup(env.stop)
+        as_mac(self)
         home = scratch.root / 'home'
         home.mkdir(mode=0o700)
         (home / '.claude').mkdir(mode=0o700)
@@ -508,7 +510,7 @@ class ClaudeWakeHarness:
             # Everything allows the read, but the hook cannot run.
             'failed_hook': self.probe_blocked_read(
                 scratch, 'failed-hook', patch.object(wake_hooks, 'sys', SimpleNamespace(
-                    executable='/nonexistent/python3')),
+                    executable='/nonexistent/python3', platform=sys.platform)),
                 'reply_failed', 'hook_report_missing', '(?i)hook'),
         }
 

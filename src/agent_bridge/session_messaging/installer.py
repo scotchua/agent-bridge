@@ -1,4 +1,4 @@
-"""setup and uninstall for session messaging on macOS and Windows.
+"""setup and uninstall for session messaging on macOS, Windows and Linux.
 
 Both list every change first. A receipt in the state folder records what was
 added, before it is added, so uninstall removes exactly that.
@@ -20,7 +20,7 @@ import sys
 import time
 
 from .. import store
-from . import check_result, file_lock, install_paths, safe_edit, services
+from . import check_result, database, file_lock, install_paths, safe_edit, services
 from .profile import check_shared_folders
 from .safe_edit import Refused
 
@@ -84,26 +84,37 @@ def write_receipt(state_dir, receipt):
 def switch_on(state_dir):
     """The global switch, read without creating or changing anything."""
     try:
-        with sqlite3.connect((Path(state_dir).resolve() / 'switches.db').as_uri() + '?mode=ro', uri=True) as db:
+        with database.connect((Path(state_dir).resolve() / 'switches.db').as_uri() + '?mode=ro', uri=True) as db:
             row = db.execute("SELECT enabled FROM switches WHERE scope='global'").fetchone()
     except (OSError, RuntimeError, sqlite3.Error):  # a link that leads to itself is a RuntimeError
         return False
     return bool(row and row[0] == 1)
 
 
+def windows_programs(host):
+    """What the hook and the tasks start there, beside the program itself."""
+    return str(host.starter), services.windowless(host.python)
+
+
 def _preconditions(host):
-    if host.platform not in ('darwin', 'win32'):
-        raise Refused('Setup supports macOS and Windows only')
+    linux = host.platform.startswith('linux')
+    if host.platform not in ('darwin', 'win32') and not linux:
+        raise Refused('Setup supports macOS, Windows and Linux only')
     if _elevated():
         raise Refused('Run setup as yourself, never as root or administrator')
+    problem = host.sandbox_problem() if linux else None
+    if problem:
+        raise Refused(f'Setup needs a sandbox for wakes: {problem}')
     if host.packaged:
         raise Refused('Setup needs a source checkout; a packaged plugin moves when it updates')
     for name in ('AGENT_BRIDGE_CONFIG', 'CLAUDE_CONFIG_DIR'):
         if host.env.get(name):
             raise Refused(f'Unset {name}: the hook and services would not see it')
-    for path in (str(host.program), host.python, *([str(host.starter)] if host.platform == 'win32' else [])):
+    for path in (str(host.program), host.python, *(windows_programs(host) if host.platform == 'win32' else ())):
         if not os.path.isabs(path) or any(ord(c) < 32 for c in path):
             raise Refused(f'Unsupported program path: {path!r}')
+        if linux and set(path) & set('\'"\\'):
+            raise Refused(f'Linux services cannot run a program whose path has a quote or backslash: {path}')
         if not host.durable(path):
             raise Refused(f'{path} is in a temporary folder and will not last')
         if not os.access(path, os.X_OK):
@@ -140,8 +151,8 @@ def _new_block(host, block, folders):
         raise Refused(str(exc)) from None
     if combined:
         claude['shared_folders'] = combined
-    if host.platform == 'darwin' and len(os.fsencode(new['socket'])) > 103:
-        raise Refused(f'The socket path is too long for macOS: {new["socket"]}')
+    if host.platform != 'win32' and len(os.fsencode(new['socket'])) > (103 if host.platform == 'darwin' else 107):
+        raise Refused(f'The socket path is too long for this system: {new["socket"]}')
     return new
 
 
@@ -603,6 +614,7 @@ def uninstall(host, *, delete_data=False, dry_run=False):
         if (data_dir / 'grants').is_dir():
             Grants(data_dir / 'grants').remove()
             with contextlib.suppress(OSError):
+                (data_dir / 'grants' / 'lock').unlink(missing_ok=True)
                 os.rmdir(data_dir / 'grants')
         with contextlib.suppress(OSError):
             os.rmdir(services.definition_path(host, 'broker').parent)

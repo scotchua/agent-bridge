@@ -177,8 +177,24 @@ class ProcessTable:
                 root = Path('/proc') / str(pid)
                 start = lambda: (root / 'stat').read_text().rsplit(')', 1)[1].split()[19]
                 before = start()
-                exec_path = os.readlink(root / 'exe').removesuffix(' (deleted)')
                 argv0 = os.fsdecode((root / 'cmdline').read_bytes().split(b'\0')[0])
+                try:
+                    exec_path = os.readlink(root / 'exe').removesuffix(' (deleted)')
+                except PermissionError:
+                    # The kernel hides this for a program that changed its
+                    # account, as each login's sshd did, and then shows the
+                    # files here as another account's. It also does for one
+                    # with a privilege this program lacks, as each login's
+                    # systemd has. A provider is neither. What it was started
+                    # as is then all there is.
+                    with (root / 'status').open() as status:
+                        facts = dict(line.split(':', 1) for line in status if ':' in line)
+                        changed = os.fstat(status.fileno()).st_uid != int(facts['Uid'].split()[1])
+                    with open('/proc/self/status') as status:
+                        own = next(int(line.split()[1], 16) for line in status if line.startswith('CapPrm:'))
+                    if not changed and not int(facts['CapPrm'], 16) & ~own:
+                        return None
+                    exec_path = argv0
                 name = (root / 'comm').read_text().rstrip('\n')
                 if start() != before or not exec_path or not argv0:
                     return None
@@ -426,19 +442,31 @@ class IdentityBroker:
         one that restarted into it. The session itself is judged on its own."""
         if provider.session_of is None:
             return False
-        if process.argv and not provider.matches(os.path.basename(process.argv[0])):
+        # The whole path: a versioned program is known only by its folders.
+        if process.argv and not provider.matches(process.argv[0]):
             parent = self.processes.get(process.ppid)
             return (parent is not None and bool(provider.matches(parent.executable))
                     and self._session_of(provider, parent) is not None)
+        if sys.platform != 'win32':  # elsewhere a restart keeps the process
+            return False
+        children = {}
         for pid in enumerate_pids():
             path = self.processes.executable(pid)
             if path is None or not provider.matches(path):
                 continue
             child = self.processes.get(pid)
-            if (child is not None and child.ppid == process.pid and child.argv
-                    and provider.matches(os.path.basename(child.argv[0]))
-                    and self._session_of(provider, child) is not None):
-                return True
+            if child is not None and child.argv and provider.matches(child.argv[0]):
+                children.setdefault(child.ppid, []).append(child)
+        # It may have restarted more than once.
+        seen, waiting = {process.pid}, [process.pid]
+        while waiting:
+            for child in children.get(waiting.pop(), ()):
+                if child.pid in seen:
+                    continue
+                if self._session_of(provider, child) is not None:
+                    return True
+                seen.add(child.pid)
+                waiting.append(child.pid)
         return False
 
     def _probe_wake(self, name, process, session_id):

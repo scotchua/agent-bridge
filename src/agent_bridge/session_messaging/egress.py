@@ -18,6 +18,7 @@ import select
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -557,11 +558,12 @@ def proxy(directory, policy, audit, usage, *, tls_contexts=_tls_contexts, admit=
           container=None):
     # ``forward`` replaces the step that leaves this computer. Only the safety
     # check passes it, for its scripted model service; no setting selects it.
-    if container is not None:  # the Windows sandbox this wake runs in
+    if container is not None:  # the Windows or Linux sandbox this wake runs in
         if policy.provider != 'claude':
-            raise Refused('Unsupported provider in a Windows sandbox')
+            raise Refused('Unsupported provider in this sandbox')
+        door = partial(_pipe_door, Path(directory) / 'egress', container) if sys.platform == 'win32' else _socket_door
         with _listen(None, policy, None, _upstream_context(), audit.egress, usage, admit, forward,
-                     door=partial(_pipe_door, Path(directory) / 'egress', container)) as endpoint:
+                     door=door) as endpoint:
             yield endpoint
         return
     with tempfile.TemporaryDirectory(prefix='tls-', dir=directory) as temp:
@@ -650,9 +652,9 @@ class _Admission:
 
 
 class _PipeAdmission:
-    """The same for a private pipe, which only this account and the wake's own
-    sandbox can open. Windows cannot wait on many pipes at once, so each new
-    connection has a short-lived thread instead."""
+    """The same for a private pipe or socket, which only this account and the
+    wake's own sandbox can open. Windows cannot wait on many pipes at once, so
+    each new connection has a short-lived thread instead."""
 
     def __init__(self, listener, token, audit, accept):
         self.listener, self.audit, self.accept = listener, audit, accept
@@ -703,6 +705,19 @@ def _pipe_door(path, container, token, audit, accept):
     from .win_pipe import Listener
     with Listener(path, container) as listener:
         yield _PipeAdmission(listener, token, audit, accept), {'port': None, 'pipe': listener.name}
+
+
+@contextmanager
+def _socket_door(token, audit, accept):
+    """Linux: a sandbox has no network and is given only this way out."""
+    # Under /tmp, as a socket's path must be short.
+    with tempfile.TemporaryDirectory(prefix='bridge-egress-', dir='/tmp') as folder, \
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        path = os.path.join(os.path.realpath(folder), 'e')
+        listener.bind(path)
+        os.chmod(path, 0o600)
+        listener.listen(16)
+        yield _PipeAdmission(listener, token, audit, accept), {'port': None, 'pipe': path}
 
 
 @contextmanager

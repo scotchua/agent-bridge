@@ -20,6 +20,7 @@ from agent_bridge.session_messaging.spawn import NotStarted
 from agent_bridge.session_messaging.tracker import MARKER_VAR
 from agent_bridge.session_messaging.usage import parse_cli_stream
 from agent_bridge.session_messaging.wake_hooks import install
+from mac_wakes import as_mac
 
 ProcessRunner = runner.ProcessRunner
 
@@ -121,6 +122,7 @@ class RunnerTests(unittest.TestCase):
                                  SANDBOX_EXEC=self.executables['codex'])
         sandbox.start()
         self.addCleanup(sandbox.stop)
+        as_mac(self)
 
     def launch(self, provider, child, prompt='Synthetic prompt'):
         state = self.root / 'state'

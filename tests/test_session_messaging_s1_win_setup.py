@@ -97,6 +97,18 @@ class WindowsSetupTests(unittest.TestCase):
         left = [str(path) for path in (self.home / '.agent-bridge').rglob('*')]
         self.assertEqual(left, [])
 
+    def test_setup_and_status_look_for_every_program_that_is_started(self):
+        from agent_bridge.session_messaging import installer, safe_edit, status
+        host = self.setup_done()
+        self.assertTrue(status._hook(host)[0], status._hook(host))
+        there = os.access
+        for name in (Path(host.starter).name, 'pythonw.exe'):
+            with self.subTest(name=name), patch.object(
+                    os, 'access', lambda path, mode, name=name: Path(path).name != name and there(path, mode)):
+                self.assertFalse(status._hook(host)[0])
+                with self.assertRaises(safe_edit.Refused):
+                    installer.setup(self.host(), [str(self.project)])
+
     def test_a_service_and_a_terminal_use_the_same_python(self):
         from agent_bridge.session_messaging import account, runner
         program = Path(account.python())

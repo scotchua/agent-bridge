@@ -4,13 +4,18 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 if sys.platform == 'win32':
     import _winapi
-    from agent_bridge.session_messaging import win_process, win_sandbox
+    from agent_bridge.session_messaging import (egress, wake_hook_client, wake_hooks, win_inside, win_process,
+                                                win_sandbox)
     from agent_bridge.session_messaging.broker import ProcessTable
+    from agent_bridge.session_messaging.claude_egress import DEFAULT_CLAUDE_MODEL, claude_egress
     from agent_bridge.session_messaging.tracker import WakeProcessTree, enumerate_pids, read_env
 
 PROBE = Path(__file__).parents[1] / 'src/agent_bridge/session_messaging/check_probe.py'
@@ -110,6 +115,64 @@ class WindowsSandboxTest(unittest.TestCase):
         self.assertEqual(rules(), before)
         self.assertEqual(len(list((self.base / 'grants').glob('agent-bridge.*'))), 1)
 
+    def test_claude_reaches_the_filter_through_the_starter_only(self):
+        """win_inside, the pipe and the proxy together, with nothing sent on."""
+        seen, refused = [], []
+
+        def forward(connection, request, host, *arguments, **options):
+            seen.append(host)
+            raise OSError('nothing leaves a test')
+
+        audit = SimpleNamespace(egress=lambda *a, **k: refused.append(k.get('reason')))
+        policy = egress.Policy('claude', **claude_egress(DEFAULT_CLAUDE_MODEL))
+        with egress.proxy(self.base, policy, audit, lambda *a, **k: None,
+                          container=self.sandbox.sid, forward=forward) as proxy:
+            starter = self.base / 'branch/win_inside.py'
+            starter.write_bytes(Path(win_inside.__file__).read_bytes())
+            inner = ('import os, urllib.request as u\n'
+                     'base = os.environ["ANTHROPIC_BASE_URL"]\n'
+                     'assert not [k for k in os.environ if k.startswith("AGENT_BRIDGE_WAKE")]\n'
+                     'for url in (base + "/v1/other", base.rsplit("/", 1)[0] + "/wrong/v1/messages"):\n'
+                     '    try: print(u.build_opener(u.ProxyHandler({})).open(url, b"{}", 10).status)\n'
+                     '    except Exception as exc: print("no")\n')
+            environment = {**self.env, win_inside.PIPE_VAR: proxy.pipe, win_inside.TOKEN_VAR: proxy.token}
+            code, output = win_sandbox.run(self.sandbox, (*self.python, str(starter), *self.python, '-c', inner),
+                                           environment, self.base / 'branch', 60)
+        self.assertEqual((code, output.split()), (0, [b'no', b'no']), output)
+        self.assertEqual(seen, [])
+        self.assertIn('proxy_auth', refused)  # the wrong token
+        self.assertEqual(len(refused), 2)  # and the address that is not allowed
+
+    def test_the_hook_reports_from_inside_and_reads_only_shared_folders(self):
+        reports = wake_hooks.HookReports(lambda pid: True)
+        directory = self.base / 'hook'
+        (directory / 'branch').mkdir(parents=True)
+        shared = os.path.normcase(str(self.base / 'shared'))
+        launch = SimpleNamespace(provider='claude', shared=(shared,))
+        with wake_hooks.hook_socket(launch, directory, reports, container=self.sandbox.sid) as (pipe, arguments):
+            hook = json.loads(Path(arguments[1]).read_text())['hooks']['PreToolUse'][0]['hooks'][0]
+            script = self.base / 'branch/wake-hook.py'
+            script.write_bytes(Path(hook['args'][2]).read_bytes())
+            self.sandbox.allow(self.base / 'shared', win_sandbox.READ_TREE)
+            code = ('import json, subprocess, sys\n'
+                    'for number, path in enumerate(json.loads(sys.argv[1])):\n'
+                    '    call = {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_use_id": f"c{number}",\n'
+                    '            "tool_input": {"file_path": path}, "cwd": sys.argv[2]}\n'
+                    '    print(subprocess.run(sys.argv[3:], input=json.dumps(call).encode(),\n'
+                    '                         stderr=subprocess.DEVNULL).returncode)\n')
+            paths = [str(self.base / name) for name in ('shared/a.txt', 'shared/missing.txt', 'private/c.txt',
+                                                        'shared/link/c.txt', 'shared/../private/c.txt')]
+            status, output = self.code(code, json.dumps(paths), str(self.base / 'branch'), *self.python, str(script),
+                                       'claude', pipe, json.dumps([shared]))
+        self.assertEqual((status, output.split()), (0, [b'0', b'0', b'2', b'2', b'2']), output)
+        self.assertEqual([reports.complete(f'c{n}', 'Read') for n in range(5)], ['allow', 'allow', *['deny'] * 3])
+
+    def test_a_search_pattern_cannot_name_a_drive(self):
+        for pattern, confined in (('*.txt', True), ('C:*', False), ('C:/Users/*', False), ('../*', False),
+                                  ('\\\\server\\x', False)):
+            with self.subTest(pattern=pattern):
+                self.assertIs(wake_hook_client._confined(pattern), confined)
+
     def test_a_folder_can_be_shown_and_stay_private(self):
         from agent_bridge.session_messaging import win_files
         folder = self.base / 'state'
@@ -136,7 +199,66 @@ class WindowsSandboxTest(unittest.TestCase):
         self.assertNotEqual(rules(), before)
         self.sandbox.grants.sweep()
         self.assertEqual(rules(), before)
-        self.assertEqual(len(list((self.base / 'grants').iterdir())), 1)
+        self.assertEqual(len(list((self.base / 'grants').glob('agent-bridge.*'))), 1)
+
+    def test_a_wake_ends_cleanly_when_another_sweep_took_its_record(self):
+        unlink, taken = Path.unlink, []
+
+        def swept_first(path, missing_ok=False):
+            if path.suffix == '.wake':
+                taken.append(path)
+                unlink(path)
+            return unlink(path, missing_ok=missing_ok)
+
+        with patch.object(Path, 'unlink', swept_first):
+            with win_sandbox.create(self.base / 'grants', [self.base / 'signin.json']):
+                pass
+        self.assertEqual(len(taken), 1)
+
+    def test_sweeps_and_rules_at_the_same_time(self):
+        shared, failed = self.base / 'shared', []
+        grants = win_sandbox.Grants(self.base / 'grants')
+        for number in range(3):
+            (grants.folder / f'agent-bridge.{number:032x}.wake').write_text('[]', encoding='utf-8')
+
+        def work():
+            try:
+                grants.sweep()
+                grants.lasting(shared, win_sandbox.READ_TREE)
+            except Exception as exc:
+                failed.append(exc)
+
+        workers = [threading.Thread(target=work) for _ in range(4)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        self.assertEqual(failed, [])
+        self.assertEqual([p.name for p in grants.folder.glob('*.ended')], [])
+
+    def test_one_file_that_cannot_be_closed_does_not_leave_the_next_one_open(self):
+        first, second = self.base / 'signin.json', self.base / 'second.json'
+        second.write_text('{}')
+        rules = lambda path: subprocess.check_output(['icacls', str(path)])
+        before = rules(first), rules(second)
+        run = win_sandbox._icacls
+
+        def refuse(path, *arguments):
+            if arguments[0] == '/remove:g' and os.fspath(path) == str(first):
+                raise OSError('in use')
+            return run(path, *arguments)
+
+        with self.assertRaises(OSError), patch.object(win_sandbox.time, 'sleep'):
+            with win_sandbox.create(self.base / 'grants', [first, second]) as sandbox:
+                sandbox.open_signin()
+                self.assertNotEqual(rules(second), before[1])
+                patcher = patch.object(win_sandbox, '_icacls', refuse)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        self.assertEqual(rules(second), before[1])
+        patcher.stop()
+        self.sandbox.grants.sweep()  # its record stayed, so this finishes the work
+        self.assertEqual(rules(first), before[0])
 
     def test_lasting_rules_can_be_taken_back(self):
         shared = self.base / 'shared'

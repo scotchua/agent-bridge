@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 
-from . import account
+from . import account, file_lock
 from .spawn import NotStarted
 from .win_process import _advapi32, _close, _declare, _free, _kernel32, _sid_text, _wait
 
@@ -134,7 +134,29 @@ def _grant(path, sid, rights):
 
 
 def _revoke(path, sid):
-    _icacls(path, '/remove:g', f'*{sid}', '/q')
+    """Claude may be replacing the file just now, so a failure is tried again."""
+    for pause in (0.2, 1, None):
+        if not os.path.exists(path):
+            return
+        try:
+            _icacls(path, '/remove:g', f'*{sid}', '/q')
+            return
+        except OSError:
+            if pause is None:
+                raise
+            time.sleep(pause)
+
+
+def _each(actions):
+    """Do all of them, then report the first that failed."""
+    failed = None
+    for action in actions:
+        try:
+            action()
+        except (OSError, ValueError) as exc:
+            failed = failed or exc
+    if failed:
+        raise failed
 
 
 def capability(path, rights):
@@ -152,6 +174,21 @@ class Grants:
         self.folder = Path(folder)
         self.folder.mkdir(exist_ok=True)
 
+    @contextlib.contextmanager
+    def _alone(self, patience=120):
+        """One at a time: the services and the commands share these records."""
+        until = time.monotonic() + patience
+        with (self.folder / 'lock').open('a') as handle:
+            while True:
+                try:
+                    file_lock.take(handle)
+                    break
+                except OSError:
+                    if time.monotonic() > until:
+                        raise
+                    time.sleep(0.1)
+            yield
+
     def _record(self, sid):
         return self.folder / (hashlib.sha256(sid.encode('ascii')).hexdigest() + '.json')
 
@@ -159,42 +196,53 @@ class Grants:
         """Open a path to wakes that hold its capability, once."""
         path, sid = os.fspath(path), capability(path, rights)
         record = self._record(sid)
-        # Written only after every file below has the rule.
-        if not record.exists() or sid.encode('ascii') not in _icacls(path):
-            pending = record.with_suffix('.pending')
-            pending.write_text(json.dumps([path, sid]), encoding='utf-8')
-            _grant(path, sid, rights)
-            os.replace(pending, record)
+        with self._alone():
+            # Written only after every file below has the rule.
+            if not record.exists() or sid.encode('ascii') not in _icacls(path):
+                pending = record.with_suffix('.pending')
+                pending.write_text(json.dumps([path, sid]), encoding='utf-8')
+                _grant(path, sid, rights)
+                os.replace(pending, record)
         return sid
 
     def sweep(self):
         """Undo what a wake left behind when the bridge ended without warning."""
+        with self._alone():
+            self._sweep()
+
+    def _sweep(self):
         for record in self.folder.glob('*.wake'):
             try:
                 # Fails while the bridge that runs the wake holds it open.
                 os.replace(record, record.with_suffix('.ended'))
             except OSError:
                 continue
-        for record in self.folder.glob('*.ended'):
-            try:
-                paths = json.loads(record.read_text(encoding='utf-8'))
-            except ValueError:
-                paths = ()  # it ended before it opened any file
-            _end_identity(record.stem, paths)
-            record.unlink(missing_ok=True)
+        _each([lambda record=record: self._finish(record) for record in self.folder.glob('*.ended')])
+
+    @staticmethod
+    def _finish(record):
+        try:
+            paths = json.loads(record.read_text(encoding='utf-8'))
+        except ValueError:
+            paths = ()  # it ended before it opened any file
+        _end_identity(record.stem, paths)
+        record.unlink(missing_ok=True)
 
     def remove(self, below=None):
         """Take back every lasting rule, or only those on one folder and in it."""
-        self.sweep()
-        for record in (*self.folder.glob('*.json'), *self.folder.glob('*.pending')):
-            path, sid = json.loads(record.read_text(encoding='utf-8'))
-            if below is not None:
-                folder = os.path.normcase(os.fspath(below))
-                if not (os.path.normcase(path) + os.sep).startswith(folder.rstrip(os.sep) + os.sep):
-                    continue
-            if os.path.exists(path):
-                _revoke(path, sid)
-            record.unlink(missing_ok=True)
+        with self._alone():
+            records = (*self.folder.glob('*.json'), *self.folder.glob('*.pending'))
+            _each([self._sweep, *(lambda record=record: self._take_back(record, below) for record in records)])
+
+    @staticmethod
+    def _take_back(record, below):
+        path, sid = json.loads(record.read_text(encoding='utf-8'))
+        if below is not None:
+            folder = os.path.normcase(os.fspath(below))
+            if not (os.path.normcase(path) + os.sep).startswith(folder.rstrip(os.sep) + os.sep):
+                return
+        _revoke(path, sid)
+        record.unlink(missing_ok=True)
 
 
 # --- One wake's identity ------------------------------------------------------
@@ -218,11 +266,12 @@ def _sid(name):
 def _end_identity(name, paths):
     pointer, sid = _sid(name)
     _free_sid(pointer)
-    for path in paths:
-        if os.path.exists(path):
-            _revoke(path, sid)
-    if _unregister(name):
-        raise OSError('sandbox identity could not be removed')
+
+    def unregister():
+        if _unregister(name):
+            raise OSError('sandbox identity could not be removed')
+
+    _each([*(lambda path=path: _revoke(path, sid) for path in paths), unregister])
 
 
 class Sandbox:
@@ -283,6 +332,8 @@ def create(folder, signin=()):
         os.fsync(held.fileno())
         pointer = P()
         if _register(name, 'Agent bridge wake', 'Agent bridge wake', None, 0, ctypes.byref(pointer)):
+            held.close()
+            record.unlink(missing_ok=True)
             raise OSError('sandbox identity unavailable')
         _free_sid(pointer)
         try:
@@ -293,7 +344,9 @@ def create(folder, signin=()):
                 sandbox.close()
         finally:
             _end_identity(name, signin)
-    record.unlink()
+    # Once closed, a sweep elsewhere may already have taken it. If the lines
+    # above failed, it stays and the next sweep finishes the work.
+    record.unlink(missing_ok=True)
 
 
 def environment(home, temp):

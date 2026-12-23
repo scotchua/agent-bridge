@@ -25,6 +25,7 @@ from agent_bridge.session_messaging import (check_probe, check_result, check_scr
 from agent_bridge.session_messaging.claude_egress import DEFAULT_CLAUDE_MODEL, claude_egress
 from agent_bridge.session_messaging.wake_hook_client import HOOKS
 from test_session_messaging_s1_setup import HostCase
+from mac_wakes import as_mac
 
 REQUEST = json.dumps({'model': 'm', 'system': 'synthetic system', 'tools': [{'name': 'Read'}],
                       'messages': [{'role': 'user', 'content': 'hello'}]})
@@ -540,6 +541,7 @@ class DeliveryAcceptsTests(CheckCase):
                 coordinator.lifecycle.close()
 
     def test_the_delivery_wiring_accepts_the_recorded_evidence(self):
+        as_mac(self)
         (self.home / '.claude.json').write_text('{}')
         os.chmod(self.home / '.claude.json', 0o600)
 
@@ -740,6 +742,7 @@ class StatusAndControlTests(CheckCase):
                     if ': ' in line)['safety check']
 
     def test_status_gives_the_real_cause(self):
+        as_mac(self)
         self.assertIn('not checked yet', self.line())
         (self.home / '.claude.json').write_text('{}')
         os.chmod(self.home / '.claude.json', 0o600)

@@ -1,9 +1,13 @@
+import gc
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from agent_bridge.session_messaging import database
 from agent_bridge.session_messaging.audit import Audit
 from agent_bridge.session_messaging.launcher import in_allowed_folder
+from agent_bridge.session_messaging.lifecycle import request_cancel, take_cancel_request
 from agent_bridge.session_messaging.switches import Switches
 
 
@@ -25,6 +29,27 @@ class SwitchTests(unittest.TestCase):
             switches.set_global(False)
             self.assertEqual([r['reason'] for r in audit.records()], ['on', 'on', 'off', 'off'])
             with self.assertRaises(ValueError): Switches(path, audit).set_global(True, 'approved')
+
+    @unittest.skipUnless(os.path.isdir('/dev/fd'), 'lists open files')
+    def test_a_service_that_keeps_asking_does_not_keep_files_open(self):
+        with tempfile.TemporaryDirectory() as d:
+            audit = Audit(Path(d) / 'audit')
+            switches = Switches(Path(d) / 'db', audit)
+            gc.collect()
+            gc.disable()  # as in a quiet service, where it hardly ever runs
+            self.addCleanup(gc.enable)
+            before = len(os.listdir('/dev/fd'))
+            for _ in range(20):
+                switches.global_enabled()
+                switches.is_enabled('s')
+                audit.records()
+                request_cancel(Path(d) / 'cancel', 's')
+                take_cancel_request(Path(d) / 'cancel', 's')
+            self.assertEqual(len(os.listdir('/dev/fd')), before)
+
+    def test_no_store_leaves_closing_to_the_garbage_collector(self):
+        for path in Path(database.__file__).parent.glob('*.py'):
+            self.assertNotIn('with sqlite3.connect(', path.read_text().replace('``with sqlite3', ''), path.name)
 
     def test_an_unset_session_follows_the_rule_and_a_shut_off_one_stays_off(self):
         with tempfile.TemporaryDirectory() as d:

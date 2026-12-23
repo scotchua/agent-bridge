@@ -17,7 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_bridge.session_messaging import (claude_tools, controls, install_paths, installer, launcher, safe_edit,
-                                            services)
+                                            services, status)
 from agent_bridge.session_messaging.broker import Process
 from agent_bridge.session_messaging.claude_egress import claude_egress
 from agent_bridge.session_messaging.host import Host, is_provider_program
@@ -81,6 +81,10 @@ class HostCase(unittest.TestCase):
         self.settings.write_bytes(ORIGINAL)
         os.chmod(self.settings, 0o640)
         self.manager = FakeManager()
+        # These describe a Mac, which has this file, on any system.
+        sandbox = patch.object(status, 'SANDBOX_EXEC', sys.executable)
+        sandbox.start()
+        self.addCleanup(sandbox.stop)
 
     def install(self, version):
         path = self.home.joinpath(*install_paths.INSTALLER, version)
@@ -221,10 +225,12 @@ class SetupTests(HostCase):
         self.assertFalse((self.repo / 'config' / 'local.json').exists())
 
     def test_preconditions(self):
-        for changes in ({'platform': 'linux'}, {'packaged': True}, {'env': {'AGENT_BRIDGE_CONFIG': '/x'}},
+        for changes in ({'platform': 'freebsd'}, {'packaged': True}, {'env': {'AGENT_BRIDGE_CONFIG': '/x'}},
                         {'durable': lambda path: False}):
             with self.assertRaises(safe_edit.Refused):
                 installer.setup(self.host(**changes))
+        with self.assertRaisesRegex(safe_edit.Refused, 'no bubblewrap'):
+            installer.setup(self.host(platform='linux', sandbox_problem=lambda: 'no bubblewrap'))
 
     def test_a_service_file_setup_did_not_write_is_refused(self):
         path = services.plist_path(self.home, 'broker')

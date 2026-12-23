@@ -1,8 +1,8 @@
 """Read Claude Code's own record of which session a live process holds.
 
 A running Claude Code keeps ``<account home>/.claude/sessions/<pid>.json``.
-macOS and Windows only: the start time comparison relies on the form Claude
-records there, so elsewhere ``claude_session`` returns None (fail closed).
+macOS, Windows and Linux only: the start time comparison relies on the form
+Claude records there, so elsewhere ``claude_session`` returns None (fail closed).
 """
 import calendar
 import json
@@ -23,11 +23,12 @@ _PROC_START = re.compile(r'([A-Z][a-z]{2}) ([A-Z][a-z]{2}) {1,2}([0-9]{1,2}) '
                          r'([0-9]{2}):([0-9]{2}):([0-9]{2}) ([0-9]{4})')
 _KERNEL_START = re.compile(r'([0-9]{1,12})\.[0-9]{6}')
 _FILETIME = re.compile(r'[1-9][0-9]{16,18}')
+_TICKS = re.compile(r'[1-9][0-9]{0,18}')
 _SESSION_ID = re.compile(r'[A-Za-z0-9_-]{1,128}')
 
 
 def _supported():
-    return sys.platform in ('darwin', 'win32')
+    return sys.platform in ('darwin', 'win32') or sys.platform.startswith('linux')
 
 
 def _account_home():
@@ -89,7 +90,9 @@ def _read_record(home, pid):
 
 def _same_start(recorded, start):
     """Whether Claude's record names this process's start, to the precision of
-    the platform's record: a second on macOS, the exact value on Windows."""
+    the platform's record: a second on macOS, the exact value elsewhere."""
+    if sys.platform.startswith('linux'):  # clock ticks since the computer started
+        return isinstance(recorded, str) and _TICKS.fullmatch(recorded) is not None and recorded == start
     if sys.platform == 'win32':
         return isinstance(recorded, str) and _FILETIME.fullmatch(recorded) is not None and recorded == start
     kernel = _KERNEL_START.fullmatch(start)

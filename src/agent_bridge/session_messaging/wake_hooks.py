@@ -143,7 +143,7 @@ def install(provider, branch, path, shared=()):
     branch = private_directory(branch)
     script = branch / 'wake-hook.py'
     arguments = ['-I', '-S', str(script), provider, str(path), json.dumps(list(shared))]
-    if sys.platform == 'win32':
+    if sys.platform != 'darwin':
         # Started directly, so no shell reads the line.
         hook = {'type': 'command', 'command': account.python(), 'args': arguments, 'timeout': 5}
     else:

@@ -79,7 +79,11 @@ class PreparedWake:
     tool_checks: object
     proxy: object
     transcript: Path | None  # Codex's staged history; a Claude wake has none
-    sandbox: object = None  # Windows: the identity the wake runs as
+    sandbox: object = None  # Windows: the identity the wake runs as; Linux: True
+
+    @property
+    def windows(self):
+        return self.sandbox is not None and sys.platform == 'win32'
 
 
 class UnreportedTool(ValueError):
@@ -167,7 +171,7 @@ def identity(system_transport, filter_accounts_usage, policy_identity):
                  'claude_egress.py', 'install_paths.py', 'safety_check.py', 'check_result.py',
                  'check_script.py', 'check_probe.py', 'win_process.py', 'win_files.py',
                  'win_sandbox.py', 'win_inside.py', 'win_pipe.py', 'account.py', 'file_lock.py',
-                 '../schema_validate.py'):
+                 'linux_sandbox.py', 'linux_inside.py','../schema_validate.py'):
         with (Path(__file__).parent / name).open('rb') as source:
             digest.update(hashlib.file_digest(source, 'sha256').digest())
     # The hook's own interpreter decides whether a tool call is checked.
@@ -299,11 +303,14 @@ class ProcessRunner:
             exec_files.append(SECURITY_BIN)
         with ExitStack() as resources:
             checks = ToolChecks(self.tree, wake_id, provider)
-            if sys.platform == 'win32':
+            if sys.platform != 'darwin':
                 if provider != 'claude':
-                    raise ValueError('Unsupported wake provider on Windows')
-                prepared = self._contained(resources, replace(launch, stdin=stdin), wake_id, directory,
-                                           executable, checks)
+                    raise ValueError('Unsupported wake provider on this system')
+                launch = replace(launch, stdin=stdin)
+                if sys.platform == 'win32':
+                    prepared = self._contained(resources, launch, wake_id, directory, executable, checks)
+                else:
+                    prepared = self._linux(resources, launch, wake_id, directory, executable, checks, env)
                 self._prepared.add(prepared)
                 try:
                     yield prepared
@@ -374,6 +381,26 @@ class ProcessRunner:
         return PreparedWake(wake_id, launch.provider, directory / 'capture', argv, MappingProxyType(env), branch,
                             launch.stdin, checks, proxy, None, sandbox)
 
+    def _linux(self, resources, launch, wake_id, directory, executable, checks, env):
+        """The same wake in a Linux sandbox: what it was not given is not there,
+        and its one way out is the filter's private socket."""
+        from . import linux_inside, linux_sandbox
+        directory = directory.resolve()
+        branch, temp = directory / 'branch', directory / 'tmp'
+        hook_path, hook_args = resources.enter_context(self.hooks(launch, directory, checks.reports))
+        proxy = resources.enter_context(self.egress(launch.provider, wake_id, directory, container=True))
+        starter = branch / 'linux_inside.py'
+        starter.write_bytes(Path(linux_inside.__file__).read_bytes())
+        python = account.python()
+        env = {**env, linux_inside.SOCKET_VAR: proxy.pipe, linux_inside.TOKEN_VAR: proxy.token}
+        # Claude's sign-in is a file here. Claude reads it; its tools may not.
+        argv = linux_sandbox.command(
+            (python, '-I', '-S', str(starter), str(executable), *hook_args, *launch.argv[1:]), python=python,
+            read=(executable, branch, *signin_files(self.home), hook_path, proxy.pipe, *launch.shared),
+            write=(temp,), cwd=branch)
+        return PreparedWake(wake_id, launch.provider, directory / 'capture', argv, MappingProxyType(env), branch,
+                            launch.stdin, checks, proxy, None, True)
+
     def start(self, launch, wake_id):
         with ExitStack() as resources:
             prepared = resources.enter_context(self.prepare(launch, wake_id))
@@ -389,7 +416,7 @@ class ProcessRunner:
                 prompt = prepared.stdin.encode('utf-8')
                 source, writer = os.pipe()
                 child_fds.callback(os.close, source)
-                if prepared.sandbox is None:
+                if not prepared.windows:
                     stdin = resources.enter_context(os.fdopen(writer, 'wb', buffering=0))
                     os.set_blocking(writer, False)
                 else:
@@ -403,7 +430,7 @@ class ProcessRunner:
                     reader, writer = os.pipe()
                     resources.callback(os.close, reader)
                     child_fds.callback(os.close, writer)
-                    if prepared.sandbox is None:
+                    if not prepared.windows:
                         os.set_blocking(reader, False)
                     streams.append((reader, output))
                     writers.append(writer)

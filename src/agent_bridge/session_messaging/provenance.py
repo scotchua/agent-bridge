@@ -9,10 +9,11 @@ import inspect
 import json
 import os
 import shutil
-from .registry import SessionRecord
 import re
-import sqlite3
 from pathlib import Path
+
+from . import database
+from .registry import SessionRecord
 
 
 @dataclass(frozen=True)
@@ -79,7 +80,7 @@ def adapter_fingerprint(adapter, provider_version, route, executable, provider, 
 def revoke(path, route):
     """A failed check removes what earlier ones recorded for the route."""
     if os.path.exists(path):
-        with sqlite3.connect(path) as db:
+        with database.connect(path) as db:
             db.execute('DELETE FROM negative_tests_by_folder WHERE route=?', (route,))
 
 
@@ -96,7 +97,7 @@ class ProvenanceGate:
             self.routes.update(routes)
         self.provider_routes = dict(provider_routes or {'codex': 'codex_resume', 'claude': 'claude_resume'})
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             # Evidence is keyed by session folder too (S1R-11); old rows are not honoured.
             db.execute('CREATE TABLE IF NOT EXISTS negative_tests_by_folder (route TEXT NOT NULL, provider TEXT NOT NULL, cwd TEXT NOT NULL, fingerprint TEXT NOT NULL, evidence_digest TEXT NOT NULL, PRIMARY KEY (route, provider, cwd))')
 
@@ -116,7 +117,7 @@ class ProvenanceGate:
             return False
         try:
             fingerprint = self.fingerprint(route, provider, cwd)
-            with sqlite3.connect(self.path) as db:
+            with database.connect(self.path) as db:
                 row = db.execute('SELECT fingerprint, evidence_digest FROM negative_tests_by_folder WHERE route=? AND provider=? AND cwd=?', (route, provider, self._folder(cwd))).fetchone()
             return bool(row and row[0] == fingerprint and re.fullmatch(r'[0-9a-f]{64}', row[1]))
         except Exception:
@@ -126,5 +127,5 @@ class ProvenanceGate:
         """Trusted test runner only; evidence is a SHA-256 digest, never text."""
         if self.provider_routes.get(provider) != route or route not in self.routes or any(not isinstance(x, str) or not re.fullmatch(r'[0-9a-f]{64}', x) for x in (fingerprint, evidence_digest)):
             raise ValueError('Invalid negative-test record')
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             db.execute('INSERT OR REPLACE INTO negative_tests_by_folder VALUES (?, ?, ?, ?, ?)', (route, provider, self._folder(cwd), fingerprint, evidence_digest))

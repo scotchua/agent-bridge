@@ -7,6 +7,8 @@ import re
 from pathlib import Path
 import sqlite3
 
+from . import database
+
 
 @dataclass(frozen=True)
 class SessionRecord:
@@ -58,7 +60,7 @@ class Registry:
         self.verified_paths = frozenset(verified_paths)
         self.verified_modes = {}
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS sessions (provider TEXT, session_id TEXT UNIQUE, provider_pid INTEGER UNIQUE, hook_pid INTEGER, launch_path TEXT, cwd TEXT, provider_start TEXT, ceiling TEXT, act INTEGER, wake_tools TEXT)')
 
             columns = {row[1] for row in db.execute('PRAGMA table_info(sessions)')}
@@ -75,7 +77,7 @@ class Registry:
         stays bounded by the processes that are running."""
         if not isinstance(note.session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', note.session_id):
             return False
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('INSERT OR REPLACE INTO announcements(provider,session_id,provider_pid,hook_pid,provider_start,announced) VALUES (?, ?, ?, ?, ?, ?)', tuple(note.__dict__.values()))
             pids = [row[0] for row in db.execute('SELECT provider_pid FROM announcements')]
@@ -86,14 +88,14 @@ class Registry:
 
     def announcements(self, provider_pid=None):
         query = 'SELECT provider, session_id, provider_pid, hook_pid, provider_start, announced FROM announcements'
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             rows = (db.execute(query) if provider_pid is None
                     else db.execute(query + ' WHERE provider_pid=?', (provider_pid,))).fetchall()
         return [Announcement(*row) for row in rows]
 
     def drop_announcement(self, note):
         """Remove exactly this one; a newer one from the same process stays."""
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             db.execute('DELETE FROM announcements WHERE provider=? AND session_id=? AND provider_pid=? AND hook_pid=? AND provider_start=? AND announced=?', tuple(note.__dict__.values()))
 
     def _caller(self, record):
@@ -109,17 +111,17 @@ class Registry:
             raise ValueError('Invalid task record')
         if ceiling_request is not None and (not isinstance(ceiling_request, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', ceiling_request)):
             raise ValueError('Invalid ceiling request')
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             db.execute('UPDATE sessions SET opted_in=1, label=?, task_record=?, ceiling_request=? WHERE provider=? AND session_id=? AND provider_pid=? AND hook_pid=? AND launch_path=? AND cwd=? AND provider_start=?', (label, task_record, ceiling_request, *caller_record.__dict__.values()))
 
     def opt_out(self, caller_record):
         if not self._caller(caller_record):
             raise ValueError('Unregistered caller')
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             db.execute('UPDATE sessions SET opted_in=0 WHERE provider=? AND session_id=? AND provider_pid=? AND hook_pid=? AND launch_path=? AND cwd=? AND provider_start=?', tuple(caller_record.__dict__.values()))
 
     def is_opted_in(self, session_id):
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             row = db.execute('SELECT opted_in FROM sessions WHERE session_id=?', (session_id,)).fetchone()
         return bool(row and row[0])
 
@@ -138,7 +140,7 @@ class Registry:
             self.audit.append('registration_refuse', digest, 'unverified_launch_mode')
             return False
         try:
-            with sqlite3.connect(self.path) as db:
+            with database.connect(self.path) as db:
                 db.execute('BEGIN IMMEDIATE')
                 if replaces is not None:
                     db.execute('DELETE FROM sessions WHERE provider=? AND session_id=? AND provider_pid=? AND provider_start=?', (replaces.provider, replaces.session_id, replaces.provider_pid, replaces.provider_start))
@@ -167,22 +169,22 @@ class Registry:
         return self.pid_absent(pid) if current is None else current != start
 
     def lookup_session_by_pid(self, pid):
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             row = db.execute('SELECT provider, session_id, provider_pid, hook_pid, launch_path, cwd, provider_start FROM sessions WHERE provider_pid=?', (pid,)).fetchone()
         return SessionRecord(*row) if row else None
 
     def remove_stale_pid(self, pid, start):
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             db.execute('DELETE FROM sessions WHERE provider_pid=? AND provider_start=?', (pid, start))
 
     def request_ceiling(self, record, ceiling):
         if not self._caller(record) or (ceiling is not None and (not isinstance(ceiling, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', ceiling))):
             raise ValueError('Invalid ceiling request')
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             db.execute('UPDATE sessions SET ceiling_request=? WHERE provider_pid=? AND provider_start=?', (ceiling, record.provider_pid, record.provider_start))
 
     def lookup_caller(self, provider_pid):
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             row = db.execute('SELECT provider, session_id, provider_pid, hook_pid, launch_path, cwd, provider_start FROM sessions WHERE provider_pid=?', (provider_pid,)).fetchone()
         if not row:
             return None
@@ -193,12 +195,12 @@ class Registry:
         return SessionRecord(*row) if start is not None and start == row[6] else None
 
     def lookup_session(self, session_id):
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             row = db.execute('SELECT provider, session_id, provider_pid, hook_pid, launch_path, cwd, provider_start FROM sessions WHERE session_id=?', (session_id,)).fetchone()
         return SessionRecord(*row) if row else None
 
     def settings(self, session_id):
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             row = db.execute('SELECT ceiling, act, wake_tools FROM sessions WHERE session_id=?', (session_id,)).fetchone()
         if row is None:
             raise ValueError('Unknown session')
@@ -209,7 +211,7 @@ class Registry:
         # verifier or call this method; never expose it to MCP or sessions.
         if not isinstance(approval_reference, str) or not approval_reference.strip() or not self.approval_verifier(approval_reference):
             raise ValueError('Approval reference required')
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             row = db.execute('SELECT provider FROM sessions WHERE session_id=?', (session_id,)).fetchone()
             if not row or ceiling not in self.providers[row[0]][1] or type(act) is not bool or not isinstance(wake_tools, (list, tuple)) or any(not isinstance(t, str) or not t for t in wake_tools):
                 raise ValueError('Invalid settings')
