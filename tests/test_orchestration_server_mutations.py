@@ -245,6 +245,17 @@ class MainMutationTests(unittest.TestCase):
             self.assertEqual(check(), "gemma_validator")
         requalify.assert_called_once()
 
+    def test_changed_file_wins_over_changed_model(self):
+        _, _, constructor, _ = self.run_main()
+        check = constructor.call_args.kwargs["dependency_check"]
+        from agent_bridge import drift
+        for changed, expected in ((["gemma_model", "gemma_delegate"], "gemma_delegate"),
+                                  (["gemma_model", "gemma_validator"], "gemma_validator"),
+                                  (["gemma_model"], "gemma_model")):
+            with mock.patch.object(drift, "quick_check", return_value={"changed": changed, "local_blocking_changed": changed}), \
+                    mock.patch.object(drift, "report_attention"), mock.patch.object(drift, "requalify_on_detect"):
+                self.assertEqual(check(), expected)
+
     def test_ollama_runtime_update_does_not_hold_local_jobs(self):
         _, _, constructor, _ = self.run_main()
         check = constructor.call_args.kwargs["dependency_check"]

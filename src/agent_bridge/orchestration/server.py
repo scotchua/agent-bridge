@@ -99,9 +99,10 @@ class Server:
                     except Exception:
                         self._record_loop_error()
                 if self._dependency_check is not None:
+                    from ..localq.spool import CLIENT_ONLY_DEPENDENCIES
                     held = self._dependency_check()
                     self.service.queue.hold_dependency(held)
-                    if held:
+                    if held and held not in CLIENT_ONLY_DEPENDENCIES:
                         self._stop.wait(self.interval)
                         continue
                 self.service.once()
@@ -266,7 +267,9 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
         changed = set(status.get("local_blocking_changed", status["changed"]))
-        for name in ("ollama", "gemma_model", "gemma_delegate", "gemma_validator"):
+        # The model comes last: it holds only client-derived jobs, so a change
+        # that holds everything must win.
+        for name in ("ollama", "gemma_delegate", "gemma_validator", "gemma_model"):
             if name in changed:
                 return name
         return None

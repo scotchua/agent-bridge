@@ -1340,9 +1340,9 @@ class LocalBackendFailureLoop(unittest.TestCase):
         server._stop.is_set.side_effect = [False, True]
         server._executor()
 
-    def submit(self, service):
-        return service.queue.submit(task_type="summarize", input="Synthetic log text.",
-                                    params={}, priority="interactive", classification="synthetic",
+    def submit(self, service, classification="synthetic"):
+        return service.queue.submit(task_type="summarize", input=f"Synthetic log text, {classification}.",
+                                    params={}, priority="interactive", classification=classification,
                                     caller="codex", purpose="test")["job_id"]
 
     def assert_terminal(self, service, job_id, status):
@@ -1416,21 +1416,88 @@ class LocalBackendFailureLoop(unittest.TestCase):
         self.assert_terminal(service, job_id, "unknown")
         self.assertEqual(service.queue.result(job_id)["error"], "execution_timeout")
 
-    def test_changed_gemma_digest_holds_until_check_passes(self):
+    def gated_service(self, reason=None):
         from agent_bridge.localq.service import Service
         from agent_bridge.localq.spool import FakeBackend
+        self.health = mock.Mock()
+        self.health.check.return_value = reason
+        self.sent = []
+
+        def run(payload):
+            self.sent.append(payload["input"])
+            return {"draft": payload["input"]}
+        return Service(str(self.root / "queue"), "unused", "unused", sampler=PortableSampler(),
+                       backend=FakeBackend(run), backend_id="gemma_certified",
+                       client_data_health_gate=self.health)
+
+    def test_changed_model_holds_only_client_derived_work(self):
         self.current["ollama"]["configured_digest"] = "new"
-        service = Service(str(self.root / "queue"), "unused", "unused", sampler=PortableSampler(),
-                          backend=FakeBackend(lambda payload: {"draft": payload["input"]}))
-        job_id = self.submit(service)
-        self.run_loop(service)
-        held = service.queue.status(job_id)
-        self.assertEqual(held["status"], "queued")
-        self.assertEqual(held["error"], "waiting_on_dependency:gemma_model")
-        # A successful check records the new digest in the baseline.
+        service = self.gated_service()
+        client = self.submit(service, "client_derived")
+        others = [self.submit(service, name) for name in ("synthetic", "public", "internal_nonclient")]
+        for _ in range(5):
+            self.run_loop(service)
+        for job_id in others:
+            self.assertEqual(service.queue.result(job_id)["status"], "complete")
+        held = service.queue.status(client)
+        self.assertEqual((held["status"], held["error"]), ("queued", "waiting_on_dependency:gemma_model"))
+        self.assertFalse(any("client_derived" in text for text in self.sent))
+        # A successful check records the new digest in the baseline. The
+        # client-data check still runs before the job does.
+        self.health.reset_mock()
         self.baseline["ollama"]["configured_digest"] = "new"
         self.run_loop(service)
-        self.assertEqual(service.queue.result(job_id)["status"], "complete")
+        self.assertEqual(service.queue.result(client)["status"], "complete")
+        self.health.check.assert_called_once()
+
+    def test_passing_model_check_does_not_replace_the_client_data_check(self):
+        self.current["ollama"]["configured_digest"] = "new"
+        service = self.gated_service()
+        client = self.submit(service, "client_derived")
+        self.run_loop(service)
+        self.health.check.return_value = "client_data_health_failed"
+        self.baseline["ollama"]["configured_digest"] = "new"
+        self.run_loop(service)
+        result = service.queue.result(client)
+        self.assertEqual((result["status"], result["error"]), ("failed", "client_data_health_failed"))
+        self.assertEqual(self.sent, [])
+
+    def test_client_job_submitted_after_the_check_is_not_claimed(self):
+        service = self.gated_service()
+        service.queue.hold_dependency("gemma_model")
+        client = self.submit(service, "client_derived")
+        self.assertIsNone(service.queue.run_once("late"))
+        self.assertEqual(service.queue.status(client)["status"], "queued")
+        self.assertEqual(self.sent, [])
+
+    def test_changed_delegate_still_holds_everything(self):
+        self.current["ollama"]["configured_digest"] = "new"
+        self.current["gemma"]["delegate"] = {"path": "/synthetic/delegate.py", "pin_matches": False}
+        service = self.gated_service()
+        jobs = [self.submit(service, name) for name in ("synthetic", "client_derived")]
+        with mock.patch.object(self, "dependency", return_value="gemma_delegate"):
+            self.run_loop(service)
+        for job_id in jobs:
+            self.assertEqual(service.queue.status(job_id)["error"], "waiting_on_dependency:gemma_delegate")
+        # When only the model is still changed, the other work is released.
+        self.current["gemma"]["delegate"] = {}
+        self.run_loop(service)
+        self.assertEqual(service.queue.status(jobs[0])["status"], "complete")
+        self.assertEqual(service.queue.status(jobs[1])["error"], "waiting_on_dependency:gemma_model")
+
+    def test_each_model_change_is_logged_once(self):
+        from agent_bridge import drift
+        audit = Path(drift.paths(str(self.root))["audit"])
+        for digest in ("new", "new", "newer"):
+            self.current["ollama"]["configured_digest"] = digest
+            self.assertEqual(self.dependency(), "gemma_model")
+        rows = [json.loads(line) for line in audit.read_text().splitlines()]
+        self.assertEqual([(row["action"], row["previous"]["configured_digest"], row["model"]["configured_digest"])
+                          for row in rows],
+                         [("local_model_changed", "old", "new"), ("local_model_changed", "old", "newer")])
+        with mock.patch.object(drift, "_audit", side_effect=OSError):
+            self.current["ollama"]["configured_digest"] = "third"
+            self.assertEqual(self.dependency(), "gemma_model")
 
 
 if __name__ == "__main__":

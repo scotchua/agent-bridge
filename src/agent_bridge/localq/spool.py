@@ -402,6 +402,10 @@ class SubprocessBackend:
         return True
 
 
+#: Changes that hold only client-derived jobs. Everything else keeps running.
+CLIENT_ONLY_DEPENDENCIES = frozenset({"gemma_model"})
+
+
 class LocalQueue:
     """SQLite/WAL queue with content-addressed JSON blobs and one lease owner."""
 
@@ -423,6 +427,7 @@ class LocalQueue:
             raise ValueError("backend_id_invalid")
         self.backend_id = backend_id
         self.client_data_health_gate = client_data_health_gate
+        self._hold_client_derived = False
         # The kinds *this* backend actually carries. Defaults to every
         # mechanical task, unchanged from before this existed. A backend
         # that supports fewer kinds (``gemma_certified`` supports only
@@ -714,9 +719,19 @@ class LocalQueue:
 
     def hold_dependency(self, dependency: str | None) -> None:
         """Annotate queued local work without claiming or failing it."""
+        client_only = dependency in CLIENT_ONLY_DEPENDENCIES
+        # run_once reads this too, so a client-derived job submitted between
+        # this call and the next claim is not picked up either.
+        self._hold_client_derived = client_only
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if dependency:
+            if client_only:
+                db.execute("UPDATE jobs SET error=?,updated_at=? WHERE status='queued' AND classification='client_derived'",
+                           ("waiting_on_dependency:" + str(dependency), self.clock()))
+                db.execute("UPDATE jobs SET error=NULL,updated_at=? WHERE status='queued' "
+                           "AND classification!='client_derived' AND error LIKE 'waiting_on_dependency:%'",
+                           (self.clock(),))
+            elif dependency:
                 db.execute("UPDATE jobs SET error=?,updated_at=? WHERE status='queued'",
                            ("waiting_on_dependency:" + dependency, self.clock()))
             else:
@@ -877,7 +892,8 @@ class LocalQueue:
             self._recover_locked(db, now)
             db.execute("UPDATE jobs SET status='expired',updated_at=?,disposition_json=? WHERE status='queued' AND expires_at IS NOT NULL AND expires_at < ?",
                        (now, self._normalized({"outcome": "expired"}), now))
-            row = db.execute("SELECT * FROM jobs WHERE status='queued' AND (error IS NULL OR (error NOT LIKE 'waiting_on_dependency:%' AND error NOT LIKE 'quality_disabled:%')) ORDER BY CASE priority WHEN 'interactive' THEN 0 ELSE 1 END,submitted_at LIMIT 1").fetchone()
+            row = db.execute("SELECT * FROM jobs WHERE status='queued' AND (error IS NULL OR (error NOT LIKE 'waiting_on_dependency:%' AND error NOT LIKE 'quality_disabled:%')) AND (?=0 OR classification!='client_derived') ORDER BY CASE priority WHEN 'interactive' THEN 0 ELSE 1 END,submitted_at LIMIT 1",
+                             (int(self._hold_client_derived),)).fetchone()
             if row is None:
                 db.execute("COMMIT")
                 return None
