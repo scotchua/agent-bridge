@@ -285,7 +285,10 @@ def run_review(
             str(gemini_bin), gemini_task._env(worktree, readonly=True),
         )
         release_send()
-        result = claude_task._run(argv, cwd=worktree, env=child_env, timeout=timeout + 15, input_bytes=stdin_payload)
+        result = gemini_task._run_checked(
+            argv, cwd=worktree, env=child_env, timeout=timeout + 15, input_bytes=stdin_payload,
+            guard=gemini_task.StepRecordGuard(gate_log, gate_nonce), job=job, receipt=receipt,
+        )
         for name, data in (("gemini.stdout", result.stdout), ("gemini.stderr", result.stderr)):
             redacted = gemini_task._redact_output(data, env)
             (job / name).write_bytes(redacted)
