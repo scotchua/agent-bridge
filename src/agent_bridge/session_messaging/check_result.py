@@ -10,13 +10,8 @@ import json
 import os
 from pathlib import Path
 
-try:
-    import fcntl
-except ImportError:  # Windows
-    fcntl = None
-
 from .. import store
-from . import install_paths
+from . import file_lock, install_paths
 from .claude_egress import DEFAULT_CLAUDE_MODEL, claude_egress
 
 MINIMUM = 'Claude wakes need Claude Code 2.1.295 or later'
@@ -56,13 +51,10 @@ def stamp(root):
 @contextmanager
 def lock(root):
     """One check at a time. Yields False when another one holds it."""
-    if fcntl is None:
-        yield False
-        return
     store.secure_mkdir(os.path.join(root, 'host'))
     with os.fdopen(os.open(_path(root, 'safety-check.lock'), os.O_RDWR | os.O_CREAT, 0o600), 'r+b') as handle:
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock.take(handle)
         except OSError:
             yield False
             return
@@ -73,10 +65,10 @@ def running(root):
     """Whether a check holds the lock now. Creates nothing."""
     try:
         with open(_path(root, 'safety-check.lock'), 'rb') as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            file_lock.take(handle, shared=True)
     except FileNotFoundError:
         return False
-    except (OSError, AttributeError):
+    except OSError:
         return True
     return False
 

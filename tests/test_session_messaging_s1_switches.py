@@ -30,11 +30,16 @@ class SwitchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'db'
             switches = Switches(path, Audit(path), approval_verifier=lambda ref: True)
-            switches.unset = lambda session: session == 'inside'
+            switches.folder_rule = {'inside': True, 'outside': False}.get
             self.assertFalse(switches.is_enabled('inside'))  # the global switch is off
             switches.set_global(True, 'approved')
             self.assertTrue(switches.is_enabled('inside'))
             self.assertFalse(switches.is_enabled('outside'))
+            switches.set_session('outside', True, 'approved')  # the folder list still holds
+            self.assertFalse(switches.is_enabled('outside'))
+            self.assertFalse(switches.is_enabled('other'))
+            switches.set_session('other', True, 'approved')
+            self.assertTrue(switches.is_enabled('other'))
             switches.set_session('inside', False)
             self.assertFalse(switches.is_enabled('inside'))
             switches.set_global(False)
@@ -53,6 +58,7 @@ class SwitchTests(unittest.TestCase):
                 ('above', 'claude', 'project'), ('linked-out', 'claude', 'allowed/out'), ('codex', 'codex', 'allowed'),
                 ('not-opted', 'claude', 'allowed'))}
             registry = SimpleNamespace(lookup_session=sessions.get, is_opted_in=lambda name: name != 'not-opted')
-            unset = in_allowed_folder(registry, [str(root / 'allowed'), str(root / 'project/docs'), str(root / 'gone')])
-            self.assertEqual({name for name in (*sessions, 'unknown') if unset(name)}, {'same', 'deep'})
+            rule = in_allowed_folder(registry, [str(root / 'allowed'), str(root / 'project/docs'), str(root / 'gone')])
+            self.assertEqual({name for name in (*sessions, 'unknown') if rule(name)}, {'same', 'deep'})
+            self.assertEqual({name for name in (*sessions, 'unknown') if rule(name) is None}, {'codex', 'unknown'})
             self.assertFalse(in_allowed_folder(registry, [])('same'))

@@ -5,6 +5,8 @@ changes that file. Here it is only read, and only this one entry of it.
 """
 from pathlib import Path
 import subprocess
+import sys
+import tempfile
 
 from . import install_paths, safe_edit
 from .safe_edit import Refused
@@ -43,9 +45,13 @@ class ClaudeTools:
         program = self.program()
         if program is None:
             raise RuntimeError('No Claude program from the native installer was found')
+        env, options = {'HOME': str(self.home), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}, {}
+        if sys.platform == 'win32':
+            from .win_sandbox import environment
+            env = environment(self.home, tempfile.gettempdir())
+            options['creationflags'] = subprocess.CREATE_NO_WINDOW
         done = self.run([program, 'mcp', *arguments], capture_output=True, timeout=60, cwd=self.home,
-                        stdin=subprocess.DEVNULL,
-                        env={'HOME': str(self.home), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'})
+                        stdin=subprocess.DEVNULL, env=env, **options)
         if done.returncode:
             raise RuntimeError(f'Claude could not {arguments[0]} the {NAME} tools')
 

@@ -9,8 +9,12 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
+
+from . import account
 
 _VERSION = re.compile(r'(\d{1,6})\.(\d{1,6})\.(\d{1,6})')
+LAUNCHER = ('.local', 'bin', 'claude.exe')
 INSTALLER = ('.local', 'share', 'claude', 'versions')
 DESKTOP = ('Library', 'Application Support', 'Claude', 'claude-code')
 _BUNDLE = ('claude.app', 'Contents', 'MacOS', 'claude')
@@ -18,11 +22,7 @@ _BUNDLE = ('claude.app', 'Contents', 'MacOS', 'claude')
 
 def account_home():
     """The home in the account database, never the one in the environment."""
-    if os.name == 'nt':
-        from . import win_process
-        return Path(win_process.account_home()).resolve()
-    import pwd
-    return Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+    return Path(account.home()).resolve()
 
 
 def _shape(path, home):
@@ -31,6 +31,11 @@ def _shape(path, home):
         parts = Path(path).relative_to(home).parts
     except ValueError:
         return None
+    if sys.platform == 'win32':
+        # Windows runs a copy with a plain name; wakes run the versioned file.
+        if parts == LAUNCHER:
+            return 'installer', None
+        parts = (*parts[:-1], *(part.removesuffix('.exe') for part in parts[-1:]))
     if len(parts) == len(INSTALLER) + 1 and parts[:-1] == INSTALLER and _VERSION.fullmatch(parts[-1]):
         return 'installer', parts[-1]
     rest = parts[len(DESKTOP):]
@@ -65,9 +70,14 @@ def accepted(path, home=None, *, uid=None):
     if os.path.realpath(path) != path:
         return None
     shape = _shape(path, home)
-    if shape is None or not _trusted(path, os.geteuid() if uid is None else uid):
+    if shape is None:
         return None
-    return shape
+    if sys.platform == 'win32':
+        from .win_files import ours_below
+        trusted = ours_below(path, home)
+    else:
+        trusted = _trusted(path, os.geteuid() if uid is None else uid)
+    return shape if trusted else None
 
 
 def matcher(kind, home=None):
@@ -86,7 +96,7 @@ def newest_installer(home):
     except OSError:
         return None
     versions = sorted((tuple(map(int, m.groups())), name) for name in names
-                      if (m := _VERSION.fullmatch(name)))
+                      if (m := _VERSION.fullmatch(name.removesuffix('.exe') if sys.platform == 'win32' else name)))
     for _, name in reversed(versions):
         path = str(home.joinpath(*INSTALLER, name))
         if accepted(path, home):

@@ -7,10 +7,10 @@ from pathlib import Path
 class Switches:
     def __init__(self, path, audit, *, approval_verifier=lambda reference: False):
         self.path, self.audit, self.approval_verifier = Path(path), audit, approval_verifier
-        # callable(session) -> True when a session nobody has switched on or off
-        # counts as on. The launcher sets it from the operator's folder list.
-        # A recorded switch always wins, so a session shut off stays off.
-        self.unset = lambda session: False
+        # callable(session) -> whether the operator's folder list lets a session
+        # be woken, or None when the list says nothing about it and only its own
+        # switch counts. A session shut off stays off either way.
+        self.folder_rule = lambda session: None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(self.path) as db:
             db.execute("CREATE TABLE IF NOT EXISTS switches (scope TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(typeof(enabled) = 'integer' AND enabled IN (0, 1)))")
@@ -48,6 +48,8 @@ class Switches:
         with sqlite3.connect(self.path) as db:
             rows = dict(db.execute('SELECT scope, enabled FROM switches WHERE scope IN (?, ?)', ('global', 'session:' + session)))
         on = lambda key: type(rows.get(key)) is int and rows[key] == 1
-        if not on('global'):
+        own = 'session:' + session
+        if not on('global') or (own in rows and not on(own)):
             return False
-        return on('session:' + session) if 'session:' + session in rows else self.unset(session) is True
+        ruling = self.folder_rule(session)
+        return on(own) if ruling is None else ruling is True

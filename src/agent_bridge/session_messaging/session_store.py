@@ -11,6 +11,8 @@ import re
 import stat
 import sys
 
+from . import account
+
 MAX_RECORD_BYTES = 64 * 1024
 
 _DAYS = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
@@ -30,11 +32,7 @@ def _supported():
 
 def _account_home():
     """The home in the account database, never the one in the environment."""
-    if sys.platform == 'win32':
-        from . import win_process
-        return win_process.account_home()
-    import pwd
-    return pwd.getpwuid(os.geteuid()).pw_dir
+    return account.home()
 
 
 def _utc_seconds(text):

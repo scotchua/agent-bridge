@@ -169,9 +169,11 @@ class ScratchWake:
 
     def register(self, pid, sid):
         executable = str(self.executable)
-        self.host[1] = Process(1, 0, '1', '/bin/sh', ('sh',), str(self.project))
-        self.host[pid] = Process(pid, 1, '2', executable, (executable,), str(self.project))
-        self.host[pid + 1] = Process(pid + 1, pid, '3', '/bin/sh', ('sh',), str(self.project))
+        # A session is woken only when it works in a folder the operator allowed.
+        cwd = str(self.shared)
+        self.host[1] = Process(1, 0, '1', '/bin/sh', ('sh',), cwd)
+        self.host[pid] = Process(pid, 1, '2', executable, (executable,), cwd)
+        self.host[pid + 1] = Process(pid + 1, pid, '3', '/bin/sh', ('sh',), cwd)
         self.attestations[pid, '2'] = sid
         self.test.assertEqual(self.broker.dispatch(pid + 1, {'action': 'start_hook', 'session_id': sid}),
                               {'ok': True})
@@ -310,9 +312,9 @@ class ClaudeWakeHarness:
         self.addCleanup(backend.stop)
         if seed_evidence:
             gate = scratch.coordinator.provenance
-            fingerprint = gate.fingerprint(CLAUDE_ROUTE, 'claude', scratch.project)
+            fingerprint = gate.fingerprint(CLAUDE_ROUTE, 'claude', scratch.shared)
             evidence = hashlib.sha256(b'Synthetic transport fixture').hexdigest()
-            gate.record_negative_test(CLAUDE_ROUTE, 'claude', fingerprint, evidence, cwd=scratch.project)
+            gate.record_negative_test(CLAUDE_ROUTE, 'claude', fingerprint, evidence, cwd=scratch.shared)
         return scratch, child, observations
 
     def run_claude(self, scratch, observations, body='Read the sample and return a one-line summary.'):
@@ -766,7 +768,7 @@ class OfflineWakeTests(ClaudeWakeHarness, unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.record_claude_evidence(scratch)
         self.assertEqual(len(child.launches), 1)
-        self.assertFalse(scratch.coordinator.provenance.route_enabled(CLAUDE_ROUTE, 'claude', scratch.project))
+        self.assertFalse(scratch.coordinator.provenance.route_enabled(CLAUDE_ROUTE, 'claude', scratch.shared))
 
     def test_claude_read_only(self):
         scratch, child, observed = self.claude()
@@ -839,7 +841,7 @@ class OfflineWakeTests(ClaudeWakeHarness, unittest.TestCase):
 
     def test_unregistered_provider_defers_wake(self):
         scratch, child, _ = self.claude()
-        scratch.host[301] = Process(301, 1, '4', str(scratch.executable), (), str(scratch.project))
+        scratch.host[301] = Process(301, 1, '4', str(scratch.executable), (), str(scratch.shared))
         result = scratch.coordinator.deliver(scratch.send(), 'target')
         self.assertEqual(result.outcome, 'deferred')
         self.assertTrue(result.released)

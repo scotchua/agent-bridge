@@ -14,7 +14,10 @@ _linux_children = {}
 _linux_children_lock = threading.Lock()
 
 
-def spawn_wake(argv, env, cwd, *, stdin=None, stdout=None, stderr=None):
+def spawn_wake(argv, env, cwd, *, stdin=None, stdout=None, stderr=None, sandbox=None):
+    if sys.platform == 'win32':
+        from . import win_sandbox
+        return win_sandbox.spawn(argv, env, cwd, sandbox=sandbox, stdin=stdin, stdout=stdout, stderr=stderr)
     if sys.platform.startswith('linux'):
         child = subprocess.Popen(argv, env=env, cwd=cwd, stdin=stdin, stdout=stdout,
                                  stderr=stderr, start_new_session=True, shell=False)
@@ -75,7 +78,18 @@ def spawn_wake(argv, env, cwd, *, stdin=None, stdout=None, stderr=None):
         lib.posix_spawnattr_destroy(ctypes.byref(attr))
 
 
+def release(pid):
+    """Let go of a wake that has ended. On Windows this also ends anything it
+    left running; elsewhere the tracker does that."""
+    if sys.platform == 'win32':
+        from . import win_sandbox
+        win_sandbox.release(pid)
+
+
 def reap(pid, *, block=True):
+    if sys.platform == 'win32':
+        from . import win_sandbox
+        return win_sandbox.reap(pid, block=block)
     with _linux_children_lock:
         child = _linux_children.get(pid)
     if child is None:

@@ -1,10 +1,11 @@
-"""setup and uninstall for session messaging on macOS.
+"""setup and uninstall for session messaging on macOS and Windows.
 
 Both list every change first. A receipt in the state folder records what was
 added, before it is added, so uninstall removes exactly that.
 """
 import contextlib
 import copy
+import gc
 import glob
 import hashlib
 import json
@@ -15,10 +16,11 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import time
 
 from .. import store
-from . import check_result, install_paths, safe_edit, services
+from . import check_result, file_lock, install_paths, safe_edit, services
 from .profile import check_shared_folders
 from .safe_edit import Refused
 
@@ -29,9 +31,35 @@ _DATA_FILES = tuple(name + suffix for name in _DATABASES for suffix in ('', '-wa
 _DATA_FILES += ('lifecycle.db.lock',)
 
 
+def _elevated():
+    if sys.platform == 'win32':
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    return os.geteuid() == 0
+
+
+def _hook_key(hook):
+    """A hook's command as one string, with its arguments when it has any."""
+    if hook.get('type') != 'command':
+        return None
+    if isinstance(hook.get('args'), list):
+        return json.dumps([hook.get('command'), *hook['args']])
+    return hook.get('command')
+
+
+def _hook(key, platform):
+    if platform == 'win32':
+        program, *arguments = json.loads(key)
+        return {'type': 'command', 'command': program, 'args': arguments, 'timeout': 5}
+    return {'type': 'command', 'command': key, 'timeout': 5}
+
+
 def hook_command(host):
     """Silent and successful even if the program or Python is later removed.
-    ``exec`` keeps Claude as the hook's parent, which the broker checks."""
+    ``exec`` keeps Claude as the hook's parent, which the broker checks. On
+    Windows Claude starts the program itself, with no shell between them."""
+    if host.platform == 'win32':
+        return json.dumps([host.python, '-P', str(host.starter), 'session-hook', 'start'])
     program, python = shlex.quote(str(host.program)), shlex.quote(host.python)
     return (f'[ -x {program} ] && [ -x {python} ] || exit 0; export AGENT_BRIDGE_PYTHON={python}; '
             f'exec {program} session-hook start 2>/dev/null')
@@ -44,7 +72,7 @@ def receipt_path(state_dir):
 def read_receipt(state_dir):
     try:
         value = json.loads(safe_edit.read(receipt_path(state_dir)).data or b'null')
-    except (Refused, ValueError):
+    except (Refused, OSError, ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) and value.get('version') == 1 else None
 
@@ -58,22 +86,22 @@ def switch_on(state_dir):
     try:
         with sqlite3.connect((Path(state_dir).resolve() / 'switches.db').as_uri() + '?mode=ro', uri=True) as db:
             row = db.execute("SELECT enabled FROM switches WHERE scope='global'").fetchone()
-    except sqlite3.Error:
+    except (OSError, RuntimeError, sqlite3.Error):  # a link that leads to itself is a RuntimeError
         return False
     return bool(row and row[0] == 1)
 
 
 def _preconditions(host):
-    if host.platform != 'darwin':
-        raise Refused('Setup supports macOS only')
-    if os.geteuid() == 0:
-        raise Refused('Run setup as yourself, never as root')
+    if host.platform not in ('darwin', 'win32'):
+        raise Refused('Setup supports macOS and Windows only')
+    if _elevated():
+        raise Refused('Run setup as yourself, never as root or administrator')
     if host.packaged:
         raise Refused('Setup needs a source checkout; a packaged plugin moves when it updates')
     for name in ('AGENT_BRIDGE_CONFIG', 'CLAUDE_CONFIG_DIR'):
         if host.env.get(name):
             raise Refused(f'Unset {name}: the hook and services would not see it')
-    for path in (str(host.program), host.python):
+    for path in (str(host.program), host.python, *([str(host.starter)] if host.platform == 'win32' else [])):
         if not os.path.isabs(path) or any(ord(c) < 32 for c in path):
             raise Refused(f'Unsupported program path: {path!r}')
         if not host.durable(path):
@@ -85,6 +113,8 @@ def _preconditions(host):
 def _new_block(host, block, folders):
     new = copy.deepcopy(block)
     new['enabled'] = True
+    if not all(isinstance(new.get(name, ''), str) for name in ('state_dir', 'socket')):
+        raise Refused('state_dir or socket in the local config is not a path')
     new.setdefault('state_dir', str(host.state_dir(block)))
     new.setdefault('socket', str(host.socket(block)))
     new['claude_installed_paths'] = True
@@ -94,8 +124,7 @@ def _new_block(host, block, folders):
         raise Refused('session_messaging.wakes in the local config is not an object')
     claude.setdefault('enabled', False)  # never turned on here
     newest = install_paths.newest_installer(host.home)
-    current = claude.get('executable')
-    if newest and (not current or install_paths.is_installer_layout(current, host.home)):
+    if newest:  # no other program can run a wake
         claude['executable'] = newest
     existing = claude.get('shared_folders', [])
     if not isinstance(existing, list) or not all(isinstance(f, str) for f in existing):
@@ -111,7 +140,7 @@ def _new_block(host, block, folders):
         raise Refused(str(exc)) from None
     if combined:
         claude['shared_folders'] = combined
-    if len(os.fsencode(new['socket'])) > 103:
+    if host.platform == 'darwin' and len(os.fsencode(new['socket'])) > 103:
         raise Refused(f'The socket path is too long for macOS: {new["socket"]}')
     return new
 
@@ -127,7 +156,7 @@ def _hook_lists(document, path):
 
 
 def has_hook(document, path, command):
-    return any(hook.get('type') == 'command' and hook.get('command') == command
+    return any(_hook_key(hook) == command
                for group in _hook_lists(document, path)[1] for hook in group['hooks'])
 
 
@@ -138,7 +167,7 @@ def without_hook(document, path, commands, created=()):
     kept = []
     for group in start:
         remaining = [hook for hook in group['hooks']
-                     if not (hook.get('type') == 'command' and hook.get('command') in commands)]
+                     if _hook_key(hook) not in commands]
         if len(remaining) == len(group['hooks']):
             kept.append(group)
         elif remaining or set(group) != {'hooks'}:
@@ -153,14 +182,14 @@ def without_hook(document, path, commands, created=()):
     return document
 
 
-def _with_hook(document, path, command, old):
+def _with_hook(document, path, command, old, platform):
     created = [name for name, present in (
         ('hooks', 'hooks' in document),
         ('SessionStart', 'SessionStart' in document.get('hooks', {}))) if not present]
     document = without_hook(document, path, old) if old else copy.deepcopy(document)
     _hook_lists(document, path)
     start = document.setdefault('hooks', {}).setdefault('SessionStart', [])
-    start.append({'hooks': [{'type': 'command', 'command': command, 'timeout': 5}]})
+    start.append({'hooks': [_hook(command, platform)]})
     return document, created
 
 
@@ -234,7 +263,7 @@ def audit_folder(audit, folder, added):
     audit.append('folder_change', hashlib.sha256(folder.encode()).hexdigest(), 'on' if added else 'off')
 
 
-def _still_needed(block):
+def _still_needed(host, block):
     claude = block['wakes']['claude']
     settings = check_result.with_defaults(claude)
     needed = ['Until "session-messaging check" passes, every wake stays refused. The check also records '
@@ -244,13 +273,13 @@ def _still_needed(block):
               'A session can be woken only if it signed up for messages and works in a folder you allowed. '
               'One that was shut off stays off.',
               f'Wakes use the model {settings["model"]} (change: wakes.claude.model) and may reach only '
-              + ', '.join(f'{host}{path}' for host, paths in sorted(settings['egress']['endpoints'].items())
+              + ', '.join(f'{name}{path}' for name, paths in sorted(settings['egress']['endpoints'].items())
                           for path in sorted(paths))
               + ' (change: wakes.claude.egress).',
               'Another program running under your account can read a wake\'s environment.']
     if not claude.get('shared_folders'):
         needed.append('No shared folder is allowed. Add one: session-messaging allow-folder /full/path')
-    if not claude.get('executable'):
+    if not check_result.program(host.home, claude):
         needed.append('No Claude program from the native installer was found.')
     return needed
 
@@ -290,14 +319,14 @@ def setup(host, folders=(), *, dry_run=False):
         changes['config'] = safe_edit.json_bytes(document, config.data)
     if not has_hook(current, settings.path, command):
         old = {prior['command']} if prior.get('command') else set()
-        updated, created = _with_hook(current, settings.path, command, old)
+        updated, created = _with_hook(current, settings.path, command, old, host.platform)
         lines.append(f'Add one SessionStart hook to {settings.path} (other settings stay, '
                      f'a dated backup is kept):\n  command: {command}\n  timeout: 5')
         changes['claude'] = (safe_edit.json_bytes(updated, settings.data), created)
     for kind, label in services.LABELS.items():
-        path = services.plist_path(host.home, kind)
+        path = services.definition_path(host, kind)
         snapshot = safe_edit.read(path)
-        wanted = services.plist_bytes(kind, host.program, host.python)
+        wanted = services.definition(host, kind)
         recorded = prior.get('services', {}).get(kind, {}).get('sha')
         if snapshot.data not in (None, wanted) and safe_edit.digest(snapshot.data) != recorded:
             raise Refused(f'{path} exists and was not written by setup')
@@ -327,7 +356,7 @@ def setup(host, folders=(), *, dry_run=False):
     for number, line in enumerate(lines, 1):
         host.say(f'{number}. {line}')
     host.say('\nSetup does not turn wakes on. Still needed afterwards:')
-    for line in _still_needed(new):
+    for line in _still_needed(host, new):
         host.say(f'- {line}')
     if dry_run:
         host.say('\nDry run: nothing was changed.')
@@ -414,8 +443,8 @@ def _plan_file(record, snapshot, merged, what):
 
 
 def uninstall(host, *, delete_data=False, dry_run=False):
-    if os.geteuid() == 0:
-        raise Refused('Run uninstall as yourself, never as root')
+    if _elevated():
+        raise Refused('Run uninstall as yourself, never as root or administrator')
     config = safe_edit.read(host.config_path)
     block = host.block()
     state_dir = str(host.state_dir(block))
@@ -430,12 +459,12 @@ def uninstall(host, *, delete_data=False, dry_run=False):
         plan['switch'] = True
 
     for kind, label in services.LABELS.items():
-        path = services.plist_path(host.home, kind)
+        path = services.definition_path(host, kind)
         snapshot = safe_edit.read(path)
         recorded = prior.get('services', {}).get(kind)
         ours = snapshot.data is not None and (
             (recorded and safe_edit.digest(snapshot.data) == recorded.get('sha'))
-            or snapshot.data == services.plist_bytes(kind, host.program, host.python))
+            or snapshot.data == services.definition(host, kind))
         if snapshot.data is not None and not ours:
             host.say(f'Left alone: {path} is not the file setup wrote.')
             continue
@@ -483,8 +512,13 @@ def uninstall(host, *, delete_data=False, dry_run=False):
 
     data_dir = Path(state_dir)
     if delete_data and data_dir.is_dir():
-        info = os.lstat(data_dir)
-        if (stat.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid()
+        if sys.platform == 'win32':
+            from .win_files import is_ours
+            ours = is_ours(data_dir, directory=True)
+        else:
+            info = os.lstat(data_dir)
+            ours = not stat.S_ISLNK(info.st_mode) and info.st_uid == os.geteuid()
+        if (not ours
                 or data_dir.resolve() in (host.home, *host.home.parents)):
             raise Refused(f'Refusing to delete data in {data_dir}')
         lines.append(f'DELETE all messages, the audit log, registrations and switches in {data_dir}. '
@@ -493,6 +527,8 @@ def uninstall(host, *, delete_data=False, dry_run=False):
     elif data_dir.is_dir() and (lines or receipt):
         host.say(f'Kept: messages and the audit log in {data_dir} (--delete-data removes them).')
 
+    if sys.platform == 'win32' and (data_dir / 'grants').is_dir() and (lines or receipt):
+        lines.append('Take back the read rules that wakes were given on your allowed folders and on Claude.')
     if not lines and receipt is None:
         host.say('Nothing to remove.')
         return 0
@@ -516,11 +552,11 @@ def uninstall(host, *, delete_data=False, dry_run=False):
             if plan.get('switch'):
                 switches.set_global(False)
             controls.stop_queued_and_running(root, audit)
-        except (OSError, sqlite3.Error, ValueError) as exc:
+        except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
             host.say(f'The state folder needs repair: {exc}')
             try:
                 stopped = controls.force_off(host, block)
-            except Refused as refused:
+            except (Refused, OSError, RuntimeError) as refused:
                 stopped = False
                 host.say(str(refused))
             if not stopped:
@@ -561,6 +597,15 @@ def uninstall(host, *, delete_data=False, dry_run=False):
         for backup in sorted(glob.glob(f'{glob.escape(path)}.agent-bridge-*.bak')):
             host.say(f'Kept the backup {backup}')
 
+    if sys.platform == 'win32':
+        # Take back the lasting read rules on allowed folders and programs.
+        from .win_sandbox import Grants
+        if (data_dir / 'grants').is_dir():
+            Grants(data_dir / 'grants').remove()
+            with contextlib.suppress(OSError):
+                os.rmdir(data_dir / 'grants')
+        with contextlib.suppress(OSError):
+            os.rmdir(services.definition_path(host, 'broker').parent)
     socket_path = host.socket(block)
     if os.path.lexists(socket_path) and stat.S_ISSOCK(os.lstat(socket_path).st_mode):
         os.unlink(socket_path)
@@ -575,12 +620,18 @@ def uninstall(host, *, delete_data=False, dry_run=False):
                 host.say(f'Kept the data in {data_dir}: another program is still delivering messages. '
                          'Close it, then run this again.')
                 return 1
+            # Windows cannot delete a file that is open: not the lock while it is
+            # held, nor a database whose connection Python has yet to collect.
+            gc.collect()
+            held = {'lifecycle.db.lock'} if sys.platform == 'win32' else set()
             for name in _DATA_FILES:
-                try:
-                    os.unlink(data_dir / name)
-                except FileNotFoundError:
-                    pass
+                if name not in held:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(data_dir / name)
             shutil.rmtree(data_dir / 'wakes', ignore_errors=True)
+        for name in held:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(data_dir / name)
         try:
             os.rmdir(data_dir)
         except OSError:
@@ -593,7 +644,7 @@ def uninstall(host, *, delete_data=False, dry_run=False):
 def _delivery_ended(data_dir, wait=15.0):
     """Own delivery while its files go. False when someone else still does."""
     try:
-        fd = os.open(data_dir / 'lifecycle.db.lock', os.O_RDWR | os.O_NOFOLLOW)
+        fd = os.open(data_dir / 'lifecycle.db.lock', os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0))
     except FileNotFoundError:
         yield True  # nothing was ever delivered
         return
@@ -601,11 +652,10 @@ def _delivery_ended(data_dir, wait=15.0):
         yield False
         return
     with os.fdopen(fd, 'r+b') as handle:
-        import fcntl
         until = time.monotonic() + wait
         while True:
             try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_lock.take(handle)
                 break
             except OSError:
                 if time.monotonic() >= until:

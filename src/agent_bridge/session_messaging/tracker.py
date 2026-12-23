@@ -14,6 +14,8 @@ import sys
 
 MARKER_VAR = 'AGENT_BRIDGE_WAKE_MARKER'
 CONFIRM_SCANS = 8
+# Windows has one way to end a process, and it cannot be ignored.
+KILL = getattr(signal, 'SIGKILL', signal.SIGTERM)
 
 
 def new_marker():
@@ -97,6 +99,10 @@ def read_env(pid):
 
 
 class MarkerSource:
+    # Whether a match is the system's own answer, not something a process
+    # could have copied.
+    kernel = False
+
     def marker_for(self, process):
         raise NotImplementedError
 
@@ -117,7 +123,27 @@ class EnvMarkerSource(MarkerSource):
         return bool(env and env.get(MARKER_VAR) == marker)
 
 
+class JobMarkerSource(MarkerSource):
+    """Windows: a wake is the processes in its job object. A process cannot
+    leave the job, and the job's end is the end of them all."""
+    kernel = True
+
+    def marker_for(self, process):
+        from . import win_sandbox
+        return win_sandbox.job_name(process.pid)
+
+    def matches(self, pid, marker):
+        from . import win_sandbox
+        return pid in win_sandbox.members(marker)
+
+    def stop(self, marker):
+        from . import win_sandbox
+        win_sandbox.stop(marker)
+
+
 class ResponsibleMarkerSource(MarkerSource):
+    kernel = True
+
     def __init__(self, table, library=None, alive=None):
         self.table = table
         self.alive = alive or _pid_alive
@@ -189,7 +215,9 @@ class WakeProcessTree:
             raise ValueError('invalid timing')
         self.table, self.enumerate_pids, self.read_env, self.signal_fn = table, enumerate_pids, read_env, signal_fn
         self.store, self.clock, self.sleep, self.grace, self.interval = store, clock, sleep, grace, interval
-        self.marker_source = marker_source or (ResponsibleMarkerSource(table) if sys.platform == 'darwin' else EnvMarkerSource(read_env))
+        self.marker_source = marker_source or (
+            ResponsibleMarkerSource(table) if sys.platform == 'darwin' else
+            JobMarkerSource() if sys.platform == 'win32' else EnvMarkerSource(read_env))
         self.bound, self.markers = {}, {}
         # (pid, start) -> wake for the roots this instance launched. Kept in
         # memory only: a stored pair is not proof after a restart.
@@ -232,7 +260,12 @@ class WakeProcessTree:
 
     def launched_by_us(self, pid, start):
         """True only for a wake root this tracker itself launched."""
-        return (pid, str(start)) in self.launched
+        if (pid, str(start)) in self.launched:
+            return True
+        # On Windows the root is a small program of ours that starts Claude.
+        return isinstance(self.marker_source, JobMarkerSource) and any(
+            self.marker_source.matches(pid, self.markers[wake])
+            for wake in set(self.launched.values()) if wake in self.markers)
 
     def scan(self, wake, marker):
         self._ensure(wake)
@@ -247,7 +280,9 @@ class WakeProcessTree:
         for pid in self.enumerate_pids():
             p = self.table.get(pid)
             if p is None:
-                unreadable.add(pid)
+                # Windows still lists an ended process that someone holds.
+                if sys.platform != 'win32' or _pid_alive(pid):
+                    unreadable.add(pid)
             elif p.pid == pid:
                 processes[pid] = p
         bound = self.bound[wake]
@@ -300,6 +335,9 @@ class WakeProcessTree:
         """Resolve a live parent chain to the wake's durable launch pair."""
         if type(pid) is not int or type(root_pid) is not int or pid <= 0 or pid == root_pid:
             return False
+        if isinstance(self.marker_source, JobMarkerSource):
+            # A parent may already have left; the job still names the child.
+            return wake in self.markers and self.marker_source.matches(pid, self.markers[wake])
         bound = self.bound.get(wake, ())
         if not bound:
             return False
@@ -336,7 +374,7 @@ class WakeProcessTree:
         as this launch's responsibility while the launch was still there. A
         process that detached before any scan is only found the second way. A
         copied environment marker is never enough."""
-        kernel = isinstance(self.marker_source, ResponsibleMarkerSource)
+        kernel = self.marker_source.kernel
         ours = []
         for match in found:
             pair = (match.pid, match.start)
@@ -348,6 +386,16 @@ class WakeProcessTree:
         return ours
 
     def terminate(self, wake, found):
+        if isinstance(self.marker_source, JobMarkerSource) and wake in self.markers:
+            self.marker_source.stop(self.markers[wake])
+            # The job is empty a moment before its last process is gone.
+            deadline = self.clock() + self.grace
+            while self.find(wake):
+                if self.clock() >= deadline:
+                    break
+                self.sleep(self.interval)
+            else:
+                return
         sent, owned = set(), set()
         deadline = self.clock() + self.grace
         while True:
@@ -363,7 +411,7 @@ class WakeProcessTree:
         deadline = self.clock() + self.grace
         while True:
             for match in self._ours(wake, self.find(wake), owned):
-                self._signal(match, signal.SIGKILL)
+                self._signal(match, KILL)
             remaining = deadline - self.clock()
             if remaining <= 0:
                 break

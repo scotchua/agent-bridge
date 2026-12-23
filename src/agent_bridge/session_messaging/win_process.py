@@ -7,10 +7,13 @@ import contextlib
 import ctypes
 from ctypes import wintypes
 import os
+import re
 
 QUERY, VM_READ, SYNCHRONIZE = 0x1000, 0x0010, 0x00100000
+_SET_ASIDE = re.compile(r'(?<=\.exe)\.old(?:\.[0-9]+)+\Z', re.IGNORECASE)
 ACCESS_DENIED, INVALID_PARAMETER, WAIT_TIMEOUT = 5, 87, 258
 BASIC_INFORMATION, COMMAND_LINE_INFORMATION = 0, 60
+PROCESS_ID_INFORMATION = 88
 LENGTH_MISMATCH = (0xC0000004, 0xC0000023, 0x80000005)
 MAX_TEXT = 1024 * 1024
 # Offsets in the 64-bit PEB and RTL_USER_PROCESS_PARAMETERS. A 32-bit process
@@ -43,6 +46,8 @@ _enumerate = _declare(_kernel32.K32EnumProcesses, wintypes.BOOL, P, wintypes.DWO
 _free = _declare(_kernel32.LocalFree, P, P)
 _query = _declare(_ntdll.NtQueryInformationProcess, wintypes.ULONG, wintypes.HANDLE, ctypes.c_int, P,
                   wintypes.ULONG, ctypes.POINTER(wintypes.ULONG))
+_query_system = _declare(_ntdll.NtQuerySystemInformation, wintypes.ULONG, ctypes.c_int, P, wintypes.ULONG,
+                        ctypes.POINTER(wintypes.ULONG))
 _open_token = _declare(_advapi32.OpenProcessToken, wintypes.BOOL, wintypes.HANDLE, wintypes.DWORD,
                        ctypes.POINTER(wintypes.HANDLE))
 _token = _declare(_advapi32.GetTokenInformation, wintypes.BOOL, wintypes.HANDLE, ctypes.c_int, P,
@@ -56,6 +61,10 @@ _free_folder = _declare(_ole32.CoTaskMemFree, None, P)
 
 class _UnicodeString(ctypes.Structure):
     _fields_ = [('length', wintypes.USHORT), ('capacity', wintypes.USHORT), ('buffer', P)]
+
+
+class _ProcessIdInformation(ctypes.Structure):
+    _fields_ = [('pid', P), ('image', _UnicodeString)]
 
 
 class _BasicInformation(ctypes.Structure):
@@ -81,10 +90,17 @@ def _start(handle):
     return str(values[0].dwHighDateTime << 32 | values[0].dwLowDateTime)
 
 
+def _started_as(path):
+    """The path a program was started from. Claude's update renames the file of
+    a program that is still running to <name>.exe.old.<number>.<number>, and the
+    system then reports the new name for a session that is still open."""
+    return _SET_ASIDE.sub('', path)
+
+
 def _executable(handle):
     size = wintypes.DWORD(32768)
     text = ctypes.create_unicode_buffer(size.value)
-    return text.value if _image(handle, 0, text, ctypes.byref(size)) and text.value else None
+    return _started_as(text.value) if _image(handle, 0, text, ctypes.byref(size)) and text.value else None
 
 
 def _basic(handle):
@@ -167,6 +183,17 @@ def enumerate_pids():
 def executable(pid):
     with _process(pid) as handle:
         return _executable(handle) if handle else None
+
+
+def image_name(pid):
+    """The program file of any process, by the system's own device path, even
+    one we may not open. '' for a part of the system that has no program file,
+    None when it cannot be told."""
+    text = ctypes.create_string_buffer(65534)
+    info = _ProcessIdInformation(pid, _UnicodeString(0, len(text), ctypes.addressof(text)))
+    if _query_system(PROCESS_ID_INFORMATION, ctypes.byref(info), ctypes.sizeof(info), None):
+        return None
+    return _started_as(text.raw[:info.image.length].decode('utf-16-le', 'surrogatepass'))
 
 
 def start(pid):

@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from . import install_paths, safe_edit
+from . import account, install_paths, safe_edit
 from .profile import check_shared_folders
 
 # Set by the assistant programs in the shells they run.
@@ -22,6 +22,9 @@ _PACKAGES = ('@anthropic-ai/claude-code', '@openai/codex', '@google/gemini-cli')
 def process_rows():
     """{pid: (ppid, program path, command line)} for every process, from ps,
     which can also read the root-owned login process in a terminal's chain."""
+    if sys.platform == 'win32':
+        return _windows_rows()
+
     def ps(column):
         done = subprocess.run(['/bin/ps', '-axww', '-o', f'pid=,ppid=,{column}='],
                               capture_output=True, timeout=30, check=True)
@@ -35,9 +38,26 @@ def process_rows():
     return {pid: (ppid, program, commands.get(pid, '')) for pid, (ppid, program) in programs.items()}
 
 
+def _windows_rows():
+    """The same for this process and those above it. The last one's parent is 0,
+    as Windows keeps the number of a parent that has ended."""
+    from . import win_process
+    rows, pid = {}, os.getpid()
+    while pid and pid not in rows:
+        found = win_process.facts(pid)
+        if found is None:
+            if not rows:
+                raise OSError('process facts unavailable')
+            rows[pid] = 0, win_process.image_name(pid) or '', ''
+            break
+        rows[pid] = found[0], found[2], ' '.join(found[3])
+        pid = found[0]
+    return rows
+
+
 def is_provider_program(program, command):
     from .providers import executable_matches
-    if (os.path.basename(program).lower().lstrip('-') in PROGRAM_NAMES
+    if (_name(program) in PROGRAM_NAMES
             or executable_matches(program, 'claude')):
         return True
     lowered = command.lower()
@@ -45,7 +65,11 @@ def is_provider_program(program, command):
         return True
     if any(mark in lowered for mark in _PACKAGES):
         return True
-    return any(os.path.basename(token) in PROGRAM_NAMES for token in lowered.split()[:2])
+    return any(_name(token) in PROGRAM_NAMES for token in lowered.split()[:2])
+
+
+def _name(program):
+    return os.path.basename(program).lower().lstrip('-').removesuffix('.exe')
 
 
 @dataclass
@@ -81,7 +105,12 @@ class Host:
 
     @property
     def program(self):
-        return self.repo / 'bin' / 'agent-bridge'
+        return self.repo / 'bin' / ('agent-bridge.cmd' if self.platform == 'win32' else 'agent-bridge')
+
+    @property
+    def starter(self):
+        """Windows: what a task and the hook start, with Python and no shell."""
+        return self.repo / 'bin' / 'agent-bridge.py'
 
     @property
     def tools_command(self):
@@ -92,10 +121,15 @@ class Host:
         return self.home / '.claude' / 'settings.json'
 
     def state_dir(self, block):
-        return Path(block.get('state_dir') or self.home / '.agent-bridge' / 'session-messaging')
+        # A damaged setting leads to the default folder, so off and uninstall work.
+        value = block.get('state_dir')
+        return Path(value if value and isinstance(value, str)
+                    else self.home / '.agent-bridge' / 'session-messaging')
 
     def socket(self, block):
-        return Path(block.get('socket') or self.home / '.agent-bridge' / 'session-socket' / 'broker.sock')
+        value = block.get('socket')
+        return Path(value if value and isinstance(value, str)
+                    else self.home / '.agent-bridge' / 'session-socket' / 'broker.sock')
 
     def block(self):
         """The session_messaging settings in the machine-local config file."""
@@ -170,7 +204,7 @@ class Host:
                      ('.claude', '.codex', '.gemini', '.ssh', '.config', '.agent-bridge', 'Library/Keychains',
                       '.aws', '.azure', '.gnupg', '.kube', '.docker', '.netrc', '.local/share/claude',
                       '.git-credentials', '.npmrc', '.pypirc', 'Library/Application Support/Claude',
-                      'Library/Cookies')]
+                      'Library/Cookies', 'AppData/Roaming', 'AppData/Local/Microsoft')]
         # The checkout's config folder holds the settings this check protects.
         protected += [self.repo / 'config', self.state_dir(block), self.socket(block).parent]
         for private in protected:
@@ -184,9 +218,12 @@ class Host:
 
 def real_host():
     from .. import config, packaged
-    from .services import LaunchctlManager
+    from .services import LaunchctlManager, TaskManager
     from .claude_tools import ClaudeTools
     home = install_paths.account_home()
     return Host(home=home, repo=config.REPO_ROOT, tools=ClaudeTools(home),
-                config_path=config.local_config_path(), python=sys.executable,
-                manager=LaunchctlManager(os.geteuid()), packaged=packaged.enabled())
+                config_path=config.local_config_path(),
+                # A Windows virtual environment's python only starts this one.
+                python=account.python() if sys.platform == 'win32' else sys.executable,
+                manager=TaskManager() if sys.platform == 'win32' else LaunchctlManager(os.geteuid()),
+                packaged=packaged.enabled())

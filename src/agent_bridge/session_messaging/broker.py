@@ -183,6 +183,11 @@ class ProcessTable:
                 if start() != before or not exec_path or not argv0:
                     return None
                 return exec_path, argv0, (name,)
+            if sys.platform == 'win32':
+                from . import win_process
+                name = win_process.image_name(pid)
+                if name is not None:  # the kernel's own processes have no file
+                    return name or 'Windows', name or 'Windows', ()
         except (OSError, ValueError, IndexError, OverflowError, AttributeError, struct.error):
             pass
         return None
@@ -235,6 +240,8 @@ class PeerCredentials:
             return struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))[0]
         if sys.platform == 'darwin':
             return struct.unpack('i', sock.getsockopt(0, 2, 4))[0]  # SOL_LOCAL, LOCAL_PEERPID
+        if sys.platform == 'win32':
+            return sock.peer_pid()
         raise OSError('peer pid unavailable')
 
     def uid(self, sock):
@@ -243,6 +250,9 @@ class PeerCredentials:
         if sys.platform == 'darwin':
             # SOL_LOCAL, LOCAL_PEERCRED: struct xucred {u_int cr_version; uid_t cr_uid; ...}
             return struct.unpack('II', sock.getsockopt(0, 1, 76)[:8])[1]
+        if sys.platform == 'win32':
+            from . import win_process
+            return win_process.owner(sock.peer_pid())
         raise OSError('peer uid unavailable')
 
 
@@ -388,6 +398,8 @@ class IdentityBroker:
     def _verified_mode(self, name, process, ancestors):
         """The launch mode, only when its path is verified; otherwise None."""
         classifier = self.providers[name].classifier
+        while ancestors and self._handed_over(name, ancestors[0]):
+            ancestors = ancestors[1:]
         if 'is_provider' in inspect.signature(classifier).parameters:
             modes = set(classifier(process, ancestors, is_provider=lambda p: any(config.matches(p.executable) for config in self.providers.values())))
         else:
@@ -399,6 +411,35 @@ class IdentityBroker:
         if not any(m(process.executable) if callable(m) else m == process.executable for m in matchers):
             return None
         return mode
+
+    def _handed_over(self, name, parent):
+        """Whether this parent is what a session left when it restarted itself:
+        on Windows the old process stays, holding no session, and waits for the
+        new one. A session that starts another still has its own record."""
+        provider = self.providers[name]
+        return (sys.platform == 'win32' and provider.session_of is not None and self._provider(parent) == name
+                and not self.non_interactive(name, parent) and self._session_of(provider, parent) is None)
+
+    def _holds_nothing(self, provider, process, enumerate_pids):
+        """Whether a process with no session of its own only serves one that has:
+        its helper, run from the same program file under another name, or the
+        one that restarted into it. The session itself is judged on its own."""
+        if provider.session_of is None:
+            return False
+        if process.argv and not provider.matches(os.path.basename(process.argv[0])):
+            parent = self.processes.get(process.ppid)
+            return (parent is not None and bool(provider.matches(parent.executable))
+                    and self._session_of(provider, parent) is not None)
+        for pid in enumerate_pids():
+            path = self.processes.executable(pid)
+            if path is None or not provider.matches(path):
+                continue
+            child = self.processes.get(pid)
+            if (child is not None and child.ppid == process.pid and child.argv
+                    and provider.matches(os.path.basename(child.argv[0]))
+                    and self._session_of(provider, child) is not None):
+                return True
+        return False
 
     def _probe_wake(self, name, process, session_id):
         self._last_lease = False
@@ -553,7 +594,7 @@ class IdentityBroker:
             for look in range(SCAN_LOOKS):
                 if look:
                     self.sleep(SCAN_PAUSE)
-                finding = self._scan(provider, target, pid)
+                finding = self._scan(provider, target, pid, enumerate_pids)
                 if finding not in PASSING:
                     break
             if finding == 'open':
@@ -562,7 +603,7 @@ class IdentityBroker:
                 return self._blocked(pid, finding)
         return 'closed'
 
-    def _scan(self, provider, target, pid):
+    def _scan(self, provider, target, pid, enumerate_pids):
         """None when this process does not hold the target, 'open' when it
         does, else the reason that cannot be told."""
         path = self.processes.executable(pid)
@@ -596,6 +637,11 @@ class IdentityBroker:
                 reason = 'check_failed'
         if reason is None:
             return 'open' if record.session_id == target.session_id else None
+        if self._holds_nothing(provider, process, enumerate_pids):
+            again = self.processes.get(pid)
+            if again is not None and (again.start, again.executable) == (process.start, path):
+                return None
+            return 'process_changed'
         try:
             exempt = self.wake_exempt(pid, process.start) is True
         except Exception:
@@ -709,6 +755,9 @@ class IdentityBroker:
         state_dir = Path(self.registry.path).parent.resolve()
         if directory.resolve() == state_dir or directory.resolve() in state_dir.parents:
             raise ValueError('Socket directory must be separate from private state')
+        if sys.platform == 'win32':
+            from . import win_pipe
+            return win_pipe.Listener(path)
         directory.mkdir(mode=directory_mode, parents=True, exist_ok=True)
         if directory.stat().st_uid != os.geteuid():
             raise ValueError('Socket directory is not owned by the broker account')

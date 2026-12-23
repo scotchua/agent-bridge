@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 
 CHILD = 'import sys, time; print("up", flush=True); time.sleep(60)'
@@ -48,6 +49,29 @@ class WindowsProcessTests(unittest.TestCase):
         self.assertEqual(self.win.owner(found.pid), self.win.owner())
         self.assertTrue(table.may_be_local(found.pid))
 
+    def test_a_running_program_set_aside_by_an_update_keeps_its_name(self):
+        from agent_bridge.session_messaging.broker import ProcessTable
+        from agent_bridge.session_messaging.providers import executable_matches
+        import shutil
+        program = self.folder / 'claude.exe'
+        shutil.copyfile(os.path.join(os.environ['SystemRoot'], 'System32', 'cmd.exe'), program)
+        process = subprocess.Popen([str(program), '/d', '/q', '/k'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        self.addCleanup(process.stdin.close)
+        self.addCleanup(process.wait, 10)
+        self.addCleanup(process.kill)
+        table = ProcessTable()
+        before = table.get(process.pid)
+        self.assertEqual(Path(before.executable), program)
+        aside = self.folder / 'claude.exe.old.1798055518413.2348'
+        program.rename(aside)
+        program.write_bytes(b'the new version')
+        self.assertEqual(table.get(process.pid), before)
+        self.assertEqual(table.executable(process.pid), before.executable)
+        self.assertTrue(self.win.image_name(process.pid).endswith('\\claude.exe'))
+        for name in ('claude.exe.old', 'claude.exe.old.1x', 'other.old.1.2'):
+            self.assertEqual(self.win._started_as(name), name)
+        self.assertTrue(executable_matches(self.win._started_as(str(aside)), 'claude'))
+
     def test_a_process_that_ended_is_gone_even_while_its_handle_is_open(self):
         from agent_bridge.session_messaging.broker import ProcessTable
         from agent_bridge.session_messaging.registry import pid_absent
@@ -67,6 +91,31 @@ class WindowsProcessTests(unittest.TestCase):
         from agent_bridge.session_messaging.broker import ProcessTable
         self.assertFalse(self.win.absent(4))  # the System process
         self.assertIsNone(ProcessTable().get(4))
+
+    def test_every_process_can_be_told_from_claude(self):
+        from agent_bridge.session_messaging.broker import IdentityBroker, ProcessTable
+        from agent_bridge.session_messaging.providers import executable_matches
+        table, provider = ProcessTable(), SimpleNamespace(matches=lambda path: executable_matches(path, 'claude'))
+        broker = SimpleNamespace(processes=table)
+        closed = [pid for pid in self.win.enumerate_pids() if table.executable(pid) is None]
+        self.assertIn(4, closed)
+        self.assertEqual([pid for pid in closed if table.may_be_local(pid)
+                          and not IdentityBroker._harmless_without_path(broker, provider, pid)], [])
+        # One we may open gives the same file under either name.
+        own = self.win.image_name(os.getpid())
+        self.assertEqual(os.path.basename(own).lower(), os.path.basename(self.win.executable(os.getpid())).lower())
+        gone = self.child()
+        gone.kill()
+        gone.wait(10)
+        self.assertFalse(IdentityBroker._harmless_without_path(broker, provider, 0xFFFFFFF0))
+
+    def test_versioned_claude_programs_are_claude(self):
+        from agent_bridge.session_messaging.providers import executable_matches
+        for path in (r'C:\Users\a\.local\share\claude\versions\2.1.300.exe', r'C:\x\Claude\Versions\2.1.300',
+                     r'\Device\HarddiskVolume3\x\claude\versions\2.1.300.EXE', r'C:\x\Claude.exe'):
+            self.assertTrue(executable_matches(path, 'claude'), path)
+        for path in (r'C:\x\2.1.300.exe', r'C:\claude\versions\setup.exe', 'Windows', ''):
+            self.assertFalse(executable_matches(path, 'claude'), path)
 
     def test_the_environment_of_a_child(self):
         process = self.child(env={**os.environ, 'AB_PROOF': 'x=y \u6f22', 'AB_EMPTY': ''})

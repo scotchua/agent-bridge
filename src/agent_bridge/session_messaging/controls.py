@@ -10,6 +10,7 @@ import signal
 import sqlite3
 import stat
 import subprocess
+import sys
 import threading
 
 from . import installer, safe_edit, services
@@ -127,7 +128,12 @@ def _ours(path):
         info = os.lstat(path)
     except FileNotFoundError:
         return False
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+    if sys.platform == 'win32':
+        from .win_files import is_ours
+        ours = is_ours(path, directory=False)
+    else:
+        ours = info.st_uid == os.geteuid()
+    if not stat.S_ISREG(info.st_mode) or not ours:
         raise Refused(f'{path} is not a file of this account')
     return True
 
@@ -222,6 +228,10 @@ def remove_folder(host, folder):
     _, audit, _ = installer._state(host, block)
     _write_claude(host, snapshot, shared_folders=kept)
     installer.audit_folder(audit, folder, False)
+    if sys.platform == 'win32':
+        from .win_sandbox import Grants
+        for entry in set(folders) - set(kept):
+            Grants(host.state_dir(block) / 'grants').remove(entry)
     host.say('Removed.')
     return 0
 

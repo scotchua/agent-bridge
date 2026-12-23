@@ -17,11 +17,14 @@ def executable_matches(path, executable):
     The kernel reports the resolved file, not the link. Claude's native
     installer links ``claude`` to ``.../claude/versions/<x.y.z>``, so that
     layout counts as ``claude`` too."""
-    path = Path(path)
-    if path.name == executable or (sys.platform == 'win32' and path.name.lower() == executable + '.exe'):
-        return True
-    return (executable == 'claude' and path.parts[-3:-1] == ('claude', 'versions')
-            and _VERSION.fullmatch(path.name) is not None)
+    parts = Path(path).parts
+    if sys.platform == 'win32':  # names there ignore case
+        parts = tuple(part.lower() for part in parts)
+        parts = (*parts[:-1], *(part.removesuffix('.exe') for part in parts[-1:]))
+    if not parts:
+        return False
+    return parts[-1] == executable or (executable == 'claude' and parts[-3:-1] == ('claude', 'versions')
+                                       and _VERSION.fullmatch(parts[-1]) is not None)
 
 
 def _classify(process, ancestors, *, provider, headless, resume, is_provider):

@@ -7,9 +7,10 @@ from pathlib import Path
 import socket
 import sqlite3
 import stat
+import sys
 import time
 
-from . import check_result, installer, safe_edit, services
+from . import account, check_result, installer, safe_edit, services
 from .broker import PeerCredentials
 from .claude_config import verify_real_config
 from .profile import SANDBOX_EXEC
@@ -48,11 +49,11 @@ def _tools(host):
 
 
 def _service(host, kind):
-    path = services.plist_path(host.home, kind)
+    path = services.definition_path(host, kind)
     data = safe_edit.read(path).data
     if data is None:
         return False, 'not installed; run setup'
-    if data != services.plist_bytes(kind, host.program, host.python):
+    if data != services.definition(host, kind):
         return False, 'its definition differs from what setup writes'
     state = host.manager.state(services.LABELS[kind])
     if state == 'running':
@@ -68,6 +69,17 @@ def _service(host, kind):
 
 def _socket(host, block, switch):
     path = host.socket(block)
+    if sys.platform == 'win32':
+        from . import win_pipe
+        try:
+            with win_pipe.connect(path, 1) as pipe:
+                ours = PeerCredentials().uid(pipe) == account.current()
+        except FileNotFoundError:
+            return False, ('nobody is listening' if switch else
+                           'nobody is listening; the broker waits until the global switch is on')
+        except OSError:
+            return False, 'the broker does not answer'
+        return ours, 'this account is listening' if ours else 'another account is listening'
     try:
         info = os.lstat(path)
     except FileNotFoundError:
@@ -118,8 +130,8 @@ def _measurements(host, block):
 def _cause(host, block):
     """Why a Claude wake would be refused for want of the safety check, or None."""
     root = str(host.state_dir(block))
-    if not os.path.isfile(SANDBOX_EXEC) or host.platform != 'darwin':
-        return 'the macOS sandbox is not available on this computer'
+    if host.platform != 'win32' and (host.platform != 'darwin' or not os.path.isfile(SANDBOX_EXEC)):
+        return 'no sandbox for a wake is available on this computer'
     if check_result.running(root):
         return 'the check is running now; Claude wakes are held'
     cause = check_result.cause(root, host.home, block)

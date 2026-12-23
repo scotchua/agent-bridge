@@ -11,11 +11,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-try:
-    import fcntl
-except ImportError:  # Windows
-    fcntl = None
-    import msvcrt
+from . import file_lock
 
 
 class WakeState(str, Enum):
@@ -184,11 +180,7 @@ class Lifecycle:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = open(str(self.path.resolve()) + '.lock', 'a+b')
         try:
-            if fcntl is not None:
-                fcntl.flock(self._lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            else:
-                self._lock.seek(0)
-                msvcrt.locking(self._lock.fileno(), msvcrt.LK_NBLCK, 1)
+            file_lock.take(self._lock)
         except OSError:
             self._lock.close()
             raise RuntimeError('Lifecycle database already owned') from None

@@ -282,6 +282,48 @@ class BuiltBrokerTests(TemporaryHome):
         self.assertEqual(self.ownership(target), 'closed')
         self.assertIsNone(self.broker.last_block)
 
+    def restarted(self, sid, parent_sid=None, argv=('claude',)):
+        """Pid 20 restarted itself into its child 30, as Claude does on Windows."""
+        self.claude(20, parent_sid)
+        self.claude(30, sid)
+        self.host[20] = Process(20, 1, START, '/bin/claude', argv, '/work')
+        self.host[30] = Process(30, 20, START, '/bin/claude', ('claude',), '/work')
+
+    def test_a_session_that_restarted_itself_registers_on_windows_only(self):
+        self.restarted('target')
+        self.assertFalse(self.hook(30, 'target'))
+        with patch.object(broker_module, 'sys', SimpleNamespace(platform='win32')):
+            self.assertTrue(self.hook(30, 'target'))
+
+    def test_a_session_started_by_another_is_still_nested(self):
+        for parent_sid, argv in (('other', ('claude',)), (None, ('claude', '-p'))):
+            with self.subTest(argv=argv), patch.object(broker_module, 'sys', SimpleNamespace(platform='win32')):
+                self.path(20).unlink(missing_ok=True)
+                self.restarted('target', parent_sid, argv)
+                self.assertFalse(self.hook(30, 'target'))
+
+    def test_what_a_restarted_session_left_does_not_block(self):
+        target = self.register_closed_target()
+        self.restarted('other')
+        self.assertEqual(self.ownership(target), 'closed')
+        self.write(30, 'target')
+        self.assertEqual(self.ownership(target), 'open')
+        self.path(30).unlink()  # neither can say what it holds
+        self.assertEqual(self.ownership(target), 'unknown')
+
+    def test_a_helper_of_a_recorded_session_does_not_block(self):
+        target = self.register_closed_target()
+        self.claude(20, 'other')
+        self.host[30] = Process(30, 20, START, '/bin/claude', ('rg', '--server'), '/work')
+        self.assertEqual(self.ownership(target), 'closed')
+        self.write(20, 'target')
+        self.assertEqual(self.ownership(target), 'open')
+        self.path(20).unlink()
+        self.assertEqual(self.ownership(target), 'unknown')
+        self.write(20, 'other')
+        self.host[30] = Process(30, 1, START, '/bin/claude', ('rg', '--server'), '/work')
+        self.assertEqual(self.ownership(target), 'unknown')
+
     def test_open_when_a_record_names_the_target(self):
         target = self.register_closed_target()
         self.claude(20, 'target')

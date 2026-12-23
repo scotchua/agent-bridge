@@ -383,7 +383,7 @@ class DetachedStopTests(unittest.TestCase):
 
             def cleanup():
                 for pid in pids:  # this test's own processes
-                    if safety_check._alive(pid):
+                    if safety_check._pid_alive(pid):
                         os.kill(pid, 9)
                 try:
                     reap(root)
@@ -392,7 +392,7 @@ class DetachedStopTests(unittest.TestCase):
             self.addCleanup(cleanup)
 
             def scoped():  # only this test's processes are inspected
-                return [pid for pid in pids if safety_check._alive(pid)]
+                return [pid for pid in pids if safety_check._pid_alive(pid)]
             tree = tracker.WakeProcessTree(table, scoped, tracker.read_env, os.kill, store=Path(temp, 'db'),
                                            clock=time.monotonic, sleep=time.sleep, grace=.3, interval=.05)
             deadline = time.monotonic() + 20
@@ -408,9 +408,9 @@ class DetachedStopTests(unittest.TestCase):
             tree.terminate('w', [])
             reap(root)
             deadline = time.monotonic() + 10
-            while any(safety_check._alive(p) for p in pids[1:]) and time.monotonic() < deadline:
+            while any(safety_check._pid_alive(p) for p in pids[1:]) and time.monotonic() < deadline:
                 time.sleep(.1)
-            self.assertEqual([p for p in pids[1:] if safety_check._alive(p)], [])
+            self.assertEqual([p for p in pids[1:] if safety_check._pid_alive(p)], [])
 
 
 @unittest.skipUnless(sys.platform == 'darwin' and subprocess.run(
@@ -561,7 +561,7 @@ class DeliveryAcceptsTests(CheckCase):
                 registry.is_opted_in = lambda session: True
                 for cwd, allowed in ((self.project, True), (self.home, False)):
                     registry.lookup_session = lambda session: SimpleNamespace(provider='claude', cwd=str(cwd))
-                    self.assertIs(coordinator.switches.unset('s'), allowed)
+                    self.assertIs(coordinator.switches.folder_rule('s'), allowed)
                 self.claude.write_text('#!/bin/sh\n# changed\n')
                 self.assertFalse(gate.route_enabled('claude_resume', 'claude', str(self.project)))
             finally:

@@ -1,4 +1,5 @@
-"""The two per-user macOS services and the loops they run."""
+"""The two per-user services and the loops they run: launchd agents on a Mac,
+sign-in tasks on Windows."""
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -8,7 +9,9 @@ import plistlib
 import socket
 import stat
 import subprocess
+import sys
 import time
+from xml.sax.saxutils import escape
 
 from .. import store
 from . import check_watch
@@ -40,6 +43,100 @@ def plist_bytes(kind, program, python):
         'StandardOutPath': '/dev/null',
         'StandardErrorPath': '/dev/null',
     })
+
+
+def definition_path(host, kind):
+    """Where the service is described. On Windows this is our copy of what the
+    task was registered from."""
+    if host.platform == 'win32':
+        return host.home / '.agent-bridge' / 'session-services' / f'{LABELS[kind]}.xml'
+    return plist_path(host.home, kind)
+
+
+def definition(host, kind):
+    if host.platform == 'win32':
+        return task_bytes(kind, host.starter, host.python)
+    return plist_bytes(kind, host.program, host.python)
+
+
+def task_bytes(kind, starter, python):
+    from . import account
+    user = escape(account.current())
+    arguments = subprocess.list2cmdline(['-P', str(starter), 'session-messaging', ACTIONS[kind]])
+    # The windowless Python. A task that fails is not run again by itself, so a
+    # second trigger starts it each minute unless it is running.
+    program = Path(python).with_name('pythonw.exe')
+    return f'''<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger><UserId>{user}</UserId></LogonTrigger>
+    <TimeTrigger>
+      <Repetition><Interval>PT1M</Interval></Repetition>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{escape(str(program))}</Command>
+      <Arguments>{escape(arguments)}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+'''.encode('utf-16')
+
+
+class TaskManager:
+    """The same for tasks of the signed-in Windows account."""
+
+    def __init__(self, run=subprocess.run, sleep=time.sleep):
+        self.run, self.sleep = run, sleep
+
+    def _call(self, program, *args):
+        from .win_sandbox import windows_folder
+        return self.run([str(windows_folder() / 'System32' / program), *args], capture_output=True, timeout=60,
+                        stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def state(self, label):
+        """'running', 'loaded' or 'absent'. The number is the same in every
+        language Windows speaks."""
+        done = self._call('WindowsPowerShell\\v1.0\\powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                          "$ErrorActionPreference='Stop'; $t = Get-ScheduledTask -TaskPath '\\' | "
+                          f"Where-Object TaskName -eq '{label}'; if ($t) {{ [int]$t.State }} else {{ 'absent' }}")
+        answer = done.stdout.strip()
+        if done.returncode or not answer:
+            raise RuntimeError('Windows could not list its tasks')
+        return 'absent' if answer == b'absent' else 'running' if answer == b'4' else 'loaded'
+
+    def load(self, label, path):
+        if (self._call('schtasks.exe', '/create', '/tn', f'\\{label}', '/xml', str(path), '/f').returncode
+                or self._call('schtasks.exe', '/run', '/tn', f'\\{label}').returncode):
+            raise RuntimeError(f'Windows could not start the task {label}')
+
+    def unload(self, label):
+        # Disabled first, or its trigger could start it again before it goes.
+        for action in (('/change', '/disable'), ('/end',)):
+            self._call('schtasks.exe', action[0], '/tn', f'\\{label}', *action[1:])
+        for attempt in range(20):
+            if self.state(label) != 'running':
+                break
+            self.sleep(1)
+        self._call('schtasks.exe', '/delete', '/tn', f'\\{label}', '/f')
+        if self.state(label) != 'absent':
+            raise RuntimeError(f'Windows could not remove the task {label}')
 
 
 class LaunchctlManager:
@@ -146,6 +243,15 @@ def read_last_block(state_dir):
 def clear_stale_socket(path):
     """False when a broker is already listening. A socket file left by a crash
     is removed, or the new broker could never bind."""
+    if sys.platform == 'win32':
+        from . import win_pipe
+        try:
+            win_pipe.connect(path, 2).close()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+        return False
     try:
         info = os.lstat(path)
     except FileNotFoundError:

@@ -4,7 +4,11 @@ import hashlib
 import json
 import os
 import stat
+import sys
 import tempfile
+
+
+MAX_BYTES = 64 * 1024 * 1024
 
 
 class Refused(Exception):
@@ -24,9 +28,11 @@ def digest(data):
 
 def read(path, uid=None):
     """The file as it is now. Refuses a link, a non-file or another owner."""
-    uid = os.geteuid() if uid is None else uid
     path = os.fspath(path)
     parent = os.path.dirname(path)
+    if sys.platform == 'win32':
+        return _read_windows(path, parent)
+    uid = os.geteuid() if uid is None else uid
     try:
         above = os.lstat(parent)
     except FileNotFoundError:
@@ -46,6 +52,20 @@ def read(path, uid=None):
         return Snapshot(path, handle.read(), stat.S_IMODE(info.st_mode))
 
 
+def _read_windows(path, parent):
+    from . import win_files
+    if not os.path.lexists(parent):
+        return Snapshot(path, None)
+    if not win_files.is_ours(parent, directory=True):
+        raise Refused(f'{parent} is not a real folder owned by this account')
+    if not os.path.lexists(path):
+        return Snapshot(path, None)
+    data = win_files.read_private(parent, (), os.path.basename(path), MAX_BYTES)
+    if data is None:
+        raise Refused(f'{path} is not a single regular file owned by this account')
+    return Snapshot(path, data)
+
+
 def unchanged(snapshot):
     if read(snapshot.path).data != snapshot.data:
         raise Refused(f'{snapshot.path} changed after the preview; nothing was written to it')
@@ -57,12 +77,19 @@ def write(snapshot, data, *, mode=None):
     fd, temporary = tempfile.mkstemp(dir=directory, prefix='.agent-bridge-')
     try:
         with os.fdopen(fd, 'wb') as handle:
-            os.fchmod(handle.fileno(), mode if mode is not None else snapshot.mode or 0o600)
+            if sys.platform != 'win32':  # there it takes the folder's rules
+                os.fchmod(handle.fileno(), mode if mode is not None else snapshot.mode or 0o600)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         unchanged(snapshot)
-        if snapshot.data is None:
+        if sys.platform == 'win32':
+            from . import win_files
+            if snapshot.data is None:
+                os.rename(temporary, snapshot.path)  # never replaces a file there
+            else:
+                win_files.replace(snapshot.path, temporary)
+        elif snapshot.data is None:
             os.link(temporary, snapshot.path)  # never replaces a newly created file
         else:
             os.replace(temporary, snapshot.path)
@@ -81,6 +108,8 @@ def remove(snapshot):
 
 
 def _sync(directory):
+    if sys.platform == 'win32':
+        return  # a folder cannot be synced there
     fd = os.open(directory, os.O_RDONLY)
     try:
         os.fsync(fd)

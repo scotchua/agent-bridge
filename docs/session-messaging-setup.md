@@ -1,4 +1,4 @@
-# Session messaging: Mac setup
+# Session messaging: Mac and Windows setup
 
 A wake stays refused until the safety check passes on this computer. Only the
 check records that evidence, from what it observed.
@@ -15,6 +15,10 @@ agent-bridge session-messaging remove-folder /full/path
 agent-bridge session-messaging uninstall [--delete-data]
 ```
 
+On Windows run `bin\agent-bridge.cmd` from Command Prompt or PowerShell, opened
+from the Start menu and not as administrator. Do not open it from the Run box
+(Windows+R): Microsoft Defender can take that for a known scam and end it.
+
 ## What setup changes
 
 It lists every change and waits for a typed `yes`.
@@ -27,9 +31,10 @@ It lists every change and waits for a typed `yes`.
 - The `session-messaging` tools in Claude Code, for every project, added with
   `claude mcp add`. Sessions use them to register, send, read and reply. Setup
   stops if other tools already have that name. Uninstall removes only its own.
-- Two per-user launchd services: the broker and the delivery loop. They run as
-  you, start at sign-in, restart after a crash, and write capped logs in the
-  state folder under `host/`.
+- Two per-user services: the broker and the delivery loop. They run as you,
+  start at sign-in, restart after a crash, and write capped logs in the state
+  folder under `host/`. On a Mac they are launchd agents; on Windows they are
+  scheduled tasks, started again within a minute if they end.
 - The private state folder, default `~/.agent-bridge/session-messaging`.
 
 The hook and services run this checkout with the Python that ran setup. If you
@@ -76,8 +81,8 @@ same program until you run `check`.
 
 Sessions started from the native installer's version folder, or from the copy
 inside the desktop app, keep registering after an update. A wake runs the newest
-installer version once the check passes for it. A program configured outside the
-installer folder stays as configured.
+installer version once the check passes for it. Only the native installer's
+program can run a wake, so setup replaces any other configured program.
 
 ## Settings
 
@@ -89,11 +94,22 @@ installer folder stays as configured.
 ## Known limits
 
 - Another program running under the same account can read a wake's environment.
-- The check proves containment for one Claude version on one Mac, in scratch
+- The check proves containment for one Claude version on one computer, in scratch
   folders. It does not prove that a real reply works.
-- The sandbox lets a wake run the shell and Python the hook needs, and lets
+- On a Mac, the sandbox lets a wake run the shell and Python the hook needs, and lets
   Apple's `security` tool read the keychain. Claude has no shell tool, and the
   hook runs one fixed script.
+
+## Windows differences
+
+- An allowed folder keeps a lasting rule that lets a wake's sandbox read it. The
+  folders above it, up to your home, keep one that shows only that they exist.
+  `remove-folder` takes back the first, `uninstall` both. A file moved into an
+  allowed folder from elsewhere may lack the rule, and then cannot be read.
+- While a wake runs, its sandbox may read Claude's sign-in file and
+  `.claude.json`, as Claude has no keychain there. Its file tools may not.
+- A wake can start programs in System32. They stay in the same sandbox.
+- Another account's running Claude blocks wakes, as it cannot be identified.
 
 ## What the prompts protect against
 

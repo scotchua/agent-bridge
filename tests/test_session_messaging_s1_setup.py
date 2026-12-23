@@ -234,6 +234,48 @@ class SetupTests(HostCase):
             installer.setup(self.host())
         self.assertEqual(self.settings.read_bytes(), ORIGINAL)
 
+    def test_uninstall_and_off_survive_damaged_state(self):
+        def closed():
+            os.chmod(self.state(), 0)
+            self.addCleanup(lambda: self.state().exists() and os.chmod(self.state(), 0o700))
+
+        def loop():
+            self.state().rename(self.root / 'moved')
+            self.state().symlink_to(self.state())
+
+        def nested():
+            Path(installer.receipt_path(self.state())).write_text('[' * 200000)
+
+        def setting():
+            path = self.repo / 'config' / 'local.json'
+            document = json.loads(path.read_bytes())
+            document['session_messaging']['state_dir'] = 123
+            path.write_text(json.dumps(document))
+
+        for damage in (closed, loop, nested, setting):
+            with self.subTest(damage=damage.__name__):
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+                self.setup_done()
+                damage()
+                if damage in (setting, nested):  # else there is no switch to reach
+                    self.assertEqual(controls.off(self.host()), 0)
+                self.uninstall()
+                self.assertEqual([kind for kind in services.LABELS
+                                  if services.plist_path(self.home, kind).exists()], [])
+                self.assertNotIn(b'session-hook', self.settings.read_bytes())
+
+    def test_setup_replaces_a_program_no_wake_can_run(self):
+        self.setup_done()
+        path = self.repo / 'config' / 'local.json'
+        document = json.loads(path.read_bytes())
+        good = document['session_messaging']['wakes']['claude']['executable']
+        document['session_messaging']['wakes']['claude']['executable'] = '/Applications/Claude.app/claude'
+        path.write_text(json.dumps(document))
+        self.setup_done()
+        self.assertEqual(self.block()['wakes']['claude']['executable'], good)
+
     def test_an_update_moves_only_the_pinned_wake_program(self):
         self.setup_done()
         newer = self.install('2.1.1000')

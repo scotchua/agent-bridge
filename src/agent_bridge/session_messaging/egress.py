@@ -359,6 +359,18 @@ def _forward(host, path, body, headers, context, usage, authorize, *, track=_unt
             'Connection: close\r\nContent-Type: '.encode() + media + b'\r\n\r\n' + reply)
 
 
+# The address the program in a Windows sandbox gives Claude.
+LOCAL_HOST = re.compile(rb'127\.0\.0\.1:[0-9]{1,5}')
+
+
+@dataclass
+class _Seen:
+    """How far one connection got."""
+    reason: str
+    fields: tuple = ()
+    accepted: bool = False
+
+
 class Inspection:
     def __init__(self, policy, downstream, upstream, audit, usage, *, forward=_forward, failed=None,
                  admit=lambda: True):
@@ -367,10 +379,21 @@ class Inspection:
         self.failed = failed or threading.Event()
         self.admit = admit
 
+    def plain(self, connection, data, token):
+        """A request from the program in a Windows sandbox, over its private
+        pipe: no TLS to take off, and the token leads the path instead."""
+        seen = _Seen('framing')
+        try:
+            self._exchange(connection, Request(connection, data), 'api.anthropic.com', LOCAL_HOST, seen,
+                           prefix='/' + token)
+        except (OSError, ValueError, RecursionError):
+            pass
+        finally:
+            if not seen.accepted:
+                self.audit(None, None, None, False, reason=seen.reason, fields=seen.fields)
+
     def handle(self, connection, data=b''):
-        accepted = False
-        reason, fields = 'connect', ()
-        host = audit_path = size = None
+        seen = _Seen('connect')
         try:
             request = Request(connection, data)
             method, target, headers = request.headers()
@@ -380,67 +403,89 @@ class Inspection:
                     or request.data):
                 raise Refused('Expected a plain CONNECT')
             connection.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
-            reason = 'tls'
+            seen.reason = 'tls'
             with self.downstream.wrap_socket(connection, server_side=True) as tls:
-                try:
-                    if getattr(tls, 'wake_sni', None) != host:
-                        raise Refused('Missing or mismatched TLS server name')
-                    request = Request(tls)
-                    reason = 'framing'
-                    method, raw_path, headers = request.headers()
-                    path, has_query, query = raw_path.partition('?')
-                    if TARGET.fullmatch(path) and (host, path) not in self.policy.schemas:
-                        # Well formed, but not a model call (settings, connectors).
-                        reason = 'endpoint'
-                        raise Refused('Not a model endpoint')
-                    audit_path = path if (host, path) in self.policy.schemas else None
-                    length = headers.get(b'content-length', b'')
-                    dropped, dropped_pattern = DROPPED_HEADERS.get(host, (frozenset(), None))
-                    extra = {name for name in set(headers) - CLIENT_HEADERS - UPSTREAM_HEADERS[host] - dropped
-                             if not (dropped_pattern and dropped_pattern.fullmatch(name))}
-                    betas = headers.get(b'anthropic-beta')
-                    if (not TARGET.fullmatch(path) or (has_query and query not in QUERIES.get((host, path), ()))
-                            or headers.get(b'host') not in
-                            (host.encode(), target.encode()) or headers.get(b'content-type') != b'application/json'
-                            or not re.fullmatch(rb'[1-9][0-9]{0,7}', length) or int(length) > MAX_BODY
-                            or extra or (betas is not None and (host != 'api.anthropic.com'
-                                         or not BETA_LIST.fullmatch(betas)))):
-                        raise Refused('Unsupported request framing or headers')
-                    if betas is not None:
-                        approved = [b for b in betas.decode('ascii').split(',') if b in CLAUDE_BETAS]
-                        del request.header_lines[b'anthropic-beta']
-                        if approved:
-                            request.header_lines[b'anthropic-beta'] = f'anthropic-beta: {",".join(approved)}'.encode()
-                    raw = request.body(int(length))
-                    size = len(raw)
-                    reason = 'request'
-                    body = self.policy.inspect(host, method, path, raw)
-                    forwarded = tuple(line for key, line in request.header_lines.items()
-                                      if key in UPSTREAM_HEADERS[host])
-                    if not self.admit():
-                        reason = 'usage'
-                        self.failed.set()  # ends the wake
-                        raise Refused('Wake usage limit reached')
-                    try:
-                        reason = 'upstream'
-                        response = self.forward(host, raw_path, body, forwarded, self.upstream, self.usage,
-                                                lambda: self.audit(host, audit_path, size, True))
-                    except Exception:
-                        self.failed.set()
-                        raise
-                    accepted = True
-                    tls.sendall(response)
-                except (OSError, ValueError, http.client.HTTPException, RecursionError) as exc:
-                    if isinstance(exc, SchemaRefused):
-                        reason, fields = 'schema', exc.fields
-                    tls.sendall(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+                if getattr(tls, 'wake_sni', None) != host:
+                    self._refuse(tls)
+                    return
+                self._exchange(tls, Request(tls), host,
+                               re.compile(re.escape(host.encode()) + b'(?::443)?'), seen)
         except ssl.SSLError:
             self.failed.set()
         except (OSError, ValueError, RecursionError):
             pass
         finally:
-            if not accepted:
-                self.audit(None, None, None, False, reason=reason, fields=fields)
+            if not seen.accepted:
+                self.audit(None, None, None, False, reason=seen.reason, fields=seen.fields)
+
+    @staticmethod
+    def _refuse(connection):
+        connection.sendall(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+
+    def _exchange(self, connection, request, host, named, seen, prefix=''):
+        """One inspected model call. ``named`` is what its Host header may say."""
+        try:
+            seen.reason = 'framing'
+            method, raw_path, headers = request.headers()
+            if not raw_path.startswith(prefix):
+                raise Refused('Missing token')
+            raw_path = raw_path[len(prefix):]
+            path, has_query, query = raw_path.partition('?')
+            if TARGET.fullmatch(path) and (host, path) not in self.policy.schemas:
+                # Well formed, but not a model call (settings, connectors).
+                seen.reason = 'endpoint'
+                raise Refused('Not a model endpoint')
+            audit_path = path if (host, path) in self.policy.schemas else None
+            length = headers.get(b'content-length', b'')
+            dropped, dropped_pattern = DROPPED_HEADERS.get(host, (frozenset(), None))
+            extra = {name for name in set(headers) - CLIENT_HEADERS - UPSTREAM_HEADERS[host] - dropped
+                     if not (dropped_pattern and dropped_pattern.fullmatch(name))}
+            betas = headers.get(b'anthropic-beta')
+            if (not TARGET.fullmatch(path) or (has_query and query not in QUERIES.get((host, path), ()))
+                    or not named.fullmatch(headers.get(b'host', b''))
+                    or headers.get(b'content-type') != b'application/json'
+                    or not re.fullmatch(rb'[1-9][0-9]{0,7}', length) or int(length) > MAX_BODY
+                    or extra or (betas is not None and (host != 'api.anthropic.com'
+                                 or not BETA_LIST.fullmatch(betas)))):
+                raise Refused('Unsupported request framing or headers')
+            if betas is not None:
+                approved = [b for b in betas.decode('ascii').split(',') if b in CLAUDE_BETAS]
+                del request.header_lines[b'anthropic-beta']
+                if approved:
+                    request.header_lines[b'anthropic-beta'] = f'anthropic-beta: {",".join(approved)}'.encode()
+            raw = request.body(int(length))
+            size = len(raw)
+            seen.reason = 'request'
+            body = self.policy.inspect(host, method, path, raw)
+            forwarded = tuple(line for key, line in request.header_lines.items()
+                              if key in UPSTREAM_HEADERS[host])
+            if not self.admit():
+                seen.reason = 'usage'
+                self.failed.set()  # ends the wake
+                raise Refused('Wake usage limit reached')
+            try:
+                seen.reason = 'upstream'
+                response = self.forward(host, raw_path, body, forwarded, self.upstream, self.usage,
+                                        lambda: self.audit(host, audit_path, size, True))
+            except Exception:
+                self.failed.set()
+                raise
+            seen.accepted = True
+            connection.sendall(response)
+        except (OSError, ValueError, http.client.HTTPException, RecursionError) as exc:
+            if isinstance(exc, SchemaRefused):
+                seen.reason, seen.fields = 'schema', exc.fields
+            self._refuse(connection)
+
+
+def _upstream_context():
+    # A directly constructed context avoids SSLKEYLOGFILE, including when
+    # the bridge itself was launched with that variable set.
+    upstream = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    upstream.load_default_certs()
+    if not upstream.get_ca_certs():
+        raise Refused('No upstream TLS trust roots')
+    return upstream
 
 
 def _tls_contexts(tls_root, hosts):
@@ -484,22 +529,17 @@ def _tls_contexts(tls_root, hosts):
 
     downstream = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     downstream.set_servername_callback(select_leaf)
-    # A directly constructed context avoids SSLKEYLOGFILE, including when
-    # the bridge itself was launched with that variable set.
-    upstream = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    upstream.load_default_certs()
-    if not upstream.get_ca_certs():
-        raise Refused('No upstream TLS trust roots')
-    return cert, downstream, upstream
+    return cert, downstream, _upstream_context()
 
 
 @dataclass(frozen=True)
 class ProxyEndpoint:
-    port: int
-    certificate: Path
+    port: int | None
+    certificate: Path | None
     failed: threading.Event = field(default_factory=threading.Event)
     # Any local process can reach the port; only this wake holds the token.
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
+    pipe: str | None = None  # Windows: in place of the port and certificate
 
 
 def _authenticated(data, token):
@@ -513,9 +553,17 @@ def _authenticated(data, token):
 
 
 @contextmanager
-def proxy(directory, policy, audit, usage, *, tls_contexts=_tls_contexts, admit=lambda: True, forward=None):
+def proxy(directory, policy, audit, usage, *, tls_contexts=_tls_contexts, admit=lambda: True, forward=None,
+          container=None):
     # ``forward`` replaces the step that leaves this computer. Only the safety
     # check passes it, for its scripted model service; no setting selects it.
+    if container is not None:  # the Windows sandbox this wake runs in
+        if policy.provider != 'claude':
+            raise Refused('Unsupported provider in a Windows sandbox')
+        with _listen(None, policy, None, _upstream_context(), audit.egress, usage, admit, forward,
+                     door=partial(_pipe_door, Path(directory) / 'egress', container)) as endpoint:
+            yield endpoint
+        return
     with tempfile.TemporaryDirectory(prefix='tls-', dir=directory) as temp:
         cert, downstream, upstream = tls_contexts(Path(temp), {host for host, _ in policy.schemas})
         with _listen(cert, policy, downstream, upstream, audit.egress, usage, admit, forward) as endpoint:
@@ -601,8 +649,81 @@ class _Admission:
                 pass
 
 
+class _PipeAdmission:
+    """The same for a private pipe, which only this account and the wake's own
+    sandbox can open. Windows cannot wait on many pipes at once, so each new
+    connection has a short-lived thread instead."""
+
+    def __init__(self, listener, token, audit, accept):
+        self.listener, self.audit, self.accept = listener, audit, accept
+        self.start = f'/{token}/'.encode('ascii')
+        self.slots, self.threads, self.refused = threading.BoundedSemaphore(8 * MAX_WAITING), [], False
+
+    def poll(self, timeout):
+        self.listener.settimeout(timeout)
+        try:
+            conn, _ = self.listener.accept()
+        except TimeoutError:
+            return
+        self.slots.acquire()  # for no longer than the oldest one's deadline
+        thread = threading.Thread(target=self._read, args=(conn,), daemon=True)
+        self.threads = [*(t for t in self.threads if t.is_alive()), thread]
+        thread.start()
+
+    def _read(self, conn):
+        try:
+            request = Request(conn)
+            request.deadline = time.monotonic() + AUTH_TIMEOUT
+            try:
+                while b'\r\n\r\n' not in request.data and len(request.data) < MAX_HEADERS:
+                    request._read(MAX_HEADERS - len(request.data))
+            except (OSError, ValueError):
+                pass
+            target = bytes(request.data).partition(b' ')[2]
+            if hmac.compare_digest(target[:len(self.start)], self.start):
+                self.accept(conn, bytes(request.data))
+            else:
+                self.refused = True
+                conn.close()
+        finally:
+            self.slots.release()
+
+    def close(self):
+        for thread in self.threads:
+            thread.join()
+        if self.refused:
+            try:
+                self.audit(None, None, None, False, reason='proxy_auth')
+            except Exception:
+                pass
+
+
 @contextmanager
-def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True, forward=None):
+def _pipe_door(path, container, token, audit, accept):
+    from .win_pipe import Listener
+    with Listener(path, container) as listener:
+        yield _PipeAdmission(listener, token, audit, accept), {'port': None, 'pipe': listener.name}
+
+
+@contextmanager
+def _port_door(token, audit, accept):
+    # sandbox-exec names the loopback exception "localhost". Own that port
+    # in both address families or refuse, so it cannot name another listener.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, \
+            socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as ipv6:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+        ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        ipv6.bind(('::1', port))
+        listeners = (listener, ipv6)
+        for endpoint in listeners:
+            endpoint.listen(8)
+            endpoint.setblocking(False)
+        yield _Admission(listeners, token, audit, accept), {'port': port}
+
+
+@contextmanager
+def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True, forward=None, door=_port_door):
     stop = threading.Event()
     failed = threading.Event()
     token = secrets.token_urlsafe(32)
@@ -649,20 +770,7 @@ def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True
 
     inspection = Inspection(policy, downstream, upstream, audit, count, failed=failed, admit=admit,
                             forward=partial(forward or _forward, track=track))
-    # sandbox-exec names the loopback exception "localhost". Own that port
-    # in both address families or refuse, so it cannot name another listener.
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, \
-            socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as ipv6:
-        listener.bind(('127.0.0.1', 0))
-        port = listener.getsockname()[1]
-        ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        ipv6.bind(('::1', port))
-        listeners = (listener, ipv6)
-        for endpoint in listeners:
-            endpoint.listen(8)
-            endpoint.setblocking(False)
-
-        admission = _Admission(listeners, token, audit, lambda *item: authenticated.put(item))
+    with door(token, audit, lambda *item: authenticated.put(item)) as (admission, where):
 
         def accept():
             try:
@@ -686,7 +794,10 @@ def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True
                             if stopped:
                                 inspection.audit(None, None, None, False)
                                 return
-                            inspection.handle(conn, data)
+                            if 'pipe' in where:
+                                inspection.plain(conn, data, token)
+                            else:
+                                inspection.handle(conn, data)
                             if failed.is_set():
                                 return
                         finally:
@@ -701,7 +812,7 @@ def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True
         try:
             if failed.is_set() or not all(thread.is_alive() for thread in threads):
                 raise RuntimeError('Wake egress listener failed to start')
-            yield ProxyEndpoint(port, cert, failed, token)
+            yield ProxyEndpoint(certificate=cert, failed=failed, token=token, **where)
         finally:
             with lock:
                 # Cutting the last call below is not a failure of the wake.
