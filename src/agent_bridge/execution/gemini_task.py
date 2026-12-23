@@ -58,6 +58,8 @@ EXEC_TOOL_GATE_SCRIPT = Path(__file__).with_name("gemini_exec_tool_gate.py")
 # was not always enough to start Python, so steps ran unchecked.
 HOOK_TIMEOUT_SECONDS = 60
 UNCHECKED_STEP = "Gemini ran a step that the safety check did not approve, so the run was stopped"
+# agy sometimes starts work before it has loaded the check. A new process loads it again.
+MAX_UNCHECKED_RESTARTS = 2
 ALLOWED_SUBSCRIPTION_ALIASES = frozenset({"", "default", "pro", "flash", "flash_lite"})
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "default"})
 EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max")
@@ -478,14 +480,37 @@ def _run_checked(
     guard: StepRecordGuard, job: Path, receipt: dict[str, object],
 ) -> Any:
     """Run Gemini, stopping it at the first unchecked step. Keeps its output for diagnosis."""
+    receipt["gemini_starts"] = receipt.get("gemini_starts", 0) + 1
     try:
         return claude_task._run(argv, cwd=cwd, env=env, timeout=timeout, input_bytes=input_bytes, line_check=guard)
     except claude_task.StreamStopped as exc:
         for name, data in (("gemini.stdout", exc.stdout), ("gemini.stderr", exc.stderr)):
             (job / name).write_bytes(_redact_output(data, env))
             os.chmod(job / name, 0o600)
-        receipt["unchecked_step"] = exc.detail
+        receipt.setdefault("unchecked_steps", []).append(exc.detail)
         raise TaskError(UNCHECKED_STEP) from exc
+
+
+def _start_over(gen: Path, job: Path, receipt: dict[str, object], gate_log: Path, nonce: str,
+                env: dict[str, str], guard_state: dict[str, object]) -> bool:
+    """Set a stopped run aside, if the check left no trace and the worktree is exactly as handed over."""
+    stopped = len(receipt["unchecked_steps"])
+    if stopped > MAX_UNCHECKED_RESTARTS:
+        return False
+    try:
+        try:
+            if os.lstat(gate_log).st_size:
+                return False
+        except FileNotFoundError:
+            pass
+        _verify_guard_integrity(guard_state)
+        if _verify_modified_paths(gen, gate_log, nonce, env, guard_state):
+            return False
+        for name in ("stdout", "stderr"):
+            os.replace(job / f"gemini.{name}", job / f"gemini.unchecked-{stopped}.{name}")
+    except (OSError, TaskError):
+        return False
+    return True
 
 
 def _read_gate_invocations(log_path: Path, nonce: str) -> int:
@@ -846,6 +871,7 @@ def run_task(
         previous_patch = None
         timed_out_patch = None
         flat_rounds = 0
+        first_message = (workspace, rules)
         receipt.update(rounds=0, round_status=[], stop_reason=None, token_usage_per_round=[])
         while True:
             remaining = deadline - time.monotonic()
@@ -877,6 +903,11 @@ def run_task(
                     if receipt["rounds"] > 0:
                         timed_out_patch = previous_patch
                         break
+                if (str(exc) == UNCHECKED_STEP and receipt["rounds"] == 0 and not resolved_resume_id
+                        and exception_id is None
+                        and _start_over(gen, job, receipt, gate_log, gate_nonce, env, guard_state)):
+                    workspace, rules = first_message
+                    continue
                 raise
             receipt["rounds"] += 1
             for name, data in (("gemini.stdout", r.stdout), ("gemini.stderr", r.stderr)):

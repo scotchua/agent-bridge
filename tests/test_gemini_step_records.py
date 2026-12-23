@@ -6,6 +6,7 @@ crashes, so the bridge must notice a missing record while the run is live.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -183,12 +184,31 @@ class LiveStopTests(unittest.TestCase):
         self.brief = self.root / "brief.md"
         self.brief.write_text("Update app.py cleanly.", encoding="utf-8")
         script = FAKE_AGY_SCRIPT.replace("__LOG_PATH__", "")
-        marker = 'if "--json-schema" in argv:\n'
-        self.assertEqual(script.count(marker), 1)
+        self.marker = 'if "--json-schema" in argv:\n'
+        self.assertEqual(script.count(self.marker), 1)
+        self.script = script
         self.agy = self.root / "fake_agy.py"
-        self.agy.write_text(script.replace(marker, UNCHECKED_STEP + marker), encoding="utf-8")
+        self.write_agy(UNCHECKED_STEP)
         self.agy.chmod(0o755)
         self.tasks = self.root / "tasks"
+        self.starts = self.root / "starts"
+
+    def write_agy(self, first):
+        self.agy.write_text(self.script.replace(self.marker, first + self.marker), encoding="utf-8")
+
+    def skip_check(self, times, before=""):
+        """A made-up Gemini that skips its check the first few times it starts."""
+        body = "".join("    " + line + "\n" for line in (before + UNCHECKED_STEP).strip().splitlines())
+        self.write_agy(f"with open({str(self.starts)!r}, 'a+') as fh:\n    fh.write('x')\n    fh.seek(0)\n"
+                       f"    started = len(fh.read())\nif started <= {times}:\n{body}")
+
+    def build(self, **options):
+        return gemini_task.run_task(
+            brief=self.brief, repo=self.repo, base=self.base, task_root=self.tasks, gemini_bin=self.agy,
+            classification="synthetic", allowed_account_domains=("example.test",), verify_argv=[], **options)
+
+    def receipt(self):
+        return json.loads(next(self.tasks.glob("*/receipt.json")).read_text())
 
     def assertStoppedEarly(self, run):
         started = time.monotonic()
@@ -198,22 +218,114 @@ class LiveStopTests(unittest.TestCase):
         job = next(self.tasks.glob("*/receipt.json")).parent
         receipt = json.loads((job / "receipt.json").read_text())
         self.assertEqual(receipt["status"], "failed")
-        self.assertEqual(receipt["unchecked_step"]["reason"], "step_without_check_record")
+        self.assertEqual(receipt["unchecked_steps"][0]["reason"], "step_without_check_record")
         self.assertIn(b"read_file", (job / "gemini.stdout").read_bytes())
         self.assertFalse((job / "changes.patch").exists())
 
+    def assertEveryTryKept(self, restarts):
+        job = next(self.tasks.glob("*/receipt.json")).parent
+        kept = sorted(path.name for path in job.glob("gemini.unchecked-*.stdout"))
+        self.assertEqual(kept, [f"gemini.unchecked-{n}.stdout" for n in range(1, restarts + 1)])
+        for name in kept:
+            self.assertIn(b"read_file", (job / name).read_bytes())
+        return self.receipt()["unchecked_steps"]
+
     def test_build_stops(self):
-        self.assertStoppedEarly(lambda: gemini_task.run_task(
-            brief=self.brief, repo=self.repo, base=self.base, task_root=self.tasks, gemini_bin=self.agy,
-            classification="synthetic", allowed_account_domains=("example.test",), verify_argv=[]))
+        self.assertStoppedEarly(self.build)
+        self.assertEveryTryKept(gemini_task.MAX_UNCHECKED_RESTARTS)
+
+    def test_a_build_starts_over_when_the_check_had_not_loaded(self):
+        self.skip_check(1)
+        self.build()
+        receipt = self.receipt()
+        self.assertEqual((receipt["status"], receipt["rounds"], receipt["gemini_starts"]), ("complete", 1, 2))
+        self.assertEqual([step["tool_name"] for step in self.assertEveryTryKept(1)], ["read_file"])
+        self.assertEqual(self.starts.read_text(), "xx")
+
+    def test_a_build_does_not_start_over_after_an_unchecked_change(self):
+        for before in ("open('app.py', 'w').write('unchecked')\n", "open('new.txt', 'w').write('unchecked')\n",
+                       "open('.agents/hooks.json', 'w').write('{}')\n"):
+            with self.subTest(before=before):
+                self.tasks = self.root / f"tasks-{len(before)}"
+                self.starts.unlink(missing_ok=True)
+                self.skip_check(1, before)
+                self.assertStoppedEarly(self.build)
+                self.assertEqual(self.starts.read_text(), "x")
+
+    def test_a_review_out_of_time_does_not_start_again(self):
+        (self.repo / "app.py").write_text("changed\n")
+        _git(self.repo, "commit", "-qam", "change")
+        self.skip_check(1)
+        late, sends = [0.0], []
+
+        def release():
+            sends.append(1)
+            if len(sends) == 2:  # the second send check uses up the time
+                late[0] = 10_000.0
+
+        clock = time.monotonic
+        with mock.patch.object(gemini_review.codex_review, "prepare_review_send", return_value=release), \
+             mock.patch.object(gemini_review, "time", mock.Mock(wraps=time, monotonic=lambda: clock() + late[0])), \
+             self.assertRaisesRegex(gemini_task.TaskError, "timed out"):
+            self.review()
+        self.assertEqual(self.starts.read_text(), "x")
+        self.assertEqual((self.receipt()["gemini_starts"], len(self.receipt()["unchecked_steps"])), (1, 1))
+
+    def test_a_build_does_not_start_over_when_the_log_cannot_be_read(self):
+        self.skip_check(1)
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if str(path).endswith("gate-invocations.jsonl"):
+                raise PermissionError(path)
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(gemini_task.os, "lstat", lstat):
+            self.assertStoppedEarly(self.build)
+        self.assertEqual(self.starts.read_text(), "x")
+
+    def test_a_build_does_not_start_over_after_a_record_cut_short(self):
+        job = "next(p for p in __import__('pathlib').Path(os.getcwd()).parents if (p / 'receipt.json').exists())"
+        self.skip_check(1, f"open({job} / 'gate-invocations.jsonl', 'w').write('{{')\n")
+        self.assertStoppedEarly(self.build)
+        self.assertEqual(self.starts.read_text(), "x")
+
+    def test_a_build_does_not_start_over_once_the_check_has_run(self):
+        self.skip_check(1, "_run_pretool('read_file', {'Path': os.path.join(os.getcwd(), 'app.py')})\n")
+        self.assertStoppedEarly(self.build)
+        self.assertEqual(self.starts.read_text(), "x")
 
     def test_review_stops(self):
         (self.repo / "app.py").write_text("changed\n")
         _git(self.repo, "commit", "-qam", "change")
-        self.assertStoppedEarly(lambda: gemini_review.run_review(
+        self.assertStoppedEarly(self.review)
+        self.assertEveryTryKept(gemini_task.MAX_UNCHECKED_RESTARTS)
+
+    def review(self):
+        return gemini_review.run_review(
             brief=self.brief, repo=self.repo, base=self.base, head=_git(self.repo, "rev-parse", "HEAD"),
             task_root=self.tasks, gemini_bin=self.agy, classification="synthetic", author_provider="claude",
-            allowed_account_domains=("example.test",)))
+            allowed_account_domains=("example.test",))
+
+    def test_a_review_starts_over_when_the_check_had_not_loaded(self):
+        (self.repo / "app.py").write_text("changed\n")
+        _git(self.repo, "commit", "-qam", "change")
+        self.skip_check(1)
+        with mock.patch.object(gemini_review.codex_review, "prepare_review_send",
+                               return_value=mock.Mock()) as prepare:
+            self.review()
+        receipt = self.receipt()
+        self.assertEqual(receipt["status"], "complete")
+        self.assertEqual(len(self.assertEveryTryKept(1)), 1)
+        self.assertEqual(self.starts.read_text(), "xx")
+        self.assertEqual(prepare.call_count, 2)  # each send is checked on its own
+
+    def test_a_review_does_not_start_over_after_an_unchecked_change(self):
+        (self.repo / "app.py").write_text("changed\n")
+        _git(self.repo, "commit", "-qam", "change")
+        self.skip_check(1, "open('app.py', 'w').write('unchecked')\n")
+        self.assertStoppedEarly(self.review)
+        self.assertEqual(self.starts.read_text(), "x")
 
 
 if __name__ == "__main__":
