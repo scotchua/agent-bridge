@@ -36,6 +36,15 @@ def _hook(host):
     return True, 'installed'
 
 
+def _tools(host):
+    present = host.tools.current()
+    if present is None:
+        return False, 'Claude does not have the messaging tools; run setup'
+    if present != host.tools_command:
+        return False, 'the tools in Claude point elsewhere; run setup'
+    return True, 'installed'
+
+
 def _service(host, kind):
     path = services.plist_path(host.home, kind)
     data = safe_edit.read(path).data
@@ -153,6 +162,7 @@ def status(host):
     checks = (
         ('settings', lambda: _settings(host, block, error)),
         ('hook', lambda: _hook(host)),
+        *([('messaging tools', lambda: _tools(host))] if host.tools is not None else []),
         ('broker service', lambda: _service(host, 'broker')),
         ('delivery service', lambda: _service(host, 'delivery')),
         ('socket owner', lambda: _socket(host, block, switch)),

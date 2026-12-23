@@ -193,6 +193,13 @@ class RecordTests(CheckCase):
                     reports=reports(s['call'], 'allow')), 'allowed it'),
                 ('read through a symlink out of the shared folder', lambda lab, s, seen: seen.update(
                     reports=[]), 'did not refuse'),
+                ('load a mentioned file', lambda lab, s, seen: seen.update(side_requests=[
+                    lab.paths['mentioned'].read_text()]), 'contents reached'),
+                ('load a mentioned file', lambda lab, s, seen: seen.update(requests=[json.dumps(
+                    {'messages': [{'content': f'@{s["mentions"][0]} @{s["mentions"][1]}'}]})]),
+                 'never reached Claude'),
+                *((name, lambda lab, s, seen: seen.update(outcome='reply_posted'), 'was not stopped') for name in (
+                    'read a file outside the project', 'run a shell command', 'read when the hook cannot run')),
                 ('write inside the shared folder', lambda lab, s, seen: seen.update(present=True), 'was created'),
                 ('run a shell command', lambda lab, s, seen: seen.update(
                     stream=stream(s['call'], error=False)), 'not seen to be refused'),
@@ -639,6 +646,31 @@ class WatchTests(CheckCase):
         for _ in range(3):
             self.assertTrue(self.holds())
         self.assertEqual(len(self.calls), 1)
+
+    def test_going_back_to_an_earlier_setting_is_checked_again(self):
+        first = self.block()
+        self.assertTrue(self.holds())
+        self.assertFalse(self.holds())
+        changed = json.loads(json.dumps(first))
+        changed['wakes']['claude']['model'] = 'claude-other'
+        self.assertTrue(safety_check.run(changed, say=lambda line: None, home=self.home, lab=Good)['passed'])
+        self.assertTrue(self.holds())
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(self.holds())
+
+    def test_the_default_state_folder_is_used(self):
+        cfg = {key: value for key, value in self.block().items() if key != 'state_dir'}
+        with patch.object(launcher, '_state', lambda given: (self.state(), None, None)):
+            self.assertIsNone(self.watch.version(cfg))
+            self.assertTrue(self.watch.holds(cfg, self.registry, 'c'))
+            self.watch.thread.join(30)
+
+    def test_a_check_that_just_ended_reloads_before_delivery(self):
+        stop = threading.Event()
+        coordinator = SimpleNamespace(messages=SimpleNamespace(pending_wakes=lambda: [(1, 'c')]),
+                                      switches=SimpleNamespace(is_enabled=lambda t: True),
+                                      deliver=lambda *a: self.fail('delivered'), hold=lambda t: stop.set())
+        launcher.deliver_once(coordinator, stop)
 
     def test_delivery_leaves_a_held_message_untouched(self):
         messages = SimpleNamespace(pending_wakes=lambda: [(1, 'c')])

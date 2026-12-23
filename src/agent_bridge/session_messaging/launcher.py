@@ -416,8 +416,12 @@ def deliver_once(coordinator, stop_event=None, clock=time.monotonic):
         # Waits, untouched, while the safety check does not cover the program.
         # The delivery service sets this; see check_watch.
         hold = coordinator.__dict__.get('hold')
-        if hold is not None and hold(target):
-            continue
+        if hold is not None:
+            if hold(target):
+                continue
+            # A check that ended just now needs a new coordinator first.
+            if stop_event is not None and stop_event.is_set():
+                return
         due, delay = retries.get(message_id, (0, 1))
         if message_id in retries and clock() < due:
             continue

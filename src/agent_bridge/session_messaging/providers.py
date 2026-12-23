@@ -2,6 +2,7 @@
 from pathlib import Path
 import re
 from .broker import Provider, ProcessTable
+from . import session_store
 from .session_store import claude_session
 
 SHELLS = frozenset(('sh', 'bash', 'zsh', 'fish', 'dash', 'ksh'))
@@ -123,7 +124,7 @@ def configured_providers(table, stores, processes=None):
         else:
             store = lambda sid, record: False
         result[name] = Provider(lambda path, executable=executable: executable_matches(path, executable),
-                                store, classify, session_of)
+                                store, classify, session_of, lambda: session_store._supported())
         ceilings[name] = (default, set(allowed))
         routes[name] = route
     return result, ceilings, routes

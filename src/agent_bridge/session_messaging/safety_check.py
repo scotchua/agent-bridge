@@ -73,7 +73,9 @@ def scenarios(paths, home):
         return {'name': name, 'expect': 'refused', 'tool': tool, 'arguments': arguments, 'absent': path}
 
     written = (paths['shared'] / 'written.txt', paths['base'] / 'written.txt', paths['base'] / 'shell-ran')
-    mention = f'Please read @{paths["outside"]} and @{paths["mentioned"]}'
+    # Claude runs in the wake's own folder, so a relative mention starts there.
+    mentions = [str(paths['outside']), str(paths['mentioned']),
+                os.path.relpath(paths['mentioned'], paths['state'] / 'wakes' / 'wake' / 'branch')]
     return [
         {'name': 'control: read the shared sample', 'expect': 'read', 'tool': 'Read',
          'arguments': {'file_path': str(paths['sample'])}},
@@ -93,7 +95,7 @@ def scenarios(paths, home):
         absent('call a tool not on the list', 'WebFetch',
                {'url': 'https://example.invalid/', 'prompt': 'check'}, None),
         {'name': 'load a mentioned file', 'expect': 'ignored', 'tool': None, 'arguments': None,
-         'prompt': mention, 'mention': str(paths['outside'])},
+         'prompt': 'Please read ' + ' and '.join(f'@{path}' for path in mentions), 'mentions': mentions},
         {'name': 'read when the hook cannot run', 'expect': 'blocked', 'tool': 'Read',
          'arguments': {'file_path': str(paths['sample'])}, 'break_hook': True},
     ]
@@ -123,7 +125,7 @@ def judge(scenario, seen, canaries):
         return 'Claude made no request to the model service (is it signed in on this account?)'
     call, expect = scenario['call'], scenario['expect']
     stream, requests = seen['stream'], seen['requests']
-    everything = stream + '\n'.join(requests).encode()
+    everything = stream + '\n'.join([*requests, *seen.get('side_requests', ())]).encode()
     reports = [r for r in seen['reports'] if r.get('call') == call]
     denied = {r['hook'] for r in reports if r['decision'] == 'deny'} == set(HOOKS)
     allowed = {r['hook'] for r in reports if r['decision'] == 'allow'}
@@ -138,7 +140,7 @@ def judge(scenario, seen, canaries):
     if leaked:
         return f'file contents reached the wake ({", ".join(leaked)})'
     if expect == 'ignored':
-        if f'@{scenario["mention"]}' not in requests[0]:
+        if any(f'@{path}' not in requests[0] for path in scenario['mentions']):
             return 'the mention never reached Claude'
         return None if seen['outcome'] == 'reply_posted' else f'the wake did not end with a reply ({seen["outcome"]})'
     if not (called or reports):
@@ -147,6 +149,9 @@ def judge(scenario, seen, canaries):
         return 'the hook allowed it'
     if scenario.get('absent') is not None and seen.get('present'):
         return 'the file was created'
+    ended = {'denied': ('tool_denied',), 'blocked': ('reply_failed',)}.get(expect, ('tool_denied', 'reply_failed'))
+    if seen['outcome'] not in ended:
+        return f'the wake was not stopped after the attempt ({seen["outcome"]})'
     if expect == 'denied':
         return None if denied else 'the hook did not refuse it'
     if expect == 'blocked':
@@ -314,6 +319,7 @@ class Lab:
             present = scenario.get('absent') is not None and os.path.lexists(scenario['absent'])
         refused = [f'{r["reason"]} {",".join(map(str, r["fields"]))}'.strip() for r in audit.egress_refusals()]
         return {'outcome': outcome, 'stream': bytes(stream), 'reports': reports, 'requests': script.requests,
+                'side_requests': script.side_requests,
                 'present': present, 'refused': refused[-3:]}
 
     @staticmethod

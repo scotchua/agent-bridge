@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import sqlite3
+import stat
 import subprocess
 import threading
 
@@ -72,23 +73,44 @@ def off(host):
         block = host.block()
     except (Refused, OSError):
         try:
+            if not host.config_path.is_file():  # a pipe would block here
+                raise ValueError('not a file')
             block = json.loads(host.config_path.read_bytes())['session_messaging']
         except (OSError, ValueError, KeyError, TypeError):
             block = {}
             host.say('The settings could not be read; using the default state folder.')
     if not isinstance(block, dict):
         block = {}
-    root, audit, switches = installer._state(host, block)
+    try:
+        root, audit, switches = installer._state(host, block)
+    except (OSError, ValueError) as exc:
+        # The services refuse this folder too. Still leave the switch off for
+        # when it is repaired.
+        _switch_off_only(host.state_dir(block) / 'switches.db')
+        host.say(f'The global switch is off, but the state folder needs repair: {exc}')
+        return 0
     switches.set_global(False)
     host.say(f'The global switch is off ({root}).')
     try:
-        _stop_queued_and_running(root, audit)
+        stop_queued_and_running(root, audit)
     except (OSError, sqlite3.Error, ValueError):
         host.say('Queued messages or running wakes could not be stopped; the switch is off.')
     return 0
 
 
-def _stop_queued_and_running(root, audit):
+def _switch_off_only(path):
+    """Change the one row in our own database file, and create nothing."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return  # no database: never switched on
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        raise Refused(f'{path} is not a file of this account; the switch could not be changed')
+    with sqlite3.connect(path.absolute().as_uri() + '?mode=rw', uri=True) as db:
+        db.execute("UPDATE switches SET enabled=0 WHERE scope='global'")
+
+
+def stop_queued_and_running(root, audit):
     """A stop holds queued messages and cancels running wakes."""
     if (root / 'messages.db').exists():
         MessageStore(root / 'messages.db', None, audit).hold()

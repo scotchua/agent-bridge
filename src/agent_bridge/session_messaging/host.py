@@ -62,6 +62,7 @@ class Host:
     rows: object = process_rows
     pid: int = field(default_factory=os.getpid)
     durable: object = None
+    tools: object = None  # claude_tools.ClaudeTools, or None to leave Claude's tools alone
     packaged: bool = False
 
     def __post_init__(self):
@@ -81,6 +82,10 @@ class Host:
     @property
     def program(self):
         return self.repo / 'bin' / 'agent-bridge'
+
+    @property
+    def tools_command(self):
+        return [self.python, str(self.repo / 'peer_bridge.py'), '--caller', 'claude', 'mcp']
 
     @property
     def claude_settings(self):
@@ -163,7 +168,9 @@ class Host:
         # .codex, .ssh, .config, the keychains), so this is often the only check.
         protected = [self.home / name for name in
                      ('.claude', '.codex', '.gemini', '.ssh', '.config', '.agent-bridge', 'Library/Keychains',
-                      '.aws', '.azure', '.gnupg', '.kube', '.docker', '.netrc', '.local/share/claude')]
+                      '.aws', '.azure', '.gnupg', '.kube', '.docker', '.netrc', '.local/share/claude',
+                      '.git-credentials', '.npmrc', '.pypirc', 'Library/Application Support/Claude',
+                      'Library/Cookies')]
         # The checkout's config folder holds the settings this check protects.
         protected += [self.repo / 'config', self.state_dir(block), self.socket(block).parent]
         for private in protected:
@@ -178,6 +185,8 @@ class Host:
 def real_host():
     from .. import config, packaged
     from .services import LaunchctlManager
-    return Host(home=install_paths.account_home(), repo=config.REPO_ROOT,
+    from .claude_tools import ClaudeTools
+    home = install_paths.account_home()
+    return Host(home=home, repo=config.REPO_ROOT, tools=ClaudeTools(home),
                 config_path=config.local_config_path(), python=sys.executable,
                 manager=LaunchctlManager(os.geteuid()), packaged=packaged.enabled())

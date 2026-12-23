@@ -104,6 +104,18 @@ class _Until:
         return self.stop.is_set() or self.changed()
 
 
+def _at_most_every(seconds, check, clock=time.monotonic):
+    """``check``, run again only once its last answer is this old."""
+    answer, due = False, clock() + seconds
+
+    def cached():
+        nonlocal answer, due
+        if clock() >= due:
+            answer, due = check(), clock() + seconds
+        return answer
+    return cached
+
+
 def last_block_path(state_dir):
     return os.path.join(state_dir, HOST_DIR, 'last-block.json')
 
@@ -144,9 +156,16 @@ def clear_stale_socket(path):
         probe.settimeout(2)
         try:
             probe.connect(os.fspath(path))
-        except ConnectionRefusedError:
-            os.unlink(path)
+        except FileNotFoundError:
             return True
+        except ConnectionRefusedError:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            return True
+        except OSError:
+            return False  # something may be there, only slow; look again later
     return False
 
 
@@ -171,7 +190,7 @@ def read_state(state_dir, name):
 
 
 def run_broker(stop, load, say, *, poll=5.0):
-    """Serve registrations once the global switch is on. ``load`` returns the
+    """Serve registrations while the global switch is on. ``load`` returns the
     current (settings, local_first_min_bytes). While another broker holds the
     socket, wait for it instead of exiting, which launchd would not restart."""
     from . import launcher
@@ -181,10 +200,15 @@ def run_broker(stop, load, say, *, poll=5.0):
         if cfg.get('enabled') is not True:
             say('session messaging is disabled')
             return 0
-        if not launcher._allowed(cfg):
+        allowed = launcher._allowed(cfg)
+        state_dir = launcher._state(cfg)[0]
+        if not allowed:
+            if last not in (None, 'idle'):
+                last = 'idle'
+                _set_state(state_dir, 'broker', last)
+                say('switched off; not listening')
             stop.wait(poll)
             continue
-        state_dir = launcher._state(cfg)[0]
         if not clear_stale_socket(cfg['socket']):
             if last != 'waiting':
                 last = 'waiting'
@@ -193,10 +217,12 @@ def run_broker(stop, load, say, *, poll=5.0):
             stop.wait(RETRY_SECONDS)
             continue
         broker = launcher.build_broker(cfg, minimum, include_wakes=False)
-        _set_state(state_dir, 'broker', 'listening')
+        last = 'listening'
+        _set_state(state_dir, 'broker', last)
         say('broker listening')
-        launcher.serve_broker(broker, cfg, stop)
-        return 0
+        # Asked about five times a second, so the files are read less often.
+        launcher.serve_broker(broker, cfg, _Until(stop, _at_most_every(
+            1.0, lambda: load()[0] != cfg or not broker.switches.global_enabled())))
     return 0
 
 

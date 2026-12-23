@@ -196,7 +196,8 @@ class ProcessRunner:
 
     def _protected_paths(self):
         return tuple(self.home / name for name in (
-            '.codex', '.claude', '.claude.json', 'Library/Keychains', '.ssh', '.config'))
+            '.codex', '.claude', '.claude.json', 'Library/Keychains', '.ssh', '.config',
+            'Library/Application Support/Claude'))
 
     def provider_executable(self, launch):
         executable = self.executables.get(launch.provider)

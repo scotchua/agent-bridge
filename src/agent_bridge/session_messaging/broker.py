@@ -17,6 +17,9 @@ import inspect
 MODES = frozenset(('desktop', 'tui', 'headless', 'resume', 'nested'))
 # How long an unconfirmed announcement holds its session open.
 ANNOUNCEMENT_SECONDS = 30
+# A process that is just starting or exiting can be unreadable for a moment.
+SCAN_LOOKS, SCAN_PAUSE = 5, 0.05
+PASSING = frozenset(('unreadable_executable', 'unreadable_process', 'process_changed'))
 
 
 @dataclass(frozen=True)
@@ -206,7 +209,9 @@ class ProcessTable:
         if args is None:
             return None
         argc, _, parts = args
-        if argc <= 0 or len(parts) <= argc or any(not x for x in parts[:argc]):
+        # An empty argument is valid (claude --setting-sources ''), but an
+        # empty argv[0] means there was nothing to read.
+        if argc <= 0 or len(parts) <= argc or not parts[0]:
             return None
         return Process(pid, info.prefix[4], f'{info.sec}.{info.usec:06d}', os.fsdecode(path.value), tuple(os.fsdecode(x) for x in parts[:argc]), cwd)
 
@@ -236,6 +241,8 @@ class Provider:
     # Optional callable(process) -> the session id the provider itself records
     # for that live process, or None when it cannot say.
     session_of: object = None
+    # Whether session_of can work here at all. False holds every wake back.
+    available: object = lambda: True
 
 
 def bind_permissions_plan(path, socket_group=None):
@@ -262,7 +269,7 @@ class IdentityBroker:
         self.wake_exempt = lambda pid, start: False
         # (pid or None, fixed reason code) behind the last 'unknown' owner.
         self.last_block = None
-        self.clock = time.time
+        self.clock, self.sleep = time.time, time.sleep
         from .providers import non_interactive
         self.non_interactive = non_interactive
         self._cancel_requested = set()
@@ -302,14 +309,26 @@ class IdentityBroker:
             if len(chain) < 2 or not (name := self._provider(chain[1])):
                 return self._refuse('invalid', session_id)
             index, process = 1, chain[1]
-            if not process.cwd or not os.path.isabs(process.cwd) or os.path.normpath(process.cwd) == '/':
-                return self._refuse('invalid', session_id)
-            old = self.registry.lookup_session_by_pid(process.pid)
             provider = self.providers[name]
             current = self._session_of(provider, process)
             # /resume keeps the process, and its record still names the old
             # session while the hook runs.
             unconfirmed = provider.session_of is not None and current != session_id
+            # Before any refusal below: a person may be opening this session
+            # in a way that cannot register, and a wake must still give way.
+            # This grants nothing, so an unverified launch counts too.
+            self._last_lease = False
+            if provider.session_of is not None:
+                try:
+                    if unconfirmed:
+                        self._announce(name, process, hook_pid, session_id)
+                    else:
+                        self._probe_wake(name, process, session_id)
+                except Exception:
+                    return self._refuse('invalid', session_id)
+            if not process.cwd or not os.path.isabs(process.cwd) or os.path.normpath(process.cwd) == '/':
+                return self._refuse('invalid', session_id)
+            old = self.registry.lookup_session_by_pid(process.pid)
             same = old is not None and old.provider_start == process.start
             # The same process under a new id (/clear, /resume) is possible only
             # where the provider records which session a process holds.
@@ -322,9 +341,7 @@ class IdentityBroker:
                 if mode is None:
                     return self._refuse('unverified_launch_mode', session_id)
                 if unconfirmed:
-                    self._refuse('suspected_forgery' if same else 'unknown_session', session_id)
-                    self._announce(name, process, hook_pid, session_id)
-                    return False
+                    return self._refuse('suspected_forgery' if same else 'unknown_session', session_id)
                 record = SessionRecord(name, session_id, process.pid, hook_pid, process.executable, process.cwd, process.start)
                 # Security: the store check receives the provider process and
                 # must confirm the session belongs to it, not merely exists.
@@ -335,12 +352,25 @@ class IdentityBroker:
                 return self._refuse('invalid', session_id)
             if old and replaces is None:
                 self.registry.remove_stale_pid(process.pid, old.provider_start)
-            registered = self.registry.register(record, verified_mode=(name, mode), replaces=replaces)
+            registered = self.registry.register(record, verified_mode=(name, mode), replaces=replaces,
+                                                moved=self._moved)
             # S1R-3: probe the lease for any verified provider process, even
             # when the wake's own session row blocks this registration. A
             # human opening the session cancels the automatic wake.
-            self._probe_wake(name, process, session_id)
+            if provider.session_of is None:
+                self._probe_wake(name, process, session_id)
             return registered
+
+    def _moved(self, record):
+        """True only when the row's own live process now holds another session."""
+        provider = self.providers.get(record.provider)
+        process = self.processes.get(record.provider_pid)
+        if provider is None or process is None or process.start != record.provider_start:
+            return False
+        current = self._session_of(provider, process)
+        again = self.processes.get(record.provider_pid)
+        return (current is not None and current != record.session_id
+                and again is not None and again.start == record.provider_start)
 
     def _verified_mode(self, name, process, ancestors):
         """The launch mode, only when its path is verified; otherwise None."""
@@ -401,6 +431,8 @@ class IdentityBroker:
                 continue
             old = self.registry.lookup_session_by_pid(process.pid)
             same = old is not None and old.provider_start == process.start
+            if same and old.provider != name:
+                continue
             if same and old.session_id == note.session_id:
                 self.registry.drop_announcement(note)
                 continue
@@ -415,7 +447,8 @@ class IdentityBroker:
             if old and not same:
                 self.registry.remove_stale_pid(process.pid, old.provider_start)
             # Also removes the announcement, in the same transaction.
-            self.registry.register(record, verified_mode=(name, mode), replaces=old if same else None)
+            self.registry.register(record, verified_mode=(name, mode), replaces=old if same else None,
+                                   moved=self._moved)
 
     def _announced(self, target):
         """'open' or 'unknown' while a fresh announcement names the target,
@@ -487,54 +520,74 @@ class IdentityBroker:
         if provider is None or self.registry.lookup_session(target.session_id) != target:
             return self._blocked(None, 'target_unverified')
         try:
+            # Without the provider's own live record there is nothing to tell
+            # a closed session from an open one, except a check of the row.
+            usable = (provider.available() is True if provider.session_of is not None
+                      else provider.store(target.session_id, target))
+        except Exception:
+            usable = False
+        if not usable:
+            return self._blocked(None, 'target_unverified')
+        try:
             announced = self._announced(target)
         except Exception:
             return self._blocked(None, 'check_failed')
         if announced is not None:
             return announced
         for pid in enumerate_pids():
-            path = self.processes.executable(pid)
-            if path is None:
-                if self.processes.may_be_local(pid) and not self._harmless_without_path(provider, pid):
-                    return self._blocked(pid, 'unreadable_executable')
-                continue
-            if not provider.matches(path):
-                continue
-            process = self.processes.get(pid)
-            if process is None or process.executable != path or process.pid != pid:
-                return self._blocked(pid, 'unreadable_process')
-            session_id = self._session_of(provider, process)
-            if session_id is not None:
-                again = self.processes.get(pid)
-                if again is None or (again.pid, again.start, again.executable) != (pid, process.start, path):
-                    return self._blocked(pid, 'process_changed')
-                if session_id == target.session_id:
-                    return 'open'
-                continue
-            record = self.registry.lookup_session_by_pid(pid)
-            reason = None
-            if record is None:
-                reason = 'unregistered'
-            elif (record.provider != target.provider or record.provider_start != process.start
-                    or record.launch_path != path):
-                reason = 'registration_mismatch'
-            else:
-                try:
-                    if not provider.store(record.session_id, record):
-                        reason = 'session_unconfirmed'
-                except Exception:
-                    reason = 'check_failed'
-            if reason is None:
-                if record.session_id == target.session_id:
-                    return 'open'
-                continue
-            try:
-                exempt = self.wake_exempt(pid, process.start) is True
-            except Exception:
-                exempt = False
-            if not exempt:
-                return self._blocked(pid, reason)
+            # Every look judges the pid afresh, so one that is gone, or that
+            # another program now has, is judged as what it is.
+            for look in range(SCAN_LOOKS):
+                if look:
+                    self.sleep(SCAN_PAUSE)
+                finding = self._scan(provider, target, pid)
+                if finding not in PASSING:
+                    break
+            if finding == 'open':
+                return 'open'
+            if finding is not None:
+                return self._blocked(pid, finding)
         return 'closed'
+
+    def _scan(self, provider, target, pid):
+        """None when this process does not hold the target, 'open' when it
+        does, else the reason that cannot be told."""
+        path = self.processes.executable(pid)
+        if path is None:
+            if self.processes.may_be_local(pid) and not self._harmless_without_path(provider, pid):
+                return 'unreadable_executable'
+            return None
+        if not provider.matches(path):
+            return None
+        process = self.processes.get(pid)
+        if process is None or process.executable != path or process.pid != pid:
+            return 'unreadable_process'
+        session_id = self._session_of(provider, process)
+        if session_id is not None:
+            again = self.processes.get(pid)
+            if again is None or (again.pid, again.start, again.executable) != (pid, process.start, path):
+                return 'process_changed'
+            return 'open' if session_id == target.session_id else None
+        record = self.registry.lookup_session_by_pid(pid)
+        reason = None
+        if record is None:
+            reason = 'unregistered'
+        elif (record.provider != target.provider or record.provider_start != process.start
+                or record.launch_path != path):
+            reason = 'registration_mismatch'
+        else:
+            try:
+                if not provider.store(record.session_id, record):
+                    reason = 'session_unconfirmed'
+            except Exception:
+                reason = 'check_failed'
+        if reason is None:
+            return 'open' if record.session_id == target.session_id else None
+        try:
+            exempt = self.wake_exempt(pid, process.start) is True
+        except Exception:
+            exempt = False
+        return None if exempt else reason
 
     def identity(self, caller_pid):
         chain = list(self._chain(caller_pid))
@@ -585,6 +638,11 @@ class IdentityBroker:
                 from .mcp_tools import tools
                 args = request.get('arguments', {})
                 if not isinstance(args, dict):
+                    return {'ok': False}
+                # "off" holds what is queued; nothing may be queued after it.
+                switches = getattr(self, 'switches', None)
+                if (switches is not None and action in ('send_session_message', 'reply_session_message')
+                        and not switches.global_enabled()):
                     return {'ok': False}
                 if action == 'register_session' and not self.providers[record.provider].store(record.session_id, record):
                     return {'ok': False}

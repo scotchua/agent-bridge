@@ -14,7 +14,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from agent_bridge.session_messaging import (controls, install_paths, installer, launcher, safe_edit,
+from agent_bridge.session_messaging import (claude_tools, controls, install_paths, installer, launcher, safe_edit,
                                             services)
 from agent_bridge.session_messaging.broker import Process
 from agent_bridge.session_messaging.claude_egress import claude_egress
@@ -289,6 +289,15 @@ class UninstallTests(HostCase):
         self.uninstall()
         self.assertFalse(self.settings.exists())
 
+    def test_running_wakes_are_stopped_before_the_services(self):
+        self.setup_done()
+        order = []
+        self.manager.unload = lambda label: order.append(label)
+        with patch.object(controls, 'stop_queued_and_running', lambda root, audit: order.append('stop')):
+            self.uninstall()
+        self.assertEqual(order[0], 'stop')
+        self.assertEqual(len(order), 3)
+
     def test_delete_data(self):
         self.setup_done()
         self.uninstall(delete_data=True)
@@ -314,6 +323,76 @@ class UninstallTests(HostCase):
         self.uninstall()
         self.assertEqual(self.settings.read_bytes(), ORIGINAL)
         self.assertFalse(services.plist_path(self.home, 'broker').exists())
+
+
+class FakeTools:
+    def __init__(self, present=None):
+        self.present, self.calls = present, []
+
+    def program(self):
+        return '/claude'
+
+    def current(self):
+        return self.present
+
+    def add(self, command):
+        self.calls.append('add')
+        self.present = command
+
+    def remove(self):
+        self.calls.append('remove')
+        self.present = None
+
+
+class ToolsTests(HostCase):
+    def test_setup_adds_and_uninstall_removes_the_tools(self):
+        tools = FakeTools()
+        self.assertEqual(installer.setup(self.host(tools=tools)), 0)
+        self.assertEqual(tools.present, [sys.executable, str(self.repo / 'peer_bridge.py'),
+                                         '--caller', 'claude', 'mcp'])
+        again = self.host(tools=tools)
+        self.assertEqual(installer.setup(again), 0)
+        self.assertIn('Nothing to change.', again.stdout.getvalue())
+        self.assertEqual(installer.uninstall(self.host(tools=tools)), 0)
+        self.assertEqual((tools.present, tools.calls), (None, ['add', 'remove']))
+
+    def test_a_moved_checkout_replaces_only_its_own_entry(self):
+        tools = FakeTools()
+        installer.setup(self.host(tools=tools))
+        self.assertEqual(installer.setup(self.host(tools=tools, python='/bin/sh')), 0)
+        self.assertEqual(tools.calls, ['add', 'remove', 'add'])
+        self.assertEqual(tools.present[0], '/bin/sh')
+
+    def test_other_tools_of_that_name_are_left_alone(self):
+        tools = FakeTools(['/other'])
+        with self.assertRaises(safe_edit.Refused):
+            installer.setup(self.host(tools=tools))
+        self.assertEqual(installer.uninstall(self.host(tools=tools)), 0)
+        self.assertEqual((tools.present, tools.calls), (['/other'], []))
+
+    def test_claude_itself_changes_its_file(self):
+        document, seen = self.home / '.claude.json', []
+
+        def run(argv, **options):
+            seen.append(argv)
+            self.assertEqual(set(options['env']), {'HOME', 'PATH'})
+            if argv[2] == 'add':
+                document.write_text(json.dumps({'mcpServers': {claude_tools.NAME: {
+                    'type': 'stdio', 'command': argv[7], 'args': argv[8:], 'env': {}}}}))
+            return subprocess.CompletedProcess(argv, 0, b'', b'')
+
+        tools = claude_tools.ClaudeTools(self.home, run)
+        self.assertIsNone(tools.current())
+        tools.add(['/py', 'x.py', 'mcp'])
+        self.assertEqual(seen, [[str(self.claude), 'mcp', 'add', '--scope', 'user', 'session-messaging', '--',
+                                 '/py', 'x.py', 'mcp']])
+        document.write_text('{"mcpServers": {}}')
+        with self.assertRaises(RuntimeError):
+            claude_tools.ClaudeTools(self.home, lambda argv, **options: subprocess.CompletedProcess(
+                argv, 0, b'', b'')).add(['/py'])
+        document.write_text('not json')
+        with self.assertRaises(safe_edit.Refused):
+            tools.current()
 
 
 class BackupTests(HostCase):
@@ -410,12 +489,47 @@ class RetryTests(HostCase):
         server.bind(cfg['socket'])
         server.listen(8)
         stop = Stop(lambda count: server.close() if count == 3 else None)
-        with patch.object(launcher, 'build_broker') as build, patch.object(launcher, 'serve_broker') as serve:
+        with patch.object(launcher, 'build_broker') as build, \
+             patch.object(launcher, 'serve_broker', side_effect=lambda *args: stop.set()) as serve:
             self.assertEqual(services.run_broker(stop, lambda: (cfg, 1), said.append), 0)
         self.assertEqual((build.call_count, serve.call_count), (1, 1))
         self.assertEqual(stop.waits, [30.0, 30.0, 30.0])
         self.assertEqual(len(said), 2, said)
         self.assertEqual(said[1], 'broker listening')
+
+    def test_broker_stops_listening_while_switched_off(self):
+        cfg, said, served = self.config(), [], []
+        switches = launcher._state(cfg)[2]
+        switches.approval_verifier = lambda ref: True
+
+        def serve(broker, cfg, until):
+            served.append(until.is_set())
+            if len(served) == 2:
+                stop.set()
+                return
+            switches.set_global(False)
+            while not until.is_set():
+                pass
+        # Switched on again while it waits.
+        stop = Stop(lambda count: switches.set_global(True, 'test') if count == 2 else None)
+        with patch.object(services, '_at_most_every', lambda seconds, check: check), \
+             patch.object(launcher, 'serve_broker', side_effect=serve):
+            self.assertEqual(services.run_broker(stop, lambda: (cfg, 8000), said.append), 0)
+        self.assertEqual(served, [False, False])
+        self.assertEqual(said, ['broker listening', 'switched off; not listening', 'broker listening'])
+        self.assertEqual(stop.waits, [5.0, 5.0])
+
+    def test_a_check_is_repeated_only_after_its_time(self):
+        now, calls = [0.0], []
+        cached = services._at_most_every(1.0, lambda: calls.append(1) or len(calls) > 1, clock=lambda: now[0])
+        self.assertFalse(cached())
+        now[0] = 1.0
+        self.assertFalse(cached())
+        now[0] = 1.5
+        self.assertFalse(cached())
+        self.assertEqual(len(calls), 1)
+        now[0] = 2.0
+        self.assertTrue(cached())
 
     def test_setup_starts_a_loaded_service_that_is_not_running(self):
         self.setup_done()
@@ -437,12 +551,16 @@ class FolderTests(HostCase):
             folder = self.home / name
             folder.mkdir(parents=True, exist_ok=True)
             self.refused(folder)
+        self.refused(self.home / 'Library')  # above the desktop app's data
+        for name in ('Library/Application Support/Claude', 'Library/Cookies'):
+            (self.home / name).mkdir(parents=True)
+            self.refused(self.home / name)
         self.refused(self.home / '.local')  # holds the program versions
         self.refused(self.repo / 'config')
         self.refused(self.repo)  # holds config/local.json
 
     def test_a_private_folder_reached_through_a_link(self):
-        for name in ('.aws', '.netrc'):
+        for name in ('.aws', '.netrc', '.git-credentials', '.npmrc', '.pypirc'):
             target = self.home / 'dotfiles' / name.lstrip('.')
             target.parent.mkdir(exist_ok=True)
             target.mkdir() if name == '.aws' else target.write_text('x')
@@ -472,6 +590,33 @@ class ControlTests(HostCase):
             self.assertEqual(db.execute('SELECT held FROM messages').fetchone(), (1,))
         self.assertEqual([r['reason'] for r in audit.records() if r['event'] == 'switch_change'],
                          ['on', 'off'])
+
+    def test_off_works_when_the_settings_or_state_folder_are_bad(self):
+        self.setup_done()
+        self.assertEqual(controls.on(self.host(answer='turn on')), 0)
+        stray = self.state() / 'stray'
+        stray.symlink_to(self.root)
+        host = self.host()
+        self.assertEqual(controls.off(host), 0)
+        self.assertFalse(installer.switch_on(self.state()))
+        self.assertIn('needs repair', host.stdout.getvalue())
+        stray.unlink()
+        self.assertEqual(controls.on(self.host(answer='turn on')), 0)
+        config = self.repo / 'config' / 'local.json'
+        config.unlink()
+        os.mkfifo(config)
+        self.assertEqual(controls.off(self.host()), 0)
+        self.assertFalse(installer.switch_on(self.state()))
+
+    def test_nothing_is_queued_while_switched_off(self):
+        self.setup_done()
+        broker = launcher.build_broker(self.block(), 8000, include_wakes=False)
+        broker.identity = lambda pid: type('R', (), {'provider': 'claude', 'session_id': 's'})()
+        request = {'action': 'send_session_message', 'arguments': {
+            'target': 't', 'body': 'b', 'classification': 'synthetic', 'thread': 'x', 'kind': 'question'}}
+        with patch('agent_bridge.session_messaging.mcp_tools.tools') as tools:
+            self.assertEqual(broker.dispatch(1, request), {'ok': False})
+            tools.assert_not_called()
 
     def test_allow_and_remove_folder(self):
         config = self.repo / 'config' / 'local.json'
@@ -600,6 +745,15 @@ class ServiceTests(HostCase):
             self.assertFalse(services.clear_stale_socket(path))
         self.assertTrue(services.clear_stale_socket(path))
         self.assertFalse(os.path.exists(path))
+
+    def test_a_slow_or_vanished_socket_does_not_stop_the_service(self):
+        path = str(self.root / 'b.sock')
+        for error, free in ((TimeoutError(), False), (FileNotFoundError(), True)):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                server.bind(path)
+                with patch.object(services.socket.socket, 'connect', side_effect=error, create=True):
+                    self.assertIs(services.clear_stale_socket(path), free)
+            os.unlink(path)
 
     def test_broker_waits_while_off_and_ends_when_disabled(self):
         states = iter([({'enabled': True, 'state_dir': str(self.root / 's')}, 1), ({}, 1)])

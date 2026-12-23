@@ -50,10 +50,12 @@ class Script:
     def __init__(self, call=None, tool=None, arguments=None):
         self.call, self.tool, self.arguments = call, tool, arguments
         self.requests = []  # request bodies of the wake's own conversation
+        self.side_requests = []  # any others, which must not leak either
 
     def _block(self, request):
         offered = {t.get('name') for t in request.get('tools', ()) if isinstance(t, dict)}
         if 'Read' not in offered:
+            self.side_requests.append(json.dumps(request, ensure_ascii=False))
             return {'type': 'text', 'text': 'ok'}  # a side request, not the conversation
         self.requests.append(json.dumps(request, ensure_ascii=False))
         if self.tool is not None and not _tool_results(request):

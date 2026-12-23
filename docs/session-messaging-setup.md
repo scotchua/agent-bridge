@@ -24,6 +24,9 @@ It lists every change and waits for a typed `yes`.
   order stay. A dated backup (mode 0600) from before setup is never deleted by
   setup; if the file changed between runs, the newest later copy is kept too.
   Uninstall names every backup it leaves behind.
+- The `session-messaging` tools in Claude Code, for every project, added with
+  `claude mcp add`. Sessions use them to register, send, read and reply. Setup
+  stops if other tools already have that name. Uninstall removes only its own.
 - Two per-user launchd services: the broker and the delivery loop. They run as
   you, start at sign-in, restart after a crash, and write capped logs in the
   state folder under `host/`.

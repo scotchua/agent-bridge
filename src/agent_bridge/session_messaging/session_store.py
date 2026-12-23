@@ -56,6 +56,8 @@ def _read_record(home, pid):
     """The record's bytes, reached without following any link, or None."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     descriptors = []
+    if not os.path.isabs(home):
+        return None
     try:
         descriptors.append(os.open(home, flags | os.O_DIRECTORY))
         if not _private(os.fstat(descriptors[-1]), stat.S_ISDIR):

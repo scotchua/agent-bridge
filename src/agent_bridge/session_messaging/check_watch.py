@@ -15,7 +15,9 @@ class Watch:
         self.say, self.home = say, home
         self.run = run
         self.thread = None
-        self.tried = None  # the last attempt that stored no result
+        # The last attempt, and the stored result it left. The same attempt is
+        # made again only once something else has stored another result.
+        self.tried = self.left = None
 
     def _home(self):
         if self.home is None:
@@ -25,7 +27,12 @@ class Watch:
 
     def version(self, cfg):
         """Changes when a new result is written, so the worker reloads it."""
-        return check_result.stamp(cfg['state_dir']) if cfg.get('state_dir') else None
+        return check_result.stamp(self._root(cfg))
+
+    @staticmethod
+    def _root(cfg):
+        from . import launcher
+        return str(launcher._state(cfg)[0])  # also when it is the default folder
 
     def holds(self, cfg, registry, target):
         """True while a message for this Claude session must wait."""
@@ -35,7 +42,7 @@ class Watch:
             return False
         if self.thread is not None and self.thread.is_alive():
             return True
-        root, home = os.path.realpath(cfg['state_dir']), self._home()
+        root, home = self._root(cfg), self._home()
         program = check_result.program(home, entry)
         if program is None:
             return True
@@ -49,12 +56,12 @@ class Watch:
                 and (check_result.covered(result, folder) or not os.path.isdir(folder))):
             return False
         attempt = program, current, folder, check_result.identity(cfg)
-        if attempt != self.tried and not check_result.running(root):
+        if (attempt, check_result.stamp(root)) != (self.tried, self.left) and not check_result.running(root):
             self.tried = attempt
-            self._start(cfg, folder)
+            self._start(cfg, folder, root)
         return True
 
-    def _start(self, cfg, folder):
+    def _start(self, cfg, folder, root):
         run = self.run
         if run is None:
             from .safety_check import run
@@ -65,6 +72,8 @@ class Watch:
             except Exception as exc:
                 self.say(f'the safety check could not run ({type(exc).__name__}); Claude wakes stay held')
                 return
+            finally:
+                self.left = check_result.stamp(root)
             if not result.get('stored', True):
                 self.tried = None  # nothing was concluded; look again
             self.say('the safety check passed' if result['passed'] else

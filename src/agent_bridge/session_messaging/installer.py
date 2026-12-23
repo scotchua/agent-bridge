@@ -304,6 +304,15 @@ def setup(host, folders=(), *, dry_run=False):
             lines.append(f'Restart the per-user service {label}: it is loaded but not running.')
             changes[kind] = (snapshot, wanted, write, state)
 
+    if host.tools is not None:
+        present, wanted = host.tools.current(), host.tools_command
+        if present not in (None, wanted, (prior.get('tools') or {}).get('command')):
+            raise Refused('Claude already has other tools named session-messaging, which setup did not add')
+        if present != wanted and host.tools.program() is not None:
+            lines.append('Add the session-messaging tools to Claude Code for every project (with "claude mcp add"):\n  '
+                         + ' '.join(map(shlex.quote, wanted)))
+            changes['tools'] = present
+
     if not lines:
         host.say('Nothing to change.')
         return 0
@@ -344,6 +353,8 @@ def setup(host, folders=(), *, dry_run=False):
         if kind in changes:
             receipt['services'][kind] = {'label': label, 'path': changes[kind][0].path,
                                          'sha': safe_edit.digest(changes[kind][1])}
+    if 'tools' in changes:
+        receipt['tools'] = {'command': host.tools_command}
     write_receipt(state_dir, receipt)  # before the changes, so uninstall can undo a partial run
 
     try:
@@ -363,6 +374,10 @@ def setup(host, folders=(), *, dry_run=False):
                 os.makedirs(os.path.dirname(snapshot.path), exist_ok=True)
                 safe_edit.write(snapshot, data, mode=0o644)
             host.manager.load(label, snapshot.path)
+        if 'tools' in changes:
+            if changes['tools'] is not None:
+                host.tools.remove()
+            host.tools.add(host.tools_command)
     except (OSError, RuntimeError, subprocess.SubprocessError, Refused) as exc:
         host.say(f'Setup stopped part way: {exc}\nRun "agent-bridge session-messaging uninstall" to undo it.')
         return 1
@@ -428,6 +443,12 @@ def uninstall(host, *, delete_data=False, dry_run=False):
             lines.append(planned[0])
             plan['claude'] = (settings, planned[1])
 
+    if host.tools is not None:
+        present = host.tools.current()
+        if present is not None and present in (host.tools_command, (prior.get('tools') or {}).get('command')):
+            lines.append('Remove the session-messaging tools from Claude Code (with "claude mcp remove").')
+            plan['tools'] = True
+
     record = prior.get('config')
     if record and config.data is not None:
         def merged():
@@ -468,8 +489,16 @@ def uninstall(host, *, delete_data=False, dry_run=False):
     if not host.confirm('yes'):
         return 1
 
-    if plan.get('switch'):
-        _state(host, block)[2].set_global(False)
+    if data_dir.is_dir():
+        from .controls import stop_queued_and_running
+        root, audit, switches = _state(host, block)
+        if plan.get('switch'):
+            switches.set_global(False)
+        # A running wake ends here, not when launchd kills its service.
+        try:
+            stop_queued_and_running(root, audit)
+        except (OSError, sqlite3.Error, ValueError):
+            host.say('Queued messages or running wakes could not be stopped first.')
     for kind, label in services.LABELS.items():
         if kind not in plan:
             continue
@@ -478,6 +507,11 @@ def uninstall(host, *, delete_data=False, dry_run=False):
             host.manager.unload(label)
         if snapshot is not None:
             safe_edit.remove(snapshot)
+    if plan.get('tools'):
+        try:
+            host.tools.remove()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            host.say(f'{exc}. Remove them with: claude mcp remove --scope user session-messaging')
     for name in ('claude', 'config'):
         if name not in plan:
             continue

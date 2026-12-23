@@ -1,5 +1,6 @@
 """The real Claude session check, against a temporary home and real files."""
 import ctypes
+import itertools
 import json
 import os
 import shutil
@@ -22,6 +23,7 @@ from agent_bridge.session_messaging.registry import SessionRecord
 
 INSTALLED = '/opt/share/claude/versions/2.1.348'
 
+ACCOUNT_HOME = session_store._account_home
 SECONDS = 1798000000  # 2026-12-23 04:26:40 UTC
 START = f'{SECONDS}.123456'
 
@@ -166,9 +168,19 @@ class SessionStoreTests(TemporaryHome):
             path.chmod(0o700)
         (other / '.claude' / 'sessions' / '50.json').write_text(json.dumps(
             {'pid': 50, 'sessionId': 'forged', 'procStart': ctime(SECONDS)}))
+        (other / '.claude' / 'sessions' / '50.json').chmod(0o644)
+        self.assertEqual(session_store.claude_session(process(), home=other), 'forged')
         self.write()
-        with patch.dict(os.environ, {'HOME': str(other), 'CLAUDE_CONFIG_DIR': str(other / '.claude')}):
+        # The real lookup, not the class-wide stand-in.
+        account = SimpleNamespace(pw_dir=str(self.home))
+        with patch.dict(os.environ, {'HOME': str(other), 'CLAUDE_CONFIG_DIR': str(other / '.claude')}), \
+             patch.object(session_store, '_account_home', ACCOUNT_HOME), \
+             patch('pwd.getpwuid', return_value=account):
             self.assertEqual(session_store.claude_session(process()), 'one')
+
+    def test_relative_home_is_refused(self):
+        self.write()
+        self.assertIsNone(session_store.claude_session(process(), home=os.path.relpath(self.home)))
 
     def test_stale_record_with_reused_pid(self):
         self.write()  # left behind by a killed process
@@ -307,7 +319,7 @@ class BuiltBrokerTests(TemporaryHome):
             with self.subTest(change=change):
                 self.claude(20, 'other')
                 later = Process(**{**self.host[20].__dict__, **change})
-                reads = iter((self.host[20], later))
+                reads = itertools.cycle((self.host[20], later))
                 with patch.object(self.broker.processes, 'get', lambda pid: next(reads) if pid == 20 else self.host.get(pid)), \
                      patch.object(session_store, '_read_record', return_value=self.path(20).read_bytes()):
                     self.assertEqual(self.broker.session_ownership(target, lambda: [20]), 'unknown')
@@ -332,6 +344,42 @@ class BuiltBrokerTests(TemporaryHome):
         target = self.broker.registry.lookup_session('target')
         self.assertEqual(target.launch_path, INSTALLED)
         self.assertEqual(self.ownership(target), 'open')
+
+    def test_a_process_caught_exiting_is_looked_at_again(self):
+        target = self.register_closed_target()
+        processes, looks = self.broker.processes, []
+        processes.executable = lambda pid: None
+        processes.may_be_local = lambda pid: len(looks) < 2  # then it is gone
+        self.broker.sleep = looks.append
+        self.assertEqual(self.broker.session_ownership(target, lambda: [30]), 'closed')
+        self.assertEqual(len(looks), 2)
+        # One that stays unreadable still blocks, after a bounded wait.
+        looks.clear()
+        processes.may_be_local = lambda pid: True
+        self.assertEqual(self.broker.session_ownership(target, lambda: [30]), 'unknown')
+        self.assertEqual(len(looks), broker_module.SCAN_LOOKS - 1)
+        # A pid that turns out to be Claude holding the target is open.
+        looks.clear()
+        self.claude(30, 'target')
+        processes.executable = lambda pid: '/bin/claude' if looks else None
+        self.assertEqual(self.broker.session_ownership(target, lambda: [30]), 'open')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS process arguments')
+    def test_real_empty_argument_is_read(self):
+        args = [sys.executable, '-c', 'import time; time.sleep(60)', '', 'last']
+        child = subprocess.Popen(args)
+        try:
+            table, deadline = ProcessTable(), time.monotonic() + 30
+            # Python may hand over to another program file once.
+            while time.monotonic() < deadline:
+                found = table.get(child.pid)
+                if found is not None and found.argv[-2:] == ('', 'last'):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(found.argv[-2:], ('', 'last'))
+        finally:
+            child.kill()
+            child.wait()
 
     def scan_without_path(self, target):
         """Ownership when pid 30 is alive and has no executable path."""
@@ -639,11 +687,52 @@ class ResumeAnnouncementTests(TemporaryHome):
         self.assertEqual(self.broker.registry.announcements(), [])
         self.assertEqual(self.sunk, [])
 
-    def test_unverified_launch_is_not_announced(self):
-        self.broker.verified = {}
-        self.assertFalse(self.hook(20, 'target'))
-        self.assertEqual(self.broker.registry.announcements(), [])
-        self.assertEqual(self.sunk, [])
+    def test_a_launch_that_cannot_register_still_stops_the_wake(self):
+        resumed = Process(30, 1, START, '/bin/claude', ('claude', '--resume', 'target'), '/work')
+        elsewhere = Process(30, 1, START, '/opt/other/claude', ('claude',), '/work')
+        at_root = Process(30, 1, START, '/bin/claude', ('claude',), '/')
+        for name, value in (('resume', resumed), ('unverified path', elsewhere), ('root folder', at_root)):
+            for record in ('before', 'target'):
+                with self.subTest(name, record=record):
+                    self.sunk.clear()
+                    self.host[30] = value
+                    self.host[31] = Process(31, 30, '3', '/bin/sh', ('sh',), '/work')
+                    self.write(30, record)
+                    response = self.broker.dispatch(31, {'action': 'start_hook', 'session_id': 'target'})
+                    self.assertEqual(response, {'ok': False, 'wake_running': True})
+                    self.assertEqual(self.sunk, ['target'])
+                    self.assertEqual(self.ownership(), 'open')
+                    self.assertIsNone(self.broker.identity(31))
+
+    def test_switching_back_after_the_record_caught_up_stops_the_wake(self):
+        self.write(20, 'elsewhere')  # a wake for 'before' may start now
+        self.write(20, 'before')
+        self.assertFalse(self.hook(20, 'before'))
+        self.assertEqual(self.sunk, ['before'])
+
+    def test_session_left_by_a_live_process_can_be_resumed_elsewhere(self):
+        self.claude(30, 'before')
+        self.assertFalse(self.hook(30, 'before'))  # pid 20 still holds it
+        self.assertEqual(self.broker.registry.lookup_session('before').provider_pid, 20)
+        self.write(20, 'elsewhere')
+        self.assertTrue(self.hook(30, 'before'))
+        self.assertEqual(self.broker.registry.lookup_session('before').provider_pid, 30)
+        self.assertFalse(self.broker.registry.is_opted_in('before'))
+
+    def test_closed_needs_a_usable_live_record(self):
+        self.assertEqual(self.ownership(), 'closed')
+        with patch.object(session_store, '_supported', return_value=False):
+            self.assertEqual(self.ownership(pids=[]), 'unknown')
+        configured = self.worker.providers['claude']
+        self.worker.providers['claude'] = Provider(configured.matches, lambda sid, record: False, configured.classifier)
+        self.assertEqual(self.ownership(pids=[]), 'unknown')
+        self.assertEqual(self.worker.last_block, (None, 'target_unverified'))
+
+    def test_only_this_process_can_be_replaced(self):
+        mine = self.broker.registry.lookup_session('before')
+        record = SessionRecord('claude', 'new', 30, 31, '/bin/claude', '/work', START)
+        self.assertFalse(self.broker.registry.register(record, verified_mode=('claude', 'tui'), replaces=mine))
+        self.assertEqual(self.broker.registry.lookup_session('before'), mine)
 
     def test_non_interactive_does_not_cancel(self):
         self.host[30] = Process(30, 1, START, '/bin/claude', ('claude', '-p', 'x'), '/work')
@@ -652,16 +741,23 @@ class ResumeAnnouncementTests(TemporaryHome):
         self.assertEqual(self.sunk, [])
         self.assertEqual(len(self.broker.registry.announcements()), 1)
 
-    def test_one_per_process_and_capped(self):
+    def test_one_per_process_and_only_ended_ones_are_dropped(self):
         self.resume()
         self.hook(20, 'later')
         self.assertEqual([note.session_id for note in self.broker.registry.announcements()], ['later'])
+
+        def pids():
+            return sorted(note.provider_pid for note in self.broker.registry.announcements())
         with patch.object(registry, 'ANNOUNCEMENT_CAP', 2):
-            for number, pid in enumerate((30, 40), 1):
-                self.now += number
+            for pid in (30, 40):
+                self.now -= 5  # the clock steps back: the newest looks oldest
                 self.claude(pid)
                 self.hook(pid, 'target')
-        self.assertEqual(sorted(note.provider_pid for note in self.broker.registry.announcements()), [30, 40])
+            self.assertEqual(pids(), [20, 30, 40])
+            del self.host[30], self.host[31]
+            self.claude(50)
+            self.hook(50, 'target')
+            self.assertEqual(pids(), [20, 40, 50])
 
     def test_identity_refused_when_the_record_names_another_session(self):
         self.assertEqual(self.broker.identity(21).session_id, 'before')
