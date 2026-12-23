@@ -3764,6 +3764,25 @@ def _attended_ceiling_override(client: str, repo: str, task_type: str, state_roo
                     extra={"entry_point": entry})
 
 
+def _own_live_assignment(client: str, repo: str, state_root: str,
+                         capacity_db: str | None, now: float) -> bool:
+    """Whether ``repo`` already has a live assignment that names this client.
+
+    Only reads. False on any doubt, including no stage database.
+    """
+    if capacity_db is None:
+        return False
+    try:
+        receipt = read_receipt(state_root, repo, grace=False)
+        if receipt is not None and is_another_clients_retain(receipt, client):
+            receipt = read_receipt(state_root, repo, client, grace=False)
+        return (receipt is not None and receipt["owner_route"] == client
+                and receipt["valid_until"] > now
+                and stage_binding(capacity_db, receipt, now) is None)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd: str, *,
                  state_root: str, clock: Any, protected: tuple[str, ...],
                  capacity_db: str | None, decide: Any,
@@ -3813,7 +3832,19 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
     # routed decision. See enclosing_repos for the escape this closes.
     repo_set = {repo for path in paths for repo in enclosing_repos(
         os.path.realpath(os.path.join(cwd, path)) if kind == "edit" else path)}
+    # The commit lookups below spend from the same budget as the judgment.
+    budget_ends = monotonic() + JUDGMENT_BUDGET_SECONDS
+    own_worktree = None
     if kind == "shell":
+        from . import landing
+        own_worktree = landing.own_worktree_commit(
+            command, cwd, protected=(*protected, state_root),
+            assigned=lambda repo: _own_live_assignment(client, repo, state_root, capacity_db, float(clock())))
+    if own_worktree is not None:
+        # The shared Git directory gains only objects and this worktree's own
+        # branch, so the main repository's assignment is not asked or renewed.
+        repo_set = set(enclosing_repos(own_worktree))
+    elif kind == "shell":
         commands = _shell_commands(command)
         # The shared parser conservatively rejects some literal readers. Parse
         # those through its existing reader grammar without changing the parser.
@@ -3970,7 +4001,6 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
     if not repos:
         return Decision("allow", "outside_repository",
                         "no repository holds the target; the gate covers repositories")
-    budget_ends = monotonic() + JUDGMENT_BUDGET_SECONDS
     now = float(clock())
     task_type = infer_task_type(paths)
 
@@ -4213,6 +4243,13 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                     else:
                         outcome = f" Latest job {directory.name} ended {job_receipt['state']}."
                 call = "work_route_local" if route == "local" else "execution_dispatch"
+                own_commit = ""
+                if kind == "shell" and landing.could_be_own_commit(
+                        command, cwd, repo, directories=_fallback_directories(command, cwd),
+                        assigned=lambda own: _own_live_assignment(client, own, state_root, capacity_db, now)):
+                    own_commit = (" This worktree has its own assignment, so you can commit in it: run git add "
+                                  "with each file named, not a folder or -A, and git commit with a plain -m "
+                                  "message or a -F file, and nothing else in the same command.")
                 automatic = ((" The routing decision was made automatically: "
                               + str(receipt.get("code", "")) + ".")
                              if receipt.get("automatic") else "")
@@ -4224,7 +4261,7 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                     f"item_id={receipt.get('item_id')!r}, stage={receipt.get('stage')!r}, "
                     f"owner_id={receipt.get('owner_id')!r}, "
                     f"stage_revision={receipt.get('stage_revision')} and your brief; the stage is "
-                    f"already claimed, so no stage_register or stage_claim is needed.",
+                    f"already claimed, so no stage_register or stage_claim is needed.{own_commit}",
                     repos, receipt)
             if capacity_db is not None:
                 stale = stage_binding(capacity_db, receipt, now)
