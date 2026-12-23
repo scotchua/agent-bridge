@@ -757,7 +757,10 @@ class QueuedJobKeepsStage(AutoCase):
 
     def send(self, request, directory):
         self.sent.append(request["job_id"])
-        return {"returncode": 0, "stdout": b'{"status":"complete","verdict":"read"}', "stderr": b""}
+        return {"returncode": 0, "harness_ok": True, "harness_status": "complete", "harness_verdict": "read"}
+
+    def run_job(self):
+        self.assertEqual(self.queue.run_once("worker")["state"], "complete")
 
     def submit(self):
         return self.queue.submit(
@@ -792,12 +795,12 @@ class QueuedJobKeepsStage(AutoCase):
         self.assertEqual(self.current()["assignment"], self.stage["assignment"])
         # One stage for each route, however often the decision changes.
         self.assertEqual(self.names(), ["implementation", "implementation#2"])
-        self.queue.run_once("worker")
+        self.run_job()
         self.assertEqual(self.sent, [job])
 
     def test_finished_job_releases_the_stage(self):
         self.submit()
-        self.queue.run_once("worker")
+        self.run_job()
         self.assertEqual(len(self.sent), 1)
         self.peer_goes_stale()
         self.assertEqual(self.names(), ["implementation"])
@@ -805,9 +808,9 @@ class QueuedJobKeepsStage(AutoCase):
 
     def test_one_finished_job_does_not_release_another_queued_job(self):
         first, second = self.submit(), self.submit()
-        self.queue.run_once("worker")
+        self.run_job()
         self.peer_goes_stale()
-        self.queue.run_once("worker")
+        self.run_job()
         self.assertEqual(sorted(self.sent), sorted([first, second]))
 
     def test_unreadable_job_record_keeps_the_stage(self):
@@ -861,7 +864,7 @@ class QueuedJobKeepsStage(AutoCase):
         self.now = self.stage["lease_until"] + 1
         self.observe_at("claude")
         self.assertEqual(self.judge_at("claude").permission, "allow")
-        self.queue.run_once("worker")
+        self.run_job()
         self.assertEqual(self.sent, [job])
 
     def test_refused_client_leaves_the_queued_jobs_stage_open(self):
@@ -873,8 +876,51 @@ class QueuedJobKeepsStage(AutoCase):
                                        capacity_db=str(self.db), clock=self.clock,
                                        load=autodecide.autoroute.Load(ratio=0, known=True))
         self.assertEqual(self.current()["state"], "owned")
-        self.queue.run_once("worker")
+        self.run_job()
         self.assertEqual(self.sent, [job])
+
+    def test_client_stage_left_beside_a_queued_job_does_not_allow_later_edits(self):
+        job = self.submit()
+        self.assertEqual(self.peer_goes_stale().permission, "allow")
+        self.assertEqual(self.receipt_for(self.repo)["stage"], "implementation#2")
+        self.observe_at("codex", seconds=60)
+        self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        # Over its ceiling with no fresh peer, the client has nowhere to work.
+        self.now += 61
+        self.observe_at("claude", False, source=FEED_SOURCE)
+        self.assertEqual(self.judge_at("claude").permission, "deny")
+        # Chosen again, the same stage is taken up again and may be renewed.
+        self.observe_at("claude")
+        self.assertEqual(self.judge_at("claude").permission, "allow")
+        self.assertEqual(self.names(), ["implementation", "implementation#2"])
+        self.observe_at("claude", False, source=FEED_SOURCE)
+        self.assertEqual(self.judge_at("claude").permission, "allow")
+        self.run_job()
+        self.assertEqual(self.sent, [job])
+
+    def test_handoff_whose_job_launches_during_the_scan_still_holds(self):
+        self.router.mark_handoff(self.stage["item_id"], self.stage["stage"], owner_id=self.stage["owner_id"],
+                                 route="codex", expected_assignment=self.stage["assignment"])
+        self.submit()
+        self.now = self.stage["lease_until"] + 1
+        self.observe_at("claude")
+        real, launched = autodecide.stage_name, []
+
+        def launch_first(router, *args, **kwargs):
+            if not launched:
+                launched.append(True)
+                stage = self.current()
+                self.router.require_live_execution_binding(
+                    stage["item_id"], stage["stage"], owner_id=stage["owner_id"], route="codex",
+                    revision=stage["revision"], assignment=stage["assignment"],
+                    launch=(self.now, 1860))
+            return real(router, *args, **kwargs)
+
+        with mock.patch.object(autodecide, "stage_name", side_effect=launch_first):
+            self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        self.assertTrue(launched)
+        self.assertEqual(self.names(), ["implementation"])
+        self.assertEqual(self.current()["state"], "owned")
 
     def test_expired_handoff_with_a_queued_job_is_not_closed(self):
         self.router.mark_handoff(self.stage["item_id"], self.stage["stage"], owner_id=self.stage["owner_id"],
@@ -885,7 +931,7 @@ class QueuedJobKeepsStage(AutoCase):
         self.observe_at("codex")
         self.judge_at("claude")
         self.assertEqual(self.current()["state"], "owned")
-        self.queue.run_once("worker")
+        self.run_job()
         self.assertEqual(self.sent, [job])
 
     def test_new_assignment_is_not_held_by_an_older_job(self):

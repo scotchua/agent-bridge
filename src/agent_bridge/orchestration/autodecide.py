@@ -375,6 +375,10 @@ def _reroute_stage(router: StageRouter, item_id: str, stage: str, *, owner_id: s
         db.execute("COMMIT")
 
 
+class _HandoffResumed(Exception):
+    """A lapsed handoff came back to life during the scan. Decide again."""
+
+
 def stage_name(router: StageRouter, item_id: str, task_type: str, *,
                route: str | None = None, owner_id: str | None = None,
                generations=None, lease_seconds: float = DEFAULT_LEASE_SECONDS,
@@ -431,6 +435,10 @@ def stage_name(router: StageRouter, item_id: str, task_type: str, *,
             # A queued job launched since the scan and extended the lease.
             # Judge the stage as it is now instead of opening a second one.
             current = router.get(item_id, candidate)
+            if (route != current.get("owner_route") and current.get("archived_at") is None
+                    and current.get("state") == "owned" and current.get("owner_id") == owner_id
+                    and current.get("assignment") == current.get("handoff_assignment")):
+                raise _HandoffResumed(candidate)
         if current.get("state") == "reconcile_required":
             raise StageReconciliationRequired(item_id, candidate)
         if current.get("state") in ("complete", "blocked"):
@@ -746,7 +754,8 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
             if current.get("state") == "reconcile_required":
                 raise StageReconciliationRequired(item_id, candidate)
             if (current.get("state") == "owned"
-                    and current.get("owner_id") == owner and current.get("owner_route") == held_route):
+                    and current.get("owner_id") == owner and current.get("owner_route") == held_route
+                    and not router.superseded(item_id, candidate)):
                 stage = candidate
                 break
         if stage is not None and preserve_client:
@@ -805,9 +814,24 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
         latest = router.report()
         if route not in fresh_routes(router, latest):
             raise refused(route, latest)
-        stage = stage_name(router, item_id, task_type, route=route, owner_id=owner,
-                           generations=generations, lease_seconds=lease_seconds,
-                           job_routes=job_routes)
+        try:
+            stage = stage_name(router, item_id, task_type, route=route, owner_id=owner,
+                               generations=generations, lease_seconds=lease_seconds,
+                               job_routes=job_routes)
+        except _HandoffResumed:
+            return ensure_decision(
+                client=client, repo=repo, state_root=state_root, capacity_db=capacity_db,
+                task_type=task_type, is_review=is_review, author_route=author_route,
+                lease_seconds=lease_seconds, ttl_seconds=ttl_seconds, clock=clock, load=load,
+                local_queue_root=local_queue_root, retained_alongside=retained_alongside)
+        # A stage kept for a queued job leaves this client's own stage open
+        # beside it. Work routed away must not go on under that one.
+        if route != client:
+            for candidate, current in generations:
+                if (current is not None and candidate != stage and current.get("archived_at") is None
+                        and current.get("state") == "owned" and current.get("owner_id") == owner
+                        and current.get("owner_route") == client):
+                    router.supersede(item_id, candidate, owner_id=owner, assignment=current["assignment"])
 
     record = _own_stage(router, item_id=item_id, stage=stage, route=route,
                         owner_id=owner, lease_seconds=lease_seconds)

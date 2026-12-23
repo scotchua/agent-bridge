@@ -940,6 +940,68 @@ print(json.dumps({"ok": True, "status": "complete"}))
                     eq._close_harness_group(process, job)
                 self.assertEqual(terminate.called, signalled)
 
+    def test_harness_group_without_proof_of_ownership_is_never_signalled(self):
+        process = mock.Mock(pid=42)
+        process.poll.return_value = 0
+        for name, record, identity in (
+            ("no record", None, ("new", "42")), ("no record, leader gone", None, ("", "")),
+            ("unreadable record", "not json", ("new", "42")),
+            ("record without a start time", {"leader_start": ""}, ("new", "42")),
+            ("record with a placeholder", {"leader_start": "-"}, ("-", "42")),
+            ("zombie in the group", {"leader_start": "old"}, ("-", "42")),
+            ("probe failed", {"leader_start": "old"}, None),
+        ):
+            with self.subTest(name=name):
+                job = self.root / name.replace(" ", "-").replace(",", "")
+                job.mkdir()
+                if isinstance(record, dict):
+                    eq._atomic_json(job / eq.HARNESS_PROCESS_FILENAME, record)
+                elif record is not None:
+                    (job / eq.HARNESS_PROCESS_FILENAME).write_text(record, encoding="utf-8")
+                with (mock.patch.object(eq.host_platform, "process_group_identity", return_value=identity),
+                      mock.patch.object(eq.host_platform, "process_tree_alive", return_value=True),
+                      mock.patch.object(eq, "ORPHAN_REAP_GRACE_SECONDS", 0),
+                      mock.patch.object(eq.host_platform, "terminate_process_tree") as terminate):
+                    self.assertFalse(eq._close_harness_group(process, job))
+                terminate.assert_not_called()
+
+    def test_reaping_the_leader_is_noticed_before_its_group_is_judged(self):
+        process = mock.Mock(pid=42)
+        alive = [True]
+        process.poll.side_effect = lambda: alive.__setitem__(0, False) or 0
+        with mock.patch.object(eq.host_platform, "process_tree_alive", side_effect=lambda _pid: alive[0]):
+            self.assertEqual(eq._harness_group_state(process, self.root), "gone")
+
+    @unittest.skipIf(os.name != "posix", "POSIX subprocess harness")
+    def test_scratch_name_already_taken_is_left_alone(self):
+        job = self.queue.root / self.submit()
+        taken = eq._make_scratch(job)
+        self.addCleanup(taken.rmdir)
+        (job / eq.SCRATCH_FILENAME).unlink()
+        with (mock.patch.object(eq.secrets, "token_hex",
+                                return_value=taken.name.removeprefix(eq.SCRATCH_PREFIX)),
+              self.assertRaises(FileExistsError)):
+            eq._make_scratch(job)
+        eq._clear_scratch(job)
+        self.assertTrue(taken.is_dir())
+
+    @unittest.skipIf(os.name != "posix", "POSIX subprocess harness")
+    def test_scratch_replaced_by_a_link_is_not_followed(self):
+        job = self.queue.root / self.submit()
+        scratch = eq._make_scratch(job)
+        target = self.root / "target"
+        target.mkdir()
+        target.chmod(0o500)
+        self.addCleanup(lambda: scratch.is_symlink() and scratch.unlink())
+
+        def swap(path, **kwargs):
+            os.rmdir(path)
+            os.symlink(target, path)
+
+        with mock.patch.object(eq.shutil, "rmtree", side_effect=swap):
+            eq._clear_scratch(job)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o500)
+
     @unittest.skipIf(os.name != "posix", "POSIX subprocess harness")
     def test_scratch_with_a_read_only_folder_is_removed(self):
         job = self.queue.root / self.submit()

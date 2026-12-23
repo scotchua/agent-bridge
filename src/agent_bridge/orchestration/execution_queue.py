@@ -253,8 +253,22 @@ def _make_scratch(job_dir: Path) -> Path:
     # Recorded first, so a crash here cannot leave a folder nobody knows about.
     scratch = Path("/tmp").resolve() / f"{SCRATCH_PREFIX}{secrets.token_hex(8)}"
     store.atomic_write_json(str(job_dir / SCRATCH_FILENAME), {"path": str(scratch)})
-    scratch.mkdir(mode=0o700)
+    try:
+        scratch.mkdir(mode=0o700)
+    except FileExistsError:
+        # Somebody else's folder: forget it, so cleanup cannot remove it.
+        (job_dir / SCRATCH_FILENAME).unlink()
+        raise
     return scratch
+
+
+def _is_own_folder(folder: Path) -> bool:
+    """A real folder of this user. Others cannot replace one in sticky /tmp."""
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
 
 
 def _open_folders(folder: Path) -> None:
@@ -274,11 +288,10 @@ def _clear_scratch(job_dir: Path) -> None:
         return
     try:
         scratch = Path(json.loads(record.read_text(encoding="utf-8"))["path"])
-        info = scratch.lstat()
         if (scratch.parent == Path("/tmp").resolve() and scratch.name.startswith(SCRATCH_PREFIX)
-                and stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()):
+                and _is_own_folder(scratch)):
             shutil.rmtree(scratch, ignore_errors=True)
-            if scratch.exists():
+            if _is_own_folder(scratch):
                 _open_folders(scratch)
                 shutil.rmtree(scratch)
         record.unlink()
@@ -417,23 +430,23 @@ def _append_step(job_dir: Path, step: str, phase: str, at: float,
 def _harness_group_state(process: subprocess.Popen[bytes], job_dir: Path) -> str:
     """Whether this worker's harness group is "ours", "gone" or "unknown".
 
-    Once the leader is reaped its pid can be given to an unrelated process,
-    so the recorded start time is compared before anything is signalled.
+    An unreaped leader holds its pid, so its group is ours. Once it is reaped
+    the pid can be given to an unrelated process, so the group is "ours" only
+    when the recorded start time is known and nothing contradicts it.
     """
-    if not host_platform.process_tree_alive(process.pid):
-        return "gone"
     if process.poll() is None:
         return "ours"
+    if not host_platform.process_tree_alive(process.pid):
+        return "gone"
     try:
         recorded = _read_json(job_dir / HARNESS_PROCESS_FILENAME).get("leader_start")
     except ExecutionAdmissionError:
         recorded = None
     identity = host_platform.process_group_identity(process.pid)
-    if identity is None:
+    if identity is None or identity[0] == "-" or not isinstance(recorded, str) or recorded in ("", "-"):
         return "unknown"
-    if recorded and identity[0] not in ("", "-", recorded):
-        return "gone"
-    return "ours"
+    # No start time means the leader is gone and only its helpers remain.
+    return "ours" if identity[0] in ("", recorded) else "gone"
 
 
 def _close_harness_group(process: subprocess.Popen[bytes], job_dir: Path) -> bool:

@@ -923,8 +923,9 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     "verify_timeout_seconds": None, "cleanup_timeout_seconds": 60,
                     "total_timeout_seconds": None,
                     "paid_fallback": False, "idempotency_key": None,
+                    **args, "kind": "execution", "head": None, "author_provider": None,
                     "stage_assignment": current.get("assignment"),
-                    **args, "check_active_sessions": True, "reserved_models": policy.reserved_models,
+                    "check_active_sessions": True, "reserved_models": policy.reserved_models,
                     "classification": repo_policy.classification, "caller": caller,
                     "client_derived_admitted": repo_policy.classification == "client_derived"})
             except (RoutingError, TypeError, ValueError) as exc:
@@ -1089,10 +1090,10 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                         if provider in router._ceiling_enforced(db, router.clock()):
                             raise RoutingError("no_fresh_eligible_route")
                 result = call(execution.submit, {
-                    "caller": caller, "classification": repo_policy.classification,
+                    **args, "caller": caller, "classification": repo_policy.classification,
                     "verify_argv": [], "paid_fallback": False, "kind": "review",
                     "author_provider": author, "stage_assignment": current.get("assignment"),
-                    "client_derived_admitted": repo_policy.classification == "client_derived", **args,
+                    "client_derived_admitted": repo_policy.classification == "client_derived",
                     "reserved_models": policy.reserved_models})
             except (RoutingError, TypeError, ValueError) as exc:
                 return {"ok": False, "error": str(exc) or type(exc).__name__}

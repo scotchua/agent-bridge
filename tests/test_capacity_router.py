@@ -3,6 +3,7 @@
 from contextlib import closing
 import json
 import os
+from pathlib import Path
 import sqlite3
 import sys
 import tempfile
@@ -225,6 +226,48 @@ class CapacityRouterTests(unittest.TestCase):
         done = self.router.complete("a", "build", owner_id="owner",
                                     expected_revision=renewed["revision"], require_expired=True)
         self.assertEqual(done["state"], "complete")
+
+    def launched_stage(self, name, lease=5000):
+        self.capacity("codex")
+        row = self.router.register(name, "build", allowed_routes=["codex"])
+        return self.router.assign(name, "build", owner_id="owner", lease_seconds=lease,
+                                  expected_revision=row["revision"])
+
+    def launch(self, row, seconds):
+        return self.router.require_live_execution_binding(
+            row["item_id"], "build", owner_id="owner", route="codex", revision=row["revision"],
+            assignment=row["assignment"], launch=(self.clock(), seconds))
+
+    def test_renewal_covers_every_job_launched_inside_a_long_lease(self):
+        row = self.launched_stage("long")
+        self.launch(row, 1860)
+        self.launch(row, 600)      # a later, shorter job must not hide the first
+        renewed = self.router.renew("long", "build", owner_id="owner", lease_seconds=60,
+                                    expected_revision=row["revision"])
+        self.assertEqual(renewed["lease_until"], self.clock() + 1860)
+
+    def test_launch_longer_than_any_job_is_refused(self):
+        row = self.launched_stage("endless")
+        with self.assertRaisesRegex(RoutingError, "execution_stage_binding_invalid"):
+            self.launch(row, 6 * 3600 + 1)
+        self.assertEqual(self.router.get("endless", "build")["lease_until"], row["lease_until"])
+
+    def test_claim_keeps_a_stage_whose_job_record_cannot_be_read(self):
+        row = self.launched_stage("unreadable", lease=10)
+        with tempfile.TemporaryDirectory() as folder:
+            receipt = Path(folder) / "receipt.json"
+            receipt.write_text("not json", encoding="utf-8")
+            with self.router.execution_admission(
+                    "unreadable", "build", receipt=receipt, owner_id="owner", route="codex",
+                    revision=row["revision"], assignment=row["assignment"]):
+                pass
+            self.clock.now += 11
+            self.capacity("codex")
+            with self.assertRaisesRegex(RoutingError, "already_owned"):
+                self.router.assign("unreadable", "build", owner_id="other", lease_seconds=60,
+                                   expected_revision=row["revision"],
+                                   execution_jobs=lambda _row, _now: (False, []))
+        self.assertEqual(self.router.get("unreadable", "build")["assignment"], row["assignment"])
 
     def test_assignment_advances_for_every_nonrenewal_transition(self):
         self.capacity("claude")

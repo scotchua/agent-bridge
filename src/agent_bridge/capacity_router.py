@@ -38,6 +38,8 @@ from .orchestration.ceiling_override import OVERRIDE_LEAD_SECONDS
 
 ROUTES = frozenset({"claude", "codex", "gemini", "local", "aider"})
 MAX_QUEUED_JOB_AGE_SECONDS = 24 * 3600
+#: Longest launch a lease is extended for: above the queue's own total limit plus cleanup.
+MAX_LAUNCH_SECONDS = 6 * 3600
 TERMINAL_STATES = frozenset({"complete", "blocked"})
 
 #: The longest window one capacity observation may claim.  Matched to the
@@ -627,6 +629,7 @@ class StageRouter:
             protected, evidence = False, []
             if execution_jobs is not None and self._needs_reconciliation(row, now):
                 protected, evidence = execution_jobs(row, now)
+                protected = protected or self._holds_queued_job(db, row, now)
             if evidence:
                 db.execute("""UPDATE stages SET state='pending',owner_id=NULL,owner_route=NULL,
                     lease_until=NULL,revision=revision+1,assignment=assignment+1,
@@ -700,12 +703,12 @@ class StageRouter:
                 raise RoutingError("not_owner")
             lease_until = now + lease_seconds
             # A renewal may shorten a lease, but not below a launched job's deadline.
-            launched = db.execute("""SELECT detail FROM events WHERE item_id=? AND stage=?
-                AND event='execution_lease_extended' ORDER BY id DESC LIMIT 1""", (item_id, stage)).fetchone()
-            if launched:
+            for launched in db.execute("""SELECT detail FROM events WHERE item_id=? AND stage=?
+                    AND event='execution_job_launched' AND at>?""",
+                                       (item_id, stage, now - MAX_LAUNCH_SECONDS)):
                 detail = json.loads(launched["detail"])
                 if detail["assignment"] == row["assignment"]:
-                    lease_until = max(lease_until, detail["lease_until"])
+                    lease_until = max(lease_until, detail["deadline"])
             db.execute("UPDATE stages SET lease_until=?,revision=revision+1,updated_at=? WHERE item_id=? AND stage=?",
                        (lease_until, now, item_id, stage))
             self._event(db, item_id, stage, "renewed", owner_id, {})
@@ -869,6 +872,31 @@ class StageRouter:
                 return True
         return False
 
+    def supersede(self, item_id: str, stage: str, *, owner_id: str, assignment: int) -> None:
+        """Record that a later decision chose another stage over this one.
+
+        The stage stays open so the owner can take it up again, which any later
+        assignment, renewal or reroute records.
+        """
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self._row(db, item_id, stage)
+            if (row["state"] == "owned" and row["owner_id"] == owner_id
+                    and row["assignment"] == assignment and not self._superseded(db, item_id, stage)):
+                self._event(db, item_id, stage, "superseded", owner_id, {"assignment": assignment})
+            db.execute("COMMIT")
+
+    @staticmethod
+    def _superseded(db: sqlite3.Connection, item_id: str, stage: str) -> bool:
+        last = db.execute("""SELECT event FROM events WHERE item_id=? AND stage=?
+            AND event IN ('superseded','assigned','renewed','rerouted') ORDER BY id DESC LIMIT 1""",
+                          (item_id, stage)).fetchone()
+        return last is not None and last["event"] == "superseded"
+
+    def superseded(self, item_id: str, stage: str) -> bool:
+        with self._db() as db:
+            return self._superseded(db, item_id, stage)
+
     def holds_queued_job(self, item_id: str, stage: str) -> bool:
         with self._db() as db:
             return self._holds_queued_job(db, self._row(db, item_id, stage), self.clock())
@@ -930,9 +958,11 @@ class StageRouter:
             return current
         submitted_at, duration = launch
         if (not _finite_number(submitted_at) or not 0 <= now - submitted_at < MAX_QUEUED_JOB_AGE_SECONDS
-                or type(duration) is not int or duration <= 0):
+                or type(duration) is not int or not 0 < duration <= MAX_LAUNCH_SECONDS):
             raise RoutingError("execution_stage_binding_invalid")
         deadline = now + duration
+        self._event(db, item_id, stage, "execution_job_launched", owner_id,
+                    {"assignment": assignment, "deadline": deadline}, at=now)
         if deadline > lease_until:
             # The revision stays put: ownership did not change, and the owner
             # must still be able to complete the stage it dispatched from.

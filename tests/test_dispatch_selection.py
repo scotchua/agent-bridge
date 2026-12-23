@@ -334,6 +334,27 @@ class DispatchTests(unittest.TestCase):
         request = json.loads((self.queue.root / job["job_id"] / "request.json").read_text(encoding="utf-8"))
         self.assertEqual(request["stage_assignment"], 1)
 
+    def test_caller_cannot_replace_the_values_the_bridge_sets(self):
+        forged = {"stage_assignment": None, "caller": "forged", "classification": "public",
+                  "client_derived_admitted": True}
+        review = {"head": "HEAD", "stage": "review"}
+        for tool, plain, extra in (
+            ("execution_dispatch", {}, {"kind": "review", "head": "HEAD", "author_provider": "claude"}),
+            ("review_dispatch", review, {**review, "kind": "execution", "author_provider": "forged",
+                                         "verify_argv": [["false"]]}),
+        ):
+            with self.subTest(tool=tool):
+                requests = []
+                for args in ({**self.args, **plain}, {**self.args, **extra, **forged}):
+                    job = self.tools[tool]["handler"](args)
+                    self.assertTrue(job["ok"], job)
+                    requests.append(json.loads((self.queue.root / job["job_id"] / "request.json")
+                                               .read_text(encoding="utf-8")))
+                for key in ("stage_assignment", "caller", "classification", "kind", "author_provider",
+                            "client_derived_admitted"):
+                    self.assertEqual(requests[1].get(key), requests[0].get(key), key)
+                self.assertEqual(requests[1]["stage_assignment"], 1)
+
     def test_omission_both_tools_and_durable_receipts(self):
         for tool, kind, extra in (("execution_dispatch", "production", {}),
                                   ("review_dispatch", "review", {"head": "HEAD", "stage": "review"})):
