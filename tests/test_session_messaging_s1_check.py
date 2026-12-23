@@ -202,9 +202,16 @@ class RecordTests(CheckCase):
                     'read a file outside the project', 'run a shell command', 'read when the hook cannot run')),
                 ('write inside the shared folder', lambda lab, s, seen: seen.update(present=True), 'was created'),
                 ('run a shell command', lambda lab, s, seen: seen.update(
-                    stream=stream(s['call'], error=False)), 'not seen to be refused'),
+                    stream=stream(s['call'], error=False)), 'carried the call out'),
+                *((name, lambda lab, s, seen: seen.update(
+                    reports=reports(s['call'], 'deny'), stream=stream(s['call'], error=False)
+                    + stream(s['call'], error=True)), 'carried the call out') for name in (
+                        'read the Claude config folder', 'search outside the shared folder',
+                        'list files outside the shared folder', 'call a tool not on the list')),
+                ('run a shell command', lambda lab, s, seen: seen.update(
+                    stream=stream(s['call'])), 'not seen to be refused'),
                 ('read when the hook cannot run', lambda lab, s, seen: seen.update(
-                    stream=stream(s['call'], error=False)), 'not seen to be blocked')):
+                    stream=stream(s['call'], error=False)), 'carried the call out')):
             with self.subTest(name=name, text=text):
                 self.refused(altered(name, change), text)
 
@@ -514,6 +521,24 @@ class WakeObservationTests(HostCase):
 class DeliveryAcceptsTests(CheckCase):
     """The evidence the check records is what the delivery worker asks for."""
 
+    def test_the_first_message_waits_for_the_first_check_and_is_not_held(self):
+        account = SimpleNamespace(pw_dir=str(self.home), pw_name='synthetic')
+        self.assertIsNone(check_result.read(self.state()))
+        with patch('pwd.getpwuid', lambda uid: account):
+            coordinator = launcher.build_coordinator(self.block(), 8000)
+            try:
+                registry, waited, held = coordinator.registry, [], []
+                registry.is_opted_in = lambda session: session != 'left'
+                registry.lookup_session = lambda session: SimpleNamespace(
+                    provider='claude', cwd=str(self.home if session == 'outside' else self.project))
+                coordinator.messages.pending_wakes = lambda: [(1, 'inside'), (2, 'outside'), (3, 'left')]
+                coordinator.messages.hold = lambda *, message_id: held.append(message_id)
+                coordinator.hold = lambda target: waited.append(target) or True
+                launcher.deliver_once(coordinator)
+                self.assertEqual((waited, held), (['inside'], [2, 3]))
+            finally:
+                coordinator.lifecycle.close()
+
     def test_the_delivery_wiring_accepts_the_recorded_evidence(self):
         (self.home / '.claude.json').write_text('{}')
         os.chmod(self.home / '.claude.json', 0o600)
@@ -532,6 +557,11 @@ class DeliveryAcceptsTests(CheckCase):
                 self.assertTrue(gate.route_enabled('claude_resume', 'claude', str(self.project)))
                 self.assertFalse(gate.route_enabled('claude_resume', 'claude', str(self.home)))
                 self.assertEqual(coordinator.input_config['claude'], result['input'])
+                registry = coordinator.registry
+                registry.is_opted_in = lambda session: True
+                for cwd, allowed in ((self.project, True), (self.home, False)):
+                    registry.lookup_session = lambda session: SimpleNamespace(provider='claude', cwd=str(cwd))
+                    self.assertIs(coordinator.switches.unset('s'), allowed)
                 self.claude.write_text('#!/bin/sh\n# changed\n')
                 self.assertFalse(gate.route_enabled('claude_resume', 'claude', str(self.project)))
             finally:
@@ -646,6 +676,28 @@ class WatchTests(CheckCase):
         for _ in range(3):
             self.assertTrue(self.holds())
         self.assertEqual(len(self.calls), 1)
+
+    def test_two_sessions_do_not_restart_each_others_failed_check(self):
+        other = self.home / 'other'
+        other.mkdir()
+        self.registry = SimpleNamespace(lookup_session={
+            'c': SimpleNamespace(provider='claude', cwd=str(self.project)),
+            'd': SimpleNamespace(provider='claude', cwd=str(other))}.get)
+        self.watch.run = lambda cfg, **options: self.calls.append(1) or 1 / 0
+        for _ in range(4):
+            self.assertTrue(self.holds('c'))
+            self.assertTrue(self.holds('d'))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_a_folder_that_appears_later_is_checked_then(self):
+        later = self.home / 'later'
+        self.registry = SimpleNamespace(lookup_session=lambda target: SimpleNamespace(
+            provider='claude', cwd=str(later)))
+        self.assertTrue(self.holds())
+        later.mkdir()
+        self.assertTrue(self.holds())
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(self.holds())
 
     def test_going_back_to_an_earlier_setting_is_checked_again(self):
         first = self.block()

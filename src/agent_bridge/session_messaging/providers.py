@@ -1,11 +1,13 @@
 """Default provider configuration; launch paths remain unverified until measured."""
 from pathlib import Path
 import re
+import sys
 from .broker import Provider, ProcessTable
 from . import session_store
 from .session_store import claude_session
 
 SHELLS = frozenset(('sh', 'bash', 'zsh', 'fish', 'dash', 'ksh'))
+WINDOWS_SHELLS = frozenset(('cmd.exe', 'powershell.exe', 'pwsh.exe', 'bash.exe'))
 _VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
 
 
@@ -16,7 +18,7 @@ def executable_matches(path, executable):
     installer links ``claude`` to ``.../claude/versions/<x.y.z>``, so that
     layout counts as ``claude`` too."""
     path = Path(path)
-    if path.name == executable:
+    if path.name == executable or (sys.platform == 'win32' and path.name.lower() == executable + '.exe'):
         return True
     return (executable == 'claude' and path.parts[-3:-1] == ('claude', 'versions')
             and _VERSION.fullmatch(path.name) is not None)
@@ -33,8 +35,10 @@ def _classify(process, ancestors, *, provider, headless, resume, is_provider):
         modes.add('resume')
     if any(is_provider(p) for p in ancestors):
         modes.add('nested')
-    if not modes and ancestors and Path(ancestors[0].executable).name in SHELLS:
-        modes.add('tui')
+    if not modes and ancestors:
+        parent = Path(ancestors[0].executable).name
+        if parent in SHELLS or (sys.platform == 'win32' and parent.lower() in WINDOWS_SHELLS):
+            modes.add('tui')
     return modes
 
 

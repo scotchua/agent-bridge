@@ -165,7 +165,8 @@ def identity(system_transport, filter_accounts_usage, policy_identity):
                  'screen.py', 'secrets.py', 'broker.py', 'lifecycle.py', 'provenance.py',
                  'session_store.py', 'providers.py', 'registry.py',
                  'claude_egress.py', 'install_paths.py', 'safety_check.py', 'check_result.py',
-                 'check_script.py', 'check_probe.py', '../schema_validate.py'):
+                 'check_script.py', 'check_probe.py', 'win_process.py', 'win_files.py',
+                 '../schema_validate.py'):
         with (Path(__file__).parent / name).open('rb') as source:
             digest.update(hashlib.file_digest(source, 'sha256').digest())
     # The hook's own interpreter decides whether a tool call is checked.

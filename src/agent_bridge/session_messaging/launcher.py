@@ -246,6 +246,7 @@ def hook_failures_block(version):
 
 
 def _coordinator(broker, root, cfg, enabled):
+    from . import check_result
     from .adapters import ClaudeAdapter, CodexAdapter, ProviderAdapters
     from .branches import WakeBranchStore
     from .caps import Caps
@@ -354,6 +355,11 @@ def _coordinator(broker, root, cfg, enabled):
             if handle.wake_id != wake_id:
                 raise ValueError('Wake binding mismatch')
 
+    # From the operator's settings, not ``enabled``: that leaves Claude out until
+    # the safety check passes, and a first message must wait for the check.
+    entry = check_result.claude_entry(cfg)
+    switches.unset = in_allowed_folder(
+        broker.registry, entry.get('shared_folders', []) if entry.get('enabled') is True else [])
     lifecycle = Lifecycle(root / 'lifecycle.db', audit, processes, branches)
     if adapter is not None:
         adapter.runner.spawning = lifecycle.spawning
@@ -398,6 +404,22 @@ def _allowed(cfg):
 RETRY_LIMITS = {'deferred': 60, 'refused': 900}
 
 
+def in_allowed_folder(registry, folders):
+    """Whether a session nobody has switched on or off may be woken: a Claude
+    session that opted in and works inside a folder the operator allowed."""
+    from .profile import check_shared_folders
+    folders = check_shared_folders(folders)
+
+    def unset(session_id):
+        record = registry.lookup_session(session_id)
+        if record is None or record.provider != 'claude' or not registry.is_opted_in(session_id):
+            return False
+        cwd = os.path.realpath(record.cwd)
+        return any(cwd == folder or cwd.startswith(folder + os.sep) for folder in folders
+                   if os.path.isdir(folder) and os.path.realpath(folder) == folder)
+    return unset
+
+
 def deliver_once(coordinator, stop_event=None, clock=time.monotonic):
     # Each attempt writes permanent rows, so an undeliverable message must not
     # be tried on every one-second pass. A restart simply tries again.
@@ -440,7 +462,21 @@ def serve_broker(broker, cfg, stop_event):
     if 'socket_group' in cfg:
         group = cfg['socket_group'] if cfg['socket_group'] is not None else ''
     with broker.bind(cfg['socket'], group) as sock:
-        broker.serve_forever(sock, stop_event)
+        bound = _file_id(cfg['socket'])
+        try:
+            broker.serve_forever(sock, stop_event)
+        finally:
+            # Only the one made here: another broker may listen by now.
+            if bound is not None and _file_id(cfg['socket']) == bound:
+                os.unlink(cfg['socket'])
+
+
+def _file_id(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
 
 
 def main(argv=None):

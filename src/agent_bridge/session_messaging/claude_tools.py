@@ -3,14 +3,14 @@
 Claude rewrites ~/.claude.json while it runs, so only its own "mcp" command
 changes that file. Here it is only read, and only this one entry of it.
 """
-import json
 from pathlib import Path
 import subprocess
 
-from . import install_paths
+from . import install_paths, safe_edit
 from .safe_edit import Refused
 
 NAME = 'session-messaging'
+CHANGED = 'an entry setup did not write'
 
 
 class ClaudeTools:
@@ -22,20 +22,22 @@ class ClaudeTools:
         return install_paths.newest_installer(self.home)
 
     def current(self):
-        """[command, *arguments] of the entry for every project, or None."""
-        try:
-            document = json.loads((self.home / '.claude.json').read_bytes())
-        except FileNotFoundError:
+        """[command, *arguments] of the entry for every project, or None. An
+        entry with anything setup does not write is someone's own, so it never
+        equals a command of ours."""
+        path = self.home / '.claude.json'
+        servers = safe_edit.json_object(safe_edit.read(path)).get('mcpServers', {})
+        if not isinstance(servers, dict):
+            raise Refused(f'mcpServers in {path} is not an object')
+        if NAME not in servers:
             return None
-        except (OSError, ValueError):
-            raise Refused(f'{self.home / ".claude.json"} could not be read') from None
-        servers = document.get('mcpServers') if isinstance(document, dict) else None
-        entry = servers.get(NAME) if isinstance(servers, dict) else None
-        if entry is None:
-            return None
-        if not isinstance(entry, dict) or not isinstance(entry.get('args', []), list):
-            return ['an entry of an unexpected shape']
-        return [str(entry.get('command') or entry.get('url')), *map(str, entry.get('args', []))]
+        entry = servers[NAME]
+        if (not isinstance(entry, dict) or set(entry) - {'type', 'command', 'args', 'env'}
+                or entry.get('type', 'stdio') != 'stdio' or entry.get('env') not in (None, {})
+                or not isinstance(entry.get('args', []), list)):
+            return [CHANGED]
+        command = [entry.get('command'), *entry.get('args', [])]
+        return command if all(isinstance(part, str) for part in command) and command[0] else [CHANGED]
 
     def _claude(self, *arguments):
         program = self.program()

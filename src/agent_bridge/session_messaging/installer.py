@@ -3,6 +3,7 @@
 Both list every change first. A receipt in the state folder records what was
 added, before it is added, so uninstall removes exactly that.
 """
+import contextlib
 import copy
 import glob
 import hashlib
@@ -240,7 +241,8 @@ def _still_needed(block):
               'the Claude version and input sizes; the delivery service reruns it after an update.',
               'The global switch is off. "session-messaging on" turns it and Claude wakes on; sessions '
               'started before that are not registered.',
-              'Each session also has its own switch, which starts off.',
+              'A session can be woken only if it signed up for messages and works in a folder you allowed. '
+              'One that was shut off stays off.',
               f'Wakes use the model {settings["model"]} (change: wakes.claude.model) and may reach only '
               + ', '.join(f'{host}{path}' for host, paths in sorted(settings['egress']['endpoints'].items())
                           for path in sorted(paths))
@@ -251,6 +253,11 @@ def _still_needed(block):
     if not claude.get('executable'):
         needed.append('No Claude program from the native installer was found.')
     return needed
+
+
+def _tool_commands(receipt):
+    tools = receipt.get('tools') or {}
+    return [*tools.get('commands', ()), *([tools['command']] if tools.get('command') else ())]
 
 
 def setup(host, folders=(), *, dry_run=False):
@@ -306,7 +313,7 @@ def setup(host, folders=(), *, dry_run=False):
 
     if host.tools is not None:
         present, wanted = host.tools.current(), host.tools_command
-        if present not in (None, wanted, (prior.get('tools') or {}).get('command')):
+        if present is not None and present not in (wanted, *_tool_commands(prior)):
             raise Refused('Claude already has other tools named session-messaging, which setup did not add')
         if present != wanted and host.tools.program() is not None:
             lines.append('Add the session-messaging tools to Claude Code for every project (with "claude mcp add"):\n  '
@@ -329,6 +336,8 @@ def setup(host, folders=(), *, dry_run=False):
         return 1
     safe_edit.unchanged(config)
     safe_edit.unchanged(settings)
+    if 'tools' in changes and host.tools.current() != changes['tools']:
+        raise Refused('The session-messaging tools in Claude changed after the preview; nothing was changed')
 
     _, audit, switches = _state(host, new)
     if changes.get('switch'):
@@ -354,7 +363,10 @@ def setup(host, folders=(), *, dry_run=False):
             receipt['services'][kind] = {'label': label, 'path': changes[kind][0].path,
                                          'sha': safe_edit.digest(changes[kind][1])}
     if 'tools' in changes:
-        receipt['tools'] = {'command': host.tools_command}
+        # Every one ever written, as with the hook commands.
+        known = [*_tool_commands(prior), host.tools_command]
+        receipt['tools'] = {'command': host.tools_command,
+                            'commands': [c for i, c in enumerate(known) if c not in known[:i]]}
     write_receipt(state_dir, receipt)  # before the changes, so uninstall can undo a partial run
 
     try:
@@ -444,10 +456,16 @@ def uninstall(host, *, delete_data=False, dry_run=False):
             plan['claude'] = (settings, planned[1])
 
     if host.tools is not None:
-        present = host.tools.current()
-        if present is not None and present in (host.tools_command, (prior.get('tools') or {}).get('command')):
+        try:
+            present = host.tools.current()
+        except Refused as exc:
+            present = None
+            host.say(f'Left alone: the session-messaging tools in Claude ({exc}).')
+        if present is not None and present in (host.tools_command, *_tool_commands(prior)):
             lines.append('Remove the session-messaging tools from Claude Code (with "claude mcp remove").')
-            plan['tools'] = True
+            plan['tools'] = present
+        elif present is not None:
+            host.say('Left alone: the session-messaging tools in Claude are not as setup wrote them.')
 
     record = prior.get('config')
     if record and config.data is not None:
@@ -490,15 +508,23 @@ def uninstall(host, *, delete_data=False, dry_run=False):
         return 1
 
     if data_dir.is_dir():
-        from .controls import stop_queued_and_running
-        root, audit, switches = _state(host, block)
-        if plan.get('switch'):
-            switches.set_global(False)
-        # A running wake ends here, not when launchd kills its service.
+        from . import controls
+        # A running wake ends here, not when launchd kills its service. A
+        # damaged state folder must not keep the services installed.
         try:
-            stop_queued_and_running(root, audit)
-        except (OSError, sqlite3.Error, ValueError):
-            host.say('Queued messages or running wakes could not be stopped first.')
+            root, audit, switches = _state(host, block)
+            if plan.get('switch'):
+                switches.set_global(False)
+            controls.stop_queued_and_running(root, audit)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            host.say(f'The state folder needs repair: {exc}')
+            try:
+                stopped = controls.force_off(host, block)
+            except Refused as refused:
+                stopped = False
+                host.say(str(refused))
+            if not stopped:
+                host.say('Queued messages or running wakes could not be stopped first.')
     for kind, label in services.LABELS.items():
         if kind not in plan:
             continue
@@ -509,8 +535,10 @@ def uninstall(host, *, delete_data=False, dry_run=False):
             safe_edit.remove(snapshot)
     if plan.get('tools'):
         try:
+            if host.tools.current() != plan['tools']:
+                raise RuntimeError('The tools changed after the preview, so they were left alone')
             host.tools.remove()
-        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        except (OSError, RuntimeError, subprocess.SubprocessError, Refused) as exc:
             host.say(f'{exc}. Remove them with: claude mcp remove --scope user session-messaging')
     for name in ('claude', 'config'):
         if name not in plan:
@@ -540,15 +568,48 @@ def uninstall(host, *, delete_data=False, dry_run=False):
         os.rmdir(socket_path.parent)
     shutil.rmtree(data_dir / services.HOST_DIR, ignore_errors=True)
     if plan.get('data'):
-        for name in _DATA_FILES:
-            try:
-                os.unlink(data_dir / name)
-            except FileNotFoundError:
-                pass
-        shutil.rmtree(data_dir / 'wakes', ignore_errors=True)
+        # Another worker, such as the room, may still be ending a wake, and
+        # reads its stop request from here.
+        with _delivery_ended(data_dir) as ended:
+            if not ended:
+                host.say(f'Kept the data in {data_dir}: another program is still delivering messages. '
+                         'Close it, then run this again.')
+                return 1
+            for name in _DATA_FILES:
+                try:
+                    os.unlink(data_dir / name)
+                except FileNotFoundError:
+                    pass
+            shutil.rmtree(data_dir / 'wakes', ignore_errors=True)
         try:
             os.rmdir(data_dir)
         except OSError:
             host.say(f'Left {data_dir}: it holds files the bridge did not create.')
     host.say('Done.')
     return 0
+
+
+@contextlib.contextmanager
+def _delivery_ended(data_dir, wait=15.0):
+    """Own delivery while its files go. False when someone else still does."""
+    try:
+        fd = os.open(data_dir / 'lifecycle.db.lock', os.O_RDWR | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        yield True  # nothing was ever delivered
+        return
+    except OSError:
+        yield False
+        return
+    with os.fdopen(fd, 'r+b') as handle:
+        import fcntl
+        until = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= until:
+                    yield False
+                    return
+                time.sleep(.1)
+        yield True

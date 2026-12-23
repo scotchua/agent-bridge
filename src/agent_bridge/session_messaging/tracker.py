@@ -22,6 +22,9 @@ def new_marker():
 
 def _pid_alive(pid):
     """True unless the kernel reports the pid gone (unknown counts as alive)."""
+    if sys.platform == 'win32':
+        from . import win_process
+        return not win_process.absent(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -36,6 +39,9 @@ def launch_env(base_env, marker):
 
 
 def enumerate_pids():
+    if sys.platform == 'win32':
+        from . import win_process
+        return win_process.enumerate_pids()
     if sys.platform.startswith('linux'):
         return [int(name) for name in os.listdir('/proc') if name.isdigit()]
     if sys.platform == 'darwin':
@@ -57,6 +63,9 @@ def enumerate_pids():
 
 
 def read_env(pid):
+    if sys.platform == 'win32':
+        from . import win_process
+        return win_process.environment(pid)
     try:
         if sys.platform.startswith('linux'):
             data = (Path('/proc') / str(pid) / 'environ').read_bytes().split(b'\0')

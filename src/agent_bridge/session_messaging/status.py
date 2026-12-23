@@ -38,6 +38,8 @@ def _hook(host):
 
 def _tools(host):
     present = host.tools.current()
+    if present != host.tools_command and host.tools.program() is None:
+        return False, 'no Claude from the native installer was found, so setup could not add them'
     if present is None:
         return False, 'Claude does not have the messaging tools; run setup'
     if present != host.tools_command:

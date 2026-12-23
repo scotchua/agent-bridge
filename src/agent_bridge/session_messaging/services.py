@@ -203,10 +203,11 @@ def run_broker(stop, load, say, *, poll=5.0):
         allowed = launcher._allowed(cfg)
         state_dir = launcher._state(cfg)[0]
         if not allowed:
-            if last not in (None, 'idle'):
+            if last != 'idle':
+                if last is not None:
+                    say('switched off; not listening')
                 last = 'idle'
                 _set_state(state_dir, 'broker', last)
-                say('switched off; not listening')
             stop.wait(poll)
             continue
         if not clear_stale_socket(cfg['socket']):

@@ -18,6 +18,9 @@ _BUNDLE = ('claude.app', 'Contents', 'MacOS', 'claude')
 
 def account_home():
     """The home in the account database, never the one in the environment."""
+    if os.name == 'nt':
+        from . import win_process
+        return Path(win_process.account_home()).resolve()
     import pwd
     return Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
 

@@ -35,8 +35,11 @@ ANNOUNCEMENT_CAP = 256
 
 
 def pid_absent(pid):
+    if os.name == 'nt':  # signal 0 would end a Windows process
+        from . import win_process
+        return win_process.absent(pid)
     if os.name != 'posix':
-        return False  # signal 0 would end a Windows process
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

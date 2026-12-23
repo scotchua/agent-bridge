@@ -89,10 +89,11 @@ def claude_entry(cfg):
 
 def program(home, entry):
     """The program a wake would run, or None. A configured program in the
-    installer's version folder follows the newest version there."""
+    installer's version folder follows the newest version there. No other can
+    run a wake: the desktop app's copy lies in a folder wakes may not read."""
     configured = entry.get('executable')
     if configured and not install_paths.is_installer_layout(configured, home):
-        return configured if install_paths.accepted(configured, home) else None
+        return None
     return install_paths.newest_installer(home)
 
 
@@ -156,7 +157,7 @@ def cause(root, home, cfg):
     path = program(home, entry)
     if path is None:
         return ('Claude program not found' if not entry.get('executable') else
-                'Claude program not found: the configured one is missing or is not in an accepted folder')
+                'Claude program not found: the configured one is missing or is not from the native installer')
     result = read(root)
     if result is None:
         return 'not checked yet; run "agent-bridge session-messaging check"'

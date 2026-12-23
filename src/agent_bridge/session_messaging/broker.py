@@ -101,11 +101,20 @@ class ProcessTable:
                 path = ctypes.create_string_buffer(4096)
                 if lib.proc_pidpath(pid, path, len(path)) > 0:
                     return os.fsdecode(path.value)
+            if sys.platform == 'win32':
+                from . import win_process
+                return win_process.executable(pid)
         except OSError:
             pass
         return None
 
     def may_be_local(self, pid):
+        if sys.platform == 'win32':
+            from . import win_process
+            if win_process.absent(pid):
+                return False
+            # An account we cannot read may be ours, so None stays True.
+            return win_process.owner(pid) in (None, win_process.owner())
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -184,6 +193,10 @@ class ProcessTable:
                 root = Path('/proc') / str(pid)
                 stat = (root / 'stat').read_text().rsplit(')', 1)[1].split()
                 return Process(pid, int(stat[1]), stat[19], os.readlink(root / 'exe'), tuple(os.fsdecode(x) for x in (root / 'cmdline').read_bytes().split(b'\0') if x), os.readlink(root / 'cwd'))
+            if sys.platform == 'win32':
+                from . import win_process
+                found = win_process.facts(pid)
+                return None if found is None else Process(pid, *found)
             if sys.platform != 'darwin':
                 return None
             return self._darwin(pid)

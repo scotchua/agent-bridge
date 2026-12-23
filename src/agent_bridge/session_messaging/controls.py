@@ -5,6 +5,7 @@ mistakes, not a hostile program running under the same account.
 """
 import json
 import os
+from pathlib import Path
 import signal
 import sqlite3
 import stat
@@ -37,8 +38,8 @@ def on(host):
              f'{snapshot.path}:\n'
              '- the broker starts registering new sessions (restart sessions that are already open);\n'
              '- the delivery service starts, and owns delivery while the switch is on;\n'
-             '- each session still has its own switch, off by default, and a queued message for a '
-             'session that is switched off is held;\n'
+             '- a session can be woken once it signs up for messages, if it works in a folder you allowed; '
+             'one that was shut off stays off, and its queued messages are held;\n'
              '- a Claude wake is refused until the safety check passes (the delivery service runs it '
              'before the first one, or run "session-messaging check");\n'
              '- another program running under your account can read a wake\'s environment.')
@@ -76,44 +77,82 @@ def off(host):
             if not host.config_path.is_file():  # a pipe would block here
                 raise ValueError('not a file')
             block = json.loads(host.config_path.read_bytes())['session_messaging']
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
             block = {}
             host.say('The settings could not be read; using the default state folder.')
     if not isinstance(block, dict):
         block = {}
     try:
         root, audit, switches = installer._state(host, block)
-    except (OSError, ValueError) as exc:
-        # The services refuse this folder too. Still leave the switch off for
-        # when it is repaired.
-        _switch_off_only(host.state_dir(block) / 'switches.db')
+        switches.set_global(False)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        # The services refuse this folder too, but a wake may be running.
+        stopped = force_off(host, block)
         host.say(f'The global switch is off, but the state folder needs repair: {exc}')
-        return 0
-    switches.set_global(False)
-    host.say(f'The global switch is off ({root}).')
-    try:
-        stop_queued_and_running(root, audit)
-    except (OSError, sqlite3.Error, ValueError):
-        host.say('Queued messages or running wakes could not be stopped; the switch is off.')
+    else:
+        host.say(f'The global switch is off ({root}).')
+        stopped = _stopped(root, audit)
+    if not stopped:
+        host.say('Queued messages or running wakes could NOT be stopped; the switch is off.')
+        return 1
     return 0
+
+
+def force_off(host, block):
+    """Turn the switch off, hold messages and cancel wakes in a state folder
+    that failed its checks. Refused when the switch could not be changed;
+    otherwise whether messages and wakes were stopped."""
+    # The services use the real folder too, whatever links lead to it.
+    root = Path(os.path.realpath(host.state_dir(block)))
+    try:
+        _switch_off_only(root / 'switches.db')
+    finally:
+        stopped = _stopped(root, None)
+    return stopped
+
+
+def _stopped(root, audit):
+    try:
+        for name in ('messages.db', 'lifecycle.db', 'cancel.db'):
+            _ours(root / name)
+        stop_queued_and_running(root, audit)
+    except (Refused, OSError, sqlite3.Error, ValueError):
+        return False
+    return True
+
+
+def _ours(path):
+    """Whether our own plain file is there. Refused when something else is."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        raise Refused(f'{path} is not a file of this account')
+    return True
 
 
 def _switch_off_only(path):
     """Change the one row in our own database file, and create nothing."""
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
+    if not _ours(path):
         return  # no database: never switched on
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
-        raise Refused(f'{path} is not a file of this account; the switch could not be changed')
-    with sqlite3.connect(path.absolute().as_uri() + '?mode=rw', uri=True) as db:
-        db.execute("UPDATE switches SET enabled=0 WHERE scope='global'")
+    try:
+        with sqlite3.connect(path.absolute().as_uri() + '?mode=rw', uri=True) as db:
+            db.execute("UPDATE switches SET enabled=0 WHERE scope='global'")
+    except sqlite3.Error as exc:
+        raise Refused(f'the switch could NOT be changed: {path} is damaged or cannot be written ({exc})') from None
 
 
 def stop_queued_and_running(root, audit):
     """A stop holds queued messages and cancels running wakes."""
-    if (root / 'messages.db').exists():
-        MessageStore(root / 'messages.db', None, audit).hold()
+    try:
+        if (root / 'messages.db').exists():
+            MessageStore(root / 'messages.db', None, audit).hold()
+    finally:
+        _cancel_running(root)
+
+
+def _cancel_running(root):
     if (root / 'lifecycle.db').exists():
         from .lifecycle import request_cancel
         with sqlite3.connect((root / 'lifecycle.db').as_uri() + '?mode=ro', uri=True) as db:
@@ -244,7 +283,7 @@ def run(args, host=None):
     except Refused as exc:
         host.say(f'Refused: {exc}')
         return 2
-    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+    except (ValueError, RuntimeError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
         if action in ('broker-service', 'deliver'):
             raise  # a crash, so the service manager restarts after its delay
         host.say(f'Stopped: {exc}\nSome changes may already have been made; run status, then run this again.')

@@ -9,15 +9,17 @@ import threading
 
 from . import check_result
 
+_NEVER = object()
+
 
 class Watch:
     def __init__(self, say, *, run=None, home=None):
         self.say, self.home = say, home
         self.run = run
         self.thread = None
-        # The last attempt, and the stored result it left. The same attempt is
+        # Each attempt made, and the stored result it left. The same attempt is
         # made again only once something else has stored another result.
-        self.tried = self.left = None
+        self.tried = {}
 
     def _home(self):
         if self.home is None:
@@ -52,16 +54,17 @@ class Watch:
         same = result is not None and result.get('program') == program and result.get('digest') == current
         if same and not result['passed']:
             return True
-        if (same and result.get('identity') == check_result.identity(cfg)
-                and (check_result.covered(result, folder) or not os.path.isdir(folder))):
+        # A folder that is missing cannot be covered, and may appear later.
+        identity, there = check_result.identity(cfg), os.path.isdir(folder)
+        if (same and result.get('identity') == identity
+                and (check_result.covered(result, folder) or not there)):
             return False
-        attempt = program, current, folder, check_result.identity(cfg)
-        if (attempt, check_result.stamp(root)) != (self.tried, self.left) and not check_result.running(root):
-            self.tried = attempt
-            self._start(cfg, folder, root)
+        attempt = program, current, folder, there, identity
+        if self.tried.get(attempt, _NEVER) != check_result.stamp(root) and not check_result.running(root):
+            self._start(cfg, folder, root, attempt)
         return True
 
-    def _start(self, cfg, folder, root):
+    def _start(self, cfg, folder, root, attempt):
         run = self.run
         if run is None:
             from .safety_check import run
@@ -73,9 +76,9 @@ class Watch:
                 self.say(f'the safety check could not run ({type(exc).__name__}); Claude wakes stay held')
                 return
             finally:
-                self.left = check_result.stamp(root)
+                self.tried[attempt] = check_result.stamp(root)
             if not result.get('stored', True):
-                self.tried = None  # nothing was concluded; look again
+                self.tried.pop(attempt, None)  # nothing was concluded; look again
             self.say('the safety check passed' if result['passed'] else
                      'the safety check did not pass; Claude wakes stay held: ' + '; '.join(result['reasons'][:3]))
 

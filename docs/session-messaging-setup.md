@@ -37,7 +37,9 @@ move the checkout or remove that Python, run `setup` again.
 
 ## Switches
 
-The global switch and each session's switch start off. While the global switch
+The global switch starts off. While it is on, a session that signed up for
+messages can be woken if its folder is one you allowed, or is inside one. A
+session that was shut off, by you or by a limit, stays off. While the global switch
 is off the broker waits and does not register sessions, so restart sessions
 that were open before you turned it on. While it is on, the delivery service
 owns delivery, and the room cannot start its own delivery. If the room got

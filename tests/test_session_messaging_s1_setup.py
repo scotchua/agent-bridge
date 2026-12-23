@@ -7,10 +7,12 @@ from pathlib import Path
 import plistlib
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -298,6 +300,29 @@ class UninstallTests(HostCase):
         self.assertEqual(order[0], 'stop')
         self.assertEqual(len(order), 3)
 
+    def test_a_damaged_state_folder_does_not_block_uninstall(self):
+        self.setup_done()
+        (self.state() / 'stray').symlink_to(self.root)
+        host = self.uninstall()
+        self.assertIn('needs repair', host.stdout.getvalue())
+        self.assertEqual(self.settings.read_bytes(), ORIGINAL)
+        self.assertFalse(services.plist_path(self.home, 'broker').exists())
+        self.assertEqual(self.manager.loaded, {})
+
+    def test_data_stays_while_another_program_delivers(self):
+        import fcntl
+        self.setup_done()
+        real = installer._delivery_ended
+        with open(self.state() / 'lifecycle.db.lock', 'w+b') as room:
+            fcntl.flock(room.fileno(), fcntl.LOCK_EX)
+            host = self.host()
+            with patch.object(installer, '_delivery_ended', lambda folder: real(folder, wait=.2)):
+                self.assertEqual(installer.uninstall(host, delete_data=True), 1)
+            self.assertIn('still delivering', host.stdout.getvalue())
+            self.assertTrue((self.state() / 'audit.db').exists())
+        self.uninstall(delete_data=True)
+        self.assertFalse(self.state().exists())
+
     def test_delete_data(self):
         self.setup_done()
         self.uninstall(delete_data=True)
@@ -362,6 +387,65 @@ class ToolsTests(HostCase):
         self.assertEqual(installer.setup(self.host(tools=tools, python='/bin/sh')), 0)
         self.assertEqual(tools.calls, ['add', 'remove', 'add'])
         self.assertEqual(tools.present[0], '/bin/sh')
+
+    def test_a_part_finished_move_can_still_be_undone(self):
+        tools = FakeTools()
+        installer.setup(self.host(tools=tools))
+        first = tools.present
+        self.manager.loaded.clear()
+        self.manager.fail = True
+        self.assertEqual(installer.setup(self.host(tools=tools, python='/bin/sh')), 1)
+        self.assertEqual(tools.present, first)
+        self.manager.fail = False
+        self.assertEqual(installer.uninstall(self.host(tools=tools, python='/bin/sh')), 0)
+        self.assertIsNone(tools.present)
+
+    def test_tools_changed_at_the_prompt_are_left_alone(self):
+        for action in (installer.setup, installer.uninstall):
+            with self.subTest(action.__name__):
+                tools = FakeTools()
+                installer.setup(self.host(tools=tools))
+                host = self.host(tools=tools, python='/bin/sh')
+                confirm = host.confirm
+
+                def changed(word):
+                    tools.present = ['/theirs']
+                    return confirm(word)
+                object.__setattr__(host, 'confirm', changed)
+                if action is installer.setup:
+                    with self.assertRaises(safe_edit.Refused):
+                        action(host)
+                else:
+                    self.assertEqual(action(host), 0)
+                self.assertEqual((tools.present, tools.calls), (['/theirs'], ['add']))
+                tools.present = None
+                installer.uninstall(self.host(tools=tools))
+
+    def test_an_entry_someone_changed_is_not_ours(self):
+        document = self.home / '.claude.json'
+        tools = claude_tools.ClaudeTools(self.home)
+        ours = {'type': 'stdio', 'command': '/py', 'args': ['x'], 'env': {}}
+        for entry, expected in ((ours, ['/py', 'x']), ({'command': '/py', 'args': ['x']}, ['/py', 'x']),
+                                ({**ours, 'env': {'A': 'b'}}, [claude_tools.CHANGED]),
+                                ({**ours, 'type': 'http'}, [claude_tools.CHANGED]),
+                                ({**ours, 'timeout': 5}, [claude_tools.CHANGED]),
+                                ({**ours, 'args': [1]}, [claude_tools.CHANGED]),
+                                ({'type': 'stdio'}, [claude_tools.CHANGED]), (None, [claude_tools.CHANGED])):
+            document.write_text(json.dumps({'mcpServers': {claude_tools.NAME: entry}}))
+            self.assertEqual(tools.current(), expected, entry)
+        document.write_text('{"mcpServers": []}')
+        with self.assertRaises(safe_edit.Refused):
+            tools.current()
+        document.unlink()
+        os.mkfifo(document)  # must not block
+        with self.assertRaises(safe_edit.Refused):
+            tools.current()
+
+    def test_status_does_not_ask_for_a_setup_that_cannot_help(self):
+        from agent_bridge.session_messaging import status
+        tools = FakeTools()
+        tools.program = lambda: None
+        self.assertIn('native installer', status._tools(self.host(tools=tools))[1])
 
     def test_other_tools_of_that_name_are_left_alone(self):
         tools = FakeTools(['/other'])
@@ -519,6 +603,20 @@ class RetryTests(HostCase):
         self.assertEqual(said, ['broker listening', 'switched off; not listening', 'broker listening'])
         self.assertEqual(stop.waits, [5.0, 5.0])
 
+    def test_the_broker_removes_only_its_own_socket(self):
+        path = self.root / 'b.sock'
+        for replaced in (False, True):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.bind(str(path))
+
+            def serve(sock, stop):
+                if replaced:
+                    os.rename(path, self.root / 'moved.sock')
+                    path.write_text('another')
+            broker = SimpleNamespace(bind=lambda *a: sock, serve_forever=serve)
+            launcher.serve_broker(broker, {'socket': str(path)}, None)
+            self.assertEqual(path.exists(), replaced)
+
     def test_a_check_is_repeated_only_after_its_time(self):
         now, calls = [0.0], []
         cached = services._at_most_every(1.0, lambda: calls.append(1) or len(calls) > 1, clock=lambda: now[0])
@@ -605,6 +703,67 @@ class ControlTests(HostCase):
         config = self.repo / 'config' / 'local.json'
         config.unlink()
         os.mkfifo(config)
+        self.assertEqual(controls.off(self.host()), 0)
+        self.assertFalse(installer.switch_on(self.state()))
+
+    def busy(self):
+        """One queued message and one running wake."""
+        root, audit, _ = launcher._state(self.block())
+        store = MessageStore(root / 'messages.db', None, audit)
+        with sqlite3.connect(store.path) as db:
+            columns = [row for row in db.execute('PRAGMA table_info(messages)')]
+            values = {name: ('x' if kind.upper().startswith('TEXT') else 1)
+                      for _, name, kind, required, default, key in columns
+                      if name in ('target', 'body') or required and default is None and not key}
+            db.execute(f"INSERT INTO messages ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
+                       list(values.values()))
+        with sqlite3.connect(root / 'lifecycle.db') as db:
+            db.execute('CREATE TABLE wakes (wake TEXT PRIMARY KEY, session TEXT, state TEXT, created REAL)')
+            db.execute("INSERT INTO wakes VALUES ('w', 's', 'running', 1)")
+        return root
+
+    def stopped(self, root):
+        with sqlite3.connect(root / 'messages.db') as db:
+            held = db.execute('SELECT held FROM messages').fetchall()
+        with sqlite3.connect(root / 'cancel.db') as db:
+            cancelled = db.execute('SELECT * FROM cancel_requests_v2').fetchall()
+        return held == [(1,)] and [row[:2] for row in cancelled] == [('s', 'w')]
+
+    def test_off_stops_work_although_the_state_folder_is_damaged(self):
+        def link(root):
+            (root / 'stray').symlink_to(self.root)
+
+        def corrupt(root):
+            (root / 'audit.db').write_bytes(b'not a database' * 100)
+        for damage in (link, corrupt):
+            with self.subTest(damage.__name__):
+                self.setup_done()
+                self.assertEqual(controls.on(self.host(answer='turn on')), 0)
+                root = self.busy()
+                damage(root)
+                host = self.host()
+                self.assertEqual(controls.run(SimpleNamespace(action='off'), host), 0, host.stdout.getvalue())
+                self.assertFalse(installer.switch_on(self.state()))
+                self.assertTrue(self.stopped(root))
+                shutil.rmtree(root)
+                launcher._RESOLVED_STATE.clear()
+                (self.repo / 'config' / 'local.json').unlink()
+
+    def test_off_never_claims_a_switch_it_could_not_change(self):
+        self.setup_done()
+        self.assertEqual(controls.on(self.host(answer='turn on')), 0)
+        root = self.busy()
+        (root / 'switches.db').write_bytes(b'not a database' * 100)
+        host = self.host()
+        self.assertEqual(controls.run(SimpleNamespace(action='off'), host), 2)
+        self.assertIn('could NOT be changed', host.stdout.getvalue())
+        self.assertNotIn('switch is off', host.stdout.getvalue())
+        self.assertTrue(self.stopped(root))
+
+    def test_off_reads_settings_nested_too_deeply(self):
+        self.setup_done()
+        self.assertEqual(controls.on(self.host(answer='turn on')), 0)
+        (self.repo / 'config' / 'local.json').write_text('[' * 200000)
         self.assertEqual(controls.off(self.host()), 0)
         self.assertFalse(installer.switch_on(self.state()))
 
