@@ -604,6 +604,9 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
     # packages from that environment, not from the resolved base binary.
     if command and command[0]==sys.executable and sys.prefix!=sys.base_prefix:
         read_roots.append(Path(sys.prefix).resolve())
+    if command and command[0]==sys.executable:
+        try: read_roots.extend(verify_policy.homebrew_python_read_roots())
+        except verify_policy.VerifyPolicyError as exc: raise TaskError(str(exc)) from None
     # A linked worktree's index and object database live under the source
     # repository's git directory. Permit only those git internals, never the
     # source working tree or its local config.

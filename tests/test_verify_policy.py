@@ -262,6 +262,118 @@ for prefix in ("", "/usr/bin/"):
                 self.assertIn("(deny network*)", profile)
 
 
+@unittest.skipIf(os.name == "nt", "Homebrew is not on Windows")
+class HomebrewPythonTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.brew = Path(tmp.name).resolve() / "homebrew"
+        self.cellar = self.brew / "Cellar"
+        self.python = self.cellar / "python@3.12/3.12.16_1/Frameworks/Python.framework/Versions/3.12"
+        self.python.mkdir(parents=True)
+
+    def package(self, name, keg=None):
+        keg = keg or self.cellar / name / "3.6.4"
+        (keg / "lib").mkdir(parents=True, exist_ok=True)
+        (self.brew / "opt").mkdir(exist_ok=True)
+        (self.brew / "opt" / name).symlink_to(keg, target_is_directory=True)
+        return keg / "lib"
+
+    def roots(self, prefix):
+        with mock.patch.object(verify_policy, "HOMEBREW", self.brew), \
+             mock.patch.object(verify_policy.sys, "base_prefix", str(prefix)):
+            return verify_policy.homebrew_python_read_roots()
+
+    def test_normal_layout_adds_that_python_and_its_named_libraries_only(self):
+        openssl, sqlite = self.package("openssl@3"), self.package("sqlite")
+        self.package("node")
+        opt_python = self.brew / "opt" / "python@3.12"
+        opt_python.symlink_to(self.cellar / "python@3.12/3.12.16_1", target_is_directory=True)
+        prefix = opt_python / "Frameworks/Python.framework/Versions/3.12"
+        self.assertEqual(self.roots(prefix), [self.python, openssl, sqlite])
+
+    def test_a_library_link_that_leads_elsewhere_adds_nothing(self):
+        self.package("openssl@3", self.brew.parent / "private")
+        self.package("xz", self.cellar)
+        self.package("sqlite", self.cellar / "node" / "24.1")
+        self.assertEqual(self.roots(self.python), [self.python])
+
+    def test_python_from_anywhere_else_adds_nothing(self):
+        for prefix in ("/usr", "/Library/Frameworks/Python.framework/Versions/3.14", str(self.brew) + "-other",
+                       str(self.brew.parent)):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(self.roots(prefix), [])
+
+    def test_unusual_homebrew_python_is_refused_in_plain_words(self):
+        for prefix in (self.brew, self.cellar, self.cellar / "python@3.12", self.cellar / "python@3.12/3.12.16_1",
+                       self.python.parent, self.python.with_name("3.13"), self.python / "lib",
+                       self.brew / "Caskroom/miniconda/base",
+                       self.cellar / "python@3.12/.hidden/Frameworks/Python.framework/Versions/3.12"):
+            with self.subTest(prefix=prefix), self.assertRaises(VerifyPolicyError) as caught:
+                self.roots(prefix)
+            self.assertIn("Install Python from python.org", str(caught.exception))
+
+    def test_lanes_report_the_refusal_and_leave_other_programs_alone(self):
+        refused = mock.Mock(side_effect=VerifyPolicyError(verify_policy.MESSAGE_HOMEBREW_PYTHON))
+        for lane in (claude_task, codex_task):
+            for index, command in enumerate(([sys.executable], ["git", "status"], ["npm", "test"])):
+                with self.subTest(lane=lane.__name__, command=command), tempfile.TemporaryDirectory() as tmp, \
+                     mock.patch.object(verify_policy, "homebrew_python_read_roots", refused), \
+                     mock.patch.object(verify_policy, "macos_developer_dir", return_value=None), \
+                     mock.patch.object(verify_policy, "git_exec_path", return_value=None), \
+                     mock.patch.object(lane, "_run") as run:
+                    root = Path(tmp).resolve()
+                    (root / "tree").mkdir()
+                    arguments = (command, root / "tree", root / "scratch", {}, 1, lane.hostenv.MACOS_CONFINEMENT)
+                    if index:
+                        lane._sandbox_exec_confined(*arguments)
+                        run.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(lane.TaskError, "python.org"):
+                            lane._sandbox_exec_confined(*arguments)
+                        run.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS sandbox required")
+    def test_real_homebrew_python_runs_tests_and_stays_walled_in(self):
+        pythons = sorted(Path("/opt/homebrew/opt").glob("python@3.*/bin/python3.*[0-9]"))
+        if not pythons:
+            self.skipTest("Homebrew Python is not installed")
+        sandbox = codex_task.hostenv.SANDBOX_EXEC
+        if subprocess.run([sandbox, "-p", "(version 1)(allow default)", "/usr/bin/true"], capture_output=True).returncode:
+            self.skipTest("nested sandbox-exec unavailable")
+        outside = "/opt/homebrew/bin/brew"
+        inner = ("import ctypes, decimal, hashlib, lzma, sqlite3, ssl, unittest\n"
+                 "class T(unittest.TestCase):\n"
+                 "    def test_reads(self):\n"
+                 f"        self.assertRaises(PermissionError, open, {outside!r})\n")
+        outer = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from agent_bridge.execution import claude_task, codex_task
+for lane in (claude_task, codex_task):
+    result = lane._sandbox_exec_confined([sys.executable, "-m", "unittest", "test_inner"], Path(sys.argv[2]),
+                                         Path(sys.argv[2]).parent / lane.__name__, {"PATH": "/usr/bin:/bin"}, 60,
+                                         lane.hostenv.MACOS_CONFINEMENT)
+    assert result.returncode == 0, (result.returncode, result.stderr)
+"""
+        source = str(Path(verify_policy.__file__).resolve().parents[2])
+        self.assertTrue(Path(outside).is_file())
+        for python in pythons:
+            for kind in ("direct", "venv", "copied venv"):
+                with self.subTest(python=python.name, kind=kind), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    (root / "tree").mkdir()
+                    (root / "tree" / "test_inner.py").write_text(inner, encoding="utf-8")
+                    program = python
+                    if kind != "direct":
+                        subprocess.run([python, "-m", "venv", "--without-pip",
+                                        "--copies" if kind == "copied venv" else "--symlinks", root / "venv"], check=True)
+                        program = root / "venv" / "bin" / "python3"
+                    done = subprocess.run([program, "-c", outer, source, root / "tree"], capture_output=True, text=True)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+
+
 class BareNameTests(unittest.TestCase):
     def test_paths_are_not_bare_names_on_either_platform(self):
         for program in ("tools/pytest", "tools\\pytest"):

@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable
 
@@ -71,6 +73,33 @@ def sandbox_verification_env(env: dict[str, str], scratch: Path) -> dict[str, st
 APPLE_PRIVATE_FRAMEWORKS = Path("/Library/Apple/System/Library/PrivateFrameworks")
 # The /usr/bin shims check the system-wide license agreement.
 XCODE_LICENSE_PLIST = PurePosixPath("/Library/Preferences/com.apple.dt.Xcode.plist")
+# Homebrew on Apple silicon. On Intel it lives in /usr/local, which the /usr
+# grant already covers.
+HOMEBREW = Path("/opt/homebrew")
+# The Homebrew packages its Pythons load libraries from.
+HOMEBREW_PYTHON_LIBRARIES = ("expat", "libb2", "mpdecimal", "openssl@3", "readline", "sqlite", "xz", "zstd")
+
+
+def homebrew_python_read_roots() -> list[Path]:
+    """The folders the running Python needs when Homebrew installed it.
+
+    Only Homebrew's normal layout is accepted, and only that Python's own
+    folder and the ``lib`` folders of the packages named above are returned.
+    Any other Python under Homebrew is refused rather than given more access.
+    """
+    prefix = Path(sys.base_prefix).resolve()
+    if not prefix.is_relative_to(HOMEBREW):
+        return []
+    cellar = HOMEBREW / "Cellar"
+    if not re.fullmatch(re.escape(str(cellar)) + r"/python@(3\.[0-9]+)/[0-9][0-9A-Za-z._]*"
+                        r"/Frameworks/Python\.framework/Versions/\1", str(prefix)):
+        raise VerifyPolicyError(MESSAGE_HOMEBREW_PYTHON)
+    roots = [prefix]
+    for name in HOMEBREW_PYTHON_LIBRARIES:
+        library = (HOMEBREW / "opt" / name / "lib").resolve()
+        if library.is_dir() and library.name == "lib" and library.parent.parent == cellar / name:
+            roots.append(library)
+    return roots
 
 
 def _developer_app(path: Path) -> Path | None:
@@ -222,6 +251,9 @@ MESSAGE_SHAPE = "verification must be JSON argv arrays"
 MESSAGE_PROGRAM = "verification executable is not allowlisted"
 MESSAGE_PYTHON = "Python verification is limited to python -m pytest or python -m unittest"
 MESSAGE_GIT = "git verification is read-only"
+MESSAGE_HOMEBREW_PYTHON = (
+    "The bridge can't run tests with this copy of Python because of how it was installed. "
+    "Install Python from python.org or with \"brew install python\", then set up the bridge again.")
 MESSAGE_CONTROL = "control character in verification argv"
 MESSAGE_NOT_ON_PATH = "verification program is not on the worker's PATH: {}"
 DEFAULT_FILE = ".agent-bridge-verification.json"
