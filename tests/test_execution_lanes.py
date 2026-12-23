@@ -275,6 +275,148 @@ print(json.dumps({"ok": True, "status": "complete"}))
             with self.assertRaisesRegex(ValueError, "execution_slot_home_unavailable"):
                 eq.slot_home.prepare("codex", 3)
 
+    def drop_resume_slot(self, job):
+        """Make a job look like one sent by a session older than lanes."""
+        for name in ("receipt.json", "request.json"):
+            path = self.queue.root / job / name
+            record = json.loads(path.read_text(encoding="utf-8"))
+            record.pop("resume_slot", None)
+            eq._atomic_json(path, record)
+
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
+    def test_new_gemini_job_from_an_older_session_uses_any_free_slot(self):
+        self.queue.jobs_per_provider = {"gemini": 2}
+        jobs = [self.submit("gemini") for _ in range(2)]
+        for job in jobs:
+            self.drop_resume_slot(job)
+        claims = [self.queue.claim_next("worker") for _ in jobs]
+        self.assertEqual([claim.directory.name for claim in claims], jobs)
+        self.assertEqual([claim.receipt["provider_slot"] for claim in claims], [1, 2])
+
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
+    def test_gemini_follow_up_from_an_older_session_keeps_the_first_slot(self):
+        self.queue.jobs_per_provider = {"gemini": 2}
+        parent = self.submit("gemini")
+        self.queue.executor = lambda *_: {**COMPLETE, "gemini_session_id": "test-session"}
+        self.queue.execute_claim(self.queue.claim_next("worker"))
+        self.queue.executor = self.send
+        self.submit("gemini")
+        running = self.queue.claim_next("worker")
+        self.assertEqual(running.receipt["provider_slot"], 1)
+        child = self.submit("gemini", parent_job_id=parent)
+        self.drop_resume_slot(child)
+        self.assertIsNone(self.queue.claim_next("worker"))
+        self.queue.execute_claim(running)
+        claim = self.queue.claim_next("worker")
+        self.assertEqual(claim.directory.name, child)
+        self.assertEqual(claim.receipt["provider_slot"], 1)
+
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
+    def test_gemini_follow_up_from_an_older_session_uses_the_owning_slot(self):
+        for recorded in (True, False):
+            for by_parent in (True, False):
+                if not recorded and not by_parent:
+                    continue  # submit refuses an explicit session with no record
+                with self.subTest(recorded=recorded, by_parent=by_parent):
+                    session = f"session-{recorded}-{by_parent}"
+                    self.queue.jobs_per_provider = {"gemini": 2}
+                    self.submit("gemini")
+                    parent = self.submit("gemini")
+                    self.drop_resume_slot(parent)
+                    first = self.queue.claim_next("worker")
+                    second = self.queue.claim_next("worker")
+                    self.assertEqual(second.receipt["provider_slot"], 2)
+                    self.queue.executor = lambda *_: {**COMPLETE, "gemini_session_id": session}
+                    with (contextlib.nullcontext() if recorded else
+                          mock.patch.object(gemini_sessions, "record_session", side_effect=OSError)):
+                        self.queue.execute_claim(second)
+                    self.queue.executor = self.send
+                    self.queue.execute_claim(first)
+                    child = self.submit("gemini", **({"parent_job_id": parent} if by_parent
+                                                     else {"resume_session_id": session}))
+                    self.drop_resume_slot(child)
+                    self.queue.jobs_per_provider = {"gemini": 1}
+                    self.assertIn(2, self.queue.slots_to_probe({"gemini"})["gemini"])
+                    claim = self.queue.claim_next("worker")
+                    self.assertEqual(claim.directory.name, child)
+                    self.assertEqual(claim.receipt["provider_slot"], 2)
+                    self.assertEqual(self.queue.execute_claim(claim)["state"], "complete")
+
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
+    def test_a_follow_up_claimed_in_the_wrong_slot_does_not_launch(self):
+        self.queue.jobs_per_provider = {"gemini": 2}
+        self.submit("gemini")
+        parent = self.submit("gemini")
+        first = self.queue.claim_next("worker")
+        second = self.queue.claim_next("worker")
+        self.queue.executor = lambda *_: {**COMPLETE, "gemini_session_id": "test-session"}
+        self.queue.execute_claim(second)
+        self.queue.executor = self.send
+        self.queue.execute_claim(first)
+        child = self.submit("gemini", parent_job_id=parent)
+        self.drop_resume_slot(child)
+        with mock.patch.object(gemini_sessions, "get_session", side_effect=OSError):
+            claim = self.queue.claim_next("worker")
+        self.assertEqual(claim.receipt["provider_slot"], 1)
+        self.queue.executor = mock.Mock()
+        self.assertEqual(self.queue.execute_claim(claim)["state"], "failed")
+        self.queue.executor.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
+    def test_a_follow_up_whose_owner_cannot_be_found_does_not_launch(self):
+        parent = self.submit("gemini")
+        self.queue.executor = lambda *_: {**COMPLETE, "gemini_session_id": "test-session"}
+        self.queue.execute_claim(self.queue.claim_next("worker"))
+        for lookup in ({"side_effect": OSError}, {"return_value": {"provider_slot": 9}},
+                       {"return_value": {"provider_slot": "2"}}, {"return_value": None}):
+            with self.subTest(lookup=lookup):
+                self.queue.executor = self.send
+                child = self.submit("gemini", parent_job_id=parent)
+                self.drop_resume_slot(child)
+                if lookup == {"return_value": None}:
+                    path = self.queue.root / child / "request.json"
+                    request = json.loads(path.read_text(encoding="utf-8"))
+                    request.pop("parent_job_id", None)
+                    eq._atomic_json(path, request)
+                self.queue.executor = mock.Mock()
+                with mock.patch.object(gemini_sessions, "get_session", **lookup):
+                    claim = self.queue.claim_next("worker")
+                    self.assertEqual(claim.directory.name, child)
+                    self.assertEqual(self.queue.execute_claim(claim)["state"], "failed")
+                self.queue.executor.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
+    def test_a_follow_up_with_no_known_owner_does_not_wait_for_a_broken_sign_in(self):
+        self.queue.jobs_per_provider = {"gemini": 3}
+        parent = self.submit("gemini")
+        self.queue.executor = lambda *_: {**COMPLETE, "gemini_session_id": "test-session"}
+        self.queue.execute_claim(self.queue.claim_next("worker"))
+        self.queue.executor = self.send
+        child = self.submit("gemini", parent_job_id=parent)
+        self.drop_resume_slot(child)
+        self.queue.slot_holds = {("gemini", 1): "gemini_login"}
+        self.queue.ready_slots = {"gemini": {2, 3}}
+        self.queue.executor = mock.Mock()
+        with mock.patch.object(gemini_sessions, "get_session", side_effect=OSError):
+            self.queue.hold_dependencies({})
+            claim = self.queue.claim_next("worker")
+            self.assertEqual(claim.directory.name, child)
+            self.assertEqual(self.queue.execute_claim(claim)["state"], "failed")
+        self.queue.executor.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
+    def test_a_follow_up_to_a_conversation_from_before_lanes_uses_the_first_slot(self):
+        parent = self.submit("gemini")
+        self.queue.executor = lambda *_: {**COMPLETE, "gemini_session_id": "test-session"}
+        self.queue.execute_claim(self.queue.claim_next("worker"))
+        self.queue.executor = self.send
+        child = self.submit("gemini", parent_job_id=parent)
+        self.drop_resume_slot(child)
+        with mock.patch.object(gemini_sessions, "get_session", return_value={"session_id": "test-session"}):
+            claim = self.queue.claim_next("worker")
+            self.assertEqual(claim.receipt["provider_slot"], 1)
+            self.assertEqual(self.queue.execute_claim(claim)["state"], "complete")
+
     @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
     def test_gemini_resume_waits_for_its_original_slot_and_reuses_it(self):
         self.queue.jobs_per_provider = {"gemini": 2}
