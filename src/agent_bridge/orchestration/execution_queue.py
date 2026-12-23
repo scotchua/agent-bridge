@@ -2365,7 +2365,7 @@ class ExecutionQueue:
                     continue
                 dependency = dependencies.get(provider)
                 if not dependency and provider == "gemini":
-                    dependency = self.slot_holds.get((provider, receipt.get("resume_slot", 1)))
+                    dependency = self.slot_holds.get((provider, self._pinned_slot(directory, receipt)))
                 changed = False
                 if dependency:
                     if receipt.get("waiting_on_dependency") != dependency:
@@ -2552,10 +2552,42 @@ class ExecutionQueue:
                 candidates[provider] = set(free[:count]) | {n for n in free if count and n <= limit}
                 if provider == "gemini":
                     candidates[provider].update(
-                        row.get("resume_slot", 1) for _, row in jobs
+                        slot for directory, row in jobs
                         if row.get("provider") == provider and row.get("state") == "queued"
-                        and row.get("resume_slot", 1) in free)
+                        and (slot := self._pinned_slot(directory, row)) in free)
             return candidates
+
+    def _owning_slot(self, directory: Path) -> int | None:
+        """The store that owns a queued follow-up's conversation, or None for a new one.
+
+        Raises when no record shows the owner. A record without a store is
+        from before lanes, when every job ran in the first one.
+        """
+        request = _read_json(directory / "request.json")
+        session_id = request.get("resume_session_id")
+        if not session_id:
+            return None
+        origin = gemini_sessions.get_session(self._resolver_state_root, session_id)
+        if origin is None and request.get("parent_job_id"):
+            origin = _read_json(self._directory(request["parent_job_id"]) / "receipt.json")
+        slot = origin.get("provider_slot", 1) if isinstance(origin, Mapping) else None
+        if type(slot) is not int or not 1 <= slot <= 3:
+            raise ExecutionAdmissionError("resume_session_mismatch")
+        return slot
+
+    def _pinned_slot(self, directory: Path, receipt: Mapping[str, Any]) -> int | None:
+        """The store a Gemini job waits for, or None when any free one will do.
+
+        A session opened before an upgrade still submits without the field.
+        If the owner cannot be found, waiting for one store could last forever,
+        so any free one may take the job. execute_claim then refuses to launch it.
+        """
+        if "resume_slot" in receipt:
+            return receipt["resume_slot"]
+        try:
+            return self._owning_slot(directory)
+        except Exception:
+            return None
 
     def claim_next(self, worker_id: str, *,
                    allowed_providers: set[str] | None = None) -> ExecutionClaim | None:
@@ -2588,7 +2620,7 @@ class ExecutionQueue:
                 # Allocate under the same queue lock as the receipt transition.
                 # A continuation must use the store that owns its conversation,
                 # even if the operator subsequently lowers the concurrency limit.
-                pinned = receipt.get("resume_slot", 1) if provider == "gemini" else None
+                pinned = self._pinned_slot(selected, receipt) if provider == "gemini" else None
                 slots = (pinned,) if pinned is not None else range(1, 4)
                 ready = self.ready_slots.get(provider)
                 slot = next((n for n in slots if (provider, n) not in occupied
@@ -2633,7 +2665,8 @@ class ExecutionQueue:
             request = _read_json(selected / "request.json")
             if request["provider"] != receipt["provider"]:
                 raise ExecutionAdmissionError("execution_provider_mismatch")
-            if request.get("resume_session_id") and request.get("resume_slot", 1) != receipt["provider_slot"]:
+            if request.get("resume_session_id") and receipt["provider_slot"] != (
+                    request["resume_slot"] if "resume_slot" in request else self._owning_slot(selected)):
                 raise ExecutionAdmissionError("resume_session_mismatch")
             if "brief_snapshot" in request:
                 if request["brief_snapshot"] != BRIEF_SNAPSHOT:
