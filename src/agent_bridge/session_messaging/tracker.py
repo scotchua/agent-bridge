@@ -322,13 +322,29 @@ class WakeProcessTree:
             except ProcessLookupError:
                 pass
 
+    def _ours(self, wake, found, owned):
+        """The matches to signal: bound to the launch, or named by the kernel
+        as this launch's responsibility while the launch was still there. A
+        process that detached before any scan is only found the second way. A
+        copied environment marker is never enough."""
+        kernel = isinstance(self.marker_source, ResponsibleMarkerSource)
+        ours = []
+        for match in found:
+            pair = (match.pid, match.start)
+            if (match.reason == 'bound' or pair in owned
+                    or (kernel and match.reason == 'marker_only'
+                        and self.marker_source.matches(match.pid, self.markers[wake]) is True)):
+                owned.add(pair)
+                ours.append(match)
+        return ours
+
     def terminate(self, wake, found):
-        sent = set()
+        sent, owned = set(), set()
         deadline = self.clock() + self.grace
         while True:
-            for match in self.find(wake):
+            for match in self._ours(wake, self.find(wake), owned):
                 pair = (match.pid, match.start)
-                if match.reason == 'bound' and pair not in sent:
+                if pair not in sent:
                     self._signal(match, signal.SIGTERM)
                     sent.add(pair)
             remaining = deadline - self.clock()
@@ -337,9 +353,8 @@ class WakeProcessTree:
             self.sleep(min(self.interval, remaining))
         deadline = self.clock() + self.grace
         while True:
-            for match in self.find(wake):
-                if match.reason == 'bound':
-                    self._signal(match, signal.SIGKILL)
+            for match in self._ours(wake, self.find(wake), owned):
+                self._signal(match, signal.SIGKILL)
             remaining = deadline - self.clock()
             if remaining <= 0:
                 break

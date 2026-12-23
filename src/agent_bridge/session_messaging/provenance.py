@@ -76,6 +76,13 @@ def adapter_fingerprint(adapter, provider_version, route, executable, provider, 
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
+def revoke(path, route):
+    """A failed check removes what earlier ones recorded for the route."""
+    if os.path.exists(path):
+        with sqlite3.connect(path) as db:
+            db.execute('DELETE FROM negative_tests_by_folder WHERE route=?', (route,))
+
+
 class ProvenanceGate:
     def __init__(self, path, adapter, provider_versions, *, routes=None, provider_routes=None, executable_paths=None, default_ceilings=None):
         self.path, self.adapter = Path(path), adapter

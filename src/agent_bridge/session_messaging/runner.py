@@ -153,6 +153,27 @@ class ToolChecks:
                 raise UnreportedTool
 
 
+def identity(system_transport, filter_accounts_usage, policy_identity):
+    """The code, interpreter and filter settings that evidence covers."""
+    digest = hashlib.sha256()
+    digest.update(f'{sys.platform}:{system_transport}'.encode('utf-8'))
+    digest.update(str(filter_accounts_usage).encode('ascii'))
+    digest.update(policy_identity.encode('utf-8'))
+    for name in ('runner.py', 'adapters.py', 'spawn.py', 'tracker.py', 'usage.py', 'profile.py',
+                 'branches.py', 'claude_config.py', 'egress.py', 'wake_hooks.py',
+                 'wake_hook_client.py', 'launcher.py', 'wake.py', 'messages.py',
+                 'screen.py', 'secrets.py', 'broker.py', 'lifecycle.py', 'provenance.py',
+                 'session_store.py', 'providers.py', 'registry.py',
+                 'claude_egress.py', 'install_paths.py', 'safety_check.py', 'check_result.py',
+                 'check_script.py', 'check_probe.py', '../schema_validate.py'):
+        with (Path(__file__).parent / name).open('rb') as source:
+            digest.update(hashlib.file_digest(source, 'sha256').digest())
+    # The hook's own interpreter decides whether a tool call is checked.
+    with open(os.path.realpath(sys.executable), 'rb') as source:
+        digest.update(hashlib.file_digest(source, 'sha256').digest())
+    return digest.hexdigest()
+
+
 class ProcessRunner:
     def __init__(self, tree, *, spawn=spawn_wake, reap=reap, clock=time.monotonic,
                  branches, transcripts, executables, egress, home,
@@ -179,7 +200,10 @@ class ProcessRunner:
 
     def provider_executable(self, launch):
         executable = self.executables.get(launch.provider)
-        resolved = shutil.which(launch.argv[0], path=launch.env.get('PATH', ''))
+        # A Claude wake runs the pinned program itself: a service's PATH does
+        # not name it. Codex's name must still lead to the pinned program.
+        resolved = (executable if launch.provider == 'claude'
+                    else shutil.which(launch.argv[0], path=launch.env.get('PATH', '')))
         if not isinstance(executable, str) or not Path(executable).is_absolute() or not resolved:
             raise ValueError('Wake executable must be pinned')
         executable = Path(executable).resolve(strict=True)
@@ -191,24 +215,9 @@ class ProcessRunner:
         return executable
 
     def provenance_identity(self):
-        digest = hashlib.sha256()
-        system_transport = (self.spawn is spawn_wake and self.reap is reap
-                            and type(self.tree) is tracker.WakeProcessTree)
-        digest.update(f'{sys.platform}:{system_transport}'.encode('utf-8'))
-        digest.update(str(self.filter_accounts_usage).encode('ascii'))
-        digest.update(self.policy_identity.encode('utf-8'))
-        for name in ('runner.py', 'adapters.py', 'spawn.py', 'tracker.py', 'usage.py', 'profile.py',
-                     'branches.py', 'claude_config.py', 'egress.py', 'wake_hooks.py',
-                     'wake_hook_client.py', 'launcher.py', 'wake.py', 'messages.py',
-                     'screen.py', 'secrets.py', 'broker.py', 'lifecycle.py', 'provenance.py',
-                     'session_store.py', 'providers.py', 'registry.py',
-                     '../schema_validate.py'):
-            with (Path(__file__).parent / name).open('rb') as source:
-                digest.update(hashlib.file_digest(source, 'sha256').digest())
-        # The hook's own interpreter decides whether a tool call is checked.
-        with open(os.path.realpath(sys.executable), 'rb') as source:
-            digest.update(hashlib.file_digest(source, 'sha256').digest())
-        return digest.hexdigest()
+        return identity(system_transport=(self.spawn is spawn_wake and self.reap is reap
+                                          and type(self.tree) is tracker.WakeProcessTree),
+                        filter_accounts_usage=self.filter_accounts_usage, policy_identity=self.policy_identity)
 
     @contextmanager
     def prepare(self, launch, wake_id):
@@ -228,7 +237,10 @@ class ProcessRunner:
                for path in (*excluded, *(path.resolve() for path in excluded))):
             raise ValueError('Wake session overlaps protected state')
         executable = self.provider_executable(launch)
-        if Path(session.launch_path).resolve() != executable:
+        # A Claude wake is a new process of the pinned program with no resume,
+        # so where the session itself was started is judged at registration
+        # (verified launch paths) and changes nothing about what runs here.
+        if provider == 'codex' and Path(session.launch_path).resolve() != executable:
             raise ValueError('Wake executable does not match the pinned provider')
         transcript = None
         if provider == 'codex':

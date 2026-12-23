@@ -1,0 +1,183 @@
+"""What setup, status and the operator commands know about this computer.
+
+Everything outside the process is reached through a Host, so tests can supply a
+temporary home and a fake service manager.
+"""
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from . import install_paths, safe_edit
+from .profile import check_shared_folders
+
+# Set by the assistant programs in the shells they run.
+AGENT_ENV = ('CLAUDECODE', 'CODEX_SANDBOX', 'GEMINI_CLI')
+PROGRAM_NAMES = frozenset(('claude', 'codex', 'gemini', 'agy'))
+_APPS = ('/claude.app/', '/codex.app/', '/chatgpt.app/', '/gemini.app/')
+_PACKAGES = ('@anthropic-ai/claude-code', '@openai/codex', '@google/gemini-cli')
+
+
+def process_rows():
+    """{pid: (ppid, program path, command line)} for every process, from ps,
+    which can also read the root-owned login process in a terminal's chain."""
+    def ps(column):
+        done = subprocess.run(['/bin/ps', '-axww', '-o', f'pid=,ppid=,{column}='],
+                              capture_output=True, timeout=30, check=True)
+        for line in done.stdout.decode('utf-8', 'replace').splitlines():
+            parts = line.split(None, 2)
+            if len(parts) == 3:
+                yield int(parts[0]), int(parts[1]), parts[2].strip()
+
+    programs = {pid: (ppid, text) for pid, ppid, text in ps('comm')}
+    commands = {pid: text for pid, _, text in ps('command')}
+    return {pid: (ppid, program, commands.get(pid, '')) for pid, (ppid, program) in programs.items()}
+
+
+def is_provider_program(program, command):
+    from .providers import executable_matches
+    if (os.path.basename(program).lower().lstrip('-') in PROGRAM_NAMES
+            or executable_matches(program, 'claude')):
+        return True
+    lowered = command.lower()
+    if any(mark in program.lower() or mark in lowered for mark in _APPS):
+        return True
+    if any(mark in lowered for mark in _PACKAGES):
+        return True
+    return any(os.path.basename(token) in PROGRAM_NAMES for token in lowered.split()[:2])
+
+
+@dataclass
+class Host:
+    home: Path
+    repo: Path
+    config_path: Path
+    python: str
+    manager: object
+    platform: str = sys.platform
+    stdin: object = None
+    stdout: object = None
+    env: object = None
+    rows: object = process_rows
+    pid: int = field(default_factory=os.getpid)
+    durable: object = None
+    packaged: bool = False
+
+    def __post_init__(self):
+        self.home = Path(os.path.realpath(self.home))
+        self.repo = Path(self.repo)
+        self.config_path = Path(self.config_path)
+        self.stdin = sys.stdin if self.stdin is None else self.stdin
+        self.stdout = sys.stdout if self.stdout is None else self.stdout
+        self.env = os.environ if self.env is None else self.env
+        if self.durable is None:
+            from ..setup_cmd import is_durable
+            self.durable = is_durable
+
+    def say(self, text=''):
+        print(text, file=self.stdout)
+
+    @property
+    def program(self):
+        return self.repo / 'bin' / 'agent-bridge'
+
+    @property
+    def claude_settings(self):
+        return self.home / '.claude' / 'settings.json'
+
+    def state_dir(self, block):
+        return Path(block.get('state_dir') or self.home / '.agent-bridge' / 'session-messaging')
+
+    def socket(self, block):
+        return Path(block.get('socket') or self.home / '.agent-bridge' / 'session-socket' / 'broker.sock')
+
+    def block(self):
+        """The session_messaging settings in the machine-local config file."""
+        value = safe_edit.json_object(safe_edit.read(self.config_path)).get('session_messaging', {})
+        if not isinstance(value, dict):
+            raise safe_edit.Refused('session_messaging in the local config is not an object')
+        return value
+
+    def agent_refusal(self):
+        """Why this looks like an assistant's shell, or None. This stops
+        accidents and agent mistakes, not a hostile program."""
+        if any(self.env.get(name) for name in AGENT_ENV):
+            return 'this shell was started by an assistant program'
+        try:
+            table = self.rows()
+            pid, seen = table[self.pid][0], set()
+            while pid > 1 and pid not in seen:
+                seen.add(pid)
+                pid_parent, program, command = table[pid]
+                if is_provider_program(program, command):
+                    return 'an assistant program is running this command'
+                pid = pid_parent
+        except Exception:
+            return 'the programs above this command could not be checked'
+        return None
+
+    def confirm(self, phrase):
+        """A person at a terminal types the phrase. Returns False otherwise."""
+        try:
+            terminal = self.stdin.isatty() and self.stdout.isatty()
+        except (AttributeError, ValueError):
+            terminal = False
+        if not terminal:
+            self.say('Refused: run this yourself in an interactive terminal (input or output is not a terminal).')
+            return False
+        reason = self.agent_refusal()
+        if reason:
+            self.say(f'Refused: {reason}.')
+            return False
+        self.say(f'Type "{phrase}" to go ahead, anything else to stop:')
+        self.stdout.flush()
+        if self.stdin.readline().strip() != phrase:
+            self.say('Stopped. Nothing changed.')
+            return False
+        return True
+
+    def check_folder(self, folder, block):
+        """A folder the operator named, or Refused. Home, anything above it and
+        anything holding credentials or bridge state are never shared."""
+        if not os.path.isabs(folder):
+            raise safe_edit.Refused(f'Name the folder by its full path: {folder}')
+        folder = os.path.normpath(folder)
+        try:
+            check_shared_folders([folder])
+        except ValueError as exc:
+            raise safe_edit.Refused(f'{folder}: {exc}') from None
+        if not os.path.isdir(folder):
+            raise safe_edit.Refused(f'{folder} is not an existing folder')
+
+        def same(a, b):
+            try:
+                return os.path.samefile(a, b)
+            except OSError:
+                return False
+
+        if any(same(folder, above) for above in (self.home, *self.home.parents)):
+            raise safe_edit.Refused(f'{folder} is your home folder or above it')
+        # Neither profile.check_shared_folders nor home-folder refusal covers
+        # these. The wake sandbox denies only some of them again (.claude,
+        # .codex, .ssh, .config, the keychains), so this is often the only check.
+        protected = [self.home / name for name in
+                     ('.claude', '.codex', '.gemini', '.ssh', '.config', '.agent-bridge', 'Library/Keychains',
+                      '.aws', '.azure', '.gnupg', '.kube', '.docker', '.netrc', '.local/share/claude')]
+        # The checkout's config folder holds the settings this check protects.
+        protected += [self.repo / 'config', self.state_dir(block), self.socket(block).parent]
+        for private in protected:
+            # Also where a link leads: the data is as private there.
+            for target in {Path(private), Path(os.path.realpath(private))}:
+                if (any(same(above, target) for above in (Path(folder), *Path(folder).parents))
+                        or any(same(folder, above) for above in target.parents)):
+                    raise safe_edit.Refused(f'{folder} overlaps {private}, which holds private data')
+        return folder
+
+
+def real_host():
+    from .. import config, packaged
+    from .services import LaunchctlManager
+    return Host(home=install_paths.account_home(), repo=config.REPO_ROOT,
+                config_path=config.local_config_path(), python=sys.executable,
+                manager=LaunchctlManager(os.geteuid()), packaged=packaged.enabled())

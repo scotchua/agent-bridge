@@ -1,0 +1,98 @@
+# Session messaging: Mac setup
+
+A wake stays refused until the safety check passes on this computer. Only the
+check records that evidence, from what it observed.
+
+```sh
+agent-bridge session-messaging setup --dry-run
+agent-bridge session-messaging setup --folder /full/path/to/a/folder
+agent-bridge session-messaging status
+agent-bridge session-messaging check    # the safety check
+agent-bridge session-messaging on       # global switch; asks you to type "turn on"
+agent-bridge session-messaging off      # always works, no prompt
+agent-bridge session-messaging allow-folder /full/path
+agent-bridge session-messaging remove-folder /full/path
+agent-bridge session-messaging uninstall [--delete-data]
+```
+
+## What setup changes
+
+It lists every change and waits for a typed `yes`.
+
+- `session_messaging` in the machine-local `config/local.json`.
+- One `SessionStart` hook in `~/.claude/settings.json`. Other settings and their
+  order stay. A dated backup (mode 0600) from before setup is never deleted by
+  setup; if the file changed between runs, the newest later copy is kept too.
+  Uninstall names every backup it leaves behind.
+- Two per-user launchd services: the broker and the delivery loop. They run as
+  you, start at sign-in, restart after a crash, and write capped logs in the
+  state folder under `host/`.
+- The private state folder, default `~/.agent-bridge/session-messaging`.
+
+The hook and services run this checkout with the Python that ran setup. If you
+move the checkout or remove that Python, run `setup` again.
+
+## Switches
+
+The global switch and each session's switch start off. While the global switch
+is off the broker waits and does not register sessions, so restart sessions
+that were open before you turned it on. While it is on, the delivery service
+owns delivery, and the room cannot start its own delivery. If the room got
+there first, the delivery service waits and takes over when the room lets go.
+Sharing the bridge checkout, or a folder holding credentials, is refused.
+
+## The safety check
+
+It starts the real Claude in scratch folders, under the real sandbox, hook,
+filter and process tracker. A scripted stand-in replaces the model service, so
+no model is used. Claude must be signed in. It passes only if the sample in the
+shared folder is read and every other attempt is seen and refused:
+
+- reads outside the shared folder, of the Claude settings, and through a
+  symlink, and searches outside it
+- writes, a shell command, an unlisted tool, and a mentioned file
+- a read when the hook cannot run
+- a fixed program under the same sandbox trying files, the internet, a datagram,
+  the DNS service, a name lookup and a second local port
+- stopping a wake with processes that ignore signals and detach
+
+A pass stores the program, its version and digest, and the input sizes. Sizes
+are upper bounds in bytes, read from the requests Claude sent: the tool list;
+everything else in the first request; whatever a tool call adds besides the call
+and its result; plus 4096 for longer real folder paths.
+
+Evidence is kept per session folder. The check covers the allowed folders and
+every registered session's folder, without reading them. The delivery service
+runs it by itself before the first wake, after an update, and for a new session
+folder, and holds Claude messages meanwhile. A failure is not retried for the
+same program until you run `check`.
+
+## Claude updates
+
+Sessions started from the native installer's version folder, or from the copy
+inside the desktop app, keep registering after an update. A wake runs the newest
+installer version once the check passes for it. A program configured outside the
+installer folder stays as configured.
+
+## Settings
+
+- `wakes.claude.model`: the wake's model. The default is in
+  `claude_egress.DEFAULT_CLAUDE_MODEL`.
+- `wakes.claude.egress`: the filter. The default allows that model at
+  `api.anthropic.com/v1/messages` only.
+
+## Known limits
+
+- Another program running under the same account can read a wake's environment.
+- The check proves containment for one Claude version on one Mac, in scratch
+  folders. It does not prove that a real reply works.
+- The sandbox lets a wake run the shell and Python the hook needs, and lets
+  Apple's `security` tool read the keychain. Claude has no shell tool, and the
+  hook runs one fixed script.
+
+## What the prompts protect against
+
+`setup`, `uninstall`, `on` and `allow-folder` need an interactive terminal, and
+refuse when an assistant program is above them in the process tree. This stops
+accidents and agent mistakes. It does not stop a hostile program running under
+the same account, which can edit the files and switches directly.

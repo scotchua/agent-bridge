@@ -202,6 +202,13 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
         wake = probed.pop(session_id, FAILED_PROBE)
         threading.Thread(target=cancel_probed_wake, args=(root / 'cancel.db', root / 'lifecycle.db', session_id, wake),
                          daemon=True, name='session-cancel-write').start()
+    # Setup's opt-in: accept the installed Claude versions as they are now, so
+    # an update needs no hand edit. This admits registration only; a wake still
+    # needs its pinned executable and evidence for it.
+    if cfg.get('claude_installed_paths') is True:
+        from . import install_paths
+        for mode, kind in (('tui', 'installer'), ('resume', 'installer'), ('desktop', 'desktop')):
+            verified['claude', mode] = (*verified.get(('claude', mode), ()), install_paths.matcher(kind))
     broker = IdentityBroker(registry, providers, verified, process_table=processes, wake_lease=lease)
     broker.cancel_sink = write_cancel
     broker.switches = switches
@@ -215,6 +222,15 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
             raise ValueError('Invalid wake configuration')
         enabled = {name: entry for name, entry in wakes.items()
                    if isinstance(entry, dict) and entry.get('enabled') is True}
+        if 'claude' in enabled:
+            # Program, version and input sizes come from the passing safety
+            # check. Without one there is no Claude adapter: wakes are refused.
+            import pwd
+            from . import check_result
+
+            claude = check_result.resolve(root, Path(pwd.getpwuid(os.geteuid()).pw_dir), enabled.pop('claude'))
+            if claude is not None:
+                enabled['claude'] = claude
         if enabled:
             broker.wake_coordinator = _coordinator(broker, root, cfg, enabled)
     return broker
@@ -358,6 +374,7 @@ def _coordinator(broker, root, cfg, enabled):
         raise
     coordinator.provider_routes = broker.provider_routes
     coordinator.cancel_path = root / 'cancel.db'
+    coordinator.last_block = lambda: broker.last_block
     return coordinator
 
 
@@ -396,6 +413,11 @@ def deliver_once(coordinator, stop_event=None, clock=time.monotonic):
         if not coordinator.switches.is_enabled(target):
             coordinator.messages.hold(message_id=message_id)
             continue
+        # Waits, untouched, while the safety check does not cover the program.
+        # The delivery service sets this; see check_watch.
+        hold = coordinator.__dict__.get('hold')
+        if hold is not None and hold(target):
+            continue
         due, delay = retries.get(message_id, (0, 1))
         if message_id in retries and clock() < due:
             continue
@@ -406,6 +428,15 @@ def deliver_once(coordinator, stop_event=None, clock=time.monotonic):
         else:
             delay = min(delay * 2, limit)
             retries[message_id] = (clock() + delay, delay)
+
+
+def serve_broker(broker, cfg, stop_event):
+    # S1R-1: any socket_group key, even null, is refused as obsolete.
+    group = None
+    if 'socket_group' in cfg:
+        group = cfg['socket_group'] if cfg['socket_group'] is not None else ''
+    with broker.bind(cfg['socket'], group) as sock:
+        broker.serve_forever(sock, stop_event)
 
 
 def main(argv=None):
@@ -419,9 +450,22 @@ def main(argv=None):
     broker_command.add_parser('serve')
     snippet = messaging.add_parser('hook-config')
     snippet.add_argument('--provider', required=True, choices=tuple(HOOKS))
+    setup = messaging.add_parser('setup', help='preview, then set up session messaging')
+    setup.add_argument('--folder', action='append', help='a folder woken sessions may share (repeatable)')
+    setup.add_argument('--dry-run', action='store_true', help='print the changes and stop')
+    uninstall = messaging.add_parser('uninstall', help='remove what setup added')
+    uninstall.add_argument('--delete-data', action='store_true', help='also delete messages and the audit log')
+    uninstall.add_argument('--dry-run', action='store_true', help='print the changes and stop')
+    for name in ('status', 'on', 'off', 'deliver', 'broker-service', 'check'):
+        messaging.add_parser(name)
+    for name in ('allow-folder', 'remove-folder'):
+        messaging.add_parser(name).add_argument('folder')
     args = parser.parse_args(argv)
     if args.command == 'session-hook':
         return start_hook()
+    if args.command == 'session-messaging' and args.action not in ('deliver-once', 'hook-config'):
+        from . import controls
+        return controls.run(args)
     if args.command == 'session-broker' or args.action == 'deliver-once':
         effective_config = config.load()
         cfg = effective_config.raw.get('session_messaging', {})
@@ -433,12 +477,7 @@ def main(argv=None):
         if args.command == 'session-broker':
             # The identity listener and delivery worker use separate lifetimes.
             broker = build_broker(cfg, effective_config.local_first_min_bytes(), include_wakes=False)
-            # S1R-1: any socket_group key, even null, is refused as obsolete.
-            group = None
-            if 'socket_group' in cfg:
-                group = cfg['socket_group'] if cfg['socket_group'] is not None else ''
-            with broker.bind(cfg['socket'], group) as sock:
-                broker.serve_forever(sock, threading.Event())
+            serve_broker(broker, cfg, threading.Event())
         else:
             try:
                 coordinator = build_coordinator(cfg, effective_config.local_first_min_bytes())

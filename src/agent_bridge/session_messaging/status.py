@@ -1,0 +1,187 @@
+"""One plain line for each thing a wake needs. Reads only; changes nothing.
+
+Never prints message text, session ids, command lines or credentials.
+"""
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import stat
+import time
+
+from . import check_result, installer, safe_edit, services
+from .broker import PeerCredentials
+from .claude_config import verify_real_config
+from .profile import SANDBOX_EXEC
+
+
+def _settings(host, block, error):
+    if error:
+        return False, error
+    if not block:
+        return False, 'not set up; run setup'
+    if block.get('enabled') is not True:
+        return False, 'enabled is not true'
+    if not all(isinstance(block.get(key), str) for key in ('socket', 'state_dir')):
+        return False, 'socket or state_dir is missing'
+    return True, 'enabled'
+
+
+def _hook(host):
+    document = safe_edit.json_object(safe_edit.read(host.claude_settings))
+    if not installer.has_hook(document, host.claude_settings, installer.hook_command(host)):
+        return False, 'the SessionStart hook is missing or points elsewhere; run setup'
+    if not os.access(host.program, os.X_OK) or not os.access(host.python, os.X_OK):
+        return False, 'the program the hook runs is missing'
+    return True, 'installed'
+
+
+def _service(host, kind):
+    path = services.plist_path(host.home, kind)
+    data = safe_edit.read(path).data
+    if data is None:
+        return False, 'not installed; run setup'
+    if data != services.plist_bytes(kind, host.program, host.python):
+        return False, 'its definition differs from what setup writes'
+    state = host.manager.state(services.LABELS[kind])
+    if state == 'running':
+        if services.read_state(host.state_dir(host.block()), kind) == 'waiting':
+            holder = ('the room or another worker owns delivery' if kind == 'delivery'
+                      else 'another broker holds the socket')
+            return False, f'running and waiting: {holder}; it takes over when that ends'
+        return True, 'running'
+    if state == 'absent':
+        return False, 'installed but not loaded; run setup'
+    return False, 'loaded but not running; run setup to restart it'
+
+
+def _socket(host, block, switch):
+    path = host.socket(block)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False, ('nobody is listening' if switch else
+                       'nobody is listening; the broker waits until the global switch is on')
+    if not stat.S_ISSOCK(info.st_mode):
+        return False, 'the socket path is not a socket'
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(1)
+        try:
+            sock.connect(os.fspath(path))
+        except OSError:
+            return False, 'nobody is listening (a stale socket file is there)'
+        if PeerCredentials().uid(sock) != os.geteuid():
+            return False, 'another account is listening'
+    return True, 'this account is listening'
+
+
+def _folders(host, block):
+    wakes = block.get('wakes', {})
+    claude = wakes.get('claude', {}) if isinstance(wakes, dict) else {}
+    folders = claude.get('shared_folders', []) if isinstance(claude, dict) else []
+    if not folders:
+        return False, 'none allowed; use allow-folder'
+    for folder in folders:
+        host.check_folder(folder, block)
+    return True, ', '.join(folders)
+
+
+def _sessions(state_dir):
+    path = Path(state_dir).resolve() / 'registry.db'
+    if not path.exists():
+        return False, '0 registered'
+    with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as db:
+        total, opted = db.execute('SELECT COUNT(*), COALESCE(SUM(opted_in), 0) FROM sessions').fetchone()
+    return total > 0, f'{total} registered, {opted} opted in'
+
+
+def _measurements(host, block):
+    result = check_result.read(host.state_dir(block))
+    if not result or not result['passed'] or not result.get('input'):
+        return False, 'not measured yet; the safety check measures them'
+    sizes = result['input']
+    return True, (f'measured by the safety check: system {sizes.get("system_prompt_bytes")}, tools '
+                  f'{sizes.get("tool_definition_bytes")}, hook {sizes.get("hook_output_bytes")} bytes')
+
+
+def _cause(host, block):
+    """Why a Claude wake would be refused for want of the safety check, or None."""
+    root = str(host.state_dir(block))
+    if not os.path.isfile(SANDBOX_EXEC) or host.platform != 'darwin':
+        return 'the macOS sandbox is not available on this computer'
+    if check_result.running(root):
+        return 'the check is running now; Claude wakes are held'
+    cause = check_result.cause(root, host.home, block)
+    if cause:
+        return cause
+    if not verify_real_config(host.home):
+        return 'the Claude settings folder or ~/.claude.json is missing or not as expected'
+    result = check_result.read(root)
+    folders = {*check_result.allowed_folders(block), *_session_folders(root)}
+    uncovered = [f for f in folders if os.path.isdir(f) and not check_result.covered(result, f)]
+    if uncovered:
+        return (f'passed for Claude {result["claude_version"]}, but not yet for {len(uncovered)} folder(s); '
+                'run "session-messaging check"')
+    return None
+
+
+def _session_folders(state_dir):
+    from .safety_check import session_folders
+    return session_folders(os.path.realpath(state_dir))
+
+
+def _safety_check(host, block):
+    cause = _cause(host, block)
+    checked = (check_result.read(host.state_dir(block)) or {}).get('claude_version')
+    installed = check_result.installed_version(host.home, block)
+    versions = f'Passed version: {checked if cause is None else "none"}; installed: {installed or "none found"}'
+    if cause:
+        return False, f'{cause}. {versions}'
+    if check_result.claude_entry(block).get('enabled') is not True:
+        return False, f'passed, but Claude wakes are off; "session-messaging on" turns them on. {versions}'
+    return True, versions
+
+
+def status(host):
+    error = None
+    try:
+        block = host.block()
+    except (safe_edit.Refused, OSError) as exc:
+        block, error = {}, str(exc)
+    state_dir = host.state_dir(block)
+    switch = installer.switch_on(state_dir)
+    checks = (
+        ('settings', lambda: _settings(host, block, error)),
+        ('hook', lambda: _hook(host)),
+        ('broker service', lambda: _service(host, 'broker')),
+        ('delivery service', lambda: _service(host, 'delivery')),
+        ('socket owner', lambda: _socket(host, block, switch)),
+        ('global switch', lambda: (switch, 'on' if switch else 'off')),
+        ('allowed folders', lambda: _folders(host, block)),
+        ('registered sessions', lambda: _sessions(state_dir)),
+        ('input measurements', lambda: _measurements(host, block)),
+        ('safety check', lambda: _safety_check(host, block)),
+    )
+    ready = True
+    for name, check in checks:
+        try:
+            working, reason = check()
+        except safe_edit.Refused as exc:
+            working, reason = False, str(exc)
+        except Exception as exc:
+            working, reason = False, f'could not be checked ({type(exc).__name__})'
+        ready = ready and working
+        host.say(f'{name}: {"working" if working else "NOT working"} - {reason}')
+    blocked = services.read_last_block(state_dir)
+    why = None
+    if blocked is not None and blocked[0] in ('provenance_unverified', 'safety_unavailable'):
+        try:
+            why = _cause(host, block)
+        except Exception:
+            why = None
+    host.say('last blocked wake: none recorded' if blocked is None else
+             f'last blocked wake: {blocked[0]} at '
+             f'{time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(blocked[1]))}'
+             + (f' (now: {why})' if why else ''))
+    host.say('Wakes: ready.' if ready else 'Wakes: NOT ready.')
+    return 0 if ready else 1

@@ -161,7 +161,8 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(argv[3], self.executables[provider])
                 self.assertIn('(deny network*)', argv[2])
                 self.assertTrue(env.pop(MARKER_VAR))
-                self.assertEqual(env['PATH'], str(self.root))
+                self.assertEqual(env['PATH'], str(self.root) if provider == 'codex'
+                                 else '/usr/bin:/bin:/usr/sbin:/sbin')
                 self.assertEqual(env['HOME'], str(self.home))
                 self.assertEqual(env['HTTPS_PROXY'], 'http://wake:synthetic-token@127.0.0.1:12345')
                 self.assertEqual(env['TMPDIR'], str(handle.directory.parent / 'tmp'))

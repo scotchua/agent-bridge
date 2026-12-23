@@ -17,6 +17,14 @@ approved `claude` binary on PATH and set `AGENT_BRIDGE_LIVE_CLAUDE_MODEL` and
 AGENT_BRIDGE_LIVE_WAKE_TEST=1 PYTHONPATH=src python3 -W ignore -m unittest discover -s tests -p 'test_session_messaging_s1*.py'
 ```
 
+The safety check's own live test needs a signed-in Claude from the native
+installer and no model variable. It runs in scratch folders, uses the account's
+real login and keychain, and contacts no model service.
+
+```sh
+AGENT_BRIDGE_LIVE_WAKE_TEST=1 PYTHONPATH=src:tests python3 -W ignore -m unittest test_session_messaging_s1_check.LiveCheckTest -v
+```
+
 The Claude cases skip if the model variable is unset or the macOS sandbox is
 unavailable. The test fixture's egress policy allows only the pinned model at
 `api.anthropic.com/v1/messages` and names Read, Grep, and Glob as its client

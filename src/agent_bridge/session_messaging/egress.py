@@ -46,8 +46,10 @@ ENDPOINTS = {
 }
 # The only query a model endpoint may carry, forwarded unchanged.
 QUERIES = {('api.anthropic.com', '/v1/messages'): frozenset({'beta=true'})}
-# anthropic-beta is forwarded only when every flag is listed here. None of
-# these enables a provider-side tool; the body schema refuses those fields.
+# Only these anthropic-beta flags are forwarded; the rest are left out, as each
+# Claude release may add some. None of these enables a provider-side tool, and
+# the body schema still refuses any field a missing flag would have needed.
+BETA_LIST = re.compile(rb'[a-z0-9-]{1,80}(?:,[a-z0-9-]{1,80}){0,63}')
 CLAUDE_BETAS = frozenset({
     'claude-code-20250219', 'oauth-2025-04-20', 'interleaved-thinking-2025-05-14',
     'context-management-2025-06-27', 'prompt-caching-scope-2026-01-05', 'per-turn-control-2026-07-01',
@@ -401,9 +403,14 @@ class Inspection:
                             or headers.get(b'host') not in
                             (host.encode(), target.encode()) or headers.get(b'content-type') != b'application/json'
                             or not re.fullmatch(rb'[1-9][0-9]{0,7}', length) or int(length) > MAX_BODY
-                            or extra or (betas is not None and (host != 'api.anthropic.com' or not betas
-                                         or set(betas.decode('ascii').split(',')) - CLAUDE_BETAS))):
+                            or extra or (betas is not None and (host != 'api.anthropic.com'
+                                         or not BETA_LIST.fullmatch(betas)))):
                         raise Refused('Unsupported request framing or headers')
+                    if betas is not None:
+                        approved = [b for b in betas.decode('ascii').split(',') if b in CLAUDE_BETAS]
+                        del request.header_lines[b'anthropic-beta']
+                        if approved:
+                            request.header_lines[b'anthropic-beta'] = f'anthropic-beta: {",".join(approved)}'.encode()
                     raw = request.body(int(length))
                     size = len(raw)
                     reason = 'request'
@@ -506,10 +513,12 @@ def _authenticated(data, token):
 
 
 @contextmanager
-def proxy(directory, policy, audit, usage, *, tls_contexts=_tls_contexts, admit=lambda: True):
+def proxy(directory, policy, audit, usage, *, tls_contexts=_tls_contexts, admit=lambda: True, forward=None):
+    # ``forward`` replaces the step that leaves this computer. Only the safety
+    # check passes it, for its scripted model service; no setting selects it.
     with tempfile.TemporaryDirectory(prefix='tls-', dir=directory) as temp:
         cert, downstream, upstream = tls_contexts(Path(temp), {host for host, _ in policy.schemas})
-        with _listen(cert, policy, downstream, upstream, audit.egress, usage, admit) as endpoint:
+        with _listen(cert, policy, downstream, upstream, audit.egress, usage, admit, forward) as endpoint:
             yield endpoint
 
 
@@ -593,7 +602,7 @@ class _Admission:
 
 
 @contextmanager
-def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True):
+def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True, forward=None):
     stop = threading.Event()
     failed = threading.Event()
     token = secrets.token_urlsafe(32)
@@ -639,7 +648,7 @@ def _listen(cert, policy, downstream, upstream, audit, usage, admit=lambda: True
                     upstream_call = None
 
     inspection = Inspection(policy, downstream, upstream, audit, count, failed=failed, admit=admit,
-                            forward=partial(_forward, track=track))
+                            forward=partial(forward or _forward, track=track))
     # sandbox-exec names the loopback exception "localhost". Own that port
     # in both address families or refuse, so it cannot name another listener.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, \
