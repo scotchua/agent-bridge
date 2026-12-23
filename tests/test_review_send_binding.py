@@ -10,14 +10,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import operator_isolation  # noqa: E402,F401
-from agent_bridge import operator_settings, send_binding
+from agent_bridge import admin, operator_settings, review_replay, send_binding
 from agent_bridge.backends import gemini_backend
 from agent_bridge.execution import claude_task, codex_review, codex_task, gemini_review, gemini_task
 from agent_bridge.orchestration import execution_queue
@@ -67,7 +67,7 @@ class ReviewSendTests(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.run([self.git_bin, *args], cwd=self.repo, check=True,
-                              capture_output=True).stdout.decode().strip()
+                              capture_output=True, shell=False).stdout.decode().strip()
 
     def commit(self, data, path="test_fixture.py"):
         (self.repo / path).write_bytes(data)
@@ -77,7 +77,7 @@ class ReviewSendTests(unittest.TestCase):
 
     def fake_run(self, argv, *, cwd, env, timeout, input_bytes=None):
         if argv[0] == self.git_bin:
-            return subprocess.run(argv, cwd=cwd, env=env, timeout=timeout, capture_output=True)
+            return subprocess.run(argv, cwd=cwd, env=env, timeout=timeout, capture_output=True, shell=False)
         self.assertEqual(argv[0], str(self.provider))
         self.spawns.append((argv, input_bytes))
         out = b"fixture version\n"
@@ -292,6 +292,183 @@ class ReviewSendTests(unittest.TestCase):
                 self.assertEqual(result["reason"], send_binding.REFUSED_IDENTIFIERS)
                 self.assertEqual(result["identifier_classes"], ["email"])
 
+    def test_replay_aggregates_without_printing_fixture_data_or_writing(self):
+        filename = "synthetic-private-file.json"
+        unusual = "synthetic-other-file.privateSuffix"
+        hex_run = "ab987654321cde"
+        mixed = "zg876543218w"
+        address = "synthetic-user@example.invalid"
+        stamp = "2024-02-29 04:05:06.123+07:30"
+        base = self.commit(b"{}\n", filename)
+        (self.repo / unusual).write_text("[A7]<" + address + ">Z8!\n", encoding="utf-8")
+        head = self.commit((json.dumps({"one": hex_run, "two": hex_run, "three": mixed, "time": stamp})
+                            + "\n").encode(), filename)
+        clean = self.commit(b"{}\n", filename)
+        stamped = self.commit((json.dumps({"time": stamp}) + "\n").encode(), filename)
+        self.brief.write_text("Fixture brief sentinel.\n", encoding="utf-8")
+        queue = self.root / "synthetic-queue"
+        queue.mkdir()
+        request = {"kind": "review", "classification": "client_derived", "provider": "codex",
+                   "repo": str(self.repo), "brief": str(self.brief),
+                   "brief_sha256": hashlib.sha256(self.brief.read_bytes()).hexdigest(),
+                   "base": base, "head": head}
+
+        def add(name, **overrides):
+            job = queue / name
+            job.mkdir()
+            (job / "request.json").write_text(json.dumps({**request, **overrides}), encoding="utf-8")
+            return job
+
+        historic = add("synthetic-historic-job", head="HEAD")
+        receipt = historic / "harness" / "review-fixture" / "receipt.json"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text(json.dumps({"base": base, "head": head, "merge_base": base}), encoding="utf-8")
+        add("synthetic-gemini-job", provider="gemini")
+        add("synthetic-clean-job", base=clean, head=stamped)
+        add("synthetic-missing-brief", brief=str(self.root / "synthetic-leak-brief"))
+        add("synthetic-changed-brief", brief_sha256="synthetic-digest-value")
+        add("synthetic-missing-ref", head="synthetic-leak-ref")
+        add("synthetic-missing-repo", repo=str(self.root / "synthetic-leak-repo"))
+        add("synthetic-unknown-provider", provider="synthetic-leak-provider")
+        rules = add("synthetic-rules-job")
+        (rules / "receipt.json").write_text('{"rulebook":{"offered":true}}', encoding="utf-8")
+        add("synthetic-excluded-job", classification="synthetic")
+        add("synthetic-non-review", kind="execution")
+        malformed = add("synthetic-malformed-job")
+        (malformed / "request.json").write_text('{"synthetic-leak-json"', encoding="utf-8")
+
+        def snapshot():
+            return {path.relative_to(self.root): os.readlink(path) if path.is_symlink()
+                    else path.read_bytes() if path.is_file() else None
+                    for path in self.root.rglob("*")}
+
+        before = snapshot()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr), mock.patch.object(
+                codex_task, "_run", wraps=self.fake_run) as commands:
+            self.assertEqual(admin.main(["review-check-replay", "--queue-dir", str(queue)]), 0)
+        self.assertEqual(snapshot(), before)
+        self.assertNotEqual(clean, head)
+        self.assertEqual(self.spawns, [])
+        self.assertGreater(commands.call_count, 0)
+        for call in commands.call_args_list:
+            self.assertEqual(call.args[0][0], self.git_bin)
+            self.assertEqual(call.kwargs["env"]["GIT_ALLOW_PROTOCOL"], "")
+            self.assertEqual(call.kwargs["env"]["GIT_NO_LAZY_FETCH"], "1")
+
+        self.assertEqual(stderr.getvalue(), "")
+        output = stdout.getvalue()
+        for value in (str(self.root), self.repo.name + "/", filename, unusual, hex_run, mixed,
+                      address, stamp, base, head, clean, stamped, "Fixture brief sentinel", "synthetic-",
+                      "privateSuffix", "876543218", "987654321"):
+            self.assertNotIn(value, output)
+        report = json.loads(output)
+        self.assertEqual(report["totals"], {"reviews": 9, "rebuilt": 3, "passed": 1, "refused": 2,
+                                            "unreadable_requests": 1})
+        self.assertEqual(report["skipped"], {"brief_unreadable": 1, "brief_digest_mismatch": 1,
+                                            "review_range_unavailable": 2,
+                                            "review_provider_unsupported": 1,
+                                            "rulebook_snapshot_unavailable": 1})
+        for name in ("account", "ssn", "ein"):
+            # Exact, so a timestamp counted as an account number shows up here.
+            self.assertEqual(report["classes"][name], {"matches": 6, "reviews": 2, "shapes": [
+                {"suffix": ".json", "shape": "token length=12 all_hex=false", "matches": 2, "reviews": 2},
+                {"suffix": ".json", "shape": "token length=14 all_hex=true", "matches": 4, "reviews": 2},
+            ]})
+        self.assertEqual(report["classes"]["email"]["shapes"], [
+            {"suffix": "<other>", "shape": "h9]<aaaaahaah-aaha@hahaaah.aaahaah>a9!",
+             "matches": 2, "reviews": 2},
+        ])
+
+    def test_replay_reports_queue_errors_without_echoing_paths(self):
+        missing = self.root / "synthetic-missing-queue"
+        queue = self.root / "empty-queue"
+        queue.mkdir()
+        linked = self.root / "synthetic-linked-queue"
+        linked.symlink_to(queue)
+        for unreadable in (missing, linked):
+            with self.subTest(queue=unreadable.name):
+                output, errors = io.StringIO(), io.StringIO()
+                with redirect_stdout(output), redirect_stderr(errors):
+                    self.assertEqual(admin.main(["review-check-replay", "--queue-dir", str(unreadable)]), 2)
+                self.assertEqual(json.loads(output.getvalue()), {"error": "queue_unreadable"})
+                self.assertEqual(errors.getvalue(), "")
+        config = self.root / "orch.json"
+        config.write_text(json.dumps({"execution_queue_root": str(queue)}), encoding="utf-8")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(admin.main(["--config", str(config), "review-check-replay"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["totals"]["reviews"], 0)
+
+    def test_replay_counts_linked_receipts_and_projects_as_unreadable(self):
+        base = self.commit(b"before\n")
+        head = self.commit(b"after\n")
+        self.brief.write_bytes(b"Review the fixture.\n")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "receipt.json").write_text(json.dumps({"base": base, "head": head, "merge_base": base}))
+        project = self.root / "linked-project"
+        project.symlink_to(self.repo)
+        gitdir = self.root / "linked-git"
+        gitdir.mkdir()
+        (gitdir / ".git").symlink_to(self.repo / ".git")
+
+        def link(path, target):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(target)
+
+        linked_brief = self.root / "linked-brief.md"
+        linked_brief.symlink_to(self.brief)
+
+        for name, repo, arrange, reason in (
+            ("plain", self.repo, lambda job: None, None),
+            ("brief", self.repo, lambda job: None, "brief_unreadable"),
+            ("queue receipt", self.repo, lambda job: link(job / "receipt.json", outside / "receipt.json"),
+             "review_receipt_unreadable"),
+            ("harness", self.repo, lambda job: link(job / "harness", outside), "review_receipt_unreadable"),
+            ("review folder", self.repo, lambda job: link(job / "harness" / "review-1", outside),
+             "review_receipt_unreadable"),
+            ("review receipt", self.repo,
+             lambda job: link(job / "harness" / "review-1" / "receipt.json", outside / "receipt.json"),
+             "review_receipt_unreadable"),
+            ("project", project, lambda job: None, "review_range_unavailable"),
+            ("project git", gitdir, lambda job: None, "review_range_unavailable"),
+        ):
+            with self.subTest(name=name):
+                queue = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root)))
+                job = queue / "job"
+                job.mkdir()
+                (job / "request.json").write_text(json.dumps({
+                    "kind": "review", "classification": "client_derived", "provider": "codex",
+                    "repo": str(repo), "brief": str(linked_brief if name == "brief" else self.brief),
+                    "base": base, "head": head,
+                    "brief_sha256": hashlib.sha256(self.brief.read_bytes()).hexdigest()}), encoding="utf-8")
+                arrange(job)
+                report = review_replay.replay(queue)
+                self.assertEqual(report["skipped"], {reason: 1} if reason else {})
+                self.assertEqual(report["totals"]["rebuilt"], 0 if reason else 1)
+
+    def test_replay_reports_ambiguous_encoding_without_echoing_diff(self):
+        base = self.commit(b"before\n")
+        head = self.commit(b"synthetic-malformed-content\xff\n")
+        self.brief.write_bytes(b"Review the fixture.\n")
+        job = self.root / "queue" / "synthetic-job"
+        job.mkdir(parents=True)
+        (job / "request.json").write_text(json.dumps({
+            "kind": "review", "classification": "client_derived", "provider": "gemini",
+            "repo": str(self.repo), "brief": str(self.brief), "base": base, "head": head,
+            "brief_sha256": hashlib.sha256(self.brief.read_bytes()).hexdigest(),
+        }), encoding="utf-8")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            self.assertEqual(admin.main(["review-check-replay", "--queue-dir", str(job.parent)]), 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertNotIn("synthetic-malformed-content", stdout.getvalue())
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(result["totals"]["rebuilt"], 1)
+        self.assertEqual(result["totals"]["refused"], 1)
+        self.assertEqual(result["scan_errors"], {"review_check_failed": 1})
+
 
 @unittest.skipUnless(os.name == "nt", "the Windows send log limit")
 class WindowsSendLogTests(unittest.TestCase):
@@ -362,6 +539,90 @@ class ReviewScanTests(unittest.TestCase):
             self.assertEqual(exc.exception.classes, send_binding.identifier_classes(body.decode()))
             self.assertIn("email", exc.exception.classes)
             self.assertIn("account", exc.exception.classes)
+
+    def test_timestamp_exemption_is_limited_to_review_mode(self):
+        valid = (
+            "2024-02-29 03:04", "2024-02-29 03:04:05", "2024-02-29 03:04Z",
+            "2024-02-29 03:04:05.123456Z", "2024-02-29 03:04:05,12-03:30",
+            "2024-02-29 03:04+0530", "2024-02-29 03:04+05", "2400-02-29 23:59:59",
+            "2024-02-29 03:04.125+07:30", "Accounting closed 2024-02-29 03:04",
+            "postcard sent 2024-02-29 03:04", "step2: 2024-02-29 03:04",
+        )
+        invalid = (
+            "2023-02-29 03:04", "2024-02-29 24:04", "2024-02-29 03:60",
+            "2024-02-29 03:04:60", "2024-02-29 03:04+05:67", "2024-02-29 03:04987654",
+            "Account number: 2024-02-29 03:04", "CardNumber: 2024-02-29 03:04",
+            'account_number = "2024-02-29 03:04"', 'CARD_NUMBER = "2024-02-29 03:04"',
+            "bank_acct: 2024-02-29 03:04", "routing_no=2024-02-29 03:04",
+            "GLAccount: 2024-02-29 03:04", "PANNumber: 2024-02-29 03:04", "CCNumber: 2024-02-29 03:04",
+            "ABARouting: 2024-02-29 03:04", "IBANValue: 2024-02-29 03:04", "account1: 2024-02-29 03:04",
+            "card2: 2024-02-29 03:04", "bankaccount: 2024-02-29 03:04", "creditcard: 2024-02-29 03:04",
+            "2024-02-29 03:04 4111111111111111", "4111111111111111 2024-02-29 03:04",
+        )
+        for value in valid + invalid:
+            with self.subTest(value=value):
+                body = self.body(self.patch([value.encode()]))
+                if value in valid:
+                    self.guard(body)
+                else:
+                    with self.assertRaises(send_binding.SendRefused) as exc:
+                        self.guard(body)
+                    self.assertIn("account", exc.exception.classes)
+                self.assertEqual(send_binding.identifier_classes(value), ("account",))
+                with self.assertRaises(send_binding.SendRefused) as exc:
+                    self.guard(value, content=None)
+                self.assertEqual(exc.exception.classes, ("account",))
+        for value, expected in (
+                ("2024-02-29 0312345678", ("account", "phone")),
+                ("20240229", ("account",)), ("1709175845", ("account", "phone")),
+                ("a987654321b", ("account", "ein", "ssn")),
+                ("a987654321" + "b" * 120, ("account", "ein", "ssn")),
+                ("123456789", ("account", "ein", "ssn")),
+                ("demo@example.invalid", ("email",)),
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(send_binding.SendRefused) as exc:
+                    self.guard(self.body(brief=value))
+                self.assertEqual(exc.exception.classes, expected)
+                self.assertEqual(send_binding.identifier_classes(value), expected)
+
+    def test_the_other_side_of_a_diff_cannot_separate_a_label_from_its_value(self):
+        stamp = b"2024-02-29 03:04"
+        label, long_line = b"Account number:", b"pending assignment from the intake form"
+        no_newline = b"\\ No newline at end of file"
+        header = b"diff --git a/file b/file\nindex 1234567..7654321 100644\n--- a/file\n+++ b/file\n"
+        for name, hunk, side, clean in (
+            ("replaced value", [b"@@ -1,2 +1,2 @@", b" " + label, b"-" + long_line, b"+" + stamp], "head", False),
+            ("no final newline", [b"@@ -1,2 +1,2 @@", b" " + label, b"-" + long_line, no_newline, b"+" + stamp],
+             "head", False),
+            ("removed label", [b"@@ -1,2 +1,2 @@", b"-" + label, b"+" + long_line, b" " + stamp], "head", False),
+            ("removed value", [b"@@ -1,2 +1,2 @@", b" " + label, b"+" + long_line, b"-" + stamp], "base", False),
+            ("another hunk", [b"@@ -1,2 +1,1 @@", b" " + label, b"-" + long_line,
+                              b"@@ -40,0 +40,1 @@", b"+" + stamp], "head", True),
+            ("next hunk", [b"@@ -1,1 +1,1 @@", b" " + label, b"@@ -40,0 +40,1 @@", b"+" + stamp], "head", True),
+            ("hunk under a label", [b"@@ -1,1 +1,1 @@", b" x", b"@@ -40,0 +40,1 @@ " + label, b"+" + stamp],
+             "head", False),
+            ("label on the other side", [b"@@ -1,1 +1,1 @@", b"-" + label, b"+" + stamp], "head", False),
+            ("no label", [b"@@ -1,2 +1,2 @@", b" Recorded:", b"-" + long_line, b"+" + stamp], "head", True),
+            ("no label or final newline", [b"@@ -1,2 +1,2 @@", b" Recorded:", b"-old", no_newline, b"+" + stamp],
+             "head", True),
+            ("same side, far away", [b"@@ -1,2 +1,2 @@", b" " + label, b" " + long_line, b"-old", b"+" + stamp],
+             "head", True),
+        ):
+            with self.subTest(name=name):
+                rows = [row for row in hunk if not row.startswith((b"@@", b"\\"))]
+                if hunk[-2][:2] != b"@@":
+                    old = sum(row[:1] in b" -" for row in rows)
+                    new = sum(row[:1] in b" +" for row in rows)
+                    hunk = [f"@@ -1,{old} +1,{new} @@".encode(), *hunk[1:]]
+                body = self.body(header + b"\n".join(hunk) + b"\n")
+                if clean:
+                    self.guard(body)
+                    continue
+                with self.assertRaises(send_binding.SendRefused) as exc:
+                    self.guard(body)
+                self.assertEqual(exc.exception.classes, ("account",))
+                self.assertEqual([row["side"] for row in exc.exception.locations], [side])
 
     def test_location_limit_does_not_limit_classes(self):
         with self.assertRaises(send_binding.SendRefused) as exc:

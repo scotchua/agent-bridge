@@ -63,7 +63,7 @@ import threading
 import time
 from bisect import bisect_right
 from dataclasses import asdict, dataclass, field
-from typing import Mapping
+from typing import Callable, Mapping
 
 from . import operator_settings
 from .platform import platform
@@ -171,6 +171,38 @@ _HUNK = re.compile(r"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@.*")
 # The usual account pattern stops at nineteen digits.
 _REVIEW_PATTERNS = (*_PATTERNS, ("account", re.compile(r"\d{20,}")))
 IDENTIFIER_CLASSES = frozenset(name for name, _ in _PATTERNS)
+_REVIEW_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2} (?:[01][0-9]|2[0-3]):[0-5][0-9]"
+    r"(?::[0-5][0-9])?(?:[.,][0-9]+)?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)?"
+    r"(?![\w:+-]|[.,]\d)"
+)
+# Joined names are split into words first, so "bank_acct", "GLAccount" and
+# "account1" are labels too. A few run-on compounds have no visible join.
+_JOINED = re.compile(
+    r"_+|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])")
+_RUN_ON_LABEL = re.compile(r"(?i)account(?!ing|ab|ed)|acct|(?:credit|debit)card")
+
+
+def _review_labelled(window: str) -> bool:
+    return _labelled(_JOINED.sub(" ", window)) or _RUN_ON_LABEL.search(window) is not None
+
+
+def _is_review_timestamp(text: str, match: re.Match[str], side_windows: list[str]) -> bool:
+    """``side_windows`` is the text before the match on each side of the diff holding it.
+
+    Outside a hunk there are no sides, and the text itself is read.
+    """
+    start = match.start()
+    timestamp = _REVIEW_TIMESTAMP.match(text, start)
+    if timestamp is None or match.end() > timestamp.end():
+        return False
+    try:
+        datetime.date.fromisoformat(text[start:start + 10])
+    except ValueError:
+        return False
+    windows = side_windows or [text[max(0, start - _LABEL_WINDOW):start]]
+    return not any(map(_review_labelled, windows))
 
 
 def safe_review_path(path: str) -> str:
@@ -199,14 +231,14 @@ def _review_diff_lines(diff: str):
         if old_left or new_left:
             marker, line = line[:1], line[1:]
             if marker == "\\" and line == " No newline at end of file":
-                yield marker + line, "<diff>", number, "diff"
+                yield marker + line, "<diff>", number, "note"
                 continue
             if marker not in ("-", "+", " "):
                 raise ValueError("invalid review hunk")
             if marker == "-":
                 yield line, old_path or "<diff>", old, "base"
             else:
-                yield line, new_path or "<diff>", new, "head"
+                yield line, new_path or "<diff>", new, "head" if marker == "+" else "context"
             if marker != "+":
                 old += 1
                 old_left -= 1
@@ -256,7 +288,15 @@ def _review_lines(text: str):
     yield end[0][1:-1], "<prompt>", 1, "prompt"
 
 
-def _review_identifiers(data: bytes, provider: str) -> tuple[tuple[str, ...], list[dict]]:
+# Context lines are on both sides and are reported at their new line number.
+_REPORTED_SIDE = {"context": "head", "note": "diff"}
+# The running texts a hunk line belongs to: its side's, and both sides as shown.
+_LINE_TAILS = {"base": ("base", "both"), "head": ("head", "both"), "context": ("base", "head", "both")}
+
+
+def _review_identifiers(
+    data: bytes, provider: str, *, on_match: Callable[[str, str, str, int, int], None] | None = None,
+) -> tuple[tuple[str, ...], list[dict]]:
     text = data.decode("utf-8", "replace")
     if provider == "gemini":
         turn = json.loads(text)
@@ -266,11 +306,22 @@ def _review_identifiers(data: bytes, provider: str) -> tuple[tuple[str, ...], li
             raise ValueError("invalid review turn")
         text = prompt
     classes = set()
-    lines, origins, starts = [], [], []
+    lines, origins, starts, before = [], [], [], []
+    # The end of each running text so far in this hunk. In the diff itself, lines
+    # from the other side can separate a label from its value.
+    tails = {"base": "", "head": "", "both": ""}
     offset = 0
     for line, path, number, side in _review_lines(text):
         starts.append(offset)
-        origins.append((path, number, side))
+        origins.append((path, number, _REPORTED_SIDE.get(side, side)))
+        sides = _LINE_TAILS.get(side, ())
+        before.append([tails[name] for name in sides])
+        for name in sides:
+            tails[name] = (tails[name] + line[-_LABEL_WINDOW:] + "\n")[-_LABEL_WINDOW:]
+        if not sides and side != "note":
+            # A hunk header can end with the line its text sits under.
+            heading = line.split("@@", 2)[2] if side == "diff" and _HUNK.fullmatch(line) else ""
+            tails = dict.fromkeys(tails, heading[-_LABEL_WINDOW:] + "\n" if heading else "")
         lines.append(line)
         offset += len(line) + 1
     unmasked = "\n".join(lines)
@@ -284,11 +335,19 @@ def _review_identifiers(data: bytes, provider: str) -> tuple[tuple[str, ...], li
         # A digest can be a constituent of an address, where it must not
         # hide the surrounding address.
         for match in pattern.finditer(unmasked if name == "email" else scan):
-            if name == "account" and _is_plain_date(scan, match):
-                continue
+            line_index = bisect_right(starts, match.start()) - 1
+            if name == "account":
+                prefix = unmasked[max(starts[line_index], match.start() - _LABEL_WINDOW):match.start()]
+                side_windows = [(tail + prefix)[-_LABEL_WINDOW:] for tail in before[line_index]]
+                if _is_plain_date(scan, match) or _is_review_timestamp(unmasked, match, side_windows):
+                    continue
             classes.add(name)
+            if on_match is None and len(locations) >= 20:
+                continue
+            path, number, side = origins[line_index]
+            if on_match is not None:
+                on_match(name, path, unmasked, match.start(), match.end())
             if len(locations) < 20:
-                path, number, side = origins[bisect_right(starts, match.start()) - 1]
                 key = (path, number, side, name)
                 if key not in seen:
                     seen.add(key)
