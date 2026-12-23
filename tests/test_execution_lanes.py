@@ -404,7 +404,8 @@ print(json.dumps({"ok": True, "status": "complete"}))
         self.queue.claim_next("old-worker")
         self.request_restart()
         self.assertEqual(self.queue.status(waiting)["wait_reason"], "draining")
-        replacement = eq.ExecutionQueue(self.queue.root, self.send, model_reserved=eq.reserve_nothing)
+        replacement = eq.ExecutionQueue(self.queue.root, self.send, model_reserved=eq.reserve_nothing,
+                                        state_root=str(self.root))
         self.queue = replacement
         self.assertEqual(self.dispatch(once=True), 0)
         self.assertFalse(self.restart_request.exists())
@@ -1263,7 +1264,7 @@ with (ew.WorkerLock(root),
     executor = eq.SubprocessHarnessExecutor(eq.Harnesses(
         codex=harness, claude=harness, python=Path(sys.executable), gemini=harness,
         claude_config_dir=root))
-    queue = eq.ExecutionQueue(root, executor, model_reserved=eq.reserve_nothing)
+    queue = eq.ExecutionQueue(root, executor, model_reserved=eq.reserve_nothing, state_root=str(root.parent))
     ew._dispatch(queue, "fixture", str(root / "restart.lock"), root / "restart.json",
                  "fixture-config", cfg, once=False, interval=0.01,
                  stopping=lambda: False, single_slot=False)
@@ -1296,7 +1297,8 @@ with (ew.WorkerLock(root),
 
             with (ew.WorkerLock(self.queue.root),
                   mock.patch.object(eq.host_platform, "process_group_identity", side_effect=identity)):
-                recovered = eq.ExecutionQueue(self.queue.root, self.send, model_reserved=eq.reserve_nothing)
+                recovered = eq.ExecutionQueue(self.queue.root, self.send, model_reserved=eq.reserve_nothing,
+                                              state_root=str(self.root))
                 for job in (codex, claude):
                     result = recovered.result(job)
                     self.assertEqual(result["state"], "blocked")
