@@ -7,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import contextlib
 from types import SimpleNamespace
 from unittest import mock
 
@@ -44,25 +43,27 @@ class RestartWorkerTests(unittest.TestCase):
                 result = restart_worker.restart(home=root, clock=lambda: now[0])
         self.assertEqual(result, "restart_worker_refused:execution_running")
 
-    def test_wait_retries_lock_then_confirms_new_worker(self):
+    def test_wait_writes_drain_request_while_jobs_are_running(self):
         with tempfile.TemporaryDirectory() as root:
+            request = Path(root) / ".execution-restart-request.json"
             patches = self._patches(root)
             now = [0.0]
-
-            def sleep(seconds):
-                now[0] += seconds
-
             old = {"pid": 10, "started_at": "2026-01-01T00:00:00+00:00"}
             new = {"pid": 11, "started_at": "2026-01-01T00:00:01+00:00"}
+
+            def sleep(seconds):
+                self.assertTrue(request.exists())
+                request.unlink()
+                now[0] += seconds
+
             with patches[0], patches[1], patches[2], \
-                 mock.patch.object(restart_worker.store, "file_lock",
-                                   side_effect=[TimeoutError(), contextlib.nullcontext()]), \
-                 mock.patch.object(restart_worker, "_running_jobs", return_value=0), \
+                 mock.patch.object(restart_worker, "_running_jobs", return_value=1) as running, \
                  mock.patch.object(restart_worker, "_worker_status", side_effect=[old, new]), \
                  mock.patch.object(restart_worker.subprocess, "run") as launchctl:
                 result = restart_worker.restart(home=root, wait=2, sleep=sleep,
                                                 clock=lambda: now[0])
         self.assertEqual(result, "restart_worker_restarted")
+        running.assert_not_called()
         launchctl.assert_not_called()
 
     def test_request_is_not_reported_as_a_restart_without_new_marker(self):

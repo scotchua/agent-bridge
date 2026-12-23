@@ -247,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
             state_root=str(cfg.state_root),
             model_catalog=drift.admission_model_catalog(),
             client_derived_routes=cfg.client_derived_routes,
-            stage_router=router)
+            stage_router=router, jobs_per_provider=cfg.execution_jobs_per_provider)
     # The same protected list the delegation-first hook computes, so
     # work_digest_file refuses a target the hook would also refuse to write:
     # the gate's own state, the stage router's database, the local queue's

@@ -69,7 +69,7 @@ from typing import Any
 from .. import python_runtime, store
 from ..capacity_router import (CapacityObservation, PRESENCE_SOURCE, RoutingError,
                               capacity_fingerprint, enforced_ceiling_routes,
-                              live_ceiling_suspensions, upsert_observation,
+                              live_ceiling_suspensions, stage_superseded, upsert_observation,
                               validate_observation)
 from . import (autoroute, claim_reconcile, close_publish, config as orchestration_config,
                literal_records, localfirst, release_install)
@@ -1565,13 +1565,18 @@ def stage_binding(capacity_db: str, receipt: dict[str, Any], now: float) -> str 
         archived = "archived_at" if "archived_at" in columns else "NULL AS archived_at"
         row = db.execute("SELECT state, owner_id, owner_route, revision, lease_until, " + archived + " FROM stages "
                          "WHERE item_id=? AND stage=?", (receipt["item_id"], receipt["stage"])).fetchone()
+        superseded = (row is not None
+                      and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
+                      and stage_superseded(db, receipt["item_id"], receipt["stage"]))
     except sqlite3.Error:
         return "stage_db_unavailable"
     finally:
         db.close()
     if row is None:
         return "stage_not_found"
-    if row["state"] != "owned" or row["archived_at"] is not None:
+    # A stage the work was routed away from stays open for its owner, but no
+    # receipt speaks for it until a decision takes it up again.
+    if row["state"] != "owned" or row["archived_at"] is not None or superseded:
         return "stage_not_owned"
     if row["owner_id"] != receipt["owner_id"] or row["owner_route"] != receipt["owner_route"]:
         return "stage_reassigned"
@@ -3744,6 +3749,13 @@ def _attended_ceiling_override(client: str, repo: str, task_type: str, state_roo
             if lease > now:
                 if (stage.get("owner_route") != client
                         or stage.get("owner_id") != autodecide.owner_id_for(client)):
+                    # An earlier decision of this client stays open only for
+                    # the job queued on it. That is not a handoff, and it must
+                    # not lock the attended session out until the job ends.
+                    if (stage.get("owner_id") == autodecide.owner_id_for(client)
+                            and stage.get("handoff_assignment") != stage.get("assignment")
+                            and router.holds_queued_job(item, candidate)):
+                        continue
                     return None
                 own_stage = candidate
     return Decision("allow", "own_ceiling_override_attended",

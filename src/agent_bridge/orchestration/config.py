@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from .. import operator_settings
 from . import windows_wsl
@@ -26,6 +26,7 @@ class OrchestrationConfig:
     worker_state: Path
     interval_seconds: float = 5.0
     execution_queue_root: Path | None = None
+    execution_jobs_per_provider: Mapping[str, int] = field(default_factory=dict)
     codex_task_executable: Path | None = None
     claude_task_executable: Path | None = None
     aider_config: Path | None = None
@@ -76,7 +77,7 @@ class OrchestrationConfig:
 _KEYS = frozenset({
     "config_version", "state_root", "local_queue_root", "capacity_db",
     "worker_executable", "worker_state", "interval_seconds",
-    "execution_queue_root", "codex_task_executable", "claude_task_executable",
+    "execution_queue_root", "execution_jobs_per_provider", "codex_task_executable", "claude_task_executable",
     "aider_config", "gemini_task_executable", "gemini_review_executable", "gemini_executable",
     "gemini_allowed_account_domains",
     "python_executable", "claude_config_dir", "windows_wsl_runtime_root", "windows_wsl_rootfs_path",
@@ -288,6 +289,12 @@ def load(path: str | Path) -> OrchestrationConfig:
     capacity_db = _absolute_path(raw.get("capacity_db"), "capacity_db")
     worker = _absolute_path(raw.get("worker_executable"), "worker_executable")
     worker_state = _absolute_path(raw.get("worker_state"), "worker_state")
+    jobs_per_provider = raw.get("execution_jobs_per_provider", {})
+    if (not isinstance(jobs_per_provider, dict)
+            or any(name not in {"claude", "codex", "gemini", "aider"}
+                   or type(slots) is not int or not 1 <= slots <= 3
+                   for name, slots in jobs_per_provider.items())):
+        raise OrchestrationConfigError("execution_jobs_per_provider_invalid")
     execution_values = [raw.get("execution_queue_root"), raw.get("codex_task_executable"),
                         raw.get("claude_task_executable"), raw.get("python_executable")]
     if any(value is not None for value in execution_values) and not all(value is not None for value in execution_values):
@@ -328,6 +335,7 @@ def load(path: str | Path) -> OrchestrationConfig:
         capacity_db=capacity_db, worker_executable=worker,
         worker_state=worker_state, interval_seconds=float(interval),
         execution_queue_root=execution_paths[0], codex_task_executable=execution_paths[1],
+        execution_jobs_per_provider=jobs_per_provider,
         claude_task_executable=execution_paths[2],
         aider_config=None if raw.get("aider_config") is None else _absolute_path(raw["aider_config"], "aider_config"),
         gemini_task_executable=gemini_task_executable,

@@ -1,13 +1,15 @@
 """Automatic routing when the requesting client's capacity is refused."""
 import json
 import os
+import subprocess
 from datetime import datetime, timezone
 from unittest import mock
 
 from test_automatic_gate import AutoCase
 from agent_bridge.capacity_router import RoutingError, StageRouter
-from agent_bridge.orchestration import autodecide, gate
+from agent_bridge.orchestration import autodecide, gate, mcp
 from agent_bridge.orchestration.capacity_feed import FEED_SOURCE
+from agent_bridge.orchestration.execution_queue import ExecutionQueue, reserve_nothing
 
 
 class OverCeiling(AutoCase):
@@ -179,6 +181,25 @@ class OverCeiling(AutoCase):
                                        owner_id="gate-auto:claude", lease_seconds=60)
         self.assertEqual(renewed["state"], "owned")
         self.assertGreater(renewed["lease_until"], 1)
+
+    def test_expired_handoff_launched_during_the_scan_is_kept(self):
+        router = StageRouter(str(self.db))
+        self.observe("codex")
+        row = router.register("item", "implementation", allowed_routes=("codex",))
+        row = router.assign("item", "implementation", owner_id="gate-auto:claude",
+                            lease_seconds=30, expected_revision=row["revision"])
+        with router._db() as db:
+            db.execute("UPDATE stages SET handoff_owner=?, handoff_assignment=?, lease_until=1 WHERE item_id=?",
+                       ("gate-auto:claude", row["assignment"], "item"))
+        stale = router.get("item", "implementation")
+        router.require_live_execution_binding(
+            "item", "implementation", owner_id="gate-auto:claude", route="codex",
+            revision=stale["revision"], assignment=stale["assignment"], launch=(router.clock(), 500))
+        stage = autodecide.stage_name(router, "item", "implementation", route="codex",
+                                      owner_id="gate-auto:claude",
+                                      generations=iter([("implementation", stale)]))
+        self.assertEqual(stage, "implementation")
+        self.assertEqual(router.get("item", "implementation")["state"], "owned")
 
     def test_peer_stage_survives_client_capacity_recovery(self):
         self.policy()
@@ -702,3 +723,301 @@ class MechanismTests(AutoCase):
         self.assertEqual(reused["state"], "owned")
         self.assertEqual(self.receipt_for(self.repo)["stage"], receipt["stage"])
         self.assertGreater(reused["revision"], receipt["stage_revision"])
+
+
+class QueuedJobKeepsStage(AutoCase):
+    """The gate must not switch an automatic stage away from a job queued on it."""
+    clock = DurableHandoff.clock
+    observe_at = DurableHandoff.observe_at
+    judge_at = DurableHandoff.judge_at
+
+    def setUp(self):
+        super().setUp()
+        self.now = 1900000000.0
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+        self.allow("claude", "codex")
+        self.router = StageRouter(str(self.db), clock=self.clock)
+        self.sent = []
+        self.queue = ExecutionQueue(self.base / "queue", self.send, clock=self.clock,
+                                    model_reserved=reserve_nothing, stage_router=self.router,
+                                    require_stage_binding=True)
+        self.brief = self.base / "brief.md"
+        self.brief.write_text("Synthetic brief", encoding="utf-8")
+        self.observe_at("claude")
+        self.observe_at("codex", seconds=60)
+        self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        receipt = self.receipt_for(self.repo)
+        self.stage = self.router.get(receipt["item_id"], receipt["stage"])
+        self.assertEqual(self.stage["owner_route"], "codex")
+
+    def allow(self, *routes):
+        self.write_policy({str(self.repo): {"classification": "internal_nonclient",
+                                            "allowed_routes": list(routes)}}, prefer=["codex"])
+
+    def send(self, request, directory):
+        self.sent.append(request["job_id"])
+        return {"returncode": 0, "harness_ok": True, "harness_status": "complete", "harness_verdict": "read"}
+
+    def run_job(self):
+        self.assertEqual(self.queue.run_once("worker")["state"], "complete")
+
+    def submit(self):
+        return self.queue.submit(
+            caller="claude", provider="codex", repo=str(self.repo), brief=str(self.brief), base="HEAD",
+            classification="internal_nonclient", model="gpt-5.4", effort="medium",
+            verify_argv=[["git", "status"]], item_id=self.stage["item_id"], stage=self.stage["stage"],
+            owner_id=self.stage["owner_id"], stage_revision=self.stage["revision"],
+            stage_assignment=self.stage["assignment"], check_active_sessions=False)["job_id"]
+
+    def peer_goes_stale(self):
+        self.now += 61
+        return self.judge_at("claude")
+
+    def current(self, stage=None):
+        return self.router.get(self.stage["item_id"], stage or self.stage["stage"])
+
+    def names(self):
+        with self.router._db() as db:
+            return [row["stage"] for row in db.execute("SELECT stage FROM stages ORDER BY stage")]
+
+    def refused(self, job):
+        self.assertEqual(self.queue.run_once("worker")["error_detail"], "execution_stage_binding_invalid")
+        self.assertEqual(self.sent, [])
+
+    def test_queued_job_still_runs_after_the_gate_changes_route_and_back(self):
+        job = self.submit()
+        for _ in range(3):
+            self.assertEqual(self.peer_goes_stale().permission, "allow")
+            self.assertEqual(self.receipt_for(self.repo)["owner_route"], "claude")
+            self.observe_at("codex", seconds=60)
+            self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        self.assertEqual(self.current()["assignment"], self.stage["assignment"])
+        # One stage for each route, however often the decision changes.
+        self.assertEqual(self.names(), ["implementation", "implementation#2"])
+        self.run_job()
+        self.assertEqual(self.sent, [job])
+
+    def test_finished_job_releases_the_stage(self):
+        self.submit()
+        self.run_job()
+        self.assertEqual(len(self.sent), 1)
+        self.peer_goes_stale()
+        self.assertEqual(self.names(), ["implementation"])
+        self.assertEqual(self.current()["owner_route"], "claude")
+
+    def test_one_finished_job_does_not_release_another_queued_job(self):
+        first, second = self.submit(), self.submit()
+        self.run_job()
+        self.peer_goes_stale()
+        self.run_job()
+        self.assertEqual(sorted(self.sent), sorted([first, second]))
+
+    def test_unreadable_job_record_keeps_the_stage(self):
+        job = self.submit()
+        (self.base / "queue" / job / "receipt.json").write_text("not json", encoding="utf-8")
+        self.peer_goes_stale()
+        self.assertEqual(self.current()["owner_route"], "codex")
+
+    def test_queued_job_does_not_lock_out_the_attended_session(self):
+        self.submit()
+        self.now += 61
+        self.observe_at("claude", False, source=FEED_SOURCE)
+
+        def override():
+            with (mock.patch.object(gate, "_attended", return_value="claude-desktop"),
+                  mock.patch.object(gate.sys, "platform", "darwin"),
+                  mock.patch.object(autodecide.autoroute, "probe_load",
+                                    return_value=autodecide.autoroute.Load(ratio=0, known=True))):
+                os.environ.pop("AGENT_BRIDGE_UNATTENDED", None)
+                return gate._attended_ceiling_override("claude", autodecide.gate.repo_key(str(self.repo)),
+                                                       "implementation", str(self.state), str(self.db), self.now)
+
+        self.assertEqual(override().permission, "allow")
+        # A real handoff, or a peer stage with no job of ours, still blocks it.
+        self.router.mark_handoff(self.stage["item_id"], self.stage["stage"], owner_id=self.stage["owner_id"],
+                                 route="codex", expected_assignment=self.stage["assignment"])
+        self.assertIsNone(override())
+
+    def test_stage_without_a_queued_job_is_still_reused(self):
+        self.peer_goes_stale()
+        self.assertEqual(self.names(), ["implementation"])
+        self.assertEqual(self.current()["owner_route"], "claude")
+
+    def test_route_removed_from_the_policy_still_stops_its_queued_job(self):
+        job = self.submit()
+        self.allow("claude")
+        self.observe_at("claude")
+        self.assertEqual(self.judge_at("claude").permission, "allow")
+        self.assertNotEqual(self.current()["assignment"], self.stage["assignment"])
+        self.refused(job)
+
+    def test_job_too_old_to_launch_does_not_keep_the_stage(self):
+        self.submit()
+        self.now += 24 * 3600
+        self.observe_at("claude")
+        self.judge_at("claude")
+        self.assertEqual(self.current()["state"], "complete")
+
+    def test_job_waiting_past_the_stage_lease_still_runs(self):
+        job = self.submit()
+        self.now = self.stage["lease_until"] + 1
+        self.observe_at("claude")
+        self.assertEqual(self.judge_at("claude").permission, "allow")
+        self.run_job()
+        self.assertEqual(self.sent, [job])
+
+    def test_refused_client_leaves_the_queued_jobs_stage_open(self):
+        job = self.submit()
+        self.now += 61
+        self.observe_at("claude", False, source=FEED_SOURCE)
+        with self.assertRaises(autodecide.OwnRouteRefused):
+            autodecide.ensure_decision(client="claude", repo=str(self.repo), state_root=str(self.state),
+                                       capacity_db=str(self.db), clock=self.clock,
+                                       load=autodecide.autoroute.Load(ratio=0, known=True))
+        self.assertEqual(self.current()["state"], "owned")
+        self.run_job()
+        self.assertEqual(self.sent, [job])
+
+    def leave_client_stage(self):
+        """Queue a job, let the client open its own stage, then route the work away again."""
+        self.submit()
+        self.assertEqual(self.peer_goes_stale().permission, "allow")
+        own = self.receipt_for(self.repo)
+        self.assertEqual((own["stage"], own["owner_route"]), ("implementation#2", "claude"))
+        self.observe_at("codex", seconds=60)
+        self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        return own
+
+    def test_a_receipt_for_a_stage_routed_away_no_longer_allows_edits(self):
+        own = self.leave_client_stage()
+        self.assertEqual(gate.stage_binding(str(self.db), own, self.now), "stage_not_owned")
+        tools = mcp.build_tools("claude", self.router, mock.MagicMock(), mock.MagicMock(),
+                                state_root=str(self.state))
+        refused = tools["routing_decide"]["handler"](
+            {"item_id": own["item_id"], "stage": own["stage"], "owner_id": own["owner_id"],
+             "stage_revision": self.current(own["stage"])["revision"], "repo": str(self.repo),
+             "reason": "continue"})
+        self.assertEqual(refused, {"ok": False, "error": "execution_stage_binding_invalid"})
+        # Even a receipt already on disk for that stage is replaced, not followed.
+        gate.record_decision(str(self.state), caller="claude", stage_record=self.current(own["stage"]),
+                             repo=str(self.repo), reason="continue", ttl_seconds=3600, clock=self.clock)
+        self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        self.assertEqual(self.receipt_for(self.repo)["owner_route"], "codex")
+
+    def test_a_handoff_taken_up_again_closes_the_clients_later_stage(self):
+        self.write_policy({str(self.repo): {"classification": "internal_nonclient",
+                                            "allowed_routes": ["claude", "codex"]}}, prefer=["claude"])
+        self.observe_at("claude", False, source=FEED_SOURCE)
+        self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        self.stage = self.current()
+        self.assertEqual(self.stage["handoff_assignment"], self.stage["assignment"])
+        self.submit()
+        # The handoff's lease runs out while its job waits, so the client works on.
+        self.now = self.stage["lease_until"] + 1
+        self.observe_at("claude")
+        self.assertEqual(self.judge_at("claude").permission, "allow")
+        self.assertEqual(self.receipt_for(self.repo)["stage"], "implementation#2")
+        # The job launches, which makes the handoff live again.
+        self.router.require_live_execution_binding(
+            self.stage["item_id"], self.stage["stage"], owner_id=self.stage["owner_id"], route="codex",
+            revision=self.stage["revision"], assignment=self.stage["assignment"], launch=(self.now, 600))
+        self.observe_at("codex", seconds=60)
+        self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        self.assertEqual(self.receipt_for(self.repo)["stage"], "implementation")
+        # Its lease ends again. Over the ceiling with no fresh peer, nothing is left to edit under.
+        self.now += 601
+        self.observe_at("claude", False, source=FEED_SOURCE)
+        self.assertEqual(self.judge_at("claude").permission, "deny")
+
+    def test_a_kept_receipt_takes_its_stage_up_again_before_it_is_used(self):
+        def gemini_keeps_its_own_work():
+            autodecide.ensure_decision(client="gemini", repo=str(self.repo), state_root=str(self.state),
+                                       capacity_db=str(self.db), clock=self.clock,
+                                       load=autodecide.autoroute.Load(ratio=0, known=True))
+            self.assertEqual(self.receipt_for(self.repo)["caller"], "gemini")
+
+        self.allow("codex")
+        self.submit()
+        self.now += 61
+        gemini_keeps_its_own_work()
+        self.assertEqual(self.judge_at("claude").permission, "allow")
+        own = gate.read_receipt(str(self.state), str(self.repo), "claude", grace=False)
+        self.assertEqual(own["owner_route"], "claude")
+        self.observe_at("codex", seconds=60)
+        self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        self.assertTrue(self.router.superseded(own["item_id"], own["stage"]))
+        self.now += 61
+        gemini_keeps_its_own_work()
+        self.assertEqual(self.judge_at("claude").permission, "allow")
+        self.assertFalse(self.router.superseded(own["item_id"], own["stage"]))
+        # Work it holds again may go on once it is over its ceiling.
+        self.observe_at("claude", False, source=FEED_SOURCE)
+        self.assertEqual(self.judge_at("claude").permission, "allow")
+
+    def test_client_stage_left_beside_a_queued_job_does_not_allow_later_edits(self):
+        job = self.submit()
+        self.assertEqual(self.peer_goes_stale().permission, "allow")
+        self.assertEqual(self.receipt_for(self.repo)["stage"], "implementation#2")
+        self.observe_at("codex", seconds=60)
+        self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        # Over its ceiling with no fresh peer, the client has nowhere to work.
+        self.now += 61
+        self.observe_at("claude", False, source=FEED_SOURCE)
+        self.assertEqual(self.judge_at("claude").permission, "deny")
+        # Chosen again, the same stage is taken up again and may be renewed.
+        self.observe_at("claude")
+        self.assertEqual(self.judge_at("claude").permission, "allow")
+        self.assertEqual(self.names(), ["implementation", "implementation#2"])
+        self.observe_at("claude", False, source=FEED_SOURCE)
+        self.assertEqual(self.judge_at("claude").permission, "allow")
+        self.run_job()
+        self.assertEqual(self.sent, [job])
+
+    def test_handoff_whose_job_launches_during_the_scan_still_holds(self):
+        self.router.mark_handoff(self.stage["item_id"], self.stage["stage"], owner_id=self.stage["owner_id"],
+                                 route="codex", expected_assignment=self.stage["assignment"])
+        self.submit()
+        self.now = self.stage["lease_until"] + 1
+        self.observe_at("claude")
+        real, launched = autodecide.stage_name, []
+
+        def launch_first(router, *args, **kwargs):
+            if not launched:
+                launched.append(True)
+                stage = self.current()
+                self.router.require_live_execution_binding(
+                    stage["item_id"], stage["stage"], owner_id=stage["owner_id"], route="codex",
+                    revision=stage["revision"], assignment=stage["assignment"],
+                    launch=(self.now, 1860))
+            return real(router, *args, **kwargs)
+
+        with mock.patch.object(autodecide, "stage_name", side_effect=launch_first):
+            self.assertEqual(self.judge_at("claude").code, "routed_elsewhere")
+        self.assertTrue(launched)
+        self.assertEqual(self.names(), ["implementation"])
+        self.assertEqual(self.current()["state"], "owned")
+
+    def test_expired_handoff_with_a_queued_job_is_not_closed(self):
+        self.router.mark_handoff(self.stage["item_id"], self.stage["stage"], owner_id=self.stage["owner_id"],
+                                 route="codex", expected_assignment=self.stage["assignment"])
+        job = self.submit()
+        self.now = self.stage["lease_until"] + 1
+        self.observe_at("claude")
+        self.observe_at("codex")
+        self.judge_at("claude")
+        self.assertEqual(self.current()["state"], "owned")
+        self.run_job()
+        self.assertEqual(self.sent, [job])
+
+    def test_new_assignment_is_not_held_by_an_older_job(self):
+        self.submit()
+        self.allow("claude")
+        self.observe_at("claude")
+        self.judge_at("claude")
+        self.allow("claude", "codex")
+        self.observe_at("codex", seconds=60)
+        self.judge_at("claude")
+        self.assertEqual(self.current()["owner_route"], "codex")
+        self.peer_goes_stale()
+        self.assertEqual(self.names(), ["implementation"])

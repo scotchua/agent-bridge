@@ -27,12 +27,18 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import store
 from .platform import platform
 
 
 #: How long to keep draining after the peer process itself has exited, when a
 #: descendant still holds a pipe open.
 POST_EXIT_DRAIN_SECONDS = 0.5
+
+# The execution harness and its CLI run in different process groups. The
+# queue supplies this private path so it can account for both after a crash.
+EXECUTION_PROCESS_ENV = "AGENT_BRIDGE_EXECUTION_PROCESS_RECORD"
+EXECUTION_PROCESS_FILENAME = "provider.process.json"
 
 # Reserved inside the timeout for SIGKILL observation and reaping the leader.
 REAP_SECONDS = 0.1
@@ -139,6 +145,14 @@ def run(
             duration_seconds=time.monotonic() - started, pgid=None,
         )
 
+    execution_marker = os.environ.get(EXECUTION_PROCESS_ENV) if pgid_file is None else None
+    if execution_marker:
+        # A previous call that could not confirm cleanup owns this record.
+        if os.path.lexists(execution_marker):
+            return RunResult(argv, None, b"", b"", False, 0.0, None,
+                             spawn_failed=True, marker_write_failed=True)
+        pgid_file = execution_marker
+
     # Write the in-flight marker BEFORE the peer exists. The identity fields are
     # unknown at this point and are filled in immediately after spawn, but the
     # marker's presence is what blocks a conversation from being reassigned.
@@ -147,8 +161,9 @@ def run(
     # A surviving pre_spawn marker is therefore treated as indeterminate even
     # though it names no process: not knowing whether a peer was created is
     # itself a reason to hold.
+    write_marker = _write_execution_marker if execution_marker else _write_marker
     if pgid_file:
-        if not _write_marker(pgid_file, {"phase": "pre_spawn", "argv0": argv[0],
+        if not write_marker(pgid_file, {"phase": "pre_spawn", "argv0": argv[0],
                                          "marker_written_at": time.time()}):
             # Fail before creating anything. Without the marker a crash would
             # leave a peer nothing could see, quarantine or reap.
@@ -198,13 +213,20 @@ def run(
         )
 
     pgid = platform.isolated_process_group(proc.pid)
+    if pgid is None and execution_marker:
+        # macOS cannot name the group of a process that already exited. It was
+        # started as its own group and is not reaped yet, so the group is its pid.
+        pgid = proc.pid
     if pgid_file:
         # Enrich the pre-spawn marker with spawn identity. A bare PGID is not
         # identity: it can be recycled, and signalling a recycled group would be
         # worse than leaving an orphan. The leader pid plus its ps start time is
         # what lets a later reaper prove the group is still ours.
         leader_start = platform.process_identity(proc.pid) if pgid is not None else ""
-        _write_marker(pgid_file, {
+        execution_owner = ({"worker_pid": os.getpid(), "worker_start": platform.process_identity(os.getpid())}
+                           if execution_marker else {})
+        write_marker(pgid_file, {
+            **execution_owner,
             "phase": "spawned",
             "pgid": pgid,
             "leader_pid": proc.pid,
@@ -304,7 +326,13 @@ def run(
     # attempt: written before the peer exists, and retired only once the worker
     # has committed. That is what makes the set of lifecycle windows closed
     # rather than a sequence of ever-narrower ones to patch individually.
-    if pgid_file:
+    if execution_marker:
+        if returncode is not None and pgid is not None and not platform.process_tree_alive(pgid):
+            try:
+                os.unlink(execution_marker)
+            except OSError:
+                pass
+    elif pgid_file:
         _write_marker(pgid_file, {
             "phase": "peer_exited_uncommitted",
             "argv0": argv[0],
@@ -346,6 +374,14 @@ def redact_child_output(payload: bytes, env: dict[str, str]) -> bytes:
     token = env.get("CLAUDE_CODE_OAUTH_TOKEN")
     needle = token.encode("ascii", "ignore") if token else b""
     return payload.replace(needle, b"[redacted]") if needle else payload
+
+
+def _write_execution_marker(path: str, payload: dict[str, Any]) -> bool:
+    try:
+        store.atomic_write_json(path, payload)
+    except OSError:
+        return False
+    return True
 
 
 def _write_marker(path: str, payload: dict[str, Any]) -> bool:

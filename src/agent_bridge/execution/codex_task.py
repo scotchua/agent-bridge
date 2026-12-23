@@ -66,6 +66,7 @@ except ImportError:  # The orchestration worker invokes this file directly.
     from agent_bridge.errors import BrokerError
     from agent_bridge.execution import codex_promotion, hostenv, job_source, verification_diagnostics, verify_policy
 
+from agent_bridge.execution import slot_home
 from agent_bridge.random_id import random_hex_id
 
 from agent_bridge.rulebook import attach as rulebook_attach
@@ -233,6 +234,7 @@ def _env():
         # network-touching git operation fails with "Could not resolve host".
         for k in ("SYSTEMROOT","COMSPEC","PATHEXT","USERPROFILE"):
             if os.environ.get(k): e[k]=os.environ[k]
+    e.update(slot_home.child_env("codex"))
     return e
 
 def _git(repo:Path,*args:str,timeout:int=30,env=None):

@@ -7,6 +7,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -23,6 +25,7 @@ from agent_bridge.orchestration.execution_queue import (
     _harness_summary, _harness_summary_file, outcome_is_success, Harnesses, SubprocessHarnessExecutor,
     reserve_nothing,
 )
+from agent_bridge.orchestration.execution_queue import LAUNCH_RETRY_SECONDS
 from agent_bridge.orchestration.server import Server
 from git_fixture import commit_all, head_commit, make_git_repo
 from sqlite_teardown import cleanup_temporary_directory
@@ -351,7 +354,7 @@ class ExecutionDispatcherTests(unittest.TestCase):
 
     def test_a_failed_run_records_the_reason_not_only_the_class(self):
         job = self.submit()
-        self.brief.write_text("changed", encoding="utf-8")
+        (self.queue.root / job["job_id"] / "brief.snapshot").write_text("changed", encoding="utf-8")
         self.queue.run_once("worker-1")
         result = self.queue.result(job["job_id"])
         self.assertEqual(result["state"], "failed")
@@ -447,8 +450,13 @@ class ExecutionDispatcherTests(unittest.TestCase):
         self.assertFalse(result["permission_to_merge"])
         self.assertNotIn("stdout", result["harness"])
 
-    def test_changed_brief_fails_without_calling_provider(self):
+    def test_changed_legacy_brief_fails_without_calling_provider(self):
         job = self.submit()
+        directory = self.queue.root / job["job_id"]
+        path = directory / "request.json"
+        request = json.loads(path.read_text(encoding="utf-8"))
+        (directory / request.pop("brief_snapshot")).unlink()
+        _atomic_json(path, request)
         self.brief.write_text("changed", encoding="utf-8")
         self.queue.run_once("worker-1")
         self.assertEqual(self.queue.result(job["job_id"])["state"], "failed")
@@ -662,6 +670,147 @@ class StageBindingRecheckTests(unittest.TestCase):
         self.assertEqual(self.fake.requests, [])
         self.assertEqual(self.queue.result(job["job_id"])["state"], "blocked")
 
+    def test_expired_queued_binding_runs_and_extends_its_assignment(self):
+        binding = self._owned_stage("waiting", lease_seconds=5)
+        job = self._submit(binding)
+        self.now[0] += 6
+        with self.assertRaisesRegex(RoutingError, "^already_owned$"):
+            self.router.assign("item-1", "waiting", owner_id="other",
+                               lease_seconds=20, expected_revision=binding["revision"],
+                               execution_jobs=self.queue.stage_job_evidence)
+        self.assertEqual(self.queue.run_once("worker")["state"], "complete")
+        stage = self.router.get("item-1", "waiting")
+        request = self.fake.requests[0]
+        self.assertEqual(stage["assignment"], binding["assignment"])
+        self.assertGreaterEqual(stage["lease_until"], self.now[0] + request["total_timeout_seconds"]
+                                + request["cleanup_timeout_seconds"])
+        self.assertEqual(self.queue.result(job["job_id"])["state"], "complete")
+        # The owner can still finish the stage with the revision it was given.
+        self.router.complete("item-1", "waiting", owner_id=binding["owner_id"],
+                             expected_revision=binding["revision"])
+
+    def test_numbered_job_at_24_hours_cannot_run_or_protect_claim(self):
+        binding = self._owned_stage("too-old", lease_seconds=5)
+        job = self._submit(binding)
+        self.now[0] += 24 * 3600
+        self._assert_blocked_before_execution(job)
+
+        self.now[0] = 300
+        binding = self._owned_stage("too-old-to-protect", lease_seconds=5)
+        self._submit(binding)
+        self.now[0] += 24 * 3600 + 1
+        with self.assertRaisesRegex(RoutingError, "liveness_reconciliation_required"):
+            self.router.assign("item-1", binding["stage"], owner_id="other", lease_seconds=20,
+                               expected_revision=binding["revision"],
+                               execution_jobs=self.queue.stage_job_evidence)
+
+    def test_changed_assignment_same_owner_refuses_old_job(self):
+        binding = self._owned_stage("old-assignment", lease_seconds=5)
+        job = self._submit(binding)
+        self.now[0] += 6
+        with self.assertRaisesRegex(RoutingError, "liveness_reconciliation_required"):
+            self.router.assign("item-1", binding["stage"], owner_id="other", lease_seconds=20,
+                               expected_revision=binding["revision"])
+        current = self.router.get("item-1", binding["stage"])
+        released = self.router.reconcile_release(
+            "item-1", binding["stage"], actor="operator", expected_revision=current["revision"],
+            owner_checked_inactive=True, liveness_evidence="fixture")
+        replacement = self.router.assign("item-1", binding["stage"], owner_id=binding["owner_id"],
+                                         lease_seconds=20, expected_revision=released["revision"])
+        self.assertEqual(replacement["owner_route"], binding["owner_route"])
+        self._assert_blocked_before_execution(job)
+
+    def test_changed_route_and_archived_stage_refuse_old_job(self):
+        binding = self._owned_stage("route-change")
+        job = self._submit(binding)
+        with self.router._db() as db:
+            db.execute("UPDATE stages SET owner_route='codex' WHERE stage='route-change'")
+        self._assert_blocked_before_execution(job)
+        binding = self._owned_stage("archive", lease_seconds=5)
+        job = self._submit(binding)
+        self.now[0] += 6
+        self.router.archive("item-1", "archive", actor="operator", reason="fixture", apply=True)
+        self._assert_blocked_before_execution(job)
+
+    def test_launch_and_claim_race_has_one_winner(self):
+        binding = self._owned_stage("race", lease_seconds=5)
+        self._submit(binding)
+        self.now[0] += 6
+        barrier = threading.Barrier(2)
+
+        def launch():
+            barrier.wait(timeout=10)
+            return self.queue.run_once("worker")["state"]
+
+        def claim():
+            barrier.wait(timeout=10)
+            try:
+                self.router.assign("item-1", "race", owner_id="other", lease_seconds=20,
+                                   expected_revision=binding["revision"],
+                                   execution_jobs=self.queue.stage_job_evidence)
+            except RoutingError as exc:
+                return str(exc)
+            return "assigned"
+
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            launching = threads.submit(launch)
+            claiming = threads.submit(claim)
+            self.assertEqual(launching.result(timeout=10), "complete")
+            self.assertIn(claiming.result(timeout=10), {"already_owned", "revision_conflict"})
+        self.assertEqual(len(self.fake.requests), 1)
+
+    def test_terminal_jobs_are_evidence_for_stage_claim_and_uncertain_process_blocks(self):
+        for reconcile in (False, True):
+            stage_name = f"terminal-{reconcile}"
+            self.router.observe_capacity(CapacityObservation(
+                "claude", self.now[0], self.now[0] + 120, True, "fixture"), trusted=True)
+            binding = self._owned_stage(stage_name, lease_seconds=5)
+            job = self._submit(binding)["job_id"]
+            self.assertEqual(self.queue.run_once("worker")["state"], "complete")
+            self.now[0] += 1100
+            self.router.observe_capacity(CapacityObservation(
+                "claude", self.now[0], self.now[0] + 120, True, "fixture"), trusted=True)
+            if reconcile:
+                with self.assertRaisesRegex(RoutingError, "liveness_reconciliation_required"):
+                    self.router.assign("item-1", stage_name, owner_id="other", lease_seconds=20,
+                                       expected_revision=self.router.get("item-1", stage_name)["revision"])
+            if reconcile:
+                record = self.queue.root / job / "provider.process.json"
+                record.write_text("{", encoding="utf-8")
+                with self.assertRaisesRegex(RoutingError, "liveness_reconciliation_required"):
+                    self.router.assign("item-1", stage_name, owner_id="other", lease_seconds=20,
+                                       expected_revision=self.router.get("item-1", stage_name)["revision"],
+                                       execution_jobs=self.queue.stage_job_evidence)
+                record.unlink()
+                request = self.queue.root / job / "request.json"
+                saved = request.read_bytes()
+                request.write_bytes(b"{")
+                with self.assertRaisesRegex(RoutingError, "liveness_reconciliation_required"):
+                    self.router.assign("item-1", stage_name, owner_id="other", lease_seconds=20,
+                                       expected_revision=self.router.get("item-1", stage_name)["revision"],
+                                       execution_jobs=self.queue.stage_job_evidence)
+                request.write_bytes(saved)
+            service = LocalService(self.root / "local")
+            server = Server("codex", service, self.router, execution=self.queue, interval=0.01)
+            result = server.tools["stage_claim"]["handler"]({
+                "item_id": "item-1", "stage": stage_name, "owner_id": "other", "lease_seconds": 20,
+                "expected_revision": self.router.get("item-1", stage_name)["revision"],
+            })
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["owner_id"], "other")
+            with self.router._db() as db:
+                detail = db.execute(
+                    "SELECT detail FROM events WHERE stage=? AND event='reconciled_release'", (stage_name,)
+                ).fetchone()["detail"]
+            self.assertEqual(json.loads(detail)["execution_job_ids"], [job])
+
+    def test_submission_refuses_already_expired_binding(self):
+        binding = self._owned_stage("expired-dispatch", lease_seconds=5)
+        self.now[0] += 6
+        with self.assertRaisesRegex(ExecutionAdmissionError, "execution_stage_binding_invalid"):
+            self._submit(binding)
+        self.assertEqual(self.queue.state_report(), {})
+
     def test_assignment_changes_block_queued_jobs(self):
         completed = self._owned_stage("complete")
         job = self._submit(completed)
@@ -752,17 +901,22 @@ class StageBindingRecheckTests(unittest.TestCase):
                           lease_seconds=20, expected_revision=binding["revision"])
         self._assert_blocked_before_execution(job)
 
-    def test_unreadable_ledger_blocks_with_a_fixed_reason(self):
+    def test_unreadable_ledger_waits_with_a_fixed_reason(self):
         binding = self._owned_stage("unreadable")
         job = self._submit(binding)
         with mock.patch.object(self.router, "require_live_execution_binding",
                                side_effect=OSError("private ledger text")):
             status = self.queue.run_once("worker-1")
-        self.assertEqual(status["state"], "blocked")
-        self.assertEqual(status["error_detail"], "execution_stage_ledger_unavailable")
+        self.assertEqual(status["state"], "queued")
+        self.assertEqual(status["wait_reason"], "dependency_hold")
         self.assertEqual(self.fake.requests, [])
-        self.assertNotIn("private ledger text",
-                         json.dumps(self.queue.result(job["job_id"])))
+        self.assertNotIn("private ledger text", json.dumps(status))
+        self.assertIsNone(self.queue.run_once("worker-1"))
+        later = self.queue.clock() + LAUNCH_RETRY_SECONDS
+        with mock.patch.object(self.queue, "clock", return_value=later):
+            self.assertEqual(self.queue.run_once("worker-1")["state"], "complete")
+        self.assertEqual(len(self.fake.requests), 1)
+        self.assertEqual(self.queue.result(job["job_id"])["state"], "complete")
 
 
 @unittest.skipIf(os.name != "posix", "the subprocess harness executor is POSIX only")
@@ -1168,8 +1322,9 @@ class ExecutionDispatchClassificationTests(unittest.TestCase):
         path.write_text(json.dumps({"version": 1, "repos": {}, **document}), encoding="utf-8")
 
     def dispatch(self, *, caller="claude", provider="codex", classification="synthetic",
-                item_id="item-1", owner_id="owner-1", model="sonnet"):
-        router = StageRouter(self.root / "capacity.sqlite3", clock=lambda: 100.0)
+                item_id="item-1", owner_id="owner-1", model="sonnet", dispatch_at=100.0):
+        now = [100.0]
+        router = StageRouter(self.root / "capacity.sqlite3", clock=lambda: now[0])
         router.observe_capacity(CapacityObservation(
             route=provider, observed_at=100.0, fresh_until=200.0, available=True,
             source="test"), trusted=True)
@@ -1179,11 +1334,24 @@ class ExecutionDispatchClassificationTests(unittest.TestCase):
         service = LocalService(self.root / "local")
         server = Server(caller, service, router, execution=self.queue, interval=0.01,
                         state_root=str(self.state_root))
+        now[0] = dispatch_at
         return server.tools["execution_dispatch"]["handler"]({
             "provider": provider, "repo": str(self.repo), "brief": str(self.brief),
             "base": "HEAD", "classification": classification, "model": model,
             "effort": "medium", "verify_argv": [["pytest", "-q"]], "item_id": item_id,
             "stage": "implement", "owner_id": owner_id, "stage_revision": owned["revision"]})
+
+    def test_dispatch_reports_wait_and_refuses_an_expired_lease(self):
+        self.write_policy(repos={str(self.repo): {
+            "classification": "synthetic", "allowed_routes": ["claude", "codex"]}})
+        result = self.dispatch()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual({field: result[field] for field in
+                          ("wait_reason", "lane_position", "running_ahead", "queued_ahead", "wait_seconds")},
+                         {"wait_reason": "worker_not_running", "lane_position": 1,
+                          "running_ahead": 0, "queued_ahead": 0, "wait_seconds": 0})
+        self.assertEqual(self.dispatch(item_id="expired", dispatch_at=161),
+                         {"ok": False, "error": "execution_stage_binding_invalid"})
 
     def test_the_callers_classification_claim_is_ignored_not_forwarded(self):
         # The policy says internal_nonclient; the caller claims synthetic.

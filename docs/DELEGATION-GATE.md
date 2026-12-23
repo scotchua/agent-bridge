@@ -461,6 +461,12 @@ a completed or superseded decision is history rather than a wall, and a stage
 the decider itself still held on a route the policy no longer chooses is
 completed rather than left holding a lease for hours.
 
+A stage with a job queued on it is the exception. Moving or completing it would
+make the worker refuse that job at launch, so the gate leaves it alone until the
+job ends, for at most 24 hours after it was queued, and uses the next generation
+for its own decision. This applies only while the policy still allows the stage's route for
+the repository. Removing the route from the policy still stops the queued job.
+
 **A receipt never names a route its decision did not choose.** That invariant
 is checked, not assumed, and it is checked because it was once violated: the
 stage router never reassigns an owned stage, so when a policy change moved

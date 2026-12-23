@@ -42,7 +42,8 @@ class RecordingExecutor:
 
     def __call__(self, request, job_dir):
         self.repos.append(request["repo"])
-        self.briefs.append(request["brief"])
+        # Jobs run from a private copy, so its path does not say whose brief it is.
+        self.briefs.append(Path(request["brief"]).read_text(encoding="utf-8"))
         return {"returncode": 0, "stdout_sha256": "a" * 64,
                 "stderr_sha256": "b" * 64, "stdout_bytes": 0, "stderr_bytes": 0,
                 "harness_ok": True, "harness_status": "complete",
@@ -86,15 +87,14 @@ class VerificationQueueIsolationTests(unittest.TestCase):
                                model_reserved=reserve_nothing)
         self.assertEqual(queue.status(job_id)["state"], "queued")
         self.assertNotIn(str(self.user_repo), self.executor.repos)
-        self.assertNotIn(str(self.user_brief), self.executor.briefs)
+        self.assertNotIn(self.user_brief.read_text(encoding="utf-8"), self.executor.briefs)
 
     def test_verification_executes_exactly_its_own_synthetic_job(self):
         self._queue_unrelated_job()
         dv._run_direction(self.executor, self.production,
                           caller="codex", provider="claude")
         self.assertEqual(len(self.executor.repos), 1)
-        self.assertTrue(Path(self.executor.briefs[0]).name
-                        .startswith(".agent-bridge-verify-brief"))
+        self.assertEqual(self.executor.briefs, [dv.SYNTHETIC_BRIEF])
 
     def test_verification_writes_nothing_into_the_configured_queue_root(self):
         before = sorted(p.name for p in self.production.iterdir())

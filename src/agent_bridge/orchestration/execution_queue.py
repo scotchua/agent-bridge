@@ -9,6 +9,7 @@ merges, or injects work into a desktop conversation.
 from __future__ import annotations
 
 from contextlib import nullcontext
+from contextvars import ContextVar
 import hashlib
 import functools
 import json
@@ -16,15 +17,17 @@ import logging
 import math
 import os
 import re
+import secrets
+import shutil
 import stat
 import subprocess
 import tempfile
 import threading
 import time
-from ..random_id import random_hex_id
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 _LOG = logging.getLogger(__name__)
 _GEMINI_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -41,12 +44,14 @@ def _valid_gemini_session_id(value: object) -> str | None:
 from agent_bridge.platform import platform as host_platform
 from agent_bridge.bounded_capture import capture_process
 
-from ..execution import claude_config, gemini_sessions, verify_policy
+from ..execution import claude_config, gemini_sessions, slot_home, verify_policy
 from . import autoroute
 from ..execution import job_source
+from .. import runner, store
 from .. import claude_token, config as bridge_config, send_binding, model_resolver, model_rejection_memory
 from ..rulebook import attach as rulebook_attach
-from ..capacity_router import RoutingError, StageRouter
+from ..capacity_router import MAX_QUEUED_JOB_AGE_SECONDS, RoutingError, StageRouter
+from ..random_id import random_hex_id
 from . import windows_privacy as wpv
 
 
@@ -59,6 +64,16 @@ PROVIDERS_FOR_CALLER = {
     "codex": ("claude", "gemini"),
     "gemini": ("claude", "codex"),
 }
+EXECUTION_PROVIDERS = ("claude", "codex", "gemini", "aider")
+BRIEF_SNAPSHOT = "brief.snapshot"
+WAIT_AT_LAUNCH = frozenset({"execution_stage_ledger_unavailable", "active_session_conflict"})
+LAUNCH_RETRY_SECONDS = 60
+# The stage ledger is shared, so a short outage is retried soon and in order.
+# After this many tries the job steps aside like any other that cannot launch.
+LEDGER_RETRY_SECONDS = 5
+LEDGER_ORDERED_RETRIES = 3
+provider_spawn_guard: ContextVar[Callable[[], None] | None] = ContextVar(
+    "provider_spawn_guard", default=None)
 TERMINAL = frozenset({"complete", "failed", "blocked"})
 _OMITTED = object()
 _SELECTION_FIELDS = ("model_selection", "work_profile", "tier", "step_down_reason",
@@ -176,7 +191,7 @@ def _read_steps(job_dir: Path) -> list[dict[str, Any]] | None:
     """
     try:
         text = (job_dir / STEPS_FILENAME).read_text(encoding="utf-8")
-    except FileNotFoundError:
+    except (OSError, UnicodeError):
         return None
     records = []
     for line in text.splitlines():
@@ -193,15 +208,12 @@ HARNESS_PROCESS_FILENAME = "harness.process.json"
 ORPHAN_REAP_GRACE_SECONDS = 2.0
 
 
-def _record_harness_process(job_dir: Path, pid: int) -> None:
+def _record_harness_process(job_dir: Path, pid: int) -> bool:
     """Record the harness's process group so a restarted worker can reap it.
 
     The harness runs in its own session, so killing the worker leaves it
-    running with nothing reading its output: it keeps generating (and can
-    keep talking to the provider) until its first write to the dead pipe.
-    The record names the group, its leader's start time (so a recycled pid
-    is never signalled) and the worker that owns it. Best effort: a record
-    that cannot be written only means recovery has nothing to reap.
+    running with nobody reading its output. The record identifies the group,
+    its leader's start time and the worker that owns it.
     """
     try:
         pgid = host_platform.isolated_process_group(pid)
@@ -210,11 +222,14 @@ def _record_harness_process(job_dir: Path, pid: int) -> None:
                   "leader_start": host_platform.process_identity(pid),
                   "worker_pid": worker,
                   "worker_start": host_platform.process_identity(worker)}
-        _atomic_json(job_dir / HARNESS_PROCESS_FILENAME, record)
+        if pgid != pid:
+            return False
+        store.atomic_write_json(str(job_dir / HARNESS_PROCESS_FILENAME), record)
+        return True
     except (OSError, subprocess.SubprocessError, ExecutionAdmissionError) as exc:
-        # Never fatal: the harness is already running and must be captured.
         _LOG.warning("harness process record not written for %s (pid %s): %s",
                      job_dir.name, pid, type(exc).__name__)
+        return False
 
 
 def _forget_harness_process(job_dir: Path) -> None:
@@ -222,6 +237,68 @@ def _forget_harness_process(job_dir: Path) -> None:
         (job_dir / HARNESS_PROCESS_FILENAME).unlink()
     except FileNotFoundError:
         pass
+
+
+SCRATCH_FILENAME = "scratch.path"
+SCRATCH_PREFIX = "agent-bridge-job-"
+
+
+def _make_scratch(job_dir: Path) -> Path:
+    """Create the job's private temporary folder and record where it is.
+
+    It is outside the queue because a local socket path is limited to 104
+    bytes on macOS, which a folder inside the queue can exceed.
+    """
+    _clear_scratch(job_dir)
+    # Recorded first, so a crash here cannot leave a folder nobody knows about.
+    scratch = Path("/tmp").resolve() / f"{SCRATCH_PREFIX}{secrets.token_hex(8)}"
+    store.atomic_write_json(str(job_dir / SCRATCH_FILENAME), {"path": str(scratch)})
+    try:
+        scratch.mkdir(mode=0o700)
+    except FileExistsError:
+        # Somebody else's folder: forget it, so cleanup cannot remove it.
+        (job_dir / SCRATCH_FILENAME).unlink()
+        raise
+    return scratch
+
+
+def _is_own_folder(folder: Path) -> bool:
+    """A real folder of this user. Others cannot replace one in sticky /tmp."""
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+
+
+def _open_folders(folder: Path) -> None:
+    """Let the owner remove a tree in which a tool left read-only folders."""
+    os.chmod(folder, 0o700)
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                _open_folders(Path(entry.path))
+
+
+def _clear_scratch(job_dir: Path) -> None:
+    """Remove the job's temporary folder once no recorded process can use it."""
+    record = job_dir / SCRATCH_FILENAME
+    if ((job_dir / HARNESS_PROCESS_FILENAME).exists()
+            or (job_dir / runner.EXECUTION_PROCESS_FILENAME).exists()):
+        return
+    try:
+        scratch = Path(json.loads(record.read_text(encoding="utf-8"))["path"])
+        if (scratch.parent == Path("/tmp").resolve() and scratch.name.startswith(SCRATCH_PREFIX)
+                and _is_own_folder(scratch)):
+            shutil.rmtree(scratch, ignore_errors=True)
+            if _is_own_folder(scratch):
+                _open_folders(scratch)
+                shutil.rmtree(scratch)
+        record.unlink()
+    except FileNotFoundError:
+        record.unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError, TypeError):
+        _LOG.warning("temporary folder could not be removed for %s", job_dir.name)
 
 
 def _positive_int(value: object, floor: int) -> bool:
@@ -241,39 +318,37 @@ def _orphan_identity(record: Mapping[str, Any]) -> tuple[bool, str]:
         return False, "no worker recorded"
     if host_platform.is_own_process_group(pgid):
         return False, "refuses to signal the worker's own group"
+    worker_identity = host_platform.process_group_identity(worker)
+    identity = host_platform.process_group_identity(leader)
+    if identity is None:
+        failed_probe = "worker" if worker_identity is None else "process"
+        return False, f"{failed_probe} identity could not be verified"
+    observed_start, observed_pgid = identity
+    if observed_start == "-":  # Some ps versions print this for a zombie.
+        observed_start = ""
+    recorded_start = str(record.get("leader_start") or "").strip()
+    if observed_start and recorded_start and observed_start != recorded_start:
+        return False, GROUP_GONE
+    if observed_pgid != str(pgid):
+        if host_platform.process_tree_alive(pgid):
+            return False, "recorded group still has live members"
+        return False, GROUP_GONE
+    if not recorded_start or not observed_start:
+        return False, "no spawn identity recorded"
     # A live process with the recorded worker's pid is that worker only if it
     # also has its start time; a recycled pid (after a reboot, or this very
     # restarted worker reusing the pid) is not, and does not block the reap.
     # A failed probe proves nothing, so it blocks.
-    worker_identity = host_platform.process_group_identity(worker)
     if worker_identity is None:
         return False, "worker identity could not be verified"
     observed_worker = worker_identity[0]
     recorded_worker = str(record.get("worker_start") or "").strip()
     if observed_worker and (not recorded_worker or observed_worker == recorded_worker):
         return False, "the worker that started it is still running"
-    identity = host_platform.process_group_identity(leader)
-    if identity is None:
-        return False, "process identity could not be verified"
-    observed_start, observed_pgid = identity
-    if not observed_start and not observed_pgid:
-        # The harness itself exited, but its provider child may still be
-        # running in the group. Members cannot be tied to this job without
-        # their leader, so they are left alone and reported.
-        if host_platform.process_tree_alive(pgid):
-            return False, "group leader is gone but the group still has live members"
-        return False, GROUP_GONE
-    if observed_pgid != str(pgid):
-        return False, "leader pid no longer belongs to the recorded group"
-    recorded_start = str(record.get("leader_start") or "").strip()
-    if not recorded_start:
-        return False, "no spawn identity recorded"
-    if observed_start != recorded_start:
-        return False, "pid was recycled: start time differs"
     return True, "identity verified"
 
 
-def _reap_orphaned_harness(job_dir: Path) -> dict[str, Any] | None:
+def _reap_orphaned_harness(job_dir: Path, filename: str = HARNESS_PROCESS_FILENAME) -> dict[str, Any] | None:
     """Stop a harness group a dead worker left running, if it is provably ours.
 
     Only a record that outlived its run is a candidate: the worker deletes
@@ -285,7 +360,7 @@ def _reap_orphaned_harness(job_dir: Path) -> dict[str, Any] | None:
     Never raises for an operating-system failure: recovery of other jobs
     must go on.
     """
-    path = job_dir / HARNESS_PROCESS_FILENAME
+    path = job_dir / filename
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -352,6 +427,52 @@ def _append_step(job_dir: Path, step: str, phase: str, at: float,
             os.close(dir_fd)
 
 
+def _harness_group_state(process: subprocess.Popen[bytes], job_dir: Path) -> str:
+    """Whether this worker's harness group is "ours", "gone" or "unknown".
+
+    An unreaped leader holds its pid, so its group is ours. Once it is reaped
+    the pid can be given to an unrelated process, so the group is "ours" only
+    when the recorded start time is known and nothing contradicts it.
+    """
+    if process.poll() is None:
+        return "ours"
+    if not host_platform.process_tree_alive(process.pid):
+        return "gone"
+    try:
+        recorded = _read_json(job_dir / HARNESS_PROCESS_FILENAME).get("leader_start")
+    except ExecutionAdmissionError:
+        recorded = None
+    identity = host_platform.process_group_identity(process.pid)
+    if identity is None or identity[0] == "-" or not isinstance(recorded, str) or recorded in ("", "-"):
+        return "unknown"
+    # No start time means the leader is gone and only its helpers remain.
+    return "ours" if identity[0] in ("", recorded) else "gone"
+
+
+def _close_harness_group(process: subprocess.Popen[bytes], job_dir: Path) -> bool:
+    """Stop helpers that outlived a finished harness. True when none remain.
+
+    A tool can leave a quiet background process in the harness's group. It is
+    stopped here, and the finished job keeps its result.
+    """
+    if process.poll() is None:
+        return False
+    if _harness_group_state(process, job_dir) == "ours":
+        host_platform.terminate_process_tree(process.pid, 0)
+    deadline = time.monotonic() + ORPHAN_REAP_GRACE_SECONDS
+    while _harness_group_state(process, job_dir) != "gone":
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    provider = _reap_orphaned_harness(job_dir, runner.EXECUTION_PROCESS_FILENAME)
+    if provider is None:
+        return True
+    if provider.get("manual_cleanup_may_be_needed"):
+        return False
+    (job_dir / runner.EXECUTION_PROCESS_FILENAME).unlink(missing_ok=True)
+    return True
+
+
 def _attempt_of(job_dir: Path) -> int:
     try:
         value = json.loads((job_dir / "receipt.json").read_text(encoding="utf-8")).get("resume_count", 0)
@@ -363,7 +484,7 @@ def _attempt_of(job_dir: Path) -> int:
 def _read_json(path: Path) -> dict[str, Any]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ExecutionAdmissionError("execution_receipt_unreadable") from exc
     if not isinstance(value, dict):
         raise ExecutionAdmissionError("execution_receipt_invalid")
@@ -403,7 +524,9 @@ class SubprocessHarnessExecutor:
             raise ExecutionAdmissionError("execution_capture_limit_invalid")
         self.capture_limit_bytes = capture_limit_bytes
 
-    def __call__(self, request: dict[str, Any], job_dir: Path) -> dict[str, Any]:
+    def __call__(self, request: dict[str, Any], job_dir: Path, *,
+                 before_spawn: Callable[[], None] | None = None,
+                 claim: ExecutionClaim | None = None) -> dict[str, Any]:
         generation_timeout = request.get("timeout_seconds")
         # A request queued before the deadline contract carries none of the
         # three phase fields.  Give it the defaults it would have been admitted
@@ -428,7 +551,8 @@ class SubprocessHarnessExecutor:
             req_harness = self.harnesses.gemini_review if is_review else self.harnesses.gemini
             if req_harness is None or not req_harness.is_absolute() or not req_harness.is_file():
                 raise ExecutionAdmissionError("gemini_harness_unavailable")
-        if provider == "claude" and not claude_config.is_ready(
+        slot = claim.receipt["provider_slot"] if claim is not None else 1
+        if provider == "claude" and slot == 1 and not claude_config.is_ready(
                 self.harnesses.claude_config_dir):
             # Checked before the platform check, on every platform. A missing
             # or wrong store is the operator's setup problem and is reported
@@ -476,7 +600,14 @@ class SubprocessHarnessExecutor:
             raise ExecutionAdmissionError("provider_executable_unavailable")
         if executable:
             argv += [f"--{provider}-bin", executable]
+        if provider != "aider":
+            try:
+                home = slot_home.prepare(provider, slot)
+            except (ValueError, OSError) as exc:
+                raise ExecutionAdmissionError("execution_slot_home_unavailable") from exc
         if provider == "codex":
+            if slot != 1:
+                argv += ["--codex-home", str(home / ".agent-bridge" / "codex-home")]
             if not is_review:
                 argv += ["--classification", request["classification"],
                          "--model", request["model"], "--reasoning-effort", request["effort"],
@@ -500,8 +631,9 @@ class SubprocessHarnessExecutor:
             # default store; an unisolated lane is the recurring login-loss
             # bug, and a store that is not the lane's own is not a store this
             # dispatcher may point a subscription login at.
-            directory = self.harnesses.claude_config_dir
-            if not claude_config.is_ready(directory):
+            directory = (self.harnesses.claude_config_dir if slot == 1
+                         else claude_config.canonical_config_dir(home))
+            if not claude_config.is_ready(directory, home=home):
                 raise ExecutionAdmissionError("claude_config_dir_unavailable")
             argv += ["--classification", request["classification"],
                      "--model", request["model"], "--effort", request["effort"],
@@ -545,9 +677,14 @@ class SubprocessHarnessExecutor:
         if total_timeout < required_total:
             raise ExecutionAdmissionError("execution_deadline_invalid")
         account = pwd.getpwuid(os.getuid()).pw_name
+        scratch = _make_scratch(job_dir)
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                "HOME": str(Path.home()), "LANG": "C.UTF-8",
-               "USER": account, "LOGNAME": account, "AGENT_BRIDGE_UNATTENDED": "1"}
+               "USER": account, "LOGNAME": account, "AGENT_BRIDGE_UNATTENDED": "1",
+               "TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch),
+               runner.EXECUTION_PROCESS_ENV: str(job_dir / runner.EXECUTION_PROCESS_FILENAME)}
+        if provider != "aider":
+            env[slot_home.SLOT_ENV] = str(slot)
         if self.state_root:
             env["AGENT_BRIDGE_STATE_ROOT"] = self.state_root
         env.update(claude_token.disable_child_env())
@@ -565,12 +702,8 @@ class SubprocessHarnessExecutor:
                 stream.write(data)
                 stream.seek(0)
                 env[rulebook_attach.DISPATCH_DIGEST] = rulebook_attach.dispatch_digest(request["brief_sha256"], data)
-            _append_step(job_dir, STEP_PROVIDER_SPAWNED, "begin", time.time(), _attempt_of(job_dir))
-            process = subprocess.Popen(argv, cwd=job_dir if pinned_job_source else request["repo"], env=env,
-                                       stdin=stream, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, start_new_session=True,
-                                       shell=False)
-        _record_harness_process(job_dir, process.pid)
+            process = self._spawn(argv, job_dir, cwd=job_dir if pinned_job_source else request["repo"],
+                                  env=env, stream=stream, before_spawn=before_spawn, claim=claim)
         _append_step(job_dir, STEP_PROVIDER_SPAWNED, "commit", time.time(), _attempt_of(job_dir))
         # ``total_timeout_seconds`` is admitted from the complete phase
         # budget, not guessed from generation.  The harness still owns each
@@ -582,9 +715,14 @@ class SubprocessHarnessExecutor:
             process, stdout_path=job_dir / "harness.stdout",
             stderr_path=job_dir / "harness.stderr", limit=self.capture_limit_bytes,
             timeout=total_timeout)
-        # The worker saw the harness to its end (capture kills the whole
-        # group on timeout), so nothing is left for recovery to reap.
+        # Close the group before dropping the identity used by lane failure
+        # handling and recovery. The outcome stands once nothing is left.
+        if not _close_harness_group(process, job_dir):
+            raise RuntimeError("execution_harness_group_unresolved")
+        if claim is not None:
+            claim.process = None
         _forget_harness_process(job_dir)
+        _clear_scratch(job_dir)
         _atomic_json(job_dir / "harness.capture.json", {
             "stdout_sha256": capture.stdout.sha256, "stderr_sha256": capture.stderr.sha256,
             "stdout_bytes": capture.stdout.bytes, "stderr_bytes": capture.stderr.bytes,
@@ -631,6 +769,58 @@ class SubprocessHarnessExecutor:
                 "stderr_sha256": capture.stderr.sha256,
                 "stdout_bytes": capture.stdout.bytes, "stderr_bytes": capture.stderr.bytes,
                 "rulebook": evidence, **summary}
+
+    @staticmethod
+    def _spawn(argv, job_dir, *, cwd, env, stream, before_spawn, claim):
+        if claim is None:
+            # Direct harness invocation keeps its standalone interface.
+            if before_spawn is not None:
+                before_spawn()
+            _append_step(job_dir, STEP_PROVIDER_SPAWNED, "begin", time.time(), _attempt_of(job_dir))
+            process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=stream,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       start_new_session=True, shell=False)
+            _record_harness_process(job_dir, process.pid)
+            return process
+
+        # The child waits for one byte before exec. If the worker dies before
+        # recording its identity, EOF makes the child exit without a send.
+        bootstrap = (
+            "import os, sys\n"
+            "fd = int(sys.argv[1])\n"
+            "ready = os.read(fd, 1)\n"
+            "os.close(fd)\n"
+            "if ready == b'1': os.execv(sys.argv[2], sys.argv[2:])\n"
+        )
+        read_fd, write_fd = os.pipe()
+        try:
+            with os.fdopen(write_fd, "wb", buffering=0) as release:
+                process = subprocess.Popen(
+                    [argv[0], "-I", "-S", "-c", bootstrap, str(read_fd), *argv],
+                    cwd=cwd, env=env, stdin=stream, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    start_new_session=True, shell=False, pass_fds=(read_fd,), bufsize=0)
+                claim.process = process
+                if not _record_harness_process(job_dir, process.pid):
+                    raise RuntimeError("execution_harness_process_record_unavailable")
+                try:
+                    before_spawn()
+                except ExecutionAdmissionError:
+                    # EOF makes the launcher exit without invoking the
+                    # harness. Leave its record in place if exit is uncertain.
+                    release.close()
+                    process.wait(timeout=ORPHAN_REAP_GRACE_SECONDS)
+                    process.stdout.close()
+                    process.stderr.close()
+                    _forget_harness_process(job_dir)
+                    _clear_scratch(job_dir)
+                    claim.process = None
+                    raise
+                claim.launch_started = True
+                _append_step(job_dir, STEP_PROVIDER_SPAWNED, "begin", time.time(), _attempt_of(job_dir))
+                release.write(b"1")
+                return process
+        finally:
+            os.close(read_fd)
 
 
 #: The only harness status that means the work is done and verified. Every
@@ -1047,6 +1237,28 @@ def _serialize_idempotent_submit(method):
     return wrapped
 
 
+@dataclass
+class ExecutionClaim:
+    directory: Path
+    receipt: dict[str, Any]
+    process: subprocess.Popen[bytes] | None = None
+    launch_started: bool = False
+    external_process_pending: bool = False
+
+    @property
+    def provider(self) -> str:
+        return self.receipt["provider"]
+
+
+def _submission_key(job: tuple[Path, dict[str, Any]]) -> tuple[float, str]:
+    directory, receipt = job
+    submitted_at = receipt.get("submitted_at")
+    if (type(submitted_at) is not int
+            and not (isinstance(submitted_at, float) and math.isfinite(submitted_at))):
+        submitted_at = math.inf
+    return submitted_at, directory.name
+
+
 class ExecutionQueue:
     """Filesystem queue whose request and terminal receipts survive restarts."""
 
@@ -1060,7 +1272,8 @@ class ExecutionQueue:
                  stage_router: StageRouter | None = None,
                  require_stage_binding: bool = False,
                  state_root: str | None = None, home: str | None = None,
-                 model_catalog: Callable[[str], dict | None] | None = None):
+                 model_catalog: Callable[[str], dict | None] | None = None,
+                 jobs_per_provider: Mapping[str, int] | None = None):
         # A matcher, not a list, and resolved per call rather than captured
         # here. Not a list because the one implementation of what counts as a
         # reserved name lives in ``autoroute``, and two layers enforcing the
@@ -1081,6 +1294,9 @@ class ExecutionQueue:
         self._stage_router = stage_router
         self._require_stage_binding = require_stage_binding
         self.client_derived_routes = client_derived_routes
+        self.jobs_per_provider = dict(jobs_per_provider or {})
+        self.ready_slots: dict[str, set[int]] = {}
+        self.slot_holds: dict[tuple[str, int], str] = {}
         self.root = Path(root)
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
@@ -1091,7 +1307,7 @@ class ExecutionQueue:
         self._platform = platform
         require_private_queue(self.root, platform=platform)
         self.executor, self.clock = executor, clock
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         # Preparing a private source can take long enough that it must not
         # serialize unrelated admissions.  This small in-memory reservation
         # preserves the old first-admission-wins idempotency rule while the
@@ -1105,8 +1321,10 @@ class ExecutionQueue:
         self._idempotency_index_stamp: tuple[int, int, int] | None = None
         self._idempotency_entries: dict[str, str] = {}
         self._idempotency_seen_jobs: set[str] = set()
+        self._receipt_lock_path = str(self.root / ".execution-receipts.lock")
         if recover_interrupted:
-            self._recover_interrupted()
+            with self._lock:
+                self._recover_interrupted()
 
     def _recover_interrupted(self) -> None:
         """Never silently repeat a provider send after process interruption."""
@@ -1120,12 +1338,48 @@ class ExecutionQueue:
                 # exposes the fixed queue-health code, but recovery must not
                 # let one damaged receipt prevent unrelated work recovering.
                 continue
+            # The worker already owns its lifetime lock. A status-only
+            # instance can inspect the queue without creating a receipt lock.
+            has_claim = (directory / "claim.lock").exists()
+            has_process = self._has_process_record(directory)
             state = receipt.get("state")
-            # A claim file is created before a request is marked running.  A
-            # process death between those two durable writes is uncertain, so
-            # it is reconciled rather than silently retried.
-            if state == "running" or (state == "queued" and (directory / "claim.lock").exists()):
-                self._reconcile_interrupted(directory, receipt)
+            if state != "running" and not (state == "queued" and has_claim or has_process):
+                if (state in TERMINAL and (directory / SCRATCH_FILENAME).exists()
+                        and not self._process_unresolved(directory, receipt)):
+                    _clear_scratch(directory)
+                continue
+            with store.file_lock(self._receipt_lock_path):
+                receipt = self._receipt_for_scan(receipt_path)
+                if receipt is None:
+                    continue
+                state = receipt.get("state")
+                if state == "running" or (state == "queued" and (
+                        (directory / "claim.lock").exists() or self._has_process_record(directory))):
+                    self._reconcile_interrupted(directory, receipt)
+                elif state in TERMINAL and self._has_process_record(directory):
+                    self._record_orphan_cleanup(directory, receipt)
+
+    @staticmethod
+    def _has_process_record(directory: Path) -> bool:
+        return ((directory / HARNESS_PROCESS_FILENAME).exists()
+                or (directory / runner.EXECUTION_PROCESS_FILENAME).exists())
+
+    def _record_orphan_cleanup(self, directory: Path, receipt: dict[str, Any]) -> None:
+        reaped = _reap_orphaned_harness(directory)
+        provider_path = directory / runner.EXECUTION_PROCESS_FILENAME
+        provider = (_reap_orphaned_harness(directory, provider_path.name)
+                    if provider_path.exists() else None)
+        if provider is not None:
+            receipt["orphaned_provider"] = provider
+        if reaped is not None:
+            receipt["orphaned_harness"] = reaped
+        if provider is not None or reaped is not None:
+            _atomic_json(directory / "receipt.json", receipt)
+        if reaped is not None and not reaped.get("manual_cleanup_may_be_needed"):
+            _forget_harness_process(directory)
+        if provider is not None and not provider.get("manual_cleanup_may_be_needed"):
+            provider_path.unlink(missing_ok=True)
+        _clear_scratch(directory)
 
     @staticmethod
     def _receipt_for_scan(path: Path) -> dict[str, Any] | None:
@@ -1152,31 +1406,27 @@ class ExecutionQueue:
         """
         receipt_path = directory / "receipt.json"
         steps = _read_steps(directory)
-        if steps is None:
-            self._block_for_reconciliation(receipt_path, receipt)
-            return
         last_step = steps[-1].get("step") if steps else None
-        spawn_began = any(r.get("step") == STEP_PROVIDER_SPAWNED and r.get("phase") == "begin"
-                          for r in steps)
+        spawn_began = self._has_process_record(directory) or any(
+            r.get("step") == STEP_PROVIDER_SPAWNED and r.get("phase") == "begin"
+            for r in steps or ())
         resumes = receipt.get("resume_count", 0)
-        if (spawn_began or not isinstance(resumes, int) or isinstance(resumes, bool)
+        if (spawn_began or steps is None or not isinstance(resumes, int) or isinstance(resumes, bool)
                 or resumes < 0 or resumes >= MAX_RESUMES):
             if last_step is not None:
                 receipt["last_step"] = last_step
             if spawn_began:
                 receipt["provider_send_may_have_happened"] = True
                 # Stop the orphan while the job still reads "running", then
-                # hold it with the outcome in one write. A crash during the
-                # reap leaves the job running and the process record in
-                # place, so the next start does all of this again.
-                reaped = _reap_orphaned_harness(directory)
-                if reaped is not None:
-                    receipt["orphaned_harness"] = reaped
+                # save the outcome before releasing the job's claim. A
+                # crash during the reap leaves the process record in place.
+                self._record_orphan_cleanup(directory, receipt)
+                if os.name == "nt":
+                    receipt["orphaned_harness"] = {"manual_cleanup_may_be_needed": True}
                 self._block_for_reconciliation(receipt_path, receipt)
-                if reaped is not None and not reaped.get("manual_cleanup_may_be_needed"):
-                    _forget_harness_process(directory)
                 return
             self._block_for_reconciliation(receipt_path, receipt)
+            _clear_scratch(directory)
             return
         # Drop the claim first. A death before the receipt write leaves a
         # running job with no claim, which this method requeues again.
@@ -1184,7 +1434,7 @@ class ExecutionQueue:
             (directory / "claim.lock").unlink()
         except FileNotFoundError:
             pass
-        for key in ("worker_id", "started_at", "finished_at", "error"):
+        for key in ("worker_id", "started_at", "finished_at", "error", "error_detail"):
             receipt.pop(key, None)
         receipt.update(state="queued", resume_count=resumes + 1,
                        resume_reason="resumed_after_interruption", last_step=last_step)
@@ -1379,31 +1629,54 @@ class ExecutionQueue:
         except job_source.JobSourceError:
             pass
         try:
+            if not (directory / "request.json").exists():
+                (directory / BRIEF_SNAPSHOT).unlink(missing_ok=True)
             directory.rmdir()
         except OSError:
             pass
 
-    def _require_live_stage_binding(self, request: Mapping[str, Any]) -> None:
-        """Re-read the ledger binding immediately before provider execution.
+    @staticmethod
+    def _stage_binding(request: Mapping[str, Any]) -> dict[str, Any]:
+        return {"item_id": request.get("item_id"), "stage": request.get("stage"),
+                "owner_id": request.get("owner_id"), "route": request.get("provider"),
+                "revision": request.get("stage_revision"), "assignment": request.get("stage_assignment")}
 
-        This read has no recovery side effects.  In particular, an expired
-        lease remains for an operator to reconcile; a worker must never renew
-        or reassign it merely to get a queued provider call underway.
-        """
+    def _require_live_stage_binding(self, request: Mapping[str, Any], *, launch: bool = False) -> None:
+        """Recheck the binding, extending numbered assignments at launch."""
         if self._stage_router is None:
             if self._require_stage_binding:
                 raise ExecutionAdmissionError("execution_stage_ledger_unavailable")
             return
         try:
-            self._stage_router.require_live_execution_binding(
-                request.get("item_id"), request.get("stage"),
-                owner_id=request.get("owner_id"), route=request.get("provider"),
-                revision=request.get("stage_revision"),
-                assignment=request.get("stage_assignment"))
+            timing = {}
+            if launch and request.get("stage_assignment") is not None:
+                cleanup = request.get("cleanup_timeout_seconds", DEFAULT_CLEANUP_TIMEOUT_SECONDS)
+                total = request.get("total_timeout_seconds")
+                if total is None:
+                    total = (request["timeout_seconds"]
+                             + len(request["verify_argv"]) * DEFAULT_VERIFY_TIMEOUT_SECONDS
+                             + 3 * cleanup + DEFAULT_JOB_OVERHEAD_SECONDS)
+                timing["launch"] = (request.get("submitted_at"), total + cleanup)
+            self._stage_router.require_live_execution_binding(**self._stage_binding(request), **timing)
         except RoutingError as exc:
             raise ExecutionAdmissionError("execution_stage_binding_invalid") from exc
-        except Exception as exc:  # noqa: BLE001  an unreadable ledger denies
+        except Exception as exc:
             raise ExecutionAdmissionError("execution_stage_ledger_unavailable") from exc
+
+    def _publish_job(self, directory: Path, request: dict, receipt: dict) -> None:
+        try:
+            admission = (self._stage_router.execution_admission(
+                             receipt=directory / "receipt.json", **self._stage_binding(request))
+                         if self._stage_router is not None else nullcontext())
+            with admission:
+                if request.get("provider") == "gemini":
+                    # None explicitly marks a new conversation. Older receipts
+                    # may resume a conversation from the original CLI home.
+                    receipt["resume_slot"] = request.get("resume_slot")
+                _atomic_json(directory / "request.json", request)
+                _atomic_json(directory / "receipt.json", receipt)
+        except RoutingError as exc:
+            raise ExecutionAdmissionError("execution_stage_binding_invalid") from exc
 
     @_serialize_idempotent_submit
     def submit(self, *, caller: str, provider: str, repo: str, brief: str,
@@ -1462,12 +1735,8 @@ class ExecutionQueue:
         # through (autoroute.Policy.for_repo, upstream in mcp.py) already
         # resolves through realpath for this exact reason; resolving here too
         # means both decisions name the same concrete directory, one an
-        # after-the-fact symlink swap cannot redirect. brief gets the
-        # analogous protection by refusing a symlink outright (below) and
-        # rehashing its content at run_once; a repository is ordinarily
-        # reached through a symlink, so refusing it here would be a needless
-        # behavior change -- resolving it once, immediately, is what actually
-        # closes the gap.
+        # after-the-fact symlink swap cannot redirect. The brief is copied
+        # from the bytes read here and hashed for the launch-time check.
         repo_path = Path(os.path.realpath(repo_path))
         if not brief_path.is_file() or brief_path.is_symlink():
             raise ExecutionAdmissionError("brief_invalid")
@@ -1684,6 +1953,11 @@ class ExecutionQueue:
         # Keep the checked facts separate from the caller's idempotency identity.
         resume_metadata = {}
         if resume_session_id is not None:
+            origin = parent_receipt if inherited_from_parent else recorded
+            resume_slot = origin.get("provider_slot", 1)
+            if type(resume_slot) is not int or not 1 <= resume_slot <= 3:
+                raise ExecutionAdmissionError("resume_session_mismatch")
+            resume_metadata["resume_slot"] = resume_slot
             resume_metadata["resume_binding"] = {
                 "source": "parent_job_id" if inherited_from_parent else "session_registry",
                 "session_id": resume_session_id, "repo": str(repo_path), "classification": classification,
@@ -1765,9 +2039,7 @@ class ExecutionQueue:
         if provider == "gemini" and kind == "execution" and check_active_sessions:
             if not self._resolver_state_root:
                 raise ExecutionAdmissionError("active_session_guard_unavailable")
-            agy_bin = self.executor.harnesses.provider_executable("gemini") if (
-                self.executor is not None and self.executor.harnesses.provider_executable
-            ) else None
+            agy_bin = self._gemini_executable()
             conflict = gemini_sessions.check_active_conflict(
                 self._resolver_state_root,
                 str(repo_path),
@@ -1816,7 +2088,9 @@ class ExecutionQueue:
                 # must not be attached to a job pinned at another.
                 if policy_commit is not None and manifest["commit"] != policy_commit:
                     raise ExecutionAdmissionError("base_moved_during_admission")
+                store.atomic_write_bytes(str(directory / BRIEF_SNAPSHOT), brief_bytes)
                 request = {"schema": 1, "job_id": job_id, **identity, **resume_metadata,
+                           "brief_snapshot": BRIEF_SNAPSHOT,
                            "base_commit": manifest["commit"],
                            "job_source_manifest_sha256": manifest["manifest_sha256"],
                            "check_active_sessions": bool(check_active_sessions),
@@ -1824,8 +2098,7 @@ class ExecutionQueue:
                            "submitted_at": self.clock()}
                 with self._admission_condition:
                     _atomic_json(directory / "job-source-manifest.json", manifest)
-                    _atomic_json(directory / "request.json", request)
-                    _atomic_json(directory / "receipt.json", {
+                    self._publish_job(directory, request, {
                         **choice_fields,
                         "schema": 1, "job_id": job_id, "state": "queued", "caller": caller,
                         "provider": provider, "classification": classification,
@@ -1869,12 +2142,13 @@ class ExecutionQueue:
             # readable by other accounts would have leaked them already.
             require_private_queue(directory, platform=self._platform,
                                   root=self.root)
+            store.atomic_write_bytes(str(directory / BRIEF_SNAPSHOT), brief_bytes)
             request = {"schema": 1, "job_id": job_id, **identity, **resume_metadata,
+                       "brief_snapshot": BRIEF_SNAPSHOT,
                        "check_active_sessions": bool(check_active_sessions),
                        "paid_fallback": False, "idempotency_key": key,
                        "submitted_at": self.clock()}
-            _atomic_json(directory / "request.json", request)
-            _atomic_json(directory / "receipt.json", {
+            self._publish_job(directory, request, {
                 **choice_fields,
                 "schema": 1, "job_id": job_id, "state": "queued", "caller": caller,
                 "provider": provider, "classification": classification,
@@ -1885,6 +2159,11 @@ class ExecutionQueue:
                 "acknowledged_at": request["submitted_at"]})
             self._record_idempotency_entry(caller, key, job_id)
         return self.status(job_id)
+
+    def _gemini_executable(self) -> str | None:
+        harnesses = getattr(self.executor, "harnesses", None)
+        resolve = getattr(harnesses, "provider_executable", None)
+        return resolve("gemini") if resolve is not None else None
 
     def _refuse_queued_gemini_conflict(
         self,
@@ -1930,11 +2209,45 @@ class ExecutionQueue:
 
     def status(self, job_id: str) -> dict[str, Any]:
         directory = self._directory(job_id)
-        receipt = _read_json(directory / "receipt.json")
+        with self._lock:
+            receipt = _read_json(directory / "receipt.json")
+            queue_fields = {}
+            if receipt["state"] == "queued":
+                provider = receipt["provider"]
+                key = _submission_key((directory, receipt))
+                queued_ahead = running_ahead = 0
+                for other, row in self._jobs():
+                    state = row.get("state")
+                    same_lane = row.get("provider") == provider
+                    if same_lane and _submission_key((other, row)) < key:
+                        queued_ahead += state == "queued"
+                        running_ahead += state == "running"
+                retry_at = receipt.get("retry_at", 0)
+                now = self.clock()
+                worker = self.worker_state()
+                if worker == "draining":
+                    reason = "draining"
+                elif receipt.get("waiting_on_dependency") or receipt.get("launch_wait_reason") == "execution_stage_ledger_unavailable":
+                    reason = "dependency_hold"
+                elif receipt.get("launch_wait_reason") == "active_session_conflict":
+                    reason = "active_session_conflict"
+                elif worker == "worker_not_running":
+                    reason = "worker_not_running"
+                else:
+                    reason = "lane_busy"
+                queue_fields = {"lane_position": queued_ahead + 1,
+                                "queued_ahead": queued_ahead, "running_ahead": running_ahead,
+                                "wait_seconds": self._wait_seconds(receipt, now),
+                                "wait_reason": reason}
+                if retry_at:
+                    queue_fields["retry_at"] = retry_at
         answer = {"job_id": job_id, "state": receipt["state"],
                 "caller": receipt["caller"], "provider": receipt["provider"],
-                "classification": receipt["classification"]}
+                "classification": receipt["classification"], **queue_fields}
         answer.update({key: receipt[key] for key in _SELECTION_FIELDS if key in receipt})
+        if any(isinstance(cleanup, Mapping) and cleanup.get("manual_cleanup_may_be_needed")
+               for cleanup in (receipt.get("orphaned_harness"), receipt.get("orphaned_provider"))):
+            answer["attention"] = "orphaned_harness_unresolved"
         if receipt["provider"] == "gemini":
             acked = receipt.get("acknowledged_at", receipt.get("submitted_at"))
             if isinstance(acked, (int, float)) and not isinstance(acked, bool):
@@ -2018,7 +2331,8 @@ class ExecutionQueue:
         return answer
 
     def hold_dependencies(self, dependencies: dict[str, str], *,
-                          drift_status: Mapping[str, Any] | None = None) -> None:
+                          drift_status: Mapping[str, Any] | None = None,
+                          providers: set[str] | None = None) -> None:
         """Keep matching queued work queued and make the reason visible.
 
         This is deliberately an in-place receipt annotation, not an admission
@@ -2036,7 +2350,7 @@ class ExecutionQueue:
                 checked_at = raw_checked
                 cache_age = raw_age
                 has_drift_timing = True
-        with self._lock:
+        with self._lock, store.file_lock(self._receipt_lock_path):
             for directory in self.root.iterdir():
                 path = directory / "receipt.json"
                 if not path.is_file():
@@ -2046,7 +2360,12 @@ class ExecutionQueue:
                     continue
                 if receipt.get("state") != "queued":
                     continue
-                dependency = dependencies.get(receipt.get("provider"))
+                provider = receipt.get("provider")
+                if providers is not None and provider not in providers:
+                    continue
+                dependency = dependencies.get(provider)
+                if not dependency and provider == "gemini":
+                    dependency = self.slot_holds.get((provider, receipt.get("resume_slot", 1)))
                 changed = False
                 if dependency:
                     if receipt.get("waiting_on_dependency") != dependency:
@@ -2076,27 +2395,23 @@ class ExecutionQueue:
                 if changed:
                     _atomic_json(path, receipt)
 
-    def queued_providers(self) -> set[str]:
-        """Providers named by queued work, including work currently held.
-
-        The worker uses this read-only view to probe only routes that have
-        work waiting.  Held receipts stay in the view so a restored login can
-        release the same job without changing its ID or route.
-        """
-
+    def queued_providers(self, *, free_only: bool = False) -> set[str]:
+        """Providers named by queued work, including dependency-held work."""
         providers: set[str] = set()
+        running: Counter[str] = Counter()
         with self._lock:
-            for directory in self.root.iterdir():
-                path = directory / "receipt.json"
-                if not path.is_file():
-                    continue
-                receipt = self._receipt_for_scan(path)
-                if receipt is None or receipt.get("state") != "queued":
-                    continue
+            for _, receipt in self._jobs():
                 provider = receipt.get("provider")
-                if provider in {"claude", "codex", "gemini", "aider"}:
+                if provider not in EXECUTION_PROVIDERS:
+                    continue
+                if receipt.get("state") == "queued":
                     providers.add(provider)
-        return providers
+                if free_only and receipt.get("state") == "running":
+                    running[provider] += 1
+        if os.name == "nt" and running:
+            return set()
+        return {provider for provider in providers
+                if running[provider] < self.jobs_per_provider.get(provider, 1)}
 
     def result(self, job_id: str) -> dict[str, Any]:
         directory = self._directory(job_id)
@@ -2152,62 +2467,178 @@ class ExecutionQueue:
                     answer["suggested_model"] = suggestion
         return answer
 
+    def _jobs(self) -> Iterator[tuple[Path, dict[str, Any]]]:
+        for directory in self.root.iterdir():
+            path = directory / "receipt.json"
+            if path.is_file():
+                receipt = self._receipt_for_scan(path)
+                if receipt is not None:
+                    yield directory, receipt
+
+    def worker_state(self) -> str:
+        if (self.root / ".execution-restart-request.json").is_file():
+            return "draining"
+        lock_path = self.root / ".execution-worker.lock"
+        try:
+            fd = os.open(lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                with host_platform.lock_exclusive(fd, str(lock_path), 0.0):
+                    pass
+            finally:
+                os.close(fd)
+        except TimeoutError:
+            return "running"
+        except OSError:
+            pass
+        return "worker_not_running"
+
+    @staticmethod
+    def _wait_seconds(receipt: Mapping, now: float) -> float:
+        submitted = receipt.get("submitted_at")
+        return max(0.0, now - submitted) if type(submitted) in (int, float) and math.isfinite(submitted) else 0.0
+
+    def wait_report(self) -> dict[str, Any]:
+        longest = dict.fromkeys(EXECUTION_PROVIDERS, 0.0)
+        now = self.clock()
+        for _, receipt in self._jobs():
+            provider = receipt.get("provider")
+            if receipt.get("state") == "queued" and provider in EXECUTION_PROVIDERS:
+                longest[provider] = max(longest[provider], self._wait_seconds(receipt, now))
+        return {"execution_longest_wait_seconds": longest,
+                "execution_attention": [f"{name} has a queued job waiting more than 60 minutes."
+                                        for name, seconds in longest.items() if seconds > 3600]}
+
+    def lane_status(self) -> dict[str, str | list[str]]:
+        running = {provider: [] for provider in EXECUTION_PROVIDERS}
+        with self._lock:
+            for directory, receipt in sorted(self._jobs(), key=_submission_key):
+                if receipt.get("provider") in EXECUTION_PROVIDERS and receipt.get("state") == "running":
+                    running[receipt["provider"]].append(directory.name)
+        return {provider: ("free" if not jobs else jobs[0] if len(jobs) == 1 else jobs)
+                for provider, jobs in running.items()}
+
     def run_once(self, worker_id: str, *,
                  allowed_providers: set[str] | None = None) -> dict[str, Any] | None:
-        """Claim the oldest unheld job, optionally only from readiness-proven routes.
+        claim = self.claim_next(worker_id, allowed_providers=allowed_providers)
+        if claim is None:
+            return None
+        try:
+            return self.execute_claim(claim)
+        except Exception as exc:
+            self.fail_claim(claim, error=type(exc).__name__)
+            return self.status(claim.directory.name)
 
-        The worker supplies the providers whose same-lane readiness probes
-        completed successfully in its current pass.  Keeping this check under
-        the queue lock closes the interval between that pass's queue snapshot
-        and the claim: newly submitted work cannot be claimed on a route that
-        was not probed.
+    def _occupied_slots(self, jobs: list[tuple[Path, dict]]) -> set[tuple[str, int]]:
+        # A surviving child can still write its CLI store. Quarantine
+        # that store independently of the active job count.
+        return {(row.get("provider"), row.get("provider_slot", 1))
+                for directory, row in jobs if row.get("state") == "running" or (
+                    row.get("state") in TERMINAL and row.get("provider") != "aider"
+                    and self._has_process_record(directory)
+                    and self._process_unresolved(directory, row))}
 
-        Missing or invalid submission times sort after all valid times.
-        Jobs with the same submission time sort by job ID.
-        """
+    def slots_to_probe(self, providers: set[str]) -> dict[str, set[int]]:
+        """Snapshot free stores. Login probes run outside the claim lock."""
+        with self._lock:
+            jobs = list(self._jobs())
+            occupied = self._occupied_slots(jobs)
+            candidates = {}
+            for provider in providers:
+                free = [n for n in range(1, 4) if (provider, n) not in occupied]
+                running = sum(row.get("provider") == provider and row.get("state") == "running"
+                              for _, row in jobs)
+                count = max(0, self.jobs_per_provider.get(provider, 1) - running)
+                limit = self.jobs_per_provider.get(provider, 1)
+                candidates[provider] = set(free[:count]) | {n for n in free if count and n <= limit}
+                if provider == "gemini":
+                    candidates[provider].update(
+                        row.get("resume_slot", 1) for _, row in jobs
+                        if row.get("provider") == provider and row.get("state") == "queued"
+                        and row.get("resume_slot", 1) in free)
+            return candidates
+
+    def claim_next(self, worker_id: str, *,
+                   allowed_providers: set[str] | None = None) -> ExecutionClaim | None:
+        """Claim the oldest eligible job, with job ID breaking ties."""
         self._clean_text(worker_id, "worker_id")
         if self.executor is None:
             raise ExecutionAdmissionError("execution_worker_not_configured")
-        with self._lock:
-            candidates = []
-            for directory in self.root.iterdir():
-                receipt_path = directory / "receipt.json"
-                if not receipt_path.is_file():
+        with self._lock, store.file_lock(self._receipt_lock_path):
+            jobs = list(self._jobs())
+            running = Counter(row.get("provider") for _, row in jobs
+                              if row.get("state") == "running" and row.get("provider") in EXECUTION_PROVIDERS)
+            occupied = self._occupied_slots(jobs)
+            now = self.clock()
+            if os.name == "nt" and running:
+                return None
+            in_order = set()
+            for selected, receipt in sorted(jobs, key=_submission_key):
+                provider = receipt.get("provider")
+                if provider in in_order:
                     continue
-                receipt = self._receipt_for_scan(receipt_path)
-                if (receipt is not None and receipt.get("state") == "queued"
-                        and not receipt.get("waiting_on_dependency")
-                        and (allowed_providers is None
-                             or receipt.get("provider") in allowed_providers)):
-                    submitted_at = receipt.get("submitted_at")
-                    if (type(submitted_at) is not int
-                            and not (isinstance(submitted_at, float) and math.isfinite(submitted_at))):
-                        submitted_at = math.inf
-                    candidates.append((submitted_at, directory, receipt))
-
-            for _, selected, receipt in sorted(candidates, key=lambda job: (job[0], job[1].name)):
-                # A claim is evidence that a previous worker may already
-                # have sent this job.  Do not let it starve later jobs,
-                # but never infer success or send it again.
-                if (selected / "claim.lock").exists():
+                if (receipt.get("state") == "queued" and receipt.get("retry_at", 0) > now
+                        and 0 < receipt.get("ledger_retries", 0) <= LEDGER_ORDERED_RETRIES):
+                    in_order.add(provider)
+                    continue
+                if (receipt.get("state") != "queued" or provider not in EXECUTION_PROVIDERS
+                        or receipt.get("waiting_on_dependency") or running[provider] >= self.jobs_per_provider.get(provider, 1)
+                        or receipt.get("retry_at", 0) > now
+                        or (allowed_providers is not None and provider not in allowed_providers)):
+                    continue
+                # Allocate under the same queue lock as the receipt transition.
+                # A continuation must use the store that owns its conversation,
+                # even if the operator subsequently lowers the concurrency limit.
+                pinned = receipt.get("resume_slot", 1) if provider == "gemini" else None
+                slots = (pinned,) if pinned is not None else range(1, 4)
+                ready = self.ready_slots.get(provider)
+                slot = next((n for n in slots if (provider, n) not in occupied
+                             and (ready is None or n in ready)), None)
+                if slot is None:
+                    continue
+                if (selected / "claim.lock").exists() or self._has_process_record(selected):
                     self._reconcile_interrupted(selected, receipt)
                     continue
-                break
-            else:
-                return None
-            lock_path = selected / "claim.lock"
-            try:
-                descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                return None
-            os.close(descriptor)
-            request = _read_json(selected / "request.json")
-            receipt = _read_json(selected / "receipt.json")
-            attempt = receipt.get("resume_count", 0)
-            _append_step(selected, "claimed", "commit", self.clock(), attempt)
-            receipt.update(state="running", worker_id=worker_id, started_at=self.clock())
-            _atomic_json(selected / "receipt.json", receipt)
+                try:
+                    descriptor = os.open(selected / "claim.lock",
+                                         os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError:
+                    return None
+                os.close(descriptor)
+                attempt = receipt.get("resume_count", 0)
+                try:
+                    _append_step(selected, "claimed", "commit", self.clock(), attempt)
+                except Exception:
+                    receipt.update(state="failed", error="execution_lane_failed",
+                                   error_detail=UNEXPECTED_FAILURE_DETAIL, finished_at=self.clock())
+                    _atomic_json(selected / "receipt.json", receipt)
+                    continue
+                receipt.update(state="running", worker_id=worker_id, started_at=self.clock(), provider_slot=slot)
+                if isinstance(self.executor, SubprocessHarnessExecutor):
+                    receipt["provider_process_tracking"] = True
+                receipt.pop("launch_wait_reason", None)
+                receipt.pop("retry_at", None)
+                _atomic_json(selected / "receipt.json", receipt)
+                return ExecutionClaim(selected, receipt)
+            return None
+
+    def execute_claim(self, claim: ExecutionClaim) -> dict[str, Any]:
+        selected, receipt = claim.directory, claim.receipt
+        attempt = receipt.get("resume_count", 0)
+
+        def before_spawn() -> None:
+            self._require_live_stage_binding(request, launch=True)
+            _append_step(selected, "stage_rechecked", "commit", self.clock(), attempt)
+
         try:
+            request = _read_json(selected / "request.json")
+            if request["provider"] != receipt["provider"]:
+                raise ExecutionAdmissionError("execution_provider_mismatch")
+            if request.get("resume_session_id") and request.get("resume_slot", 1) != receipt["provider_slot"]:
+                raise ExecutionAdmissionError("resume_session_mismatch")
+            if "brief_snapshot" in request:
+                if request["brief_snapshot"] != BRIEF_SNAPSHOT:
+                    raise ExecutionAdmissionError("brief_snapshot_invalid")
+                request["brief"] = str((selected / BRIEF_SNAPSHOT).absolute())
             current = Path(request["brief"]).read_bytes()
             if hashlib.sha256(current).hexdigest() != request["brief_sha256"]:
                 raise ExecutionAdmissionError("brief_changed_after_admission")
@@ -2231,19 +2662,13 @@ class ExecutionQueue:
             # gap: the worker was handed the matcher and never called it.
             self._refuse_reserved_model(request.get("model"))
             self._refuse_reserved_model(request.get("model_resolved", request.get("model")))
-            # A job can wait long enough for its stage to complete, be
-            # reconciled and reassigned, or lose its lease.  The dispatch-time
-            # check is therefore evidence only; this is the binding that may
-            # actually start a provider process.
-            self._require_live_stage_binding(request)
-            _append_step(selected, "stage_rechecked", "commit", self.clock(), attempt)
+            if request.get("stage_assignment") is None:
+                self._require_live_stage_binding(request)
             if (request.get("provider") == "gemini"
                     and request.get("kind") == "execution"
                     and request.get("check_active_sessions", True)
                     and self._resolver_state_root):
-                agy_bin = self.executor.harnesses.provider_executable("gemini") if (
-                    self.executor is not None and self.executor.harnesses.provider_executable
-                ) else None
+                agy_bin = self._gemini_executable()
                 conflict = gemini_sessions.check_active_conflict(
                     self._resolver_state_root,
                     request["repo"],
@@ -2257,11 +2682,33 @@ class ExecutionQueue:
                 )
                 if conflict is not None:
                     raise ExecutionAdmissionError("active_session_conflict", details=conflict)
-            if not getattr(self.executor, "records_provider_spawn", False):
-                # An executor that cannot mark its own spawn is treated as
-                # having sent from the moment it is called.
-                _append_step(selected, STEP_PROVIDER_SPAWNED, "begin", self.clock(), attempt)
-            outcome = self.executor(request, selected)
+            if isinstance(self.executor, SubprocessHarnessExecutor):
+                outcome = self.executor(request, selected, before_spawn=before_spawn, claim=claim)
+            else:
+                def record_spawn() -> None:
+                    before_spawn()
+                    claim.launch_started = True
+                    _append_step(selected, STEP_PROVIDER_SPAWNED, "begin", self.clock(), attempt)
+
+                if getattr(self.executor, "records_provider_spawn", False):
+                    def record_external_spawn() -> None:
+                        record_spawn()
+                        claim.external_process_pending = True
+
+                    token = provider_spawn_guard.set(record_external_spawn)
+                    try:
+                        outcome = self.executor(request, selected)
+                        cleanup = outcome.get("cleanup")
+                        if isinstance(cleanup, Mapping) and cleanup.get("complete") is False:
+                            receipt["harness"] = outcome
+                            claim.external_process_pending = True
+                            raise RuntimeError("execution_harness_group_unresolved")
+                        claim.external_process_pending = False
+                    finally:
+                        provider_spawn_guard.reset(token)
+                else:
+                    record_spawn()
+                    outcome = self.executor(request, selected)
             _append_step(selected, "provider_exited", "commit", self.clock(), attempt)
             validate_outcome(outcome)
             if "rulebook" in outcome:
@@ -2283,33 +2730,177 @@ class ExecutionQueue:
                             stage=request.get("stage"),
                             target_branch=request.get("target_branch"),
                             base_commit=request.get("base_commit") or request.get("base"),
+                            provider_slot=receipt["provider_slot"],
                             last_job_id=selected.name,
                             last_status=receipt["state"],
+                            last_job_kind=request.get("kind"),
                             last_patch_sha256=outcome.get("patch_sha256"),
                             acknowledgment=receipt.get("acknowledged_at"),
                         )
                     except Exception as exc:  # noqa: BLE001
                         _LOG.warning("Failed to record Gemini session metadata for %s: %s", selected.name, type(exc).__name__)
-        except Exception as exc:
-            # The class name alone is not diagnostic evidence. Admission and OS
-            # errors carry fixed reason codes or the OS's own text; both are
-            # safe to record and both are what an operator needs first. Any
-            # other exception's text is unvetted and is replaced by a fixed
-            # marker, so a stray message can never reach the receipt.
-            blocked = (isinstance(exc, ExecutionAdmissionError)
-                       and str(exc) in {"execution_stage_binding_invalid",
-                                        "execution_stage_ledger_unavailable"})
+        except (ExecutionAdmissionError, OSError) as exc:
+            if claim.process is not None or claim.external_process_pending:
+                raise
+            _clear_scratch(selected)
+            reason = str(exc)
+            if (not claim.launch_started and isinstance(exc, ExecutionAdmissionError)
+                    and reason in WAIT_AT_LAUNCH and not any(
+                        step.get("step") == STEP_PROVIDER_SPAWNED and step.get("phase") == "begin"
+                        for step in _read_steps(selected) or ())):
+                with self._lock, store.file_lock(self._receipt_lock_path):
+                    (selected / "claim.lock").unlink()
+                    receipt.pop("worker_id", None)
+                    receipt.pop("started_at", None)
+                    retries = (receipt.get("ledger_retries", 0) + 1
+                               if reason == "execution_stage_ledger_unavailable" else 0)
+                    delay = LEDGER_RETRY_SECONDS if 0 < retries <= LEDGER_ORDERED_RETRIES else LAUNCH_RETRY_SECONDS
+                    receipt.update(state="queued", launch_wait_reason=reason, ledger_retries=retries,
+                                   retry_at=self.clock() + delay)
+                    _atomic_json(selected / "receipt.json", receipt)
+                return self.status(selected.name)
+            blocked = isinstance(exc, ExecutionAdmissionError) and reason == "execution_stage_binding_invalid"
             receipt.update(state="blocked" if blocked else "failed",
                            error=type(exc).__name__, finished_at=self.clock())
-            if isinstance(exc, (ExecutionAdmissionError, OSError)):
-                detail = _clean_diagnostic(str(exc))
-            else:
-                detail = UNEXPECTED_FAILURE_DETAIL
+            detail = _clean_diagnostic(reason)
             if detail is not None:
                 receipt["error_detail"] = detail
-        _atomic_json(selected / "receipt.json", receipt)
-        _append_step(selected, "result_written", "commit", self.clock(), attempt)
+        with self._lock, store.file_lock(self._receipt_lock_path):
+            _atomic_json(selected / "receipt.json", receipt)
+            _append_step(selected, "result_written", "commit", self.clock(), attempt)
         return self.status(selected.name)
+
+    def fail_claim(self, claim: ExecutionClaim, *, error: str = "execution_lane_failed") -> bool:
+        """Clean up a failed claim and record whether a process could remain."""
+        directory, receipt = claim.directory, claim.receipt
+        path = directory / "receipt.json"
+        process = claim.process
+        unresolved = claim.external_process_pending or (
+            process is None and (directory / HARNESS_PROCESS_FILENAME).exists())
+        receipt.update(error=error, error_detail=UNEXPECTED_FAILURE_DETAIL)
+        if claim.launch_started:
+            receipt["provider_send_may_have_happened"] = True
+        if process is not None:
+            cleanup = {"pgid": process.pid, "identity": "owned by this worker"}
+            try:
+                if _harness_group_state(process, directory) == "ours":
+                    cleanup.update(host_platform.terminate_process_tree(process.pid, 0))
+                process.wait(timeout=ORPHAN_REAP_GRACE_SECONDS)
+                unresolved = _harness_group_state(process, directory) != "gone"
+            except Exception:
+                unresolved = True
+            cleanup["manual_cleanup_may_be_needed"] = unresolved
+            if not unresolved:
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+        provider_path = directory / runner.EXECUTION_PROCESS_FILENAME
+        provider = (_reap_orphaned_harness(directory, provider_path.name)
+                    if provider_path.exists() else None)
+        provider_unresolved = provider is not None and bool(provider.get("manual_cleanup_may_be_needed"))
+        if provider is not None:
+            receipt["orphaned_provider"] = provider
+        with self._lock, store.file_lock(self._receipt_lock_path):
+            if process is not None:
+                receipt["orphaned_harness"] = cleanup
+            elif unresolved:
+                receipt["orphaned_harness"] = {"manual_cleanup_may_be_needed": True}
+            receipt.update(state="failed", finished_at=self.clock())
+            _atomic_json(path, receipt)
+            if not unresolved:
+                try:
+                    _forget_harness_process(directory)
+                except OSError:
+                    _LOG.warning("harness process record could not be removed for %s", directory.name)
+            if provider is not None and not provider_unresolved:
+                try:
+                    provider_path.unlink(missing_ok=True)
+                except OSError:
+                    _LOG.warning("provider process record could not be removed for %s", directory.name)
+            if not unresolved:
+                _clear_scratch(directory)
+        return unresolved or provider_unresolved
+
+    def stage_job_evidence(self, stage: Mapping, now: float) -> tuple[bool, list[str]]:
+        """Read queue evidence during a stage claim's ledger transaction."""
+        protected = False
+        all_terminal = True
+        current_assignment_seen = False
+        evidence = []
+        reconciling = stage["state"] == "reconcile_required"
+        assignment = stage["assignment"] - int(reconciling)
+        revision = stage["revision"] - int(reconciling)
+        try:
+            for directory in self.root.iterdir():
+                if not re.fullmatch(r"[0-9a-f]{32}", directory.name):
+                    continue
+                if directory.is_symlink():
+                    all_terminal = False
+                    continue
+                request_path = directory / "request.json"
+                receipt_path = directory / "receipt.json"
+                try:
+                    request = _read_json(request_path)
+                except ExecutionAdmissionError:
+                    if not request_path.exists() and not receipt_path.exists():
+                        continue
+                    all_terminal = False
+                    continue
+                if (request.get("item_id"), request.get("stage")) != (stage["item_id"], stage["stage"]):
+                    continue
+                receipt = self._receipt_for_scan(receipt_path)
+                if receipt is None:
+                    all_terminal = False
+                    continue
+                numbered = request.get("stage_assignment")
+                matches = (request.get("owner_id") == stage["owner_id"]
+                           and request.get("provider") == stage["owner_route"]
+                           and (request.get("stage_revision") == revision if numbered is None
+                                else numbered == assignment))
+                current_assignment_seen |= matches
+                submitted = request.get("submitted_at")
+                if (matches and numbered is not None and receipt.get("state") in {"queued", "running"}
+                        and type(submitted) in (float, int)
+                        and 0 <= now - submitted < MAX_QUEUED_JOB_AGE_SECONDS):
+                    protected = True
+                if receipt.get("state") not in TERMINAL or self._process_unresolved(directory, receipt):
+                    all_terminal = False
+                evidence.append(directory.name)
+        except (OSError, ValueError, ExecutionAdmissionError):
+            return protected, []
+        return protected, sorted(evidence) if all_terminal and current_assignment_seen else []
+
+    @staticmethod
+    def _process_unresolved(directory: Path, receipt: Mapping) -> bool:
+        if (receipt.get("error") == "interrupted_requires_reconciliation"
+                and receipt.get("provider_send_may_have_happened")
+                and not receipt.get("provider_process_tracking")
+                and not any(step.get("step") == "provider_exited" and step.get("phase") == "commit"
+                            for step in _read_steps(directory) or ())):
+            return True
+        harness = receipt.get("harness")
+        runtime_cleanup = harness.get("cleanup") if isinstance(harness, Mapping) else None
+        if isinstance(runtime_cleanup, Mapping) and runtime_cleanup.get("complete") is False:
+            return True
+        for filename, key in ((HARNESS_PROCESS_FILENAME, "orphaned_harness"),
+                              (runner.EXECUTION_PROCESS_FILENAME, "orphaned_provider")):
+            path = directory / filename
+            try:
+                record = _read_json(path)
+            except ExecutionAdmissionError:
+                cleanup = receipt.get(key)
+                if path.exists() or (isinstance(cleanup, Mapping) and cleanup.get("manual_cleanup_may_be_needed")):
+                    return True
+            else:
+                try:
+                    if _orphan_identity(record)[1] != GROUP_GONE:
+                        return True
+                except (OSError, subprocess.SubprocessError):
+                    return True
+        return False
 
     def state_report(self) -> dict[str, int]:
         states: dict[str, int] = {}

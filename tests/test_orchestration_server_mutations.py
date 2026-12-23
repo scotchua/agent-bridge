@@ -207,6 +207,7 @@ class MainMutationTests(unittest.TestCase):
         root = Path(self.temp.name)
         self.cfg = SimpleNamespace(state_root=root, capacity_db=root / "capacity.sqlite3",
                                    local_queue_root=root / "local", execution_queue_root=root / "execution",
+                                   execution_jobs_per_provider={},
                                    interval_seconds=1, client_derived_routes={})
 
     def run_main(self):

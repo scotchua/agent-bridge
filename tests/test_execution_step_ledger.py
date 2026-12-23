@@ -268,8 +268,9 @@ class OrphanedHarnessTests(LedgerFixture, unittest.TestCase):
         self.queue = self.open_queue()
         reaped = self.receipt(job)["orphaned_harness"]
         self.assertIs(reaped["signalled"], False)
-        self.assertEqual(reaped["identity"], "pid was recycled: start time differs")
-        self.assertIs(reaped["manual_cleanup_may_be_needed"], True)
+        self.assertEqual(reaped["identity"], "group is gone")
+        self.assertNotIn("manual_cleanup_may_be_needed", reaped)
+        self.assertFalse((self.directory(job) / HARNESS_PROCESS_FILENAME).exists())
         self.assertIsNone(stranger.poll())
         self.assertEqual(self.receipt(job)["state"], "blocked")
 
@@ -318,7 +319,7 @@ class OrphanedHarnessTests(LedgerFixture, unittest.TestCase):
         reaped = self.receipt(job)["orphaned_harness"]
         self.assertIs(reaped["signalled"], False)
         self.assertEqual(reaped["identity"],
-                         "group leader is gone but the group still has live members")
+                         "recorded group still has live members")
         self.assertIs(reaped["manual_cleanup_may_be_needed"], True)
         self.assertTrue(self.group_alive(leader.pid))
         self.assertTrue((self.directory(job) / HARNESS_PROCESS_FILENAME).exists())

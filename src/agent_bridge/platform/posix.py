@@ -129,8 +129,10 @@ class PosixPlatform:
         try:
             os.killpg(group_id, 0)
             return True
-        except (ProcessLookupError, OSError):
+        except ProcessLookupError:
             return False
+        except PermissionError:
+            return True
 
     def process_group_members(self, group_id: int) -> list[str] | None:
         """Enumerate a group without relying on incompatible `ps -g` meanings.

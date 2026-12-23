@@ -350,7 +350,8 @@ def scan_generations(router: StageRouter, item_id: str, task_type: str):
 
 
 def _reroute_stage(router: StageRouter, item_id: str, stage: str, *, owner_id: str,
-                   route: str, revision: int, lease_seconds: float) -> None:
+                   route: str, revision: int, lease_seconds: float,
+                   keep_queued: bool = False) -> None:
     """Replace a gate assignment and lease under one revision-fenced transaction."""
     now = float(router.clock())
     with router._db() as db:
@@ -361,7 +362,8 @@ def _reroute_stage(router: StageRouter, item_id: str, stage: str, *, owner_id: s
                 or row["lease_until"] is None or row["lease_until"] <= now
                 or route not in router._fresh_routes(db, now)
                 or (row["handoff_owner"] == owner_id
-                    and row["handoff_assignment"] == row["assignment"])):
+                    and row["handoff_assignment"] == row["assignment"])
+                or (keep_queued and router._holds_queued_job(db, row, now))):
             raise RoutingError("reroute_conflict")
         db.execute("""UPDATE stages SET owner_route=?, allowed_routes=?, preferred_routes=?,
             lease_until=?, revision=revision+1, assignment=assignment+1,
@@ -373,9 +375,14 @@ def _reroute_stage(router: StageRouter, item_id: str, stage: str, *, owner_id: s
         db.execute("COMMIT")
 
 
+class _HandoffResumed(Exception):
+    """A lapsed handoff came back to life during the scan. Decide again."""
+
+
 def stage_name(router: StageRouter, item_id: str, task_type: str, *,
                route: str | None = None, owner_id: str | None = None,
-               generations=None, lease_seconds: float = DEFAULT_LEASE_SECONDS) -> str:
+               generations=None, lease_seconds: float = DEFAULT_LEASE_SECONDS,
+               job_routes: frozenset[str] = frozenset()) -> str:
     """The stage this decision should use: the first generation it can own.
 
     A stage is a unit of work, and work completes. Reusing one name per
@@ -397,6 +404,11 @@ def stage_name(router: StageRouter, item_id: str, task_type: str, *,
     therefore skipped unless this decider owns it and can atomically move
     the assignment to the chosen route. A failed move closes the old stage
     when possible and advances to the next generation.
+
+    Moving or closing a stage changes its assignment, and a job queued on the
+    old assignment is then refused at launch. ``job_routes`` names the routes
+    the policy still allows: a stage on one of them is left alone while a job
+    is queued on it, and the decision uses the next generation.
     """
     for candidate, current in (generations if generations is not None else
                                scan_generations(router, item_id, task_type)):
@@ -414,10 +426,19 @@ def stage_name(router: StageRouter, item_id: str, task_type: str, *,
                 and current["lease_until"] <= float(router.clock())):
             try:
                 router.complete(item_id, candidate, owner_id=owner_id,
-                                expected_revision=current["revision"])
-            except RoutingError:
-                pass
-            continue
+                                expected_revision=current["revision"], require_expired=True,
+                                keep_queued=current.get("owner_route") in job_routes)
+                continue
+            except RoutingError as exc:
+                if str(exc) != "lease_unexpired":
+                    continue
+            # A queued job launched since the scan and extended the lease.
+            # Judge the stage as it is now instead of opening a second one.
+            current = router.get(item_id, candidate)
+            if (route != current.get("owner_route") and current.get("archived_at") is None
+                    and current.get("state") == "owned" and current.get("owner_id") == owner_id
+                    and current.get("assignment") == current.get("handoff_assignment")):
+                raise _HandoffResumed(candidate)
         if current.get("state") == "reconcile_required":
             raise StageReconciliationRequired(item_id, candidate)
         if current.get("state") in ("complete", "blocked"):
@@ -431,10 +452,11 @@ def stage_name(router: StageRouter, item_id: str, task_type: str, *,
         if (route is not None and current.get("state") == "owned"
                 and current.get("owner_route") != route):
             if owner_id is not None and current.get("owner_id") == owner_id:
+                keep_queued = current.get("owner_route") in job_routes
                 try:
                     _reroute_stage(router, item_id, candidate, owner_id=owner_id,
                                    route=route, revision=current["revision"],
-                                   lease_seconds=lease_seconds)
+                                   lease_seconds=lease_seconds, keep_queued=keep_queued)
                     return candidate
                 except (RoutingError, sqlite3.Error):
                     pass
@@ -443,9 +465,9 @@ def stage_name(router: StageRouter, item_id: str, task_type: str, *,
                 # against a route the policy no longer chooses.
                 try:
                     router.complete(item_id, candidate, owner_id=owner_id,
-                                    expected_revision=current["revision"])
+                                    expected_revision=current["revision"], keep_queued=keep_queued)
                 except RoutingError:
-                    pass              # a race; the next generation is still free
+                    pass              # a race or a queued job; the next generation is still free
             continue
         return candidate              # free, ours, or owned on this very route
     raise AutoDecisionError(f"stage_generations_exhausted:{MAX_STAGE_GENERATIONS}")
@@ -584,6 +606,17 @@ def _measured_cpu_idle_ratio(local_queue_root: str | None) -> float | None:
     return None
 
 
+def _close_own_stages(router: StageRouter, generations: list, item_id: str, *,
+                      client: str, chosen: str) -> None:
+    """Work routed away must not go on under a stage this client still has open."""
+    owner = owner_id_for(client)
+    for candidate, current in generations:
+        if (current is not None and candidate != chosen and current.get("archived_at") is None
+                and current.get("state") == "owned" and current.get("owner_id") == owner
+                and current.get("owner_route") == client):
+            router.supersede(item_id, candidate, owner_id=owner, assignment=current["assignment"])
+
+
 def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str,
                     task_type: str = "implementation", is_review: bool = False,
                     author_route: str | None = None,
@@ -651,6 +684,7 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
 
     capacity_report = router.report()
     available = fresh_routes(router, capacity_report)
+    job_routes = autoroute.allowed_job_routes(repo_root, policy)
     # The marker is stamped on the claimed assignment, independent of the shared receipt.
     # Its recorded assignment belongs to the original decider; later assignments
     # cannot inherit the handoff.
@@ -697,6 +731,8 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
             raise AutoDecisionError(f"receipt_write_failed:{type(exc).__name__}") from None
         except (OSError, ValueError) as exc:
             raise AutoDecisionError(f"receipt_write_failed:{type(exc).__name__}") from None
+        # The client may have opened its own stage while this handoff had lapsed.
+        _close_own_stages(router, generations, item_id, client=original, chosen=candidate)
         return Outcome(decision=decision, receipt=receipt, intent=read_intent(state_root, repo_root))
     eligible_peers = autoroute.eligible_handoff_peers(signal, policy)
     ranked_peers = autoroute.rank_peers(policy, autoroute.PEERS_FOR_CLIENT[client])
@@ -731,7 +767,8 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
             if current.get("state") == "reconcile_required":
                 raise StageReconciliationRequired(item_id, candidate)
             if (current.get("state") == "owned"
-                    and current.get("owner_id") == owner and current.get("owner_route") == held_route):
+                    and current.get("owner_id") == owner and current.get("owner_route") == held_route
+                    and not router.superseded(item_id, candidate)):
                 stage = candidate
                 break
         if stage is not None and preserve_client:
@@ -751,8 +788,11 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
                             and current["lease_until"] > now):
                         try:
                             router.complete(item_id, candidate, owner_id=owner,
-                                            expected_revision=current["revision"])
+                                            expected_revision=current["revision"],
+                                            keep_queued=peer in job_routes)
                         except RoutingError as exc:
+                            if str(exc) == "stage_has_queued_job":
+                                continue
                             if str(exc) != "revision_conflict":
                                 raise AutoDecisionError("stage_unreadable", detail_code="other") from None
                             try:
@@ -764,9 +804,11 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
                                         and isinstance(latest_stage.get("lease_until"), (int, float))
                                         and latest_stage["lease_until"] > now):
                                     router.complete(item_id, candidate, owner_id=owner,
-                                                    expected_revision=latest_stage["revision"])
-                            except RoutingError:
-                                raise AutoDecisionError("stage_unreadable", detail_code="other") from None
+                                                    expected_revision=latest_stage["revision"],
+                                                    keep_queued=peer in job_routes)
+                            except RoutingError as exc:
+                                if str(exc) != "stage_has_queued_job":
+                                    raise AutoDecisionError("stage_unreadable", detail_code="other") from None
             raise refused(route, capacity_report)
     own_row = capacity_report.get("capacity", {}).get(client, {})
     if (stage is None and route == peer and gate._returned_job_worktree(repo_root)
@@ -785,9 +827,20 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
         latest = router.report()
         if route not in fresh_routes(router, latest):
             raise refused(route, latest)
-        stage = stage_name(router, item_id, task_type, route=route, owner_id=owner,
-                           generations=generations, lease_seconds=lease_seconds)
+        try:
+            stage = stage_name(router, item_id, task_type, route=route, owner_id=owner,
+                               generations=generations, lease_seconds=lease_seconds,
+                               job_routes=job_routes)
+        except _HandoffResumed:
+            return ensure_decision(
+                client=client, repo=repo, state_root=state_root, capacity_db=capacity_db,
+                task_type=task_type, is_review=is_review, author_route=author_route,
+                lease_seconds=lease_seconds, ttl_seconds=ttl_seconds, clock=clock, load=load,
+                local_queue_root=local_queue_root, retained_alongside=retained_alongside)
 
+    # A stage kept for a queued job leaves this client's own stage open beside it.
+    if route != client:
+        _close_own_stages(router, generations, item_id, client=client, chosen=stage)
     record = _own_stage(router, item_id=item_id, stage=stage, route=route,
                         owner_id=owner, lease_seconds=lease_seconds)
     if record.get("state") != "owned":

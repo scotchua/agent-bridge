@@ -13,31 +13,36 @@ import os
 import signal
 import shutil
 import socket
-import sqlite3
 import sys
-import time
+import threading
+from typing import Callable
 from pathlib import Path
 
 from .. import health, preflight, runner
 from .. import config as bridge_config
-from ..execution import claude_config, claude_task, codex_promotion, codex_task
+from ..execution import claude_config, claude_task, codex_promotion, codex_task, slot_home
 from ..platform import platform as host_platform
 from .. import revision
 from .. import store
 from ..capacity_router import StageRouter
 from . import autoroute
-from .config import load
+from .config import OrchestrationConfig, load
 from .execution_queue import (
     ExecutionAdmissionError,
+    ExecutionClaim,
     ExecutionQueue,
     Harnesses,
     SubprocessHarnessExecutor,
+    provider_spawn_guard,
 )
 from .windows_privacy import PrivacyError, require_private_file
 
 
 REFRESH_REQUEST_NAME = ".drift-refresh-requested"
 REFRESH_REQUEST_INVALID = "drift_refresh_request_invalid"
+
+
+STATUS_READ_SECONDS = 0.5
 
 
 class WorkerAlreadyRunning(RuntimeError):
@@ -68,18 +73,22 @@ def _provider_executable(provider: str) -> str | None:
     return executable if executable and os.path.isabs(executable) else None
 
 
-def _claude_ready(cfg: object) -> bool:
+def _claude_ready(cfg: object, home: Path | None = None) -> bool:
     """Read the isolated Claude lane's login status without changing it."""
 
     directory = getattr(cfg, "claude_config_dir", None)
-    if not claude_config.is_ready(directory):
+    if home is not None:
+        directory = claude_config.canonical_config_dir(home)
+    if not claude_config.is_ready(directory, home=home):
         return False
     executable = _provider_executable("claude")
     if executable is None:
         return False
     try:
-        report = health.auth_status("claude", executable,
-                                    claude_task._env(Path(directory)))
+        child_env = claude_task._env(Path(directory))
+        if home is not None:
+            child_env["HOME"] = str(home)
+        report = health.auth_status("claude", executable, child_env)
     except Exception:
         # A probe exception is unknown readiness, never permission to claim.
         return False
@@ -88,12 +97,13 @@ def _claude_ready(cfg: object) -> bool:
             and report.get("subscriptionType") in claude_task.ALLOWED_SUBSCRIPTIONS)
 
 
-def _codex_ready() -> bool:
+def _codex_ready(cli_home: Path | None = None) -> bool:
     """Read the isolated Codex lane's ChatGPT login status without changing it."""
 
     # The same isolated home the harness defaults to, so the probe can never
     # check a different login from the one the job will use.
-    home = codex_task.DEFAULT_CODEX_HOME
+    home = (codex_task.DEFAULT_CODEX_HOME if cli_home is None
+            else cli_home / ".agent-bridge" / "codex-home")
     if not home.is_dir():
         return False
     executable = _provider_executable("codex")
@@ -108,6 +118,8 @@ def _codex_ready() -> bool:
         # rejects a maintenance gate or invalid promotion record, and returns
         # the verified executable instead of a mutable PATH launcher.
         child_env = runner.env_with_script_runtime(executable, codex_task._env())
+        if cli_home is not None:
+            child_env["HOME"] = str(cli_home)
         node_bin = shutil.which("node", path=child_env["PATH"])
         with codex_promotion.admit(Path(executable), node_bin=node_bin) as admission:
             report = health.auth_status(
@@ -119,7 +131,7 @@ def _codex_ready() -> bool:
     return report.get("state") == "signed_in" and report.get("authMethod") == "chatgpt"
 
 
-def _gemini_ready() -> bool:
+def _gemini_ready(home: Path | None = None) -> bool:
     """Read the Gemini CLI's subscription login status without changing it."""
     executable = _provider_executable("gemini")
     if executable is None:
@@ -127,13 +139,15 @@ def _gemini_ready() -> bool:
     try:
         from ..execution import gemini_task
         child_env = runner.env_with_script_runtime(executable, gemini_task._env())
+        if home is not None:
+            child_env["HOME"] = str(home)
         report = health.auth_status("gemini", executable, child_env)
     except Exception:
         return False
     return report.get("state") == "signed_in"
 
 
-def readiness_holds(cfg: object, providers: set[str]) -> dict[str, str]:
+def readiness_holds(cfg: object, providers: set[str], *, slot: int = 1) -> dict[str, str]:
     """Return fixed holds for queued providers whose login cannot be proved.
 
     This is a login-status probe only.  It makes no generation request and
@@ -146,12 +160,16 @@ def readiness_holds(cfg: object, providers: set[str]) -> dict[str, str]:
     if os.name == "nt":
         return {}
     holds: dict[str, str] = {}
-    if "claude" in providers and not _claude_ready(cfg):
-        holds["claude"] = READINESS_UNAVAILABLE
-    if "codex" in providers and not _codex_ready():
-        holds["codex"] = READINESS_UNAVAILABLE
-    if "gemini" in providers and not _gemini_ready():
-        holds["gemini"] = READINESS_UNAVAILABLE
+    for provider in providers - {"aider"}:
+        try:
+            home = slot_home.prepare(provider, slot) if slot != 1 else None
+        except (ValueError, OSError):
+            holds[provider] = READINESS_UNAVAILABLE
+            continue
+        if ((provider == "claude" and not _claude_ready(cfg, home))
+                or (provider == "codex" and not _codex_ready(home))
+                or (provider == "gemini" and not _gemini_ready(home))):
+            holds[provider] = READINESS_UNAVAILABLE
     return holds
 
 
@@ -192,9 +210,10 @@ class WorkerLock:
             os.close(fd)
             raise QueueNotPrivate("queue_root_acl_unenforceable") from exc
         self._verify_queue_root(fd)
-        # timeout=0: this is a liveness question, not a queue to wait in. A
-        # second worker must report that one is already running, not block.
-        release = self._platform.lock_exclusive(fd, str(self.path), 0.0)
+        # This is a liveness question, not a queue to wait in: a second worker
+        # reports that one is already running. The short wait only outlasts a
+        # status read, which holds this lock for an instant to ask the same.
+        release = self._platform.lock_exclusive(fd, str(self.path), STATUS_READ_SECONDS)
         try:
             release.__enter__()
         except TimeoutError as exc:
@@ -334,6 +353,33 @@ def _consume_drift_refresh_request(queue_root: Path) -> bool:
     return _discard_refresh_request(path)
 
 
+def _run_wsl_job(request, *, platform_name):
+    from . import windows_wsl_runtime as runtime
+
+    guard = provider_spawn_guard.get()
+    if guard is None:
+        return runtime.run_job(request, platform_name=platform_name)
+    refusal = None
+
+    class GuardedHostOps(runtime.HostOps):
+        def run_host(self, argv, *, stdin_data="", **kwargs):
+            nonlocal refusal
+            # The guest job gets the payload on stdin after the import and
+            # canaries. Those earlier host calls carry no provider request.
+            if stdin_data and stdin_data is request.stdin_data:
+                try:
+                    guard()
+                except ExecutionAdmissionError as exc:
+                    refusal = exc
+                    raise runtime.WindowsWslRuntimeError(str(exc)) from None
+            return super().run_host(argv, stdin_data=stdin_data, **kwargs)
+
+    result = runtime.run_job(request, platform_name=platform_name, ops=GuardedHostOps())
+    if refusal is not None and result.cleanup.complete:
+        raise refusal
+    return result
+
+
 def select_executor(cfg, *, os_name: str | None = None):
     """Choose the executor this platform actually has.
 
@@ -356,12 +402,14 @@ def select_executor(cfg, *, os_name: str | None = None):
         # itself that the host is provisioned. It reads the machine-bound
         # verification record, and gets an executor that refuses by name when
         # there is not one.
-        return verified_executor(DelegationConfig(
+        executor = verified_executor(DelegationConfig(
             runtime_root=cfg.windows_wsl_runtime_root,
             rootfs_path=cfg.windows_wsl_rootfs_path,
             manifest_path=cfg.windows_wsl_manifest_path,
             sidecar_path=cfg.windows_wsl_sidecar_path,
-        ))
+        ), run_job=_run_wsl_job)
+        executor.records_provider_spawn = True
+        return executor
     required = (cfg.codex_task_executable, cfg.claude_task_executable,
                 cfg.python_executable)
     if any(value is None for value in required):
@@ -388,19 +436,10 @@ def _configured_queue(config_path: str) -> ExecutionQueue:
     cfg = load(config_path)
     if cfg.execution_queue_root is None:
         raise ExecutionAdmissionError("execution_configuration_missing")
-    try:
-        revision.record(str(cfg.execution_queue_root / "execution-worker-status.json"), revision.capture(),
-                        pid=os.getpid(), started_at=store.utc_now())
-    except OSError as exc:
-        raise ExecutionAdmissionError("execution_worker_status_unavailable") from exc
-    try:
-        stage_router = StageRouter(cfg.capacity_db)
-    except (OSError, sqlite3.Error):
-        # A configured worker may consume only after its independent live
-        # ledger check.  Preserve that requirement when opening the ledger
-        # itself fails so queued jobs become fixed-reason blocks, not an
-        # unguarded provider invocation or a worker crash.
-        stage_router = None
+    # The router opens a fresh connection on every check, including after a
+    # missing or unreadable ledger is repaired. Launch can extend an existing
+    # assignment, but startup cannot create a replacement ledger.
+    stage_router = StageRouter(cfg.capacity_db, existing_only=True)
     from .. import drift
     return ExecutionQueue(
         cfg.execution_queue_root, select_executor(cfg), recover_interrupted=True,
@@ -408,7 +447,8 @@ def _configured_queue(config_path: str) -> ExecutionQueue:
         state_root=str(cfg.state_root),
         model_catalog=drift.admission_model_catalog(),
         client_derived_routes=cfg.client_derived_routes,
-        stage_router=stage_router, require_stage_binding=True)
+        stage_router=stage_router, require_stage_binding=True,
+        jobs_per_provider=cfg.execution_jobs_per_provider)
 
 
 def run(config_path: str, *, once: bool, interval: float,
@@ -435,101 +475,23 @@ def run(config_path: str, *, once: bool, interval: float,
             restart_lock = str(cfg.execution_queue_root / ".execution-restart.lock")
             restart_request = cfg.execution_queue_root / ".execution-restart-request.json"
 
-            def run_checked_once() -> tuple[dict | None, bool]:
-                # The restart command takes this lock while it scans durable
-                # state and writes its request.  It intentionally does not
-                # cover queue.run_once(): a provider run may last an hour and
-                # restart-worker needs a prompt, conservative answer while it
-                # does.  A request that lands after this check is consumed at
-                # the next idle pass; it never signals a provider run.
+            if not refresh:
                 with store.file_lock(restart_lock):
-                    if restart_request.is_file():
+                    if not restart_request.is_file():
                         try:
-                            restart_request.unlink()
-                        except OSError:
-                            raise ExecutionAdmissionError("execution_worker_restart_request_unavailable")
-                        return None, True
-                # A drift refresh request is consumed only by a pass that
-                # will actually run the check, never by one that restarts.
-                force_refresh = _consume_drift_refresh_request(cfg.execution_queue_root)
-                return _run_checked_once(force_refresh=force_refresh), False
+                            revision.record(str(cfg.execution_queue_root / "execution-worker-status.json"),
+                                            revision.capture(), pid=os.getpid(), started_at=store.utc_now())
+                        except OSError as exc:
+                            raise ExecutionAdmissionError("execution_worker_status_unavailable") from exc
 
-            def _run_checked_once(*, force_refresh: bool = False) -> dict | None:
-                from .. import drift
-                status = drift.quick_check(config_path, force_refresh=force_refresh)
-                changed = set(status.get("blocking_changed", []))
-                drift.report_attention(None, status)
-                # This only schedules the existing doctor path after explicit
-                # consent.  It is non-blocking and every error leaves these
-                # conservative holds unchanged.
-                try:
-                    drift.requalify_on_detect(config_path, status)
-                except Exception:
-                    pass
-                holds: dict[str, str] = {}
-                if "codex" in changed:
-                    holds["codex"] = "codex"
-                if "claude" in changed:
-                    holds["claude"] = "claude"
-                if "gemini" in changed:
-                    holds["gemini"] = "gemini"
-                providers = queue.queued_providers()
-                readiness = readiness_holds(cfg, providers)
-                proven_ready = providers - set(readiness)
-                for provider, reason in readiness.items():
-                    # Drift is the more specific dependency when both are
-                    # present.  Neither condition changes the requested
-                    # route, and the next pass rechecks both before release.
-                    holds.setdefault(provider, reason)
-                # Re-read after the bounded probes. A provider which appeared
-                # since the initial snapshot has not been proved ready, so it
-                # remains held. The allowed-provider check in ``run_once``
-                # also covers arrivals after this second snapshot.
-                queued_now = queue.queued_providers()
-                for provider in queued_now - proven_ready:
-                    holds.setdefault(provider, READINESS_UNAVAILABLE)
-                queue.hold_dependencies(holds, drift_status=status)
-                # Do not even enter the claim path when every queued job is
-                # waiting on a dependency.  Apart from avoiding a needless
-                # scan, this makes the pre-claim guarantee explicit.
-                if queued_now and queued_now.issubset(holds):
-                    return None
-                return queue.run_once(identity, allowed_providers=proven_ready - set(holds))
             if refresh:
-                # This is a status repair operation, not a dispatch command.
-                # It repeats the strict comparison but never accepts a new
-                # baseline and never sends a queued job.
-                from .. import drift
-                status = drift.quick_check(config_path, force_refresh=True)
-                changed = set(status.get("blocking_changed", []))
-                drift.report_attention(None, status)
-                try:
-                    drift.requalify_on_detect(config_path, status)
-                except Exception:
-                    pass
-                holds = {name: name for name in ("codex", "claude", "gemini") if name in changed}
-                # hold_dependencies replaces every queued job's hold, so a
-                # refresh rechecks readiness too; otherwise it would release a
-                # login hold while the login is still unproved.
-                for provider, reason in readiness_holds(cfg, queue.queued_providers()).items():
-                    holds.setdefault(provider, reason)
-                queue.hold_dependencies(holds, drift_status=status)
+                _check_dependencies(config_path, cfg, queue, queue.queued_providers(),
+                                    force_refresh=True, full_refresh=True)
                 print("drift_refresh_complete")
                 return 0
-            if once:
-                result, requested_restart = run_checked_once()
-                if requested_restart:
-                    return 0
-                if result is not None:
-                    print(f"{result['job_id']} {result['state']}")
-                return 0
-            while not stop:
-                result, requested_restart = run_checked_once()
-                if requested_restart:
-                    return 0
-                if result is None:
-                    time.sleep(interval)
-            return 0
+            return _dispatch(queue, identity, restart_lock, restart_request,
+                             config_path, cfg, once=once, interval=interval,
+                             stopping=lambda: stop, single_slot=os.name == "nt")
     except WorkerAlreadyRunning:
         if not refresh:
             raise
@@ -541,6 +503,118 @@ def run(config_path: str, *, once: bool, interval: float,
     finally:
         signal.signal(signal.SIGTERM, previous_term)
         signal.signal(signal.SIGINT, previous_int)
+
+
+def _check_dependencies(config_path: str, cfg: OrchestrationConfig, queue: ExecutionQueue,
+                        providers: set[str], *, force_refresh: bool = False,
+                        full_refresh: bool = False) -> set[str]:
+    from .. import drift
+    full = drift.quick_check(config_path, force_refresh=force_refresh)
+    drift.report_attention(None, full)
+    try:
+        drift.requalify_on_detect(config_path, full)
+    except Exception:
+        pass
+    if not providers:
+        return set()
+    status = (full if full_refresh else
+              drift.quick_check(config_path, force_refresh=force_refresh, providers=providers))
+    changed = set(status.get("blocking_changed", []))
+    holds = {name: name for name in providers & changed}
+    if isinstance(queue.executor, SubprocessHarnessExecutor):
+        candidates = queue.slots_to_probe(providers)
+        queue.slot_holds = {}
+        queue.ready_slots = {}
+        for provider, slots in candidates.items():
+            ready = set()
+            for slot in sorted(slots):
+                reason = readiness_holds(cfg, {provider}, slot=slot).get(provider)
+                if reason:
+                    queue.slot_holds[provider, slot] = reason
+                else:
+                    ready.add(slot)
+            queue.ready_slots[provider] = ready
+            if slots and not ready:
+                holds.setdefault(provider, READINESS_UNAVAILABLE)
+    else:
+        for provider, reason in readiness_holds(cfg, providers).items():
+            holds.setdefault(provider, reason)
+    queue.hold_dependencies(holds, drift_status=status, providers=providers)
+    return providers - set(holds)
+
+
+def _dispatch(queue: ExecutionQueue, identity: str, restart_lock: str,
+              restart_request: Path, config_path: str, cfg: OrchestrationConfig, *,
+              once: bool, interval: float, stopping: Callable[[], bool], single_slot: bool) -> int:
+    """The dispatcher alone claims jobs. Each lane owns its execution thread."""
+    lanes: set[threading.Thread] = set()
+    failed = threading.Event()
+    changed = threading.Event()
+
+    def execute(claim: ExecutionClaim) -> None:
+        try:
+            result = queue.execute_claim(claim)
+            if once:
+                print(f"{result['job_id']} {result['state']}")
+        except BaseException:
+            print(f"execution_lane_failed {claim.directory.name}", file=sys.stderr)
+            try:
+                if queue.fail_claim(claim):
+                    failed.set()
+            except Exception:
+                failed.set()
+                print(f"execution_lane_failure_record_unavailable {claim.directory.name}", file=sys.stderr)
+        finally:
+            changed.set()
+
+    draining = False
+    try:
+        while not stopping() and not failed.is_set():
+            changed.clear()
+            for thread in tuple(lanes):
+                if not thread.is_alive():
+                    thread.join()
+                    lanes.remove(thread)
+            with store.file_lock(restart_lock):
+                draining = restart_request.is_file()
+            if draining:
+                break
+            providers = set() if single_slot and lanes else queue.queued_providers(free_only=True)
+            force = _consume_drift_refresh_request(cfg.execution_queue_root)
+            eligible = _check_dependencies(config_path, cfg, queue, providers,
+                                           force_refresh=force, full_refresh=force)
+            while eligible and not stopping() and not failed.is_set():
+                with store.file_lock(restart_lock):
+                    draining = restart_request.is_file()
+                    if draining or stopping() or failed.is_set():
+                        break
+                    claim = queue.claim_next(identity, allowed_providers=eligible)
+                if claim is None:
+                    break
+                if once:
+                    execute(claim)
+                    return int(failed.is_set())
+                thread = threading.Thread(target=execute, args=(claim,),
+                                          name=f"execution-{claim.provider}")
+                try:
+                    thread.start()
+                except Exception:
+                    if queue.fail_claim(claim):
+                        failed.set()
+                    continue
+                lanes.add(thread)
+                if single_slot:
+                    break
+            if once or draining or stopping() or failed.is_set():
+                break
+            changed.wait(interval)
+    finally:
+        for thread in lanes:
+            thread.join()
+    if draining and not failed.is_set():
+        with store.file_lock(restart_lock):
+            restart_request.unlink(missing_ok=True)
+    return int(failed.is_set())
 
 
 def main(argv: list[str] | None = None) -> int:

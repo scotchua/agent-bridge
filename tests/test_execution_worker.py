@@ -112,7 +112,7 @@ class ExecutionWorkerTests(unittest.TestCase):
         self.assertTrue(queue._require_stage_binding)
         self.assertEqual(queue._stage_router.path, state / "capacity.sqlite3")
 
-    def test_corrupt_stage_ledger_blocks_queued_work_without_stopping_worker(self):
+    def test_corrupt_stage_ledger_holds_queued_work_without_stopping_worker(self):
         executable = self.root / "python"
         executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         executable.chmod(0o700)
@@ -153,9 +153,9 @@ class ExecutionWorkerTests(unittest.TestCase):
                         return_value={}):
             self.assertEqual(run(str(config), once=True, interval=0.01,
                                  worker_id="test-worker"), 0)
-        status = staging.result(job["job_id"])
-        self.assertEqual(status["state"], "blocked")
-        self.assertEqual(status["error_detail"], "execution_stage_ledger_unavailable")
+        status = staging.status(job["job_id"])
+        self.assertEqual(status["state"], "queued")
+        self.assertEqual(status["wait_reason"], "dependency_hold")
         self.assertEqual(sent, [])
 
 
@@ -198,6 +198,17 @@ class ExecutorSelectionTests(unittest.TestCase):
         payload.update(extra)
         path.write_text(json.dumps(payload), encoding="utf-8")
         return orchestration_config.load(path)
+
+    def test_jobs_per_provider_config_accepts_only_known_providers_and_integer_limits(self):
+        self.assertEqual(self._config().execution_jobs_per_provider, {})
+        settings = {"codex": 3, "claude": 2, "gemini": 1}
+        self.assertEqual(self._config(execution_jobs_per_provider=settings).execution_jobs_per_provider,
+                         settings)
+        for invalid in (1, {"unknown": 2}, {"codex": 0}, {"codex": 4},
+                        {"codex": True}, {"codex": 1.0}, {"codex": "2"}):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "execution_jobs_per_provider_invalid"):
+                    self._config(execution_jobs_per_provider=invalid)
 
     def test_posix_gets_the_harness_executor(self):
         executor = select_executor(self._config(), os_name="posix")

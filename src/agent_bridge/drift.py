@@ -51,7 +51,7 @@ GEMMA_CHECK_TEXT = (
 )
 QUICK_CHECK_TIMEOUT = 2
 PROBE_RETRY_TIMEOUT = 10
-_quick_cache: dict[tuple[str | None, str], tuple[Any, ...]] = {}
+_quick_cache: dict[tuple[str | None, str, frozenset[str] | None], tuple[Any, ...]] = {}
 
 # Keep these beside the compatibility probe.  These are the documented long
 # spellings of flags passed by the bridge's launchers.  The launchers often use
@@ -515,7 +515,8 @@ def _codex_default_model(home: str) -> str | None:
 
 
 def inventory(config_path: str | None = None, *, home: str | None = None,
-              bridge: Any | None = None, runner: Any | None = None) -> dict[str, Any]:
+              bridge: Any | None = None, runner: Any | None = None,
+              providers: frozenset[str] | None = None) -> dict[str, Any]:
     home = _home(home)
     resolved = discover_config(config_path, home=home)
     raw: dict[str, Any] = {}
@@ -526,7 +527,8 @@ def inventory(config_path: str | None = None, *, home: str | None = None,
         except (OSError, ValueError):
             pass
     bridge = _bridge() if bridge is None else bridge
-    executables = {name: {"path": _executable(name, bridge)} for name in TRACKED_PEERS}
+    executables = {name: {"path": _executable(name, bridge)} for name in TRACKED_PEERS
+                   if providers is None or name in providers}
     for name, item in executables.items():
         item.update(version=_version(item["path"], runner), sha256=_sha256(item["path"]))
         if name == "codex":
@@ -545,9 +547,9 @@ def inventory(config_path: str | None = None, *, home: str | None = None,
         digest = _sha256(path)
         gems[key] = {"path": path, "exists": bool(path and os.path.isfile(path)), "sha256": digest,
                      "configured_sha256": raw.get(pin), "pin_matches": bool(digest and digest == raw.get(pin))}
-    default_model = _codex_default_model(home)
+    default_model = _codex_default_model(home) if "codex" in executables else None
     return {"version": 1, "at": time.time(), "config_path": resolved, "executables": executables,
-            "ollama": _ollama(raw, runner), "gemma": gems, "paths": _absolute_paths(raw),
+            "ollama": _ollama(raw, runner) if providers is None else {}, "gemma": gems, "paths": _absolute_paths(raw),
             "hooks": _hook_state(home), "codex_default_model": default_model,
             "consumers": _consumer_pins(home)}
 
@@ -594,7 +596,7 @@ def _same_executable(current: Any, baseline: Any) -> bool:
 def _moved(current: dict[str, Any], baseline: dict[str, Any] | None) -> list[str]:
     if not baseline:
         return []
-    return [name for name in TRACKED_PEERS
+    return [name for name in current["executables"]
             if _same_executable(current["executables"].get(name), baseline.get("executables", {}).get(name))
             and current["executables"].get(name, {}).get("path") != baseline.get("executables", {}).get(name, {}).get("path")]
 
@@ -603,7 +605,7 @@ def changes(current: dict[str, Any], baseline: dict[str, Any] | None) -> list[st
     if not baseline:
         return []
     answer: list[str] = []
-    for name in TRACKED_PEERS:
+    for name in current["executables"]:
         # Baselines written before Gemini support have no row.  An absent,
         # unconfigured agy is equivalent to that old absence, not drift.
         if name == "gemini" and name not in baseline.get("executables", {}) \
@@ -1551,20 +1553,29 @@ def _quality_attention(config_path: str | None) -> list[str]:
 
 
 def quick_check(config_path: str | None = None, *, home: str | None = None,
-                force_refresh: bool = False) -> dict[str, Any]:
+                force_refresh: bool = False,
+                providers: set[str] | None = None) -> dict[str, Any]:
     """Return the bounded drift check, optionally bypassing its cache.
 
     A refresh repeats the quick comparison without calling ``doctor``. Runtime
     identity updates are recorded independently; certified model and CLI
-    identities still require their usual checks.
+    identities still require their usual checks. A provider scope returns only
+    the requested hold evidence and its timing.
     """
-    home = _home(home); resolved = discover_config(config_path, home=home); key = (resolved, home)
+    home = _home(home)
+    resolved = discover_config(config_path, home=home)
+    scope = None if providers is None else frozenset(providers)
+    key = (resolved, home, scope)
     baseline_path = paths(home)["baseline"]
     try:
         stat = os.stat(baseline_path)
         baseline_stamp: tuple[int, int] | None = (stat.st_mtime_ns, stat.st_size)
     except OSError:
         baseline_stamp = None
+    if force_refresh:
+        for other in list(_quick_cache):
+            if other[:2] == key[:2]:
+                _quick_cache.pop(other, None)
     cached = _quick_cache.get(key)
     if cached and len(cached) == 3 and not force_refresh and cached[1] == baseline_stamp:
         ttl = PROBE_FAILURE_CACHE_SECONDS if _has_probe_failure(cached[2]) else CACHE_SECONDS
@@ -1573,7 +1584,9 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
             return {**cached[2], "cache_age_seconds": max(0.0, age)}
     # This is called from executor loops.  It is intentionally limited to
     # version probes whose per-process timeout is shorter than one interval.
-    current, baseline = inventory(resolved, home=home, runner=_quick_run), _read_baseline(home)
+    inventory_scope = {} if scope is None else {"providers": scope}
+    current = inventory(resolved, home=home, runner=_quick_run, **inventory_scope)
+    baseline = _read_baseline(home)
     version_failures: dict[str, str] = {}
     for name in ("claude", "codex"):
         entry = current.get("executables", {}).get(name)
@@ -1599,6 +1612,45 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
     # of drift.  Holding every provider on a fresh install would make it
     # impossible for the bridge to work until someone happened to run doctor.
     names = changes(current, baseline) if baseline else []
+    blocking: list[str] = []
+    blocking_reasons: dict[str, dict[str, str]] = {}
+    for name in ("claude", "codex"):
+        if scope is not None and name not in scope:
+            continue
+        entry = current.get("executables", {}).get(name, {})
+        path = entry.get("path")
+        if not path:
+            blocking.append(name)
+            blocking_reasons[name] = {"reason": "provider_missing"}
+            continue
+        if name == "codex" and entry.get("runtime_missing"):
+            blocking.append(name)
+            blocking_reasons[name] = {"reason": "provider_runtime_missing"}
+            continue
+        if not entry.get("version"):
+            blocking.append(name)
+            blocking_reasons[name] = {
+                "reason": "provider_probe_failed",
+                "probe": "version",
+                "cause": version_failures.get(name, "empty_output"),
+            }
+            continue
+        if name == "claude":
+            reason_info = (_quick_claude_help(path)
+                           if _claude_help_has_flags is _DEFAULT_CLAUDE_HELP_HAS_FLAGS
+                           else _blocking_reason_from_flags(_claude_help_has_flags(path, _quick_run)))
+        else:
+            reason_info = (_quick_codex_help(path)
+                           if _help_has_flags is _DEFAULT_HELP_HAS_FLAGS
+                           else _blocking_reason_from_flags(_help_has_flags(path, _quick_run)))
+        if reason_info is not None:
+            blocking.append(name)
+            blocking_reasons[name] = reason_info
+    if scope is not None:
+        result = {"blocking_changed": blocking, "blocking_reasons": blocking_reasons,
+                  "checked_at": time.time()}
+        _quick_cache[key] = (time.monotonic(), baseline_stamp, result)
+        return {**result, "cache_age_seconds": 0.0}
     # A version change alone is absorbed by the bridge's own requalification
     # and stays quiet.  Each condition below cannot repair itself, so it
     # carries an attention line and therefore a desktop alert.
@@ -1611,7 +1663,7 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
         if not state["exists"]:
             names.append(name)
             attention.append(f"Configured path {name} is missing; repair the orchestration config and run setup_bridge.py doctor.")
-    for name in TRACKED_PEERS:
+    for name in current["executables"]:
         if name in names and not current["executables"][name].get("path"):
             attention.append(f"{name.capitalize()} is no longer installed where the bridge found it; reinstall it, then run setup_bridge.py doctor.")
     for key_name in ("delegate", "validator"):
@@ -1666,38 +1718,6 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
                 _write_baseline(home, updated)
             except OSError:
                 attention.append("Could not record the Ollama runtime identity in the drift baseline.")
-    blocking: list[str] = []
-    blocking_reasons: dict[str, dict[str, str]] = {}
-    for name in ("claude", "codex"):
-        entry = current.get("executables", {}).get(name, {})
-        path = entry.get("path")
-        if not path:
-            blocking.append(name)
-            blocking_reasons[name] = {"reason": "provider_missing"}
-            continue
-        if name == "codex" and entry.get("runtime_missing"):
-            blocking.append(name)
-            blocking_reasons[name] = {"reason": "provider_runtime_missing"}
-            continue
-        if not entry.get("version"):
-            blocking.append(name)
-            blocking_reasons[name] = {
-                "reason": "provider_probe_failed",
-                "probe": "version",
-                "cause": version_failures.get(name, "empty_output"),
-            }
-            continue
-        if name == "claude":
-            reason_info = (_quick_claude_help(path)
-                           if _claude_help_has_flags is _DEFAULT_CLAUDE_HELP_HAS_FLAGS
-                           else _blocking_reason_from_flags(_claude_help_has_flags(path, _quick_run)))
-        else:
-            reason_info = (_quick_codex_help(path)
-                           if _help_has_flags is _DEFAULT_HELP_HAS_FLAGS
-                           else _blocking_reason_from_flags(_help_has_flags(path, _quick_run)))
-        if reason_info is not None:
-            blocking.append(name)
-            blocking_reasons[name] = reason_info
     result = {"ok": not names, "changed": sorted(set(names)), "moved": _moved(current, baseline),
               "blocking_changed": blocking, "blocking_reasons": blocking_reasons,
               "local_blocking_changed": local_blocking, "inventory": current,

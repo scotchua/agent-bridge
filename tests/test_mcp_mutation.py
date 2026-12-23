@@ -139,7 +139,8 @@ class MCPMutationTests(unittest.TestCase):
     def test_review_dispatch_refuses_same_author_and_reviewer(self):
         current = {"state": "owned", "owner_id": "owner-1", "owner_route": "codex",
                    "revision": 1, "author_route": "codex"}
-        router = SimpleNamespace(get=lambda *args: current)
+        router = SimpleNamespace(get=lambda *args: current,
+                                 require_live_execution_binding=lambda *args, **kwargs: current)
         execution = SimpleNamespace(client_derived_routes=frozenset())
         tools = mcp.build_tools("claude", router, self.queue, self.intake, execution=execution,
                                 state_root=str(self.root / "state"))

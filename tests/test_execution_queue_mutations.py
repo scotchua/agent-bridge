@@ -11,7 +11,6 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
-from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -41,7 +40,7 @@ class QueueMutationTests(unittest.TestCase):
         return self.queue.submit(**values)
 
     def submit_at(self, job_number, submitted_at, **changes):
-        with mock.patch.object(eq, "random_hex_id", return_value=UUID(int=job_number).hex), \
+        with mock.patch.object(eq, "random_hex_id", return_value=f"{job_number:032x}"), \
                 mock.patch.object(self.queue, "clock", return_value=submitted_at):
             return self.submit(item_id=f"item-{job_number}", **changes)["job_id"]
 
