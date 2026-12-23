@@ -76,8 +76,9 @@ XCODE_LICENSE_PLIST = PurePosixPath("/Library/Preferences/com.apple.dt.Xcode.pli
 # Homebrew on Apple silicon. On Intel it lives in /usr/local, which the /usr
 # grant already covers.
 HOMEBREW = Path("/opt/homebrew")
-# The Homebrew packages its Pythons load libraries from.
-HOMEBREW_PYTHON_LIBRARIES = ("expat", "libb2", "mpdecimal", "openssl@3", "readline", "sqlite", "xz", "zstd")
+# The Homebrew packages its Pythons load libraries from, and OpenSSL, whose
+# package name carries its version: openssl@3 for Python 3.12, openssl@4 for 3.14.
+HOMEBREW_PYTHON_LIBRARIES = ("expat", "libb2", "mpdecimal", "readline", "sqlite", "xz", "zstd")
 
 
 def homebrew_python_read_roots() -> list[Path]:
@@ -95,7 +96,9 @@ def homebrew_python_read_roots() -> list[Path]:
                         r"/Frameworks/Python\.framework/Versions/\1", str(prefix)):
         raise VerifyPolicyError(MESSAGE_HOMEBREW_PYTHON)
     roots = [prefix]
-    for name in HOMEBREW_PYTHON_LIBRARIES:
+    openssl = sorted(path.name for path in (HOMEBREW / "opt").glob("openssl@*")
+                     if re.fullmatch(r"openssl@[0-9]+", path.name))
+    for name in (*HOMEBREW_PYTHON_LIBRARIES, *openssl):
         library = (HOMEBREW / "opt" / name / "lib").resolve()
         if library.is_dir() and library.name == "lib" and library.parent.parent == cellar / name:
             roots.append(library)

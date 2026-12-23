@@ -285,15 +285,17 @@ class HomebrewPythonTests(unittest.TestCase):
             return verify_policy.homebrew_python_read_roots()
 
     def test_normal_layout_adds_that_python_and_its_named_libraries_only(self):
-        openssl, sqlite = self.package("openssl@3"), self.package("sqlite")
-        self.package("node")
+        sqlite, openssl3, openssl4 = map(self.package, ("sqlite", "openssl@3", "openssl@4"))
+        for name in ("node", "openssl", "openssl@4-private", "openssl@x"):
+            self.package(name)
         opt_python = self.brew / "opt" / "python@3.12"
         opt_python.symlink_to(self.cellar / "python@3.12/3.12.16_1", target_is_directory=True)
         prefix = opt_python / "Frameworks/Python.framework/Versions/3.12"
-        self.assertEqual(self.roots(prefix), [self.python, openssl, sqlite])
+        self.assertEqual(self.roots(prefix), [self.python, sqlite, openssl3, openssl4])
 
     def test_a_library_link_that_leads_elsewhere_adds_nothing(self):
         self.package("openssl@3", self.brew.parent / "private")
+        self.package("openssl@4", self.cellar / "openssl@3" / "3.6.4")
         self.package("xz", self.cellar)
         self.package("sqlite", self.cellar / "node" / "24.1")
         self.assertEqual(self.roots(self.python), [self.python])
