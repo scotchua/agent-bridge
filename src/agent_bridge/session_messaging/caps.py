@@ -63,3 +63,9 @@ class Caps:
             self.audit.append('cap_refuse', hashlib.sha256(thread.encode()).hexdigest(), reason)
             return False
         return True
+
+    def release(self, thread, session):
+        """Give back the latest reservation of a wake that never started."""
+        with sqlite3.connect(self.path, timeout=30) as db:
+            db.execute('DELETE FROM reservations WHERE rowid = (SELECT MAX(rowid) FROM reservations '
+                       'WHERE thread=? AND session=?)', (thread, session))

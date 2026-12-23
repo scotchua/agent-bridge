@@ -42,8 +42,12 @@ def assert_supported(schema: Any, path: str = "$") -> None:
         raise SchemaSupportError(f"{path}: unsupported schema keywords {unknown}")
     if "type" in schema:
         t = schema["type"]
-        if not isinstance(t, str) or t not in _TYPE_MAP and t not in ("number", "integer"):
-            raise SchemaSupportError(f"{path}: unsupported type {t!r}")
+        # A list names alternative types, such as ["string", "null"]. Each
+        # keyword still applies only to instances of its own kind.
+        names = t if isinstance(t, list) and t and len(set(map(str, t))) == len(t) else [t]
+        for name in names:
+            if not isinstance(name, str) or name not in _TYPE_MAP and name not in ("number", "integer"):
+                raise SchemaSupportError(f"{path}: unsupported type {t!r}")
     for name, sub in (schema.get("properties") or {}).items():
         assert_supported(sub, f"{path}.{name}")
     if "items" in schema:
@@ -89,6 +93,18 @@ class _ValidationState:
         return len(self.errors) >= MAX_VIOLATIONS
 
 
+def _is_type(instance: Any, t: str) -> bool:
+    if t == "integer":
+        return isinstance(instance, int) and not isinstance(instance, bool)
+    if t == "number":
+        return isinstance(instance, (int, float)) and not isinstance(instance, bool)
+    if t == "string":
+        return isinstance(instance, str)
+    if t == "boolean":
+        return isinstance(instance, bool)
+    return isinstance(instance, _TYPE_MAP[t]) and not (t == "object" and isinstance(instance, bool))
+
+
 def _validate(instance: Any, schema: Any, path: str,
               state: _ValidationState) -> None:
     """Add human-readable structural violations to *state*.
@@ -103,19 +119,7 @@ def _validate(instance: Any, schema: Any, path: str,
     t = schema.get("type")
 
     if t is not None:
-        if t == "integer":
-            ok = isinstance(instance, int) and not isinstance(instance, bool)
-        elif t == "number":
-            ok = isinstance(instance, (int, float)) and not isinstance(instance, bool)
-        elif t == "string":
-            ok = isinstance(instance, str)
-        elif t == "boolean":
-            ok = isinstance(instance, bool)
-        else:
-            expected = _TYPE_MAP[t]
-            ok = isinstance(instance, expected)
-            if t == "object" and isinstance(instance, bool):
-                ok = False
+        ok = any(_is_type(instance, name) for name in (t if isinstance(t, list) else [t]))
         if not ok:
             state.add(f"{path}: expected type {t}")
             return  # further checks would be meaningless

@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 import sqlite3
@@ -18,9 +19,22 @@ class SessionRecord:
     provider_start: str = ""
 
 
+def pid_absent(pid):
+    if os.name != 'posix':
+        return False  # signal 0 would end a Windows process
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
 class Registry:
-    def __init__(self, path, audit, verified_paths=(), *, process_info=lambda pid: None, approval_verifier=lambda reference: False, providers=None):
+    def __init__(self, path, audit, verified_paths=(), *, process_info=lambda pid: None, approval_verifier=lambda reference: False, providers=None, pid_absent=pid_absent):
         self.path, self.audit = Path(path), audit
+        self.pid_absent = pid_absent
         self.process_info, self.approval_verifier = process_info, approval_verifier
         self.providers = providers if providers is not None else {'claude': ('read', {'read', 'write'}), 'codex': ('read-only', {'read-only', 'workspace-write'})}
         self.verified_paths = frozenset(verified_paths)
@@ -71,12 +85,28 @@ class Registry:
             return False
         try:
             with sqlite3.connect(self.path) as db:
+                db.execute('BEGIN IMMEDIATE')
+                old = db.execute('SELECT provider_pid, provider_start FROM sessions WHERE provider=? AND session_id=?', (record.provider, record.session_id)).fetchone()
+                # A resumed session is a new process under the same id. Its old
+                # row would block it from opting out, so replace it, opted out,
+                # once that process has ended.
+                if old and self._ended(*old):
+                    db.execute('DELETE FROM sessions WHERE provider_pid=? AND provider_start=?', old)
                 db.execute('INSERT INTO sessions(provider,session_id,provider_pid,hook_pid,launch_path,cwd,provider_start,ceiling,act,wake_tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)', (record.provider, record.session_id, record.provider_pid, record.hook_pid, record.launch_path, record.cwd, record.provider_start, self.providers[record.provider][0], '[]'))
         except sqlite3.IntegrityError:
             self.audit.append('registration_refuse', digest, 'duplicate')
             return False
         self.audit.append('registration_accept', digest)
         return True
+
+    def _ended(self, pid, start):
+        try:
+            current = self.process_info(pid)
+        except Exception:
+            return False
+        # No details can mean a live process that could not be read, so only
+        # the kernel's word that the pid is gone counts as an exit.
+        return self.pid_absent(pid) if current is None else current != start
 
     def lookup_session_by_pid(self, pid):
         with sqlite3.connect(self.path) as db:

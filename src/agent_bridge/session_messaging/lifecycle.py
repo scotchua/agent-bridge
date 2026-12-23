@@ -209,10 +209,17 @@ class Lifecycle:
             # S1R-37: durable record that a wake reached launching, so a wake
             # that never launched is known to have no process to scan.
             db.execute('CREATE TABLE IF NOT EXISTS launched_wakes (wake TEXT PRIMARY KEY)')
+            # Launches whose runner has not yet reached process creation.
+            db.execute('CREATE TABLE IF NOT EXISTS unspawned_wakes (wake TEXT PRIMARY KEY)')
             if not db.execute("SELECT 1 FROM lifecycle_meta WHERE key='accounting_schema'").fetchone():
                 db.execute("INSERT OR IGNORE INTO accounting_pending SELECT wake, 'unknown' FROM wakes WHERE state IN ('running', 'launching', 'ended', 'cleaned')")
                 db.execute("INSERT OR IGNORE INTO launched_wakes SELECT wake FROM wakes WHERE state IN ('running', 'launching', 'ended', 'cleaned')")
                 db.execute("INSERT INTO lifecycle_meta VALUES ('accounting_schema', '1')")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='started_wakes'").fetchone():
+                # An older store cannot tell a start from an intent, so its
+                # messages stay delivered rather than run twice.
+                db.execute('CREATE TABLE started_wakes AS SELECT wake FROM launched_wakes')
+                db.execute('CREATE UNIQUE INDEX started_wake ON started_wakes(wake)')
         self.recover()
 
     def close(self):
@@ -259,7 +266,9 @@ class Lifecycle:
             if cur.rowcount != 1:
                 raise ValueError('Wake is not registered')
 
-    def launching(self, wake, provider):
+    def launching(self, wake, provider, reports_spawn=False):
+        """reports_spawn: the runner promises to call spawning() before it
+        creates a process. Until then, a crash is known to have left none."""
         with sqlite3.connect(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
             cur = db.execute("UPDATE wakes SET state='launching' WHERE wake=? AND state='running'", (wake,))
@@ -267,13 +276,36 @@ class Lifecycle:
                 return False
             db.execute('INSERT INTO accounting_pending VALUES (?,?)', (wake, provider))
             db.execute('INSERT OR IGNORE INTO launched_wakes VALUES (?)', (wake,))
+            if reports_spawn:
+                db.execute('INSERT OR IGNORE INTO unspawned_wakes VALUES (?)', (wake,))
         return True
+
+    def spawning(self, wake):
+        with sqlite3.connect(self.path) as db:
+            db.execute('DELETE FROM unspawned_wakes WHERE wake=?', (wake,))
+
+    def not_started(self, wake):
+        """Undo launching when it is certain that no process was created."""
+        with sqlite3.connect(self.path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("UPDATE wakes SET state='running' WHERE wake=? AND state='launching'", (wake,)).rowcount != 1:
+                raise ValueError('Wake is not launching')
+            db.execute('DELETE FROM accounting_pending WHERE wake=?', (wake,))
+            db.execute('DELETE FROM launched_wakes WHERE wake=?', (wake,))
+            db.execute('DELETE FROM unspawned_wakes WHERE wake=?', (wake,))
+
+    def was_started(self, wake):
+        """Whether the provider could have received the message. Its input is
+        withheld until launched() has committed this."""
+        with sqlite3.connect(self.path) as db:
+            return db.execute('SELECT 1 FROM started_wakes WHERE wake=?', (wake,)).fetchone() is not None
 
     def launched(self, wake):
         with sqlite3.connect(self.path) as db:
             cur = db.execute("UPDATE wakes SET state='running' WHERE wake=? AND state='launching'", (wake,))
             if cur.rowcount != 1:
                 raise ValueError('Wake is not launching')
+            db.execute('INSERT OR IGNORE INTO started_wakes VALUES (?)', (wake,))
 
     def hold_unconfirmed(self, wake):
         with sqlite3.connect(self.path) as db:
@@ -294,7 +326,7 @@ class Lifecycle:
     def finish(self, wake, outcome=None):
         if self._lock.closed:
             raise RuntimeError('Lifecycle is closed')
-        if outcome not in (None, 'reply_posted', 'reply_failed', 'cancelled', 'timed_out'):
+        if outcome not in (None, 'reply_posted', 'reply_failed', 'cancelled', 'timed_out', 'tool_denied'):
             raise ValueError('Invalid outcome')
         with sqlite3.connect(self.path) as db:
             row = db.execute('SELECT session,state FROM wakes WHERE wake=?', (wake,)).fetchone()
@@ -338,6 +370,7 @@ class Lifecycle:
                 self.accounting_done(wake)
             except Exception:
                 return self._fail(wake, session, 'usage_missing')
+        self._check_original(wake, session)
         try:
             self.branches.delete(wake)
             if not self.branches.verify_gone(wake):
@@ -350,6 +383,16 @@ class Lifecycle:
         self.audit.append('wake_release', hashlib.sha256(wake.encode()).hexdigest())
         return True
 
+    def _check_original(self, wake, session):
+        verify = getattr(self.branches, 'verify_original', None)
+        if verify is not None:
+            try:
+                unchanged = verify(wake)
+            except Exception:
+                unchanged = False
+            if not unchanged:
+                self._fail(wake, session, 'original_changed')
+
     def recover(self):
         if self._lock.closed:
             raise RuntimeError('Lifecycle is closed')
@@ -360,6 +403,10 @@ class Lifecycle:
             # Recheck known previously ended trees after a crash.
             with sqlite3.connect(self.path) as db:
                 db.execute("UPDATE wakes SET state='registered' WHERE wake=? AND state IN ('ended', 'cleaned')", (wake,))
+                unspawned = db.execute("SELECT 1 FROM unspawned_wakes JOIN wakes USING (wake) WHERE wake=? AND state='launching'", (wake,)).fetchone()
+            if unspawned:
+                # The crash came before any process: nothing ran or was billed.
+                self.not_started(wake)
             self.finish(wake)
         self.ready = True
 
@@ -408,6 +455,7 @@ class Lifecycle:
         remaining = [{'pid': p.pid, 'start': p.start, 'executable': p.executable} for p in found]
         if unverifiable:
             remaining = [{'unverifiable': 'no launch marker was recorded'}]
+        self._check_original(wake, row[0])
         self.branches.delete(wake)
         if not self.branches.verify_gone(wake):
             raise ValueError('Branch deletion unconfirmed')

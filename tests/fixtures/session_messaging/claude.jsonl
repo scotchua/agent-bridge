@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","session_id":"synthetic-session"}
+{"type":"assistant","message":{"id":"synthetic-first","content":[{"type":"tool_use","id":"synthetic-tool","name":"Read","input":{"file_path":"sample.txt"}}],"usage":{"input_tokens":2,"output_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":5}}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"synthetic-tool","content":"Sample data"}]}}
+{"type":"assistant","message":{"id":"synthetic-second","content":[{"type":"text","text":"Synthetic Claude reply"}],"usage":{"input_tokens":6,"output_tokens":7}}}
+{"type":"result","subtype":"success","is_error":false,"result":"Synthetic Claude reply","usage":{"input_tokens":8,"output_tokens":10,"cache_creation_input_tokens":4,"cache_read_input_tokens":5}}

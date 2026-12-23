@@ -3,14 +3,16 @@ import threading
 import unittest
 import sqlite3
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from agent_bridge.session_messaging.spawn import NotStarted
 from agent_bridge.session_messaging.audit import Audit, is_approval_evidence
 from agent_bridge.session_messaging.caps import Caps
 from agent_bridge.session_messaging.lifecycle import Lifecycle
 from agent_bridge.session_messaging.messages import MessageStore, WITHHELD
 from agent_bridge.session_messaging.registry import Registry, SessionRecord
 from agent_bridge.session_messaging.switches import Switches
+from agent_bridge.session_messaging.tracker import MarkerUnavailable
 from agent_bridge.session_messaging.wake import FakeAdapter, WakeCoordinator
 from agent_bridge.session_messaging.provenance import ProvenanceGate
 from test_session_messaging_s1_lifecycle import Processes, Branches
@@ -45,6 +47,13 @@ class WakeTests(unittest.TestCase):
         self.mid = self.messages.submit(self.sender, 'target', 'hello', 'internal', {'kind': 'message'}, thread='thread', kind='request')
 
     def deliver(self): return self.coordinator.deliver(self.mid, 'target')
+
+    def test_tool_denied_releases_the_wake_without_posting_a_reply(self):
+        self.adapter.wait = lambda handle, timeout: ('tool_denied', None, [None])
+        result = self.deliver()
+        self.assertEqual(result.outcome, 'tool_denied')
+        self.assertTrue(result.released)
+        self.assertIsNone(result.reply_id)
 
     def test_unknown_ownership_defers_without_delivery(self):
         self.coordinator.ownership = lambda target: 'unknown'
@@ -337,6 +346,191 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(self.deliver().outcome, 'refused')
         with sqlite3.connect(self.messages.path) as db:
             self.assertEqual(db.execute('SELECT delivered, held FROM messages WHERE id=?', (self.mid,)).fetchone(), (None, 1))
+
+    def test_cap_refusal_requeues_the_message(self):
+        self.coordinator.caps.check_and_consume = lambda *a: False
+        self.assertEqual(self.deliver().outcome, 'refused')
+        with sqlite3.connect(self.messages.path) as db:
+            self.assertEqual(db.execute('SELECT delivered, held FROM messages WHERE id=?', (self.mid,)).fetchone(), (None, None))
+
+    def delivered(self):
+        with sqlite3.connect(self.messages.path) as db:
+            return db.execute('SELECT delivered FROM messages WHERE id=?', (self.mid,)).fetchone()[0] is not None
+
+    def test_restart_requeues_a_message_no_provider_could_have_received(self):
+        """Crash at each real step of a launch: only a committed start counts."""
+        lifecycle = self.coordinator.lifecycle
+        steps = (lambda wake: lifecycle.running(wake), lambda wake: lifecycle.launching(wake, 'claude'),
+                 lambda wake: lifecycle.launched(wake))
+        for reached in range(len(steps) + 1):
+            with self.subTest(steps=reached):
+                wake = f'crashed-{reached}'
+                self.assertTrue(lifecycle.acquire(f'other-{reached}', wake))
+                self.assertIsNotNone(self.messages.mark_delivered(self.mid, 'target', wake=wake))
+                for step in steps[:reached]:
+                    step(wake)
+                self.messages.recover_undelivered(lifecycle.was_started)
+                self.assertEqual(self.delivered(), reached == len(steps))
+
+    def test_restart_releases_a_launch_that_never_reached_process_creation(self):
+        """Without a marker, only a runner that reports the spawn can prove it."""
+        lifecycle = self.coordinator.lifecycle
+        lifecycle.processes.find = Mock(side_effect=MarkerUnavailable('synthetic'))
+        for reports, spawning, released in ((True, False, True), (True, True, False), (False, False, False)):
+            with self.subTest(reports=reports, spawning=spawning):
+                wake = f'crashed-{reports}-{spawning}'
+                session = f'other-{reports}-{spawning}'
+                self.assertTrue(lifecycle.acquire(session, wake))
+                self.assertIsNotNone(self.messages.mark_delivered(self.mid, 'target', wake=wake))
+                lifecycle.running(wake)
+                self.assertTrue(lifecycle.launching(wake, 'claude', reports))
+                if spawning:
+                    lifecycle.spawning(wake)
+                lifecycle.recover()
+                self.messages.recover_undelivered(lifecycle.was_started)
+                self.assertFalse(self.delivered())
+                self.assertEqual(lifecycle.active_wakes(session), [] if released else [wake])
+                self.assertEqual(lifecycle.acquire(session, wake + '-next'), released)
+
+    def test_failed_audit_write_leaves_the_message_queued(self):
+        append = self.audit.append
+        for event in ('message_deliver', 'cap'):
+            with self.subTest(event=event):
+                def fail(name, *args, **kwargs):
+                    if name == event:
+                        raise OSError('synthetic audit failure')
+                    return append(name, *args, **kwargs)
+                broken = (patch.object(self.audit, 'append', fail) if event == 'message_deliver' else
+                          patch.object(self.coordinator.caps, 'check_and_consume', side_effect=OSError('synthetic')))
+                with broken:
+                    self.deliver()
+                self.assertIsNone(self.adapter.prompt)
+                self.assertFalse(self.delivered())
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+
+    def test_launch_that_creates_no_process_requeues_and_releases(self):
+        self.adapter.start = Mock(side_effect=NotStarted('synthetic'))
+        result = self.deliver()
+        self.assertEqual((result.outcome, result.released), ('refused', True))
+        self.assertFalse(self.delivered())
+        self.assertTrue(self.switches.is_enabled('target'))
+        self.assertEqual(self.coordinator.lifecycle.active_wakes(), [])
+        self.assertIsNone(self.coordinator.ledger.shutoff_reason('target'))
+        del self.adapter.start
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+
+    def test_a_wake_that_never_started_uses_no_quota(self):
+        self.coordinator.caps = Caps(Path(self.lifecycle.path).parent/'unstarted', self.audit, {'thread': 1})
+        self.adapter.start = Mock(side_effect=NotStarted('synthetic'))
+        for _ in range(3):
+            self.assertEqual(self.deliver().outcome, 'refused')
+        self.assertEqual(self.adapter.start.call_count, 3)
+        del self.adapter.start
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+        # The one that ran did use it.
+        self.assertEqual(self.coordinator.caps.blocked_threads(), ['thread'])
+
+    def held(self):
+        with sqlite3.connect(self.messages.path) as db:
+            return db.execute('SELECT held FROM messages WHERE id=?', (self.mid,)).fetchone()[0] == 1
+
+    def test_stop_during_a_failed_launch_holds_the_message(self):
+        """S1R-36: the stop cannot hold it itself while it is marked delivered."""
+        for error in (NotStarted('synthetic'), RuntimeError('synthetic')):
+            with self.subTest(error=type(error).__name__):
+                self.switches.set_session('target', True, 'yes')
+                self.messages.release_held('target')
+
+                def start(*args):
+                    self.switches.set_session('target', False)
+                    self.assertEqual(self.messages.hold(target='target'), 0)
+                    raise error
+                self.adapter.start = start
+                self.assertEqual(self.deliver().outcome, 'refused')
+                self.assertFalse(self.delivered())
+                self.assertTrue(self.held())
+
+    def test_shutoff_after_a_failed_launch_holds_the_message(self):
+        self.adapter.start = Mock(side_effect=RuntimeError('synthetic'))
+        self.assertEqual(self.deliver().outcome, 'refused')
+        self.assertFalse(self.switches.is_enabled('target'))
+        self.assertFalse(self.delivered())
+        self.assertTrue(self.held())
+
+    def test_restart_holds_a_requeued_message_of_a_stopped_session(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                self.assertIsNotNone(self.messages.mark_delivered(self.mid, 'target', wake=f'crashed-{enabled}'))
+                self.switches.set_session('target', enabled, 'yes')
+                WakeCoordinator(self.registry, self.messages, self.lifecycle, self.caps, self.switches,
+                                self.adapter, self.audit, provenance=self.coordinator.provenance)
+                self.assertFalse(self.delivered())
+                self.assertIs(self.held(), not enabled)
+
+    def test_a_watcher_that_cannot_start_requeues_the_message(self):
+        handle = object()
+        self.adapter.start = Mock(return_value=handle)
+        self.adapter.abandon, self.adapter.wait = Mock(), Mock()
+        self.coordinator.bind = Mock()
+        self.coordinator.cancel_path = self.lifecycle.path
+        with patch.object(self.coordinator, '_cancel_pending', return_value=False), \
+                patch.object(self.coordinator, '_launch_gate', return_value=False), \
+                patch('agent_bridge.session_messaging.wake.threading.Thread.start',
+                      side_effect=RuntimeError('synthetic')):
+            self.assertEqual(self.deliver().outcome, 'refused')
+        self.adapter.wait.assert_not_called()
+        self.adapter.abandon.assert_called_once_with(handle)
+        self.assertFalse(self.delivered())
+
+    def test_a_failed_launch_ends_its_watcher(self):
+        self.adapter.start = Mock(return_value=object())
+        self.adapter.abandon = Mock()
+        self.coordinator.bind = Mock()
+        self.coordinator.cancel_path = self.lifecycle.path
+        done = []
+        with patch.object(self.coordinator, '_cancel_pending', return_value=False), \
+                patch.object(self.coordinator, '_launch_gate', return_value=False), \
+                patch.object(self.coordinator, '_watch_cancel',
+                             side_effect=lambda wake, session, event: done.append(event.wait(10))), \
+                patch.object(self.lifecycle, 'launched', side_effect=OSError('synthetic')):
+            self.assertEqual(self.deliver().outcome, 'refused')
+        self.assertEqual(done, [True])
+        self.assertFalse(self.delivered())
+
+    def test_every_adapter_can_abandon_a_child(self):
+        from agent_bridge.session_messaging.adapters import ClaudeAdapter, CodexAdapter, ProviderAdapters
+        for build in (lambda runner: ClaudeAdapter('/tmp/synthetic', runner=runner),
+                      lambda runner: CodexAdapter('/tmp/synthetic', 'synthetic', runner=runner),
+                      lambda runner: ProviderAdapters({}, runner)):
+            runner, handle = Mock(), object()
+            build(runner).abandon(handle)
+            runner.abandon.assert_called_once_with(handle)
+
+    def test_a_waited_child_is_not_abandoned(self):
+        self.adapter.start = Mock(return_value=object())
+        self.adapter.abandon = Mock()
+        self.coordinator.bind = Mock()
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+        self.adapter.abandon.assert_not_called()
+
+    def test_a_launch_that_fails_after_creation_ends_the_child(self):
+        for step in ('launched', 'bind', 'unbindable', 'unmark'):  # a failed bind keeps the session held
+            with self.subTest(step=step):
+                self.setUp()
+                handle = object()
+                self.adapter.start = Mock(return_value=handle)
+                self.adapter.abandon = Mock()
+                self.coordinator.bind = (None if step == 'unbindable' else
+                                         Mock(side_effect=OSError('synthetic') if step == 'bind' else None))
+                unmark = Mock(side_effect=OSError('synthetic')) if step == 'unmark' else self.messages.unmark
+                with patch.object(self.lifecycle, 'launched', side_effect=OSError('synthetic')), \
+                        patch.object(self.messages, 'unmark', unmark):
+                    result = self.deliver()
+                self.adapter.abandon.assert_called_once_with(handle)
+                if step == 'unmark':
+                    continue  # restart recovery requeues the message
+                self.assertEqual((result.outcome, result.released), ('refused', step == 'launched'))
+                self.assertFalse(self.delivered())
 
     def test_manual_read_during_preparation_is_not_undone(self):
         """S1R-3 (Codex r4): a person's read during preparation wins; the wake defers."""

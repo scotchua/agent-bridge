@@ -1,6 +1,8 @@
-"""Offline launch descriptions. These adapters do not enable a wake route."""
+"""Provider launch descriptions for verified wake routes."""
 from dataclasses import dataclass
 import os
+
+from .wake_hook_client import CLAUDE_READ_TOOLS
 
 
 # Launch.env is the COMPLETE wake environment. Only these names pass through
@@ -25,6 +27,9 @@ class Launch:
     env: dict[str, str]
     cwd: str
     stdin: str
+    provider: str | None = None
+    session: object = None
+    shared: tuple = ()  # set by the runner from the operator's folder list
 
 
 class CodexAdapter:
@@ -37,21 +42,22 @@ class CodexAdapter:
         return Launch(('codex', 'exec', 'resume', session_record.session_id,
                        '-m', self.model, '-c', 'sandbox_mode="danger-full-access"',
                        '-c', 'approval_policy="never"', '--json', '-'),
-                      launch_env({'CODEX_HOME': self.home}, allowed_overrides=('CODEX_HOME',)), session_record.cwd, prompt)
+                      launch_env({'CODEX_HOME': self.home}, allowed_overrides=('CODEX_HOME',)), session_record.cwd, prompt, 'codex', session_record)
 
     def start(self, wake_id, session_record, prompt, ceiling):
         launch = self.build(session_record, prompt, ceiling)
         if self.runner is None or not hasattr(self.runner, 'start'):
             raise RuntimeError('wakes unavailable: launch not verified')
-        return self.runner.start(launch)
+        return self.runner.start(launch, wake_id)
 
     def wait(self, handle, timeout):
-        outcome, reply = self.runner.wait(handle, timeout)
-        return outcome, reply, [None]
+        return self.runner.wait(handle, timeout)
+
+    def abandon(self, handle):
+        self.runner.abandon(handle)
 
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
-        # Launch verification, hook checks, R16 accounting and lifecycle tracking
-        # are not implemented. A runner here is an offline test double only.
+        # Legacy callable contract for offline tests.
         if self.runner is None:
             raise RuntimeError('Codex wakes unavailable: launch not verified')
         outcome, reply = self.runner(self.build(session_record, prompt, ceiling), timeout)
@@ -66,35 +72,40 @@ CLAUDE_CREDENTIAL_READ_DENY = ('~/.claude/.credentials.json',)
 
 
 class ClaudeAdapter:
-    def __init__(self, wake_dir, *, real_config_verified=False, runner=None):
-        # wake_dir: the unique wake-owned cwd (R11-1a); the fork lands in the
-        # projects subdirectory that path maps to.
+    def __init__(self, wake_dir, *, real_config_verified=False, runner=None, model=None):
+        # The runner uses the private per-wake branch under this directory.
         self.wake_dir, self.real_config_verified, self.runner = (
             str(wake_dir), real_config_verified, runner)
+        self.model = model
 
     def build(self, session_record, prompt, ceiling):
-        if not self.real_config_verified:
-            # Stays False until R11-1 (a)-(e) are measured and reviewed; the
-            # flag is not evidence.
+        verified = self.real_config_verified
+        if (verified() if callable(verified) else verified) is not True:
             raise RuntimeError('Claude wakes unavailable: real config unverified')
         if session_record.provider != 'claude' or ceiling != 'read':
             raise ValueError('unsupported Claude wake')
-        return Launch(('claude', '-p', '--resume', session_record.session_id,
-                       '--fork-session', '--add-dir', session_record.cwd,
+        return Launch(('claude', '-p', '--no-session-persistence', '--add-dir', session_record.cwd,
+                       # One token: the macOS process reader refuses an empty
+                       # argument, so a bare '' would hide the wake process.
+                       '--setting-sources=', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+                       '--tools', ','.join(sorted(CLAUDE_READ_TOOLS)),
                        '--allowedTools', 'Read,Grep,Glob',
                        '--disallowedTools', 'Bash,Edit,Write,NotebookEdit,Agent,Task',
-                       '--output-format', 'stream-json', '--', prompt),
-                      launch_env(allowed_overrides=()), self.wake_dir, '')
+                       *(('--model', self.model) if self.model is not None else ()),
+                       '--output-format', 'stream-json', '--verbose'),
+                      launch_env(allowed_overrides=()), self.wake_dir, prompt, 'claude', session_record)
 
     def start(self, wake_id, session_record, prompt, ceiling):
         launch = self.build(session_record, prompt, ceiling)
         if self.runner is None or not hasattr(self.runner, 'start'):
             raise RuntimeError('wakes unavailable: launch not verified')
-        return self.runner.start(launch)
+        return self.runner.start(launch, wake_id)
 
     def wait(self, handle, timeout):
-        outcome, reply = self.runner.wait(handle, timeout)
-        return outcome, reply, [None]
+        return self.runner.wait(handle, timeout)
+
+    def abandon(self, handle):
+        self.runner.abandon(handle)
 
     def run(self, wake_id, session_record, prompt, ceiling, timeout=1200):
         launch = self.build(session_record, prompt, ceiling)
@@ -102,3 +113,26 @@ class ClaudeAdapter:
             raise RuntimeError('Claude wakes unavailable: launch not verified')
         outcome, reply = self.runner(launch, timeout)
         return outcome, reply, [None]
+
+
+class ProviderAdapters:
+    def __init__(self, adapters, runner):
+        self.adapters, self.runner = adapters, runner
+
+    def build(self, session_record, prompt, ceiling):
+        return self.adapters[session_record.provider].build(session_record, prompt, ceiling)
+
+    def start(self, wake_id, session_record, prompt, ceiling):
+        return self.adapters[session_record.provider].start(wake_id, session_record, prompt, ceiling)
+
+    def prepare(self, wake_id, session_record, prompt, ceiling):
+        return self.runner.prepare(self.build(session_record, prompt, ceiling), wake_id)
+
+    def start_prepared(self, prepared):
+        return self.runner.start_prepared(prepared)
+
+    def abandon(self, handle):
+        self.runner.abandon(handle)
+
+    def wait(self, handle, timeout):
+        return self.runner.wait(handle, timeout)

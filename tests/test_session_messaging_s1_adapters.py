@@ -21,8 +21,9 @@ class AdaptersTest(unittest.TestCase):
             ClaudeAdapter('/tmp/wake').build(self.record('claude'), 'x', 'read')
         adapter = ClaudeAdapter('/tmp/wake', real_config_verified=True)
         launch = adapter.build(self.record('claude'), 'x', 'read')
-        self.assertIn('--fork-session', launch.argv)
-        self.assertEqual(launch.argv[-2:], ('--', 'x'))
+        self.assertEqual(launch.argv[:2], ('claude', '-p'))
+        self.assertFalse({'--resume', '--continue', '--session-id', '--fork-session', 'abc'}.intersection(launch.argv))
+        self.assertEqual(launch.stdin, 'x')
         # Real config: no config-dir override, no copied login.
         self.assertNotIn('CLAUDE_CONFIG_DIR', launch.env)
         # Runs from the wake-owned dir; original tree only via --add-dir.

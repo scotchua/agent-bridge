@@ -114,6 +114,28 @@ class TrackerTests(unittest.TestCase):
         self.assertFalse(self.tree.confirm_none_survive('wake'))
         self.assertEqual(self.signals, [])
 
+    def test_confirmation_outlasts_a_passing_process_but_not_a_survivor(self):
+        del self.procs[10]
+        self.tree.marker_source.matches = lambda pid, marker: None  # cannot be told apart
+        self.add(12, 1, marked=False)
+        scans = []
+
+        def exits_after_the_first_look():
+            scans.append(1)
+            if len(scans) == 1:
+                del self.procs[12]
+            elif len(scans) == 2:
+                self.add(13, 1, marked=False)  # breaks the first clean scan
+            elif len(scans) == 3:
+                del self.procs[13]
+
+        self.on_sleep = exits_after_the_first_look
+        self.assertTrue(self.tree.confirm_none_survive('wake'))
+        self.assertEqual(len(scans), 4)
+        self.on_sleep = lambda: None
+        self.add(14, 1, marked=False)
+        self.assertFalse(self.tree.confirm_none_survive('wake'))
+
     def test_confirmation_requires_two_clean_scans(self):
         del self.procs[10]
         self.on_sleep = lambda: self.add(10, 1)
