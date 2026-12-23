@@ -145,7 +145,7 @@ def _run(argv:list[str],*,cwd:Path,env:dict[str,str],timeout:int,input_bytes:byt
     r=runner.run(argv,cwd=str(cwd),env=env,stdin_data=(input_bytes or b"").decode("utf-8"),timeout=timeout,
                  grace=2,stdout_cap=MAX_STREAM_BYTES,stderr_cap=MAX_STREAM_BYTES,**live)
     if r.spawn_failed: raise TaskError(_spawn_detail(argv))
-    if r.aborted: raise StreamStopped(r.abort_detail,r.stdout,r.stderr)
+    if line_check is not None and r.aborted: raise StreamStopped(r.abort_detail,r.stdout,r.stderr)
     if r.timed_out: raise TaskError(f"command timed out after {timeout}s")
     if r.cap_exceeded: raise TaskError("command output exceeded bounded capture")
     if r.descendant_held_pipes: raise TaskError("command output stream did not close")
