@@ -396,7 +396,14 @@ def execute(job_dir: str) -> int:
             if category is ErrorCategory.PEER_MODEL_UNAVAILABLE and outcome.notes.get("model_rejection"):
                 from . import drift
                 rejection = outcome.notes["model_rejection"]
-                if peer == "codex" and (resume or not request.get("job_time_reresolved")):
+                # A model picked for this one consultation says nothing about the
+                # configured one, so its rejection must not retire that setting.
+                if request.get("model_choice"):
+                    from . import model_rejection_memory
+                    model_rejection_memory.record(rejection, cfg.state_root)
+                    if resume:
+                        category = ErrorCategory.MODEL_RETIRED_START_NEW
+                elif peer == "codex" and (resume or not request.get("job_time_reresolved")):
                     try:
                         state = drift.note_job_time_rejection(cfg, rejection["model"])
                     except (OSError, ValueError, TypeError, RecursionError, TimeoutError):

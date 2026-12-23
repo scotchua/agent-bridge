@@ -119,8 +119,34 @@ class SelectionTests(unittest.TestCase):
                 with self.subTest(kind=kind, difficulty=difficulty):
                     self.assertEqual(self.select_profile("claude", None, kind, difficulty),
                                      ((claude, tier, None), effort))
+                    # These older families have no visual model, and the choice says so.
+                    note = ("no eligible model for gpt-terra, gpt-sol"
+                            if kind == "visual" and difficulty != "named_risk" else None)
                     self.assertEqual(self.select_profile("codex", models, kind, difficulty),
-                                     ((codex, tier, None), effort))
+                                     ((codex, tier, note), effort))
+
+    def test_current_codex_families_cover_every_profile(self):
+        # Names as the Codex CLI listed them in December 2026, newest first.
+        models = catalog(**{slug: ["low", "medium", "high"] for slug in (
+            "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-reserve", "gpt-6.1-terra", "gpt-6.1-sol",
+            "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "codex-auto-review")})
+        selection = config.build_effective().dispatch_selection
+        family = {"lookup": "gpt-6-luna", "production": "gpt-6.2-sol", "review": "gpt-6.2-sol",
+                  "visual": "gpt-6.1-terra", "design": "gpt-6.3-astra"}
+        for kind in config.WORK_KINDS:
+            for difficulty in config.DIFFICULTIES:
+                expected = "gpt-6.3-astra" if difficulty == "named_risk" else family[kind]
+                with self.subTest(kind=kind, difficulty=difficulty):
+                    choice, _ = self.select_profile("codex", models, kind, difficulty)
+                    self.assertEqual((choice[0], choice[2]), (expected, None))
+                    # With the top family reserved, the work still gets a model.
+                    key = f"{kind}.{difficulty}"
+                    tier, effort = selection["table"][key]
+                    held = model_resolver.auto_model(
+                        "codex", tier, effort, selection["candidates"]["codex"], catalog=models, excluded=(),
+                        reserved=lambda slug: "astra" if "astra" in slug else None,
+                        profile_candidates=selection["profile_candidates"]["codex"].get(key))
+                    self.assertEqual(held[0], "gpt-6.2-sol" if "astra" in expected else expected)
 
     def test_unconfigured_profiles_keep_legacy_selection(self):
         with tempfile.TemporaryDirectory() as root:

@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import claude_token, consultation_hold, envelope, preflight, provenance, receipts, registry, send_binding, store
+from . import claude_token, consultation_hold, consultation_model, envelope, preflight, provenance, receipts, registry, send_binding, store
 from .config import Config, PEERS, canonical_uuid
 from .errors import BrokerError, ErrorCategory, hint, is_retryable, category_from_status
 
@@ -54,7 +54,7 @@ def _record_peer(record: dict[str, Any]) -> str | None:
 
 HANDOFF_FIELDS = {"preparation_dir", "clearance_sha256"}
 START_FIELDS = {"prompt", "source_classification", "label", "local_first", "exception_id",
-                "research"} | HANDOFF_FIELDS
+                "research", "named_risk"} | HANDOFF_FIELDS
 CONTINUE_FIELDS = START_FIELDS | {"conversation_id"}
 
 #: local_first.bypass's closed vocabulary (design section 2.8).
@@ -155,6 +155,9 @@ def _validate_common(cfg: Config, args: dict[str, Any], allowed: set[str],
             raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
         if len(label) > cfg.limit("label_max_chars"):
             raise BrokerError(ErrorCategory.INPUT_TOO_LARGE)
+
+    if "named_risk" in args and not consultation_model.valid_reason(args["named_risk"]):
+        raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
 
     # U3: names one operator-approved identifier exception file; the worker
     # checks it against the exact bytes it sends.
@@ -700,6 +703,8 @@ def start(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = 
     if failure is not None and not failure.get("hold"):
         return failure
     cfg.load_schema()
+    named_risk = "named_risk" in args
+    choice = consultation_model.choose(cfg, peer) if named_risk else None
 
     job_id = str(uuid.uuid4())
     workspace = store.secure_mkdir(cfg.workspace(peer, conversation_id))
@@ -735,9 +740,11 @@ def start(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = 
                 "active_job_claimed_at": store.utc_now(),
                 "created_at": store.utc_now(),
                 "updated_at": store.utc_now(),
+                # Later turns stay on the model this conversation started with.
+                **({"model_choice": choice} if choice else {}),
             })
             _prepare_job(cfg, caller, peer, conversation_id, job_id, args, resume=False,
-                         budget_started=budget_started, client_info=client_info)
+                         budget_started=budget_started, client_info=client_info, choice=choice)
             if failure and failure.get("hold"):
                 consultation_hold.mark(cfg, job_id, peer, caller=caller)
     except BrokerError as exc:
@@ -748,9 +755,13 @@ def start(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = 
     if failure and failure.get("hold"):
         consultation_hold.schedule_waiter(cfg, job_id, peer, caller=caller)
         return ok_response(job_id=job_id, conversation_id=conversation_id, peer=peer,
-                           status=f"waiting_on_dependency:{peer}:consultation")
+                           status=f"waiting_on_dependency:{peer}:consultation",
+                           **({"note": consultation_model.note(peer, choice)} if named_risk else {}))
     try:
-        return _dispatch(cfg, peer, conversation_id, job_id)
+        response = _dispatch(cfg, peer, conversation_id, job_id)
+        if named_risk:
+            response["note"] = consultation_model.note(peer, choice) + " " + response["note"]
+        return response
     except BaseException:
         _release_quietly(cfg, conversation_id, job_id)
         raise
@@ -778,6 +789,10 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | Non
     failure = _request_preflight(cfg, peer, args["prompt"], budget_started)
     if failure is not None and not failure.get("hold"):
         return failure
+    choice = conversation.get("model_choice")
+    named_risk = "named_risk" in args or choice is not None
+    if named_risk and choice is None:
+        choice = consultation_model.choose(cfg, peer)
 
     # Global admission and the per-conversation claim are separate concerns:
     # the gate serialises the concurrency count across processes, the claim
@@ -793,8 +808,10 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | Non
                 timeout=min(10.0, max(0.0, deadline - time.monotonic())),
                 client_derived=_client_derived(args), research=research,
             )
+            if choice and conversation.get("model_choice") != choice:
+                registry.update_conversation(cfg, conversation_id, model_choice=choice)
             _prepare_job(cfg, caller, peer, conversation_id, job_id, args, resume=True,
-                         budget_started=budget_started, client_info=client_info)
+                         budget_started=budget_started, client_info=client_info, choice=choice)
             if failure and failure.get("hold"):
                 consultation_hold.mark(cfg, job_id, peer, caller=caller)
     except BrokerError as exc:
@@ -805,9 +822,13 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | Non
     if failure and failure.get("hold"):
         consultation_hold.schedule_waiter(cfg, job_id, peer, caller=caller)
         return ok_response(job_id=job_id, conversation_id=conversation_id, peer=peer,
-                           status=f"waiting_on_dependency:{peer}:consultation")
+                           status=f"waiting_on_dependency:{peer}:consultation",
+                           **({"note": consultation_model.note(peer, choice)} if named_risk else {}))
     try:
-        return _dispatch(cfg, peer, conversation_id, job_id)
+        response = _dispatch(cfg, peer, conversation_id, job_id)
+        if named_risk:
+            response["note"] = consultation_model.note(peer, choice) + " " + response["note"]
+        return response
     except BaseException:
         _release_quietly(cfg, conversation_id, job_id)
         raise
@@ -865,6 +886,7 @@ def _prepare_job(
     cfg: Config, caller: str, peer: str, conversation_id: str,
     job_id: str, args: dict[str, Any], *, resume: bool,
     budget_started: float | None = None, client_info: dict[str, str] | None = None,
+    choice: dict[str, str] | None = None,
 ) -> str:
     """Write the request and the first status. Runs inside the admission gate."""
     handoff = None
@@ -888,7 +910,8 @@ def _prepare_job(
     # The snapshot also makes the config auditable: a job records exactly what
     # it ran under, not a path whose contents may since have changed.
     snapshot_path = os.path.join(job_dir, "config.snapshot.json")
-    store.atomic_write_json(snapshot_path, cfg.raw)
+    store.atomic_write_json(
+        snapshot_path, consultation_model.apply(cfg.raw, peer, choice) if choice else cfg.raw)
 
     request = {
         "job_id": job_id,
@@ -910,6 +933,10 @@ def _prepare_job(
     }
     if "exception_id" in args:
         request["exception_id"] = args["exception_id"]
+    if "named_risk" in args:
+        request["named_risk"] = args["named_risk"].strip()
+    if choice:
+        request["model_choice"] = choice
     if handoff is not None:
         request.update({key: args[key] for key in HANDOFF_FIELDS})
         request["redaction_handoff"] = handoff
