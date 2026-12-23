@@ -16,6 +16,7 @@ from typing import Any, Iterator
 
 class PosixPlatform:
     name = "posix"
+    can_hold_stdin = True
     supports_owner_only_permissions = True
 
     def set_owner_only_umask(self) -> None:
@@ -223,10 +224,11 @@ class PosixPlatform:
         stderr_cap: int,
         post_exit_drain_seconds: float,
         abort_on_stdout_line: Any,
+        hold_stdin: Any = None,
     ) -> tuple[base.StreamReadResult, bool, Any]:
         return self._read_streams_impl(
             proc, stdin_data, timeout, stdout_cap, stderr_cap, post_exit_drain_seconds,
-            abort_on_stdout_line=abort_on_stdout_line,
+            abort_on_stdout_line=abort_on_stdout_line, hold_stdin=hold_stdin,
         )
 
     def _read_streams_impl(
@@ -238,6 +240,7 @@ class PosixPlatform:
         stderr_cap: int,
         post_exit_drain_seconds: float,
         abort_on_stdout_line: Any = None,
+        hold_stdin: Any = None,
     ) -> tuple[base.StreamReadResult, bool, Any]:
         timed_out = False
         cap_exceeded = False
@@ -279,9 +282,10 @@ class PosixPlatform:
         try:
             register(proc.stdout, selectors.EVENT_READ, "stdout")
             register(proc.stderr, selectors.EVENT_READ, "stderr")
-            if pending:
+            held = bool(pending) and hold_stdin is not None
+            if pending and not held:
                 register(proc.stdin, selectors.EVENT_WRITE, "stdin")
-            elif proc.stdin is not None:
+            elif not pending and proc.stdin is not None:
                 try:
                     proc.stdin.close()
                 except (OSError, ValueError):
@@ -293,6 +297,14 @@ class PosixPlatform:
                 if time.monotonic() >= deadline:
                     timed_out = True
                     break
+                if held:
+                    answer = hold_stdin()
+                    if answer is True:
+                        held = False
+                        register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+                    elif answer:
+                        aborted, abort_detail = True, answer
+                        break
                 reading = any(
                     key.data in ("stdout", "stderr")
                     for key in selector.get_map().values()

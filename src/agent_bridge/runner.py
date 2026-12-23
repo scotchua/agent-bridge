@@ -97,6 +97,10 @@ def env_with_script_runtime(executable: str, env: dict[str, str]) -> dict[str, s
     return child
 
 
+def can_hold_stdin() -> bool:
+    return bool(getattr(platform, "can_hold_stdin", False))
+
+
 def run(
     argv: list[str],
     *,
@@ -110,6 +114,7 @@ def run(
     pgid_file: str | None = None,
     deadline: float | None = None,
     abort_on_stdout_line: Any = None,
+    hold_stdin: Any = None,
 ) -> RunResult:
     """Run a peer CLI with a fixed argv. Never a shell string.
 
@@ -121,6 +126,10 @@ def run(
     timeout includes termination grace and reaping. Grace is capped at half
     the budget so a short timeout still leaves time to execute the peer. An
     absolute monotonic deadline shares that budget with earlier invocations.
+
+    hold_stdin, when given with abort_on_stdout_line, is asked repeatedly
+    before anything is written to the peer: None keeps waiting, True sends
+    stdin_data, and anything else stops the run with that as abort_detail.
     """
     if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
         raise TypeError("argv must be a list of strings")
@@ -128,6 +137,8 @@ def run(
         # No silent fallback: a caller that asked for a live line check must
         # get one, so refuse before anything is spawned.
         raise RuntimeError("platform cannot enforce abort_on_stdout_line")
+    if hold_stdin is not None and (abort_on_stdout_line is None or not can_hold_stdin()):
+        raise RuntimeError("platform cannot hold stdin back")
     if not math.isfinite(timeout) or not math.isfinite(grace):
         raise ValueError("timeout and grace must be finite")
     started = time.monotonic()
@@ -257,7 +268,7 @@ def run(
             read, aborted, abort_detail = platform.read_streams_with_line_abort(
                 proc, stdin_data, read_timeout,
                 stdout_cap, stderr_cap, POST_EXIT_DRAIN_SECONDS,
-                guarded_check,
+                guarded_check, **({"hold_stdin": hold_stdin} if hold_stdin is not None else {}),
             )
         except BaseException:
             # The reader itself failed: kill and reap the peer before raising,
