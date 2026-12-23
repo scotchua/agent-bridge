@@ -61,12 +61,18 @@ def _blob(repo: Path, revision: str, path: str, env: dict[str, str]) -> str | No
     return result.stdout.decode().strip() if result.returncode == 0 else None
 
 
+def _resolve_commits(repo: Path, base: str, head: str, env: dict[str, str]) -> dict[str, str]:
+    base_sha = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}", env=env)
+    head_sha = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{head}^{{commit}}", env=env)
+    merge_base = _git(repo, "merge-base", base_sha, head_sha, env=env)
+    return {"base": base_sha, "head": head_sha, "merge_base": merge_base}
+
+
 def compute_range(repo: Path, base: str, head: str, *, env: dict[str, str] | None = None) -> dict[str, Any]:
     """Resolve one review range before Codex is allowed to inspect it."""
     env = env or codex_task._env()
-    base_sha = _git(repo, "rev-parse", "--verify", f"{base}^{{commit}}", env=env)
-    head_sha = _git(repo, "rev-parse", "--verify", f"{head}^{{commit}}", env=env)
-    merge_base = _git(repo, "merge-base", base_sha, head_sha, env=env)
+    commits = _resolve_commits(repo, base, head, env)
+    head_sha, merge_base = commits["head"], commits["merge_base"]
     tree = _git(repo, "rev-parse", f"{head_sha}^{{tree}}", env=env)
     # --name-only is used only after Git has resolved the revisions. Git paths
     # can contain newlines, so the NUL-delimited form is retained internally.
@@ -82,7 +88,7 @@ def compute_range(repo: Path, base: str, head: str, *, env: dict[str, str] | Non
     diff = codex_task._run(codex_task._git_argv("diff", "--binary", "--no-ext-diff",
                                                  f"{merge_base}..{head_sha}"),
                                 cwd=repo, env=env, timeout=120).stdout
-    return {"base": base_sha, "head": head_sha, "merge_base": merge_base,
+    return {**commits,
             "tree": tree, "paths": paths, "diff": diff,
             "diff_sha256": hashlib.sha256(diff).hexdigest()}
 

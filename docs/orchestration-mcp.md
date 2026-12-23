@@ -687,6 +687,20 @@ without matched values or line text. Removed lines are numbered on the
 merge-base side. Added and context lines are numbered on the head side.
 Patch metadata and brief locations use line numbers within those sections.
 Ambiguous UTF-8 decoding fails the check because it can interrupt an identifier.
+The review check also ignores an account-pattern match that begins at an
+unlabelled ISO calendar date and ends within its valid time. The date and
+time must be separated by one space.
+
+Run `agent-bridge-admin review-check-replay` against the configured execution
+queue, or specify a queue folder with `--queue-dir`. The command reads local
+briefs and Git objects without starting a provider or writing queue state. It
+uses the recorded review commits when a harness receipt is available. Older
+requests without a harness receipt are rebuilt from their recorded refs as
+they resolve today. Missing inputs, changed briefs and unavailable rulebook
+snapshots are counted by reason. The JSON report groups findings by class,
+masked shape and common file suffix, with match counts and distinct review
+counts. For a match within a longer alphanumeric token, it reports the
+token's length and whether all its characters are hexadecimal.
 
 For client-derived reviews, the prompt omits binary contents and the receipt
 lists the affected paths. The check covers what the bridge sends. A reviewer
