@@ -55,8 +55,8 @@
     },
     "profile_candidates": {
       "codex": {
-        "visual.routine": {"standard": ["gpt-terra", "gpt-sol", "gpt-codex", "gpt"]},
-        "visual.hard": {"standard": ["gpt-terra", "gpt-sol", "gpt-codex", "gpt"]}
+        "visual.routine": {"standard": ["gpt-terra", "gpt-sol", "gpt-codex", "gpt"], "light": ["gpt-luna", "gpt-mini", "gpt-codex-mini"]},
+        "visual.hard": {"standard": ["gpt-terra", "gpt-sol", "gpt-codex", "gpt"], "light": ["gpt-luna", "gpt-mini", "gpt-codex-mini"]}
       },
       "gemini": {
         "lookup.routine": {"light": ["helium", "hydrogen"]},

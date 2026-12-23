@@ -148,6 +148,14 @@ class SelectionTests(unittest.TestCase):
                         profile_candidates=selection["profile_candidates"]["codex"].get(key))
                     self.assertEqual(held[0], "gpt-6.2-sol" if "astra" in expected else expected)
 
+    def test_codex_visual_work_can_fall_back_to_the_light_tier(self):
+        models = catalog(**{"gpt-6-luna": ["low", "medium", "high"]})
+        for difficulty in ("routine", "hard"):
+            with self.subTest(difficulty=difficulty):
+                (model, tier, reason), _ = self.select_profile("codex", models, "visual", difficulty)
+                self.assertEqual((model, tier), ("gpt-6-luna", "light"))
+                self.assertIn("no eligible model in standard", reason)
+
     def test_unconfigured_profiles_keep_legacy_selection(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "snapshot.json"

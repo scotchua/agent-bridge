@@ -395,6 +395,10 @@ at high effort for Claude. Reserved and excluded models are never chosen. The
 reply to the start call says which model was picked, or that the configured
 one was used because no stronger model could be chosen.
 
+A Claude or Gemini conversation can name the risk in a later question too. A
+Codex conversation stays on the model it started with, so name the risk when
+you start it. Reservations are checked again on every question.
+
 A stronger model costs more per answer. If Claude consultations with a named
 risk stop at the spending limit, raise `peers.claude.max_budget_usd`.
 

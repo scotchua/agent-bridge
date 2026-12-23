@@ -789,9 +789,14 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | Non
     failure = _request_preflight(cfg, peer, args["prompt"], budget_started)
     if failure is not None and not failure.get("hold"):
         return failure
-    choice = conversation.get("model_choice")
-    named_risk = "named_risk" in args or choice is not None
-    if named_risk and choice is None:
+    stored = choice = conversation.get("model_choice")
+    named_risk = "named_risk" in args or stored is not None
+    if stored is not None and not consultation_model.still_allowed(cfg, peer, stored):
+        if peer == "codex":
+            # Its thread cannot move to another model, so it cannot go on.
+            raise BrokerError(ErrorCategory.MODEL_RETIRED_START_NEW)
+        choice = None
+    if named_risk and choice is None and peer != "codex":
         choice = consultation_model.choose(cfg, peer)
 
     # Global admission and the per-conversation claim are separate concerns:
@@ -803,13 +808,19 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | Non
         with _admission(cfg, deadline):
             if _concurrency_full(cfg, caller, peer):
                 raise BrokerError(ErrorCategory.CONCURRENCY_LIMIT)
-            registry.claim_conversation_slot(
+            claimed = registry.claim_conversation_slot(
                 cfg, conversation_id, caller, job_id, cfg.limit("max_turns_per_conversation"),
                 timeout=min(10.0, max(0.0, deadline - time.monotonic())),
                 client_derived=_client_derived(args), research=research,
             )
-            if choice and conversation.get("model_choice") != choice:
-                registry.update_conversation(cfg, conversation_id, model_choice=choice)
+            # A turn that finished since the read above may have moved this
+            # conversation to a stronger model. The worker saves the choice
+            # once the turn has run, so a failed launch changes nothing.
+            latest = claimed.get("model_choice")
+            if latest and latest != stored:
+                named_risk = True
+                if consultation_model.still_allowed(cfg, peer, latest):
+                    choice = latest
             _prepare_job(cfg, caller, peer, conversation_id, job_id, args, resume=True,
                          budget_started=budget_started, client_info=client_info, choice=choice)
             if failure and failure.get("hold"):
@@ -823,11 +834,11 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | Non
         consultation_hold.schedule_waiter(cfg, job_id, peer, caller=caller)
         return ok_response(job_id=job_id, conversation_id=conversation_id, peer=peer,
                            status=f"waiting_on_dependency:{peer}:consultation",
-                           **({"note": consultation_model.note(peer, choice)} if named_risk else {}))
+                           **({"note": consultation_model.note(peer, choice, resume=True)} if named_risk else {}))
     try:
         response = _dispatch(cfg, peer, conversation_id, job_id)
         if named_risk:
-            response["note"] = consultation_model.note(peer, choice) + " " + response["note"]
+            response["note"] = consultation_model.note(peer, choice, resume=True) + " " + response["note"]
         return response
     except BaseException:
         _release_quietly(cfg, conversation_id, job_id)
