@@ -710,6 +710,8 @@ def could_be_own_commit(command: str, cwd: str, owner: str, *, directories: Iter
     """
     from . import gate
 
+    if os.name == "nt" and "\\" in command:
+        return False  # The caller's folder list drops backslashes, so a folder could be missing from it.
     if not re.search(r"\bgit\b[^\n;&|]*\bcommit\b", command) or (
             _redirected() or re.search(r"--(git-dir|work-tree)|GIT_", command)):
         return False

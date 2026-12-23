@@ -407,20 +407,30 @@ class MessageTests(OwnCommitCase):
                 decision = self.assertCharged(command)
                 self.assertEqual(decision.code, "routed_elsewhere")
                 self.assertIn(HINT, decision.reason)
-        self.assertIn(HINT, self.assertCharged(f'cd {self.wt} && git commit -m "$(date)"', cwd=self.base).reason)
+        self.assertIn(HINT, self.assertCharged(f'cd {self.wt.as_posix()} && git commit -m "$(date)"', cwd=self.base).reason)
+
+    def test_no_hint_when_windows_folders_cannot_be_read(self):
+        def hint(command):
+            return landing.could_be_own_commit(command, str(self.wt), str(self.repo), directories=[], assigned=lambda _: True)
+
+        self.assertTrue(hint("git commit -m x | cat"))
+        with mock.patch.object(landing.os, "name", "nt"):
+            self.assertFalse(hint("git -C C:\\main commit -m x"))
 
     def test_the_hint_appears_nowhere_else(self):
+        repo, wt = self.repo.as_posix(), self.wt.as_posix()
         self.assertNotIn(HINT, self.assertCharged("git push origin work").reason)
         self.assertNotIn(HINT, self.assertCharged("git commit -m x", cwd=self.repo).reason)
+        self.assertNotIn(HINT, self.assertCharged(f"git -C {repo} commit -m x").reason)
         self.assertNotIn(HINT, self.assertCharged(f"git -C {self.repo} commit -m x").reason)
         with mock.patch.dict(os.environ, {"GIT_DIR": str(self.repo / ".git"), "GIT_WORK_TREE": str(self.repo)}):
             self.assertNotIn(HINT, self.assertCharged("git commit -m x").reason)
         self.assertNotIn(HINT, self.assertCharged(
-            f"git --git-dir={self.repo}/.git --work-tree={self.repo} commit -m x").reason)
+            f"git --git-dir={repo}/.git --work-tree={repo} commit -m x").reason)
         self.assertNotIn(HINT, self.assertCharged(
-            f"cd {self.wt} && git -C {self.repo} commit -m x", cwd=self.repo).reason)
+            f"cd {wt} && git -C {repo} commit -m x", cwd=self.repo).reason)
         self.assertNotIn(HINT, self.assertCharged(
-            f"git -C {self.wt} status && git commit -m x", cwd=self.repo).reason)
+            f"git -C {wt} status && git commit -m x", cwd=self.repo).reason)
         self.git(self.wt, "checkout", "-q", "--detach")
         self.assertNotIn(HINT, self.assertCharged("git commit -m x").reason)
         self.git(self.wt, "checkout", "-q", "work")
