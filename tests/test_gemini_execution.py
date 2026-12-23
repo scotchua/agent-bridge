@@ -87,6 +87,9 @@ if log_path:
             "banned": [k for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH") if k in os.environ],
         }) + "\\n")
 
+if "--log-file" in argv:
+    with open(argv[argv.index("--log-file") + 1], "w", encoding="utf-8") as fh:
+        fh.write("Experiments refreshed after login\\n")
 raw_in = sys.stdin.read()
 message = json.loads(raw_in)["message"]["content"]
 conv_id = None

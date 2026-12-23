@@ -139,9 +139,10 @@ class StreamStopped(TaskError):
         super().__init__("a live output check stopped the run")
         self.detail,self.stdout,self.stderr=detail,stdout,stderr
 
-def _run(argv:list[str],*,cwd:Path,env:dict[str,str],timeout:int,input_bytes:bytes|None=None,line_check=None):
+def _run(argv:list[str],*,cwd:Path,env:dict[str,str],timeout:int,input_bytes:bytes|None=None,line_check=None,hold=None):
     """Use the bridge's measured streaming caps and bounded post-kill drain."""
     live={"abort_on_stdout_line":line_check} if line_check is not None else {}
+    if hold is not None: live["hold_stdin"]=hold
     r=runner.run(argv,cwd=str(cwd),env=env,stdin_data=(input_bytes or b"").decode("utf-8"),timeout=timeout,
                  grace=2,stdout_cap=MAX_STREAM_BYTES,stderr_cap=MAX_STREAM_BYTES,**live)
     if r.spawn_failed: raise TaskError(_spawn_detail(argv))

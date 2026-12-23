@@ -19,6 +19,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "tests"))
 
+from agent_bridge import runner  # noqa: E402
 from agent_bridge.execution import gemini_exec_tool_gate, gemini_review, gemini_task  # noqa: E402
 from test_gemini_execution import FAKE_AGY_SCRIPT, _git, _init_repo, requires_confinement  # noqa: E402
 
@@ -326,6 +327,114 @@ class LiveStopTests(unittest.TestCase):
         self.skip_check(1, "open('app.py', 'w').write('unchecked')\n")
         self.assertStoppedEarly(self.review)
         self.assertEqual(self.starts.read_text(), "x")
+
+    def slow_settings(self, times, text="Starting experiment refresh after login"):
+        """A made-up Gemini that logs `text` instead of the arrival of its settings, the first few times."""
+        ready = 'fh.write("Experiments refreshed after login\\n")'
+        self.assertEqual(self.script.count(ready), 1)
+        self.script = self.script.replace(ready, f"""started = open({str(self.starts)!r}, 'a+')
+        started.write('x')
+        started.seek(0)
+        late = len(started.read()) <= {times}
+        started.close()
+        fh.write({text!r} if late else "Experiments refreshed after login\\n")""")
+        self.script = self.script.replace("raw_in = sys.stdin.read()", f"""raw_in = sys.stdin.read()
+if raw_in:
+    open({str(self.root / 'sent')!r}, 'a').write('x')""")
+        self.write_agy("")
+
+    def sent(self):
+        path = self.root / "sent"
+        return path.read_text() if path.exists() else ""
+
+    @unittest.skipUnless(runner.can_hold_stdin(), "this system cannot hold the prompt back")
+    def test_the_prompt_waits_for_the_settings(self):
+        self.slow_settings(2)
+        margins, real_run = [], gemini_task.claude_task._run
+
+        def run(argv, **kwargs):
+            if "--print-timeout" in argv:
+                margins.append(kwargs["timeout"] - int(argv[argv.index("--print-timeout") + 1][:-1]))
+            return real_run(argv, **kwargs)
+
+        with mock.patch.object(gemini_task, "SETTINGS_SECONDS", 1), \
+             mock.patch.object(gemini_task.claude_task, "_run", run):
+            self.build()
+        # Each start leaves agy the same time to stop by itself before it is killed.
+        self.assertEqual(len(margins), 3)
+        self.assertGreater(min(margins), 13.5)
+        receipt = self.receipt()
+        self.assertEqual((receipt["status"], receipt["gemini_starts"], receipt["settings_waits"]), ("complete", 1, 2))
+        self.assertEqual((self.starts.read_text(), self.sent()), ("xxx", "x"))
+        self.assertNotIn("unchecked_steps", receipt)
+        log = next(self.tasks.glob("*/agy.log"))
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    @unittest.skipUnless(runner.can_hold_stdin(), "this system cannot hold the prompt back")
+    def test_a_review_waits_for_the_settings(self):
+        (self.repo / "app.py").write_text("changed\n")
+        _git(self.repo, "commit", "-qam", "change")
+        self.slow_settings(1)
+        with mock.patch.object(gemini_task, "SETTINGS_SECONDS", 1), \
+             mock.patch.object(gemini_review.codex_review, "prepare_review_send",
+                               return_value=mock.Mock()) as prepare:
+            self.review()
+        self.assertEqual((self.receipt()["status"], self.receipt()["settings_waits"]), ("complete", 1))
+        self.assertEqual((self.starts.read_text(), self.sent(), prepare.call_count), ("xx", "x", 1))
+
+    @unittest.skipUnless(runner.can_hold_stdin(), "this system cannot hold the prompt back")
+    def test_waiting_for_the_settings_has_a_limit(self):
+        self.slow_settings(99)
+        with mock.patch.object(gemini_task, "SETTINGS_SECONDS", 1), \
+             mock.patch.object(gemini_task, "SETTINGS_BUDGET_SECONDS", 1.5):
+            self.build()
+        self.assertEqual((self.receipt()["status"], self.sent()), ("complete", "x"))
+        self.assertEqual((self.receipt()["settings_waits"], self.starts.read_text()), (1, "xx"))
+
+    @unittest.skipUnless(runner.can_hold_stdin(), "this system cannot hold the prompt back")
+    def test_a_short_call_still_sends_the_prompt(self):
+        self.slow_settings(99)
+        with mock.patch.object(gemini_task, "SETTINGS_BUDGET_SECONDS", 1):
+            self.build()
+        self.assertEqual((self.receipt()["status"], self.sent(), self.starts.read_text()), ("complete", "x", "x"))
+        self.assertNotIn("settings_waits", self.receipt())
+
+    @unittest.skipUnless(runner.can_hold_stdin(), "this system cannot hold the prompt back")
+    def test_any_other_answer_ends_a_held_run(self):
+        for answer in (False, 0, "", {}, "stop"):
+            with self.subTest(answer=answer):
+                done = runner.run([sys.executable, "-c", "import sys; print(sys.stdin.read())"], cwd=str(self.root),
+                                  env=dict(os.environ), stdin_data="secret", timeout=20, grace=1, stdout_cap=1000,
+                                  stderr_cap=1000, abort_on_stdout_line=lambda line: None, hold_stdin=lambda: answer)
+                self.assertFalse(done.timed_out)
+                self.assertEqual((done.stdout, done.abort_detail), (b"", answer))
+
+    def test_when_the_prompt_is_sent(self):
+        log = self.root / "agy.log"
+        for text, waited, answer in (
+                (None, 0, None), (None, 11, True), ("", 11, True),
+                ("trying silent auth", 11, None), ("trying silent auth", 91, "stop"),
+                ("Starting experiment refresh after login", 11, None),
+                ("Starting experiment refresh after login", 91, "stop"),
+                ("Timed out waiting for experiments\nExperiments refreshed after login", 1, True),
+                ("a later version that says something else", 11, None),
+                ("a later version that says something else", 91, True)):
+            with self.subTest(text=text, waited=waited):
+                log.unlink(missing_ok=True)
+                if text is not None:
+                    log.write_text(text, encoding="utf-8")
+                wait = gemini_task.SettingsWait(log)
+                wait.started -= waited
+                self.assertEqual(wait(), {"reason": "settings_not_loaded"} if answer == "stop" else answer)
+        for text, waited, answer in ((None, 3, None), (None, 6, True), ("trying silent auth", 4, None),
+                                     ("trying silent auth", 6, True)):
+            with self.subTest(text=text, waited=waited, limit=5):
+                log.unlink(missing_ok=True)
+                if text is not None:
+                    log.write_text(text, encoding="utf-8")
+                wait = gemini_task.SettingsWait(log, 5)
+                wait.started -= waited
+                self.assertEqual(wait(), answer)
 
 
 if __name__ == "__main__":

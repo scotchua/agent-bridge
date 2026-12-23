@@ -60,6 +60,12 @@ HOOK_TIMEOUT_SECONDS = 60
 UNCHECKED_STEP = "Gemini ran a step that the safety check did not approve, so the run was stopped"
 # agy sometimes starts work before it has loaded the check. A new process loads it again.
 MAX_UNCHECKED_RESTARTS = 2
+# After signing in, agy fetches its settings from Google. If they do not arrive
+# within a minute it starts work without them, and then it never loads the
+# check. A slow fetch rarely finishes, but a new process usually gets them.
+SETTINGS_SECONDS = 90
+SETTINGS_BUDGET_SECONDS = 600
+LOG_START_SECONDS = 10
 ALLOWED_SUBSCRIPTION_ALIASES = frozenset({"", "default", "pro", "flash", "flash_lite"})
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "default"})
 EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max")
@@ -475,14 +481,77 @@ class StepRecordGuard:
         return {"reason": "step_without_check_record", "tool_name": str(tool)[:64], "state": str(state)[:32]}
 
 
+class SettingsWait:
+    """Keeps the prompt back until agy's own log says its settings arrived.
+
+    Only a hint: StepRecordGuard still stops a run whose check did not load.
+    So when the log is missing or worded differently, the prompt is sent. It is
+    also sent after a ``limit`` shorter than the usual wait, because then there
+    is no time left for another start.
+    """
+
+    def __init__(self, log: Path, limit: float | None = None) -> None:
+        self.log = log
+        self.limit = SETTINGS_SECONDS if limit is None else limit
+        self.started = time.monotonic()
+        self.looked = 0.0
+
+    def __call__(self) -> bool | dict[str, str] | None:
+        now = time.monotonic()
+        if now - self.looked < 0.2:
+            return None
+        self.looked = now
+        try:
+            text = self.log.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        waited = now - self.started
+        if "Experiments refreshed after login" in text:
+            return True
+        if not text:
+            return True if waited >= min(LOG_START_SECONDS, self.limit) else None
+        if waited < self.limit:
+            return None
+        if self.limit < SETTINGS_SECONDS:
+            return True
+        signing_in = "trying silent auth" in text and "silent auth succeeded" not in text
+        return {"reason": "settings_not_loaded"} if signing_in or "experiment" in text.lower() else True
+
+
 def _run_checked(
     argv: list[str], *, cwd: Path, env: dict[str, str], timeout: float, input_bytes: bytes,
     guard: StepRecordGuard, job: Path, receipt: dict[str, object],
 ) -> Any:
     """Run Gemini, stopping it at the first unchecked step. Keeps its output for diagnosis."""
     receipt["gemini_starts"] = receipt.get("gemini_starts", 0) + 1
+    log = job / "agy.log"
+    argv = [argv[0], "--log-file", str(log), *argv[1:]]
+    deadline = time.monotonic() + timeout
+    budget = min(SETTINGS_BUDGET_SECONDS, timeout / 2)
+    # agy's own limit starts when it gets the prompt. It must end before ours,
+    # or a run out of time is killed and its output is lost.
+    own_limit = argv.index("--print-timeout") + 1
+    margin = timeout - int(argv[own_limit].removesuffix("s"))
     try:
-        return claude_task._run(argv, cwd=cwd, env=env, timeout=timeout, input_bytes=input_bytes, line_check=guard)
+        while True:
+            log.unlink(missing_ok=True)
+            began = time.monotonic()
+            waited = receipt.get("settings_wait_seconds", 0)
+            hold = (SettingsWait(log, min(SETTINGS_SECONDS, budget - waited))
+                    if waited < budget and runner.can_hold_stdin() else None)
+            try:
+                return claude_task._run(argv, cwd=cwd, env=env, timeout=deadline - began, input_bytes=input_bytes,
+                                        line_check=guard, hold=hold)
+            except claude_task.StreamStopped as exc:
+                if exc.detail != {"reason": "settings_not_loaded"}:
+                    raise
+                # Nothing was sent, so a new process can take the same prompt.
+                receipt["settings_waits"] = receipt.get("settings_waits", 0) + 1
+                receipt["settings_wait_seconds"] = round(waited + time.monotonic() - began, 1)
+                argv[own_limit] = f"{max(1, int(deadline - time.monotonic() - margin))}s"
+            finally:
+                if log.exists():
+                    os.chmod(log, 0o600)
     except claude_task.StreamStopped as exc:
         for name, data in (("gemini.stdout", exc.stdout), ("gemini.stderr", exc.stderr)):
             (job / name).write_bytes(_redact_output(data, env))
