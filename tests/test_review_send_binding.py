@@ -586,6 +586,87 @@ class ReviewScanTests(unittest.TestCase):
                 self.assertEqual(exc.exception.classes, expected)
                 self.assertEqual(send_binding.identifier_classes(value), expected)
 
+    def test_harmless_shapes_are_allowed_in_reviews_only(self):
+        for value in (
+            "border: 1px solid #12687e; background: rgb(31 160 192 / 0.10); }",
+            "color: rgb(255 172 155);", "fill: rgba(255 172 155 / 20%)", "rgb(255 255 255 / 1)",
+            "('pct_even', '1.005000000001%')",
+            'make_stream(b"0.3 g 0 0 612 792 re f", Type=1)', "10 20 300 400 re W n", "0 0 612 792 re f*",
+            'b" 60 0 0 60 100 200 cm /Im Do Q"',
+            'String("mailto:someone@example.test")', "write to a.b-c@mail.example.test.", "<one@example.TEST>",
+        ):
+            with self.subTest(value=value):
+                self.guard(self.body(self.patch([value.encode()])))
+                self.assertNotEqual(send_binding.identifier_classes(value), ())
+                with self.assertRaises(send_binding.SendRefused):
+                    self.guard(value, content=None)
+
+    def test_harmless_shapes_on_a_long_line_read_only_the_text_near_each_number(self):
+        spans = []
+
+        class Spy:
+            def __init__(self, pattern):
+                self.pattern = pattern
+
+            def finditer(self, line, start=0, end=sys.maxsize):
+                spans.append(min(end, len(line)) - start)
+                return self.pattern.finditer(line, start, end)
+
+        for unit in ("rgb(31 160 192 / 0.10);", "0 0 612 792 re f,", "60 0 0 60 100 200 cm /Im Do,"):
+            with self.subTest(unit=unit), \
+                    mock.patch.object(send_binding, "_COLOR", Spy(send_binding._COLOR)), \
+                    mock.patch.object(send_binding, "_UNLABELLED_SHAPES",
+                                      tuple(map(Spy, send_binding._UNLABELLED_SHAPES))):
+                spans.clear()
+                self.guard(self.body(self.patch([unit.encode() * 500])))
+                self.assertLess(max(spans), 400)
+        # Far along a long line, the same shapes and the same refusals apply.
+        padding = b"x " * 5000
+        self.guard(self.body(self.patch([padding + b"0 0 612 792 re f"])))
+        with self.assertRaises(send_binding.SendRefused):
+            self.guard(self.body(self.patch([padding + b"0 0 612 792 re formatted"])))
+
+    def test_real_identifiers_near_harmless_shapes_are_refused(self):
+        for kind, value in (
+            # Written with spaces, dashes or as one run, with and without a label.
+            ("account", "4111 1111 1111 1111"), ("account", "4111-1111-1111-1111"), ("account", "4111111111111111"),
+            ("account", "1234 5678"), ("account", "123 456 789 123"), ("account", "12 34 56 78 90"),
+            # The same digits dressed up as one of the shapes.
+            ("account", "4111 1111 1111 1111 re f"), ("account", "4111 1111 1111 1111 re: payment"),
+            ("account", "123 456 789 123 re: payment"), ("account", "123 456 789 012 re f"),
+            ("account", "9 123 456 789 123 re f"), ("account", "4111 1111 0 0 612 792 re f"),
+            ("account", "4111-0 0 612 792 re f"), ("account", "0 0 612 792 re formatted"),
+            ("account", "60 0 0 60 100 200 cm"), ("account", "123 456 789 123 456 789 cm wide"),
+            ("account", "7 60 0 0 60 100 200 cm /Im Do"),
+            # An image's name is free text.
+            ("account", "60 0 0 60 100 200 cm /Im4111111111111111 Do"), ("account", "1 0 0 1 0 0 cm /img_12345678 Do"),
+            ("account", "1 0 0 1 0 0 cm /12345678901234567890 Do"),
+            ("account", "rgb(411 111 111)"), ("account", "rgb(4111 1111 1111 1111)"), ("account", "31 160 192 / 0.10"),
+            ("account", "rgb(31 160 192 / 0.10) 4111 1111 1111 1111"), ("account", "rgb(31 160 192 44)"),
+            ("account", "4111.111111111111%"), ("account", "1.005000000001"), ("account", "2-1.005000000001%"),
+            ("account", "1.0050000000011111%"),
+            # A label nearby still wins.
+            ("account", "Account number 100 200 300 400 re f"), ("account", "acct: 1.005000000001%"),
+            ("account", "card 60 0 0 60 100 200 cm /Im Do"),
+            ("ssn", "rgb(0 0 0) 987 65 4321"), ("ssn", "987 65 4321 re f"), ("phone", "1.005% (555) 010-0199"),
+            ("email", "someone@example.com"), ("email", "someone@example.invalid"), ("email", "someone@test.com"),
+            ("email", "someone@example.test.com"), ("email", "someone@example.test-site.com"),
+            ("email", "someone@example.test_site"), ("email", "someone@example.testing"),
+            ("email", "jane=example.com@example.test"), ("email", "jane%example.com@example.test"),
+            ("email", "a@example.test b@example.com"), ("email", "user@example.test@example.com"),
+            ("email", '"user@example.test"@example.com'), ("email", "<user@example.test>@example.com"),
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(send_binding.SendRefused) as exc:
+                    self.guard(self.body(self.patch([value.encode()])))
+                self.assertIn(kind, exc.exception.classes)
+        for lines in ([b"Account number:", b"100 200 300 400 re f"], [b"card", b"1.005000000001%"]):
+            with self.subTest(lines=lines), self.assertRaises(send_binding.SendRefused):
+                self.guard(self.body(self.patch(lines)))
+            with self.subTest(brief=lines), self.assertRaises(send_binding.SendRefused):
+                self.guard(self.body(brief=b"\n".join(lines).decode()))
+        self.guard(self.body(brief="The page is\n100 200 300 400 re f"))
+
     def test_the_other_side_of_a_diff_cannot_separate_a_label_from_its_value(self):
         stamp = b"2024-02-29 03:04"
         label, long_line = b"Account number:", b"pending assignment from the intake form"

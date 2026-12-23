@@ -205,6 +205,48 @@ def _is_review_timestamp(text: str, match: re.Match[str], side_windows: list[str
     return not any(map(_review_labelled, windows))
 
 
+# Runs of digits in code that cannot be an account number. Each shape is matched
+# whole, so a longer run that only contains one of these is still refused.
+_COLOR = re.compile(
+    r"(?<![\w-])rgba?\((?:25[0-5]|2[0-4]\d|1?\d?\d)(?: (?:25[0-5]|2[0-4]\d|1?\d?\d)){2}"
+    r"(?: / (?:0|1|[01]?\.\d{1,3}|\d{1,3}%))?\)")
+_SMALL = r"(?:0|[1-9]\d{0,2})"
+_UNLABELLED_SHAPES = (
+    # A percentage with a long fraction: 1.005000000001%
+    re.compile(r"(?<![\w.,-])\d{1,3}\.\d{1,15}%"),
+    # PDF drawing: a painted rectangle, or a placed image. An image's name is
+    # free text, so only the numbers before it count.
+    re.compile(rf"(?<![\w.-])(?<!\d[ -]){_SMALL}(?: {_SMALL}){{3}} re (?:f\*?|F|S|s|B\*?|b\*?|W\*? n|n)(?![\w*])"),
+    re.compile(rf"(?<![\w.-])(?<!\d[ -])({_SMALL}(?: {_SMALL}){{5}}) cm /\w{{1,64}} Do(?!\w)"),
+)
+# Every shape above starts and ends within this many characters of its digits, so
+# a long line is not read again for each number in it.
+_SHAPE_REACH = 128
+# The .test ending is reserved (RFC 6761), so no real mailbox can use it.
+_TEST_ADDRESS = re.compile(r"(?i)[a-z0-9._-]{1,64}@(?:[a-z0-9-]+\.)+test")
+
+
+def _is_harmless_number(line: str, start: int, end: int, label_windows: list[str]) -> bool:
+    """Whether the digits at ``start:end`` of ``line`` are wholly inside one of the shapes above.
+
+    ``label_windows`` is the text before the digits, on each side of a diff.
+    """
+    def inside(pattern: re.Pattern[str]) -> bool:
+        near = pattern.finditer(line, max(0, start - _SHAPE_REACH), end + _SHAPE_REACH)
+        return any(m.start(m.lastindex or 0) <= start and end <= m.end(m.lastindex or 0) for m in near)
+
+    return inside(_COLOR) or (any(map(inside, _UNLABELLED_SHAPES))
+                              and not any(map(_review_labelled, label_windows)))
+
+
+def _is_test_address(text: str, match: re.Match[str]) -> bool:
+    # An address can carry a real one: jane=example.com@example.test, or
+    # "jane@example.test"@example.com, whose real part has no name of its own.
+    return (_TEST_ADDRESS.fullmatch(match.group()) is not None
+            and text[max(0, match.start() - 1):match.start()] not in ("=", "!", "/")
+            and re.match(r"[\w-]|\.\w|\S?@", text[match.end():match.end() + 2]) is None)
+
+
 def safe_review_path(path: str) -> str:
     """Keep identifiers in a filename out of refusal diagnostics."""
     try:
@@ -341,6 +383,13 @@ def _review_identifiers(
                 side_windows = [(tail + prefix)[-_LABEL_WINDOW:] for tail in before[line_index]]
                 if _is_plain_date(scan, match) or _is_review_timestamp(unmasked, match, side_windows):
                     continue
+                line_start = starts[line_index]
+                label_windows = side_windows or [unmasked[max(0, match.start() - _LABEL_WINDOW):match.start()]]
+                if _is_harmless_number(lines[line_index], match.start() - line_start,
+                                       match.end() - line_start, label_windows):
+                    continue
+            elif name == "email" and _is_test_address(unmasked, match):
+                continue
             classes.add(name)
             if on_match is None and len(locations) >= 20:
                 continue
