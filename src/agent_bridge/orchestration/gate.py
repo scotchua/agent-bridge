@@ -139,37 +139,153 @@ _PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^\*\*\*
 #: matched against the command text; see the module docstring.
 #: One shell word: quoted (spaces allowed) or bare.
 _WORD = r"('[^']*'|\"[^\"]*\"|\S+)"
+_GIT_START = re.compile(r"(?:^|(?<=[\s;&|('\"]))git(?=\s)")
+_GIT_SPACE = re.compile(r"\s+")
+_GIT_BARE = re.compile(r"\S+")
+_GIT_SHELL_WORD = re.compile(
+    r"(?>(?:\\[\s\S]|\$'(?:\\[\s\S]|[^'\\])*'|'[^']*'"
+    r"|\"(?:\\[\s\S]|[^\"\\])*\"|[^\s'\"\\]|['\"\\])+)")
+_GIT_SHORT = re.compile(r"-[Cc]\s*")
+_GIT_LONG = re.compile(r"--[\w-]+")
+_GIT_VALUE_NAMES = frozenset({
+    "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source",
+})
+# ``init``, ``clone`` and ``submodule`` are here because creating a
+# repository is how the nested-.git routing escape was manufactured: a
+# second receipt key inside a repository the caller was routed away from.
+# The trailing (\s|$) keeps ``git init-db-not-a-verb`` a read.
+_GIT_WRITE_VERB = re.compile(
+    r"\s+(commit|apply|am|push|checkout|switch|reset|merge|pull|fetch|rebase|stash|"
+    r"cherry-pick|revert|clean|rm|mv|add|restore|init|clone|submodule|branch\s+-[dDmM])(\s|$)")
+_GIT_TAG_VERB = re.compile(r"\s+tag(\s+(?P<rest>[^;&|]*))?")
+_GIT_WORKTREE_VERB = re.compile(r"\s+worktree(\s|$)")
 
-_WRITE_PATTERNS = tuple(re.compile(pattern) for pattern in (
-    r"(?<![<>])>{1,2}(?!&)",                 # redirection into a file
-    r"(^|[\s;&|('\"])tee(\s|$)",
-    r"(^|[\s;&|('\"])sed\s+(-[a-zA-Z]*i|--in-place)",
-    r"(^|[\s;&|('\"])(rm|mv|cp|rsync|touch|mkdir|rmdir|chmod|chown|ln|install|truncate|dd|patch|unlink|shred)(\s|$)",
-    # ``init``, ``clone`` and ``submodule`` are here because creating a
-    # repository is how the nested-.git routing escape was manufactured: a
-    # second receipt key inside a repository the caller was routed away from.
-    # The trailing (\s|$) keeps ``git init-db-not-a-verb`` a read.
-    r"(^|[\s;&|('\"])git(\s+(-[Cc]\s+" + _WORD + r"|--[\w-]+(=" + _WORD + r")?))*\s+(commit|apply|am|push|checkout|switch|reset|merge|pull|fetch|rebase|stash|cherry-pick|revert|clean|rm|mv|add|restore|init|clone|submodule|branch\s+-[dDmM])(\s|$)",
-    r"(^|[\s;&|('\"])(pip3?|npm|pnpm|yarn|cargo|go|uv|poetry|brew)\s+(install|add|remove|uninstall|update|upgrade|link)(\s|$)",
-    r"(^|[\s;&|('\"])(python3?|node|ruby|perl|php)\s+-c\s",
-    r"(^|[\s;&|('\"])(python3?|node|ruby|perl|bash|sh|zsh)\s+-\s*($|<)",
-    r"<<-?\s*['\"]?\w+['\"]?",                # here-document
-    r"(^|[\s;&|('\"])tar(\s+(-C\s+" + _WORD + r"|--[\w-]+(=" + _WORD + r")?))*\s+(-?[A-Za-z]*[xc][A-Za-z]*|--extract|--create|--get|--update|--append)(\s|$)",
-    r"(^|[\s;&|('\"])(unzip|zip|gunzip|gzip|bunzip2|bzip2|xz|unxz)(\s|$)",
-    r"(^|[\s;&|('\"])find\s.*(\s-delete(\s|$)|\s-exec\s+(rm|mv|cp|sed\s+-i|chmod|chown|truncate)(\s|$))",
-    r"(^|[\s;&|('\"])(gofmt\s+-w|rustfmt|eslint\s+--fix|ruff\s+format|ruff\s+(check\s+)?--fix)(\s|$)",
-    # Windows. The heuristic listed only POSIX verbs, so a cmd.exe call
-    # writing with a built-in read as a read: `del`, `move` and `ren` are the
-    # everyday ones and none of them was here. Case-insensitive, inline, so
-    # the POSIX alternations above stay case-sensitive, where `RM` is not
-    # `rm`. Found while checking the Windows command quoting.
-    r"(^|[\s;&|('\"])(?i:del|erase|move|copy|xcopy|robocopy|ren|rename|rd|md|"
-    r"mklink|attrib|icacls|takeown|fsutil)(\s|$)",
-    # PowerShell, whose cmdlets are the same verbs spelled differently.
-    r"(^|[\s;&|('\"])(?i:Remove-Item|Set-Content|Add-Content|Clear-Content|New-Item|"
-    r"Copy-Item|Move-Item|Rename-Item|Out-File|Set-ItemProperty|New-ItemProperty|"
-    r"Remove-ItemProperty|Set-Acl|Start-Process)(\s|$)",
-))
+
+class _GitScanBudget(Exception):
+    """Raised when the bounded Git option scanner exhausts its work budget."""
+
+
+def _git_word_ends(text: str, at: int, spend: Callable[[int], None]) -> set[int]:
+    """Candidate end positions after one shell word starting at ``at``."""
+    bare = _GIT_BARE.match(text, at)
+    if bare is None:
+        return set()
+    ends = {bare.end()}
+    if text[at] in "'\"":
+        close = text.find(text[at], at + 1)
+        spend((close if close >= 0 else len(text)) - at)
+        if close >= 0:
+            ends.add(close + 1)
+    word = _GIT_SHELL_WORD.match(text, at)
+    ends.add(word.end())
+    spend(bare.end() - at + word.end() - at)
+    return {end for end in ends if end == len(text) or text[end].isspace()}
+
+
+def _git_option_ends(text: str, *, anchored: bool = False) -> Iterator[int]:
+    """Yield every reachable position after ``git`` and its global options.
+
+    Visits each string offset at most once and enforces a linear work budget
+    so adversarial option sequences cannot trigger exponential backtracking.
+    """
+    left = 200_000 + 40 * len(text)
+
+    def spend(cost: int) -> None:
+        nonlocal left
+        left -= cost
+        if left < 0:
+            raise _GitScanBudget
+
+    if anchored:
+        match = _GIT_START.match(text) or _GIT_START.match(text, 1)
+        pending = [match.end()] if match is not None else []
+    else:
+        pending = [match.end() for match in _GIT_START.finditer(text)]
+    seen = set(pending)
+    while pending:
+        at = pending.pop()
+        yield at
+        space = _GIT_SPACE.match(text, at)
+        if space is None:
+            continue
+        spend(space.end() - at + 1)
+        at = space.end()
+        ends: set[int] = set()
+        short, long = _GIT_SHORT.match(text, at), _GIT_LONG.match(text, at)
+        if text.startswith(("-p", "-P"), at):
+            ends.add(at + 2)
+        if short:
+            ends |= _git_word_ends(text, short.end(), spend)
+        if long:
+            ends.add(long.end())
+            if text.startswith("=", long.end()):
+                ends |= _git_word_ends(text, long.end() + 1, spend)
+            elif long.group() in _GIT_VALUE_NAMES:
+                value = _GIT_SPACE.match(text, long.end())
+                if value:
+                    ends |= _git_word_ends(text, value.end(), spend)
+        for end in ends:
+            if end not in seen and end < len(text) and text[end].isspace():
+                seen.add(end)
+                pending.append(end)
+
+
+def _git_writes(command: str, *, anchored: bool = False) -> bool:
+    """Whether ``command`` invokes a write-shaped Git subcommand."""
+    try:
+        return any(_GIT_WRITE_VERB.match(command, pos) is not None
+                   for pos in _git_option_ends(command, anchored=anchored))
+    except _GitScanBudget:
+        return True
+
+
+def _has_git_worktree(command: str) -> bool:
+    """Whether ``command`` contains a ``git ... worktree`` invocation."""
+    try:
+        return any(_GIT_WORKTREE_VERB.match(command, pos) is not None
+                   for pos in _git_option_ends(command))
+    except _GitScanBudget:
+        return False
+
+
+class _GitWritePattern:
+    """Pattern-like entry so every _WRITE_PATTERNS user also sees git writes."""
+
+    def search(self, text: str) -> bool:
+        return _git_writes(text)
+
+    def match(self, text: str) -> bool:
+        return _git_writes(text, anchored=True)
+
+
+_WRITE_PATTERNS = (
+    *(re.compile(pattern) for pattern in (
+        r"(?<![<>])>{1,2}(?!&)",                 # redirection into a file
+        r"(^|[\s;&|('\"])tee(\s|$)",
+        r"(^|[\s;&|('\"])sed\s+(-[a-zA-Z]*i|--in-place)",
+        r"(^|[\s;&|('\"])(rm|mv|cp|rsync|touch|mkdir|rmdir|chmod|chown|ln|install|truncate|dd|patch|unlink|shred)(\s|$)",
+        r"(^|[\s;&|('\"])(pip3?|npm|pnpm|yarn|cargo|go|uv|poetry|brew)\s+(install|add|remove|uninstall|update|upgrade|link)(\s|$)",
+        r"(^|[\s;&|('\"])(python3?|node|ruby|perl|php)\s+-c\s",
+        r"(^|[\s;&|('\"])(python3?|node|ruby|perl|bash|sh|zsh)\s+-\s*($|<)",
+        r"<<-?\s*['\"]?\w+['\"]?",                # here-document
+        r"(^|[\s;&|('\"])tar(\s+(-C\s+" + _WORD + r"|--[\w-]+(=" + _WORD + r")?))*\s+(-?[A-Za-z]*[xc][A-Za-z]*|--extract|--create|--get|--update|--append)(\s|$)",
+        r"(^|[\s;&|('\"])(unzip|zip|gunzip|gzip|bunzip2|bzip2|xz|unxz)(\s|$)",
+        r"(^|[\s;&|('\"])find\s.*(\s-delete(\s|$)|\s-exec\s+(rm|mv|cp|sed\s+-i|chmod|chown|truncate)(\s|$))",
+        r"(^|[\s;&|('\"])(gofmt\s+-w|rustfmt|eslint\s+--fix|ruff\s+format|ruff\s+(check\s+)?--fix)(\s|$)",
+        # Windows. The heuristic listed only POSIX verbs, so a cmd.exe call
+        # writing with a built-in read as a read: `del`, `move` and `ren` are the
+        # everyday ones and none of them was here. Case-insensitive, inline, so
+        # the POSIX alternations above stay case-sensitive, where `RM` is not
+        # `rm`. Found while checking the Windows command quoting.
+        r"(^|[\s;&|('\"])(?i:del|erase|move|copy|xcopy|robocopy|ren|rename|rd|md|"
+        r"mklink|attrib|icacls|takeown|fsutil)(\s|$)",
+        # PowerShell, whose cmdlets are the same verbs spelled differently.
+        r"(^|[\s;&|('\"])(?i:Remove-Item|Set-Content|Add-Content|Clear-Content|New-Item|"
+        r"Copy-Item|Move-Item|Rename-Item|Out-File|Set-ItemProperty|New-ItemProperty|"
+        r"Remove-ItemProperty|Set-Acl|Start-Process)(\s|$)",
+    )),
+    _GitWritePattern(),
+)
 #: The bridge's own state-changing launchers, matched by ``shell_writes``
 #: against the command as typed and again with every shell quote and
 #: backslash removed. The shell drops those before the program sees its
@@ -254,12 +370,8 @@ def _launches_bridge(command: str) -> bool:
 _FORMATTERS = re.compile(r"(^|[\s;&|('\"])(black|isort|prettier|autopep8)(\s|$)")
 _FORMATTER_REPORT_ONLY = re.compile(r"(^|\s)(--check(-only)?|--diff|--dry-run|-l|--list-different)(\s|$)")
 #: ``git tag`` writes unless it only lists or inspects.
-_GIT_TAG = re.compile(r"(^|[\s;&|('\"])git\s+tag(\s+(?P<rest>[^;&|]*))?")
 _GIT_TAG_READ_FLAGS = ("-l", "--list", "-n", "--contains", "--no-contains", "--points-at",
                        "--merged", "--no-merged", "--sort", "--format", "--verify", "-v", "--column")
-_GIT_WORKTREE = re.compile(
-    r"(^|[\s;&|('\"])git(\s+(-[Cc]\s*" + _WORD +
-    r"|--[\w-]+(=" + _WORD + r")?))*\s+worktree(\s|$)")
 
 #: Codex whole-file readers (design section 2.1): invoking one of these
 #: reads a file's entire content, the read-gate equivalent of Claude's
@@ -457,6 +569,393 @@ def _worktree_shared_owner(worktree: str) -> str | None:
         return None
 
 
+class _GateStateUnavailable(OSError):
+    """Unreadable policy or routing state during fail-closed owner lookup."""
+
+
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return _same_path(os.path.realpath(a), os.path.realpath(b))
+
+
+def _read_bounded_regular_file(path: str, limit: int = 4096, *,
+                               follow_symlinks: bool = False,
+                               truncate: bool = False,
+                               errors: str = "strict") -> str | None:
+    """Read up to ``limit`` bytes from a regular file without blocking on FIFOs/devices."""
+    try:
+        target = os.path.realpath(path) if follow_symlinks else path
+        if not stat.S_ISREG(os.lstat(target).st_mode):
+            return None
+        flags = (os.O_RDONLY
+                 | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_BINARY", 0))
+        fd = os.open(target, flags)
+        try:
+            handle = os.fdopen(fd, "rb")
+        except Exception:
+            os.close(fd)
+            raise
+        with handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            data = handle.read(limit if truncate else limit + 1)
+        if not truncate and len(data) > limit:
+            return None
+        return data.decode("utf-8", errors=errors)
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
+def _parse_git_config_value(raw: str) -> str | None:
+    """Parse one Git config value: handle double quotes, escapes, and comments."""
+    out: list[str] = []
+    in_quotes = False
+    trailing_ws = 0
+    i = 0
+    n = len(raw)
+    while i < n and raw[i] in " \t":
+        i += 1
+    while i < n:
+        ch = raw[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            nxt = raw[i + 1]
+            out.append({"n": "\n", "t": "\t", "b": "\b", '"': '"', "\\": "\\"}.get(nxt, nxt))
+            trailing_ws = 0
+            i += 2
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            trailing_ws = 0
+            i += 1
+            continue
+        if not in_quotes and ch in "#;":
+            break
+        if not in_quotes and ch in " \t":
+            out.append(ch)
+            trailing_ws += 1
+        else:
+            out.append(ch)
+            trailing_ws = 0
+        i += 1
+    if in_quotes:
+        return None
+    if trailing_ws:
+        del out[-trailing_ws:]
+    result = "".join(out)
+    return result if result else None
+
+
+def _parse_core_worktree(config_path: str) -> str | None:
+    """Bounded parser for ``core.worktree`` in a Git config file. Never raises.
+
+    Section and key names are case-insensitive, quoted values are handled,
+    and include directives are ignored.
+    """
+    text = _read_bounded_regular_file(config_path, 65536, follow_symlinks=True,
+                                      truncate=True, errors="replace")
+    if text is None:
+        return None
+    lines: list[str] = []
+    pending = ""
+    for raw_line in text.splitlines():
+        line = pending + raw_line
+        slashes = len(line) - len(line.rstrip("\\"))
+        if slashes % 2 == 1:
+            pending = line[:-1]
+        else:
+            lines.append(line)
+            pending = ""
+    if pending:
+        lines.append(pending)
+
+    in_core = False
+    value: str | None = None
+    for line in lines:
+        stripped = line.lstrip(" \t")
+        if not stripped or stripped[0] in "#;":
+            continue
+        if stripped[0] == "[":
+            end = stripped.find("]")
+            if end == -1:
+                in_core = False
+                continue
+            in_core = stripped[1:end].strip().casefold() == "core"
+            stripped = stripped[end + 1:].lstrip(" \t")
+            if not stripped or stripped[0] in "#;":
+                continue
+        if not in_core:
+            continue
+        eq = stripped.find("=")
+        if eq == -1:
+            continue
+        if stripped[:eq].strip().casefold() != "worktree":
+            continue
+        parsed = _parse_git_config_value(stripped[eq + 1:])
+        if parsed is not None:
+            value = parsed
+    return value
+
+
+def _resolve_git_dir(worktree: str) -> tuple[str | None, bool]:
+    """Return ``(resolved_git_dir, is_local_dir)`` for ``worktree``, or ``(None, False)``."""
+    try:
+        marker = os.path.join(worktree, ".git")
+        linfo = os.lstat(marker)
+    except (OSError, ValueError, TypeError):
+        return None, False
+    if stat.S_ISDIR(linfo.st_mode):
+        try:
+            resolved = os.path.realpath(marker)
+            local = _same_path(resolved, os.path.join(os.path.realpath(worktree), ".git"))
+            return resolved, local
+        except (OSError, ValueError):
+            return None, False
+    if stat.S_ISLNK(linfo.st_mode):
+        try:
+            target = os.path.realpath(marker)
+            tinfo = os.lstat(target)
+        except (OSError, ValueError):
+            return None, False
+        if stat.S_ISDIR(tinfo.st_mode):
+            return target, False
+        if not stat.S_ISREG(tinfo.st_mode):
+            return None, False
+        text = _read_bounded_regular_file(target, 65536, follow_symlinks=False, truncate=True)
+    elif stat.S_ISREG(linfo.st_mode):
+        text = _read_bounded_regular_file(marker, 65536, follow_symlinks=False, truncate=True)
+    else:
+        return None, False
+    if text is None:
+        return None, False
+    line = text.rstrip("\r\n")
+    if not line.startswith("gitdir:") or "\n" in line or "\r" in line:
+        return None, False
+    raw_dir = line[len("gitdir:"):].lstrip(" \t")
+    if not raw_dir:
+        return None, False
+    try:
+        base = os.path.realpath(worktree)
+        candidate = raw_dir if os.path.isabs(raw_dir) else os.path.join(base, raw_dir)
+        resolved = os.path.realpath(candidate)
+        return (resolved, False) if os.path.isdir(resolved) else (None, False)
+    except (OSError, ValueError):
+        return None, False
+
+
+def _resolve_common_dir(git_dir: str) -> str | None:
+    """Return the resolved common git directory for ``git_dir``."""
+    try:
+        real_git_dir = os.path.realpath(git_dir)
+        if not os.path.isdir(real_git_dir):
+            return None
+    except (OSError, ValueError, TypeError):
+        return None
+    text = _read_bounded_regular_file(os.path.join(real_git_dir, "commondir"),
+                                      65536, follow_symlinks=True, truncate=True)
+    if text is None:
+        return real_git_dir
+    raw_common = text.rstrip("\r\n")
+    if not raw_common.strip() or "\n" in raw_common or "\r" in raw_common:
+        return real_git_dir
+    try:
+        candidate = raw_common if os.path.isabs(raw_common) else os.path.join(real_git_dir, raw_common)
+        resolved = os.path.realpath(candidate)
+        return resolved if os.path.isdir(resolved) else real_git_dir
+    except (OSError, ValueError):
+        return real_git_dir
+
+
+def _is_git_dir(path: str) -> bool:
+    """Whether ``path`` is itself a git directory (HEAD plus objects/ or commondir)."""
+    try:
+        real = os.path.realpath(path)
+        if not os.path.isdir(real):
+            return False
+        if not stat.S_ISREG(os.stat(os.path.join(real, "HEAD")).st_mode):
+            return False
+        if os.path.isdir(os.path.join(real, "objects")):
+            return True
+        return stat.S_ISREG(os.stat(os.path.join(real, "commondir")).st_mode)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _known_repos(state_root: str) -> set[str]:
+    """Repositories named in routing receipts or the operator's routing policy.
+
+    A missing state root, receipt directory, or policy file means no entries.
+    An unreadable or malformed state root, receipt, or policy raises
+    ``_GateStateUnavailable`` so the gate fails closed.
+    """
+    if not isinstance(state_root, str) or not state_root:
+        return set()
+    try:
+        sinfo = os.stat(state_root)
+    except FileNotFoundError:
+        return set()
+    except OSError as exc:
+        raise _GateStateUnavailable(type(exc).__name__) from exc
+    if not stat.S_ISDIR(sinfo.st_mode):
+        err = NotADirectoryError(state_root)
+        raise _GateStateUnavailable(type(err).__name__) from err
+
+    rdir = receipt_dir(state_root)
+    try:
+        rinfo = os.stat(rdir)
+    except FileNotFoundError:
+        return set()
+    except OSError as exc:
+        raise _GateStateUnavailable(type(exc).__name__) from exc
+    if not stat.S_ISDIR(rinfo.st_mode):
+        err = NotADirectoryError(rdir)
+        raise _GateStateUnavailable(type(err).__name__) from err
+
+    repos: set[str] = set()
+    try:
+        policy = autoroute.load_policy(state_root)
+    except (OSError, ValueError) as exc:
+        raise _GateStateUnavailable(type(exc).__name__) from exc
+    for repo in policy.repos:
+        repos.add(os.path.realpath(repo))
+
+    try:
+        receipts = list_receipts(state_root)
+    except (OSError, ValueError) as exc:
+        raise _GateStateUnavailable(type(exc).__name__) from exc
+    for entry in receipts:
+        if "error" in entry:
+            err = ValueError("unreadable routing receipt")
+            raise _GateStateUnavailable(type(err).__name__) from err
+        repo = entry.get("repo")
+        if isinstance(repo, str) and os.path.isabs(repo):
+            repos.add(os.path.realpath(repo))
+    return repos
+
+
+class _ChargeOwnerCache:
+    """Per-judgment cache of known repositories and resolved owners.
+
+    Created fresh inside ``_judge_write`` and discarded on return so state
+    changes between calls are always observed and errors always deny.
+    """
+
+    def __init__(self, state_root: str) -> None:
+        self.state_root = state_root
+        self._known_common: list[tuple[str, str]] | None = None
+        self._worktree_owners: dict[str, frozenset[str]] = {}
+        self._common_owners: dict[tuple[str, str | None, bool], frozenset[str]] = {}
+
+    def known_common_dirs(self) -> list[tuple[str, str]]:
+        if self._known_common is None:
+            resolved: list[tuple[str, str]] = []
+            for repo in _known_repos(self.state_root):
+                cand_git, _ = _resolve_git_dir(repo)
+                if not cand_git:
+                    continue
+                cand_common = _resolve_common_dir(cand_git)
+                if cand_common:
+                    resolved.append((repo, cand_common))
+            self._known_common = resolved
+        return self._known_common
+
+
+def _shares_common_dir(repo: str, common: str) -> bool:
+    cand_git, _ = _resolve_git_dir(repo)
+    if not cand_git:
+        return False
+    cand_common = _resolve_common_dir(cand_git)
+    if not cand_common:
+        return False
+    try:
+        return os.path.samefile(common, cand_common)
+    except (OSError, ValueError):
+        return False
+
+
+def _owners_for_common_dir(common: str, state_root: str, *,
+                           exclude: str | None = None,
+                           include_enclosing: bool = True,
+                           cache: _ChargeOwnerCache | None = None) -> set[str]:
+    """Repositories sharing ``common`` as their common git directory."""
+    cache_key = (common, exclude, include_enclosing)
+    if cache is not None and cache_key in cache._common_owners:
+        return set(cache._common_owners[cache_key])
+    owners: set[str] = set()
+    if include_enclosing:
+        try:
+            owners.update(_all_enclosing_repos(common))
+        except (OSError, ValueError):
+            pass
+    for config_name in ("config", "config.worktree"):
+        core_wt = _parse_core_worktree(os.path.join(common, config_name))
+        if core_wt:
+            try:
+                wt_path = core_wt if os.path.isabs(core_wt) else os.path.join(common, core_wt)
+                wt_real = os.path.realpath(wt_path)
+                if os.path.isdir(wt_real):
+                    owners.update(_all_enclosing_repos(wt_real))
+            except (OSError, ValueError):
+                pass
+    confirmed = any(_shares_common_dir(repo, common) for repo in owners)
+    if exclude is not None:
+        owners = {repo for repo in owners if not _same_file(repo, exclude)}
+    if not confirmed and os.path.basename(common).casefold() != ".git":
+        if cache is not None:
+            for repo, cand_common in cache.known_common_dirs():
+                if exclude is not None and _same_file(repo, exclude):
+                    continue
+                try:
+                    if os.path.samefile(common, cand_common):
+                        owners.add(repo)
+                except (OSError, ValueError):
+                    continue
+        else:
+            for repo in _known_repos(state_root):
+                if exclude is not None and _same_file(repo, exclude):
+                    continue
+                if _shares_common_dir(repo, common):
+                    owners.add(repo)
+    if cache is not None:
+        cache._common_owners[cache_key] = frozenset(owners)
+    return owners
+
+
+def _charge_owners(worktree: str, state_root: str, *,
+                   cache: _ChargeOwnerCache | None = None) -> set[str]:
+    """Add-only lookup of repositories other than ``worktree`` sharing its git dir.
+
+    Does not verify Git's back-link: used only to add repositories to charge,
+    never to exempt an outer repository or grant a landing/prune exemption.
+    Always includes ``_worktree_shared_owner`` when it returns an owner so this
+    helper never charges less than the base lookup. Never raises on malformed
+    repository input; raises ``_GateStateUnavailable`` only when fallback
+    lookup encounters unreadable routing state.
+    """
+    if cache is not None and worktree in cache._worktree_owners:
+        return set(cache._worktree_owners[worktree])
+    owners: set[str] = set()
+    strict_owner = _worktree_shared_owner(worktree)
+    if strict_owner and not _same_file(strict_owner, worktree):
+        owners.add(strict_owner)
+    git_dir, is_local_dir = _resolve_git_dir(worktree)
+    if git_dir:
+        common = _resolve_common_dir(git_dir)
+        if common:
+            own_unshared = is_local_dir and _same_file(common, git_dir)
+            owners.update(_owners_for_common_dir(common, state_root, exclude=worktree,
+                                                 include_enclosing=not own_unshared,
+                                                 cache=cache))
+    if cache is not None:
+        cache._worktree_owners[worktree] = frozenset(owners)
+    return owners
+
+
 def _all_enclosing_repos(path: str) -> list[str]:
     found: list[str] = []
     current = os.path.realpath(os.path.abspath(path))
@@ -603,7 +1102,7 @@ def _legacy_git_working_directories(commands: list, cwd: str) -> list[str]:
                     git_dir = True
                 elif word.startswith("--work-tree="):
                     work_tree = word.split("=", 1)[1]
-                elif word in ("-c", "--namespace"):
+                elif word in ("-c", "--namespace", "--config-env", "--attr-source"):
                     index += 1
                 elif not word.startswith("-"):
                     break
@@ -645,7 +1144,7 @@ def _git_working_directories(commands: list, cwd: str) -> list[str]:
                     git_dir = True
                 elif word.startswith("--work-tree="):
                     work_tree = word.split("=", 1)[1]
-                elif word in ("-c", "--namespace"):
+                elif word in ("-c", "--namespace", "--config-env", "--attr-source"):
                     index += 1
                 elif not word.startswith("-"):
                     break
@@ -1394,14 +1893,20 @@ def patch_paths(text: str) -> list[str]:
 
 
 def _git_tag_writes(command: str) -> bool:
-    for match in _GIT_TAG.finditer(command):
-        rest = (match.group("rest") or "").strip()
-        if not rest:
-            continue                       # bare ``git tag`` lists
-        words = rest.split()
-        if any(word == flag or word.startswith(flag + "=") or (flag == "-n" and word.startswith("-n"))
-               for word in words for flag in _GIT_TAG_READ_FLAGS):
-            continue
+    try:
+        for pos in _git_option_ends(command):
+            match = _GIT_TAG_VERB.match(command, pos)
+            if match is None:
+                continue
+            rest = (match.group("rest") or "").strip()
+            if not rest:
+                continue                       # bare ``git tag`` lists
+            words = rest.split()
+            if any(word == flag or word.startswith(flag + "=") or (flag == "-n" and word.startswith("-n"))
+                   for word in words for flag in _GIT_TAG_READ_FLAGS):
+                continue
+            return True
+    except _GitScanBudget:
         return True
     return False
 
@@ -1412,21 +1917,27 @@ def _formatter_writes(command: str) -> bool:
 
 def _git_worktree_writes(command: str) -> bool:
     """Only listing and a dry run of prune are read-shaped worktree calls."""
-    for match in _GIT_WORKTREE.finditer(command):
-        tail = re.split(r"[;&|<>\r\n]", command[match.end():], maxsplit=1)[0]
-        try:
-            words = shlex.split(tail, posix=True)
-        except ValueError:
+    try:
+        for pos in _git_option_ends(command):
+            match = _GIT_WORKTREE_VERB.match(command, pos)
+            if match is None:
+                continue
+            tail = re.split(r"[;&|<>\r\n]", command[match.end():], maxsplit=1)[0]
+            try:
+                words = shlex.split(tail, posix=True)
+            except ValueError:
+                return True
+            if not words:
+                return True
+            if words[0] == "list":
+                continue
+            if words[0] == "prune" and any(
+                    word == "--dry-run" or word.startswith("--dry-run=")
+                    or (word.startswith("-") and not word.startswith("--") and "n" in word[1:])
+                    for word in words[1:]):
+                continue
             return True
-        if not words:
-            return True
-        if words[0] == "list":
-            continue
-        if words[0] == "prune" and any(
-                word == "--dry-run" or word.startswith("--dry-run=")
-                or (word.startswith("-") and not word.startswith("--") and "n" in word[1:])
-                for word in words[1:]):
-            continue
+    except _GitScanBudget:
         return True
     return False
 
@@ -2510,7 +3021,7 @@ def _worktree_prune_decision(command: str, cwd: str, config_path: str | None,
     A returned ``None`` means the command has no exemption and must take the
     ordinary write/receipt path. A malformed opt-in is an explicit deny.
     """
-    if not _GIT_WORKTREE.search(command) or "remove" not in command:
+    if not _has_git_worktree(command) or "remove" not in command:
         return None
     # This exemption is intentionally narrower than the shell-write heuristic.
     # No shell control, substitution, expansion, glob, or second command may
@@ -3344,41 +3855,50 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                      and all(null_sink(path) for path, _ in targets))
         if null_only and fallback_reader:
             repo_set.clear()
-        if not null_only:
-            extra_dirs = set()
-            if commands is None:
-                extra_dirs.update(_fallback_directories(command, cwd))
-            else:
-                for (words, entries), directory in zip(commands, _effective_directories(commands, cwd)):
-                    if directory is None or directory == os.path.realpath(cwd) or not words:
-                        continue
-                    relative = (any(not os.path.isabs(target) for _, target in entries)
-                                or (_program_name(words[0]).lower() not in {"echo", "printf"}
-                                    and any(not arg.startswith("-") and not os.path.isabs(arg)
-                                            for arg in words[1:])))
-                    if _opaque_shell_command(words) or (not resolved_targets and relative
-                                                        and _program_name(words[0]).lower() not in {"cd", "pushd", "popd"}):
-                        extra_dirs.add(directory)
-            for directory in extra_dirs:
-                repo_set.update(enclosing_repos(directory))
-                for worktree in _all_enclosing_repos(directory):
-                    owner = _worktree_shared_owner(worktree)
-                    if owner:
-                        repo_set.add(owner)
-        if not null_only:
-            # Charge target chains and each linked worktree's shared owner.
-            for path in [*paths, *git_paths]:
-                chain = _all_enclosing_repos(path)
-                repo_set.update(chain)
-                for worktree in chain:
-                    owner = _worktree_shared_owner(worktree)
-                    if owner:
-                        repo_set.add(owner)
-        if not null_only:
-            for worktree in _all_enclosing_repos(cwd):
-                owner = _worktree_shared_owner(worktree)
-                if owner:
-                    repo_set.update((worktree, owner))
+        owner_cache = _ChargeOwnerCache(state_root)
+        try:
+            if not null_only:
+                extra_dirs = set()
+                if commands is None:
+                    extra_dirs.update(_fallback_directories(command, cwd))
+                else:
+                    for (words, entries), directory in zip(commands, _effective_directories(commands, cwd)):
+                        if directory is None or directory == os.path.realpath(cwd) or not words:
+                            continue
+                        relative = (any(not os.path.isabs(target) for _, target in entries)
+                                    or (_program_name(words[0]).lower() not in {"echo", "printf"}
+                                        and any(not arg.startswith("-") and not os.path.isabs(arg)
+                                                for arg in words[1:])))
+                        if _opaque_shell_command(words) or (not resolved_targets and relative
+                                                            and _program_name(words[0]).lower() not in {"cd", "pushd", "popd"}):
+                            extra_dirs.add(directory)
+                for directory in extra_dirs:
+                    repo_set.update(enclosing_repos(directory))
+                    for worktree in _all_enclosing_repos(directory):
+                        repo_set.update(_charge_owners(worktree, state_root, cache=owner_cache))
+            if not null_only:
+                # Charge target chains, explicit git-dir targets, and shared owners.
+                for path in [*paths, *git_paths]:
+                    chain = _all_enclosing_repos(path)
+                    repo_set.update(chain)
+                    for worktree in chain:
+                        repo_set.update(_charge_owners(worktree, state_root, cache=owner_cache))
+                    if _is_git_dir(path):
+                        common = _resolve_common_dir(path)
+                        if common:
+                            repo_set.update(_owners_for_common_dir(common, state_root, cache=owner_cache))
+            if not null_only:
+                for worktree in _all_enclosing_repos(cwd):
+                    owners = _charge_owners(worktree, state_root, cache=owner_cache)
+                    if owners:
+                        repo_set.add(worktree)
+                        repo_set.update(owners)
+        except _GateStateUnavailable as exc:
+            detail = type(exc.__cause__).__name__ if exc.__cause__ is not None else type(exc).__name__
+            return Decision("deny", "gate_state_unavailable",
+                            f"delegation-first gate: routing state could not be read "
+                            f"({detail}); nothing is implemented until it can",
+                            tuple(sorted(repo_set)))
     else:
         raw_paths = _edit_paths(client, tool_input, "")
         edit_targets = list(paths)
@@ -3386,36 +3906,32 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
                            "\u2007\u2008\u2009\u200a\u2028\u2029\u202f"
                            "\u205f\u3000\ufeff")
-        for raw in raw_paths:
-            trimmed = raw.strip(ecma_whitespace)
-            if raw != trimmed or trimmed.startswith("~"):
-                edit_targets.append(os.path.join(cwd, os.path.expanduser(trimmed)))
-                for worktree in _all_enclosing_repos(cwd):
-                    owner = _worktree_shared_owner(worktree)
-                    if owner:
-                        repo_set.add(owner)
-        for path in edit_targets:
-            lexical = os.path.normpath(os.path.join(cwd, path))
-            repo_set.update(enclosing_repos(lexical))
-            repo_set.update(enclosing_repos(os.path.realpath(os.path.join(cwd, path))))
-            resolved = os.path.realpath(os.path.join(cwd, path))
-            entry = os.path.join(os.path.realpath(os.path.dirname(os.path.join(cwd, path))),
-                                 os.path.basename(path))
-            repo_set.update(enclosing_repos(os.path.dirname(entry)))
-            # Walk lexical ancestors too: resolving the target first can hide
-            # the worktree when a link points outside it.
-            current = lexical
-            worktrees = set(_all_enclosing_repos(resolved))
-            while True:
-                worktrees.add(current)
-                parent = os.path.dirname(current)
-                if parent == current:
-                    break
-                current = parent
-            for worktree in worktrees:
-                owner = _worktree_shared_owner(worktree)
-                if not owner:
-                    continue
+        owner_cache = _ChargeOwnerCache(state_root)
+        try:
+            for raw in raw_paths:
+                trimmed = raw.strip(ecma_whitespace)
+                if raw != trimmed or trimmed.startswith("~"):
+                    edit_targets.append(os.path.join(cwd, os.path.expanduser(trimmed)))
+                    for worktree in _all_enclosing_repos(cwd):
+                        repo_set.update(_charge_owners(worktree, state_root, cache=owner_cache))
+            for path in edit_targets:
+                lexical = os.path.normpath(os.path.join(cwd, path))
+                repo_set.update(enclosing_repos(lexical))
+                repo_set.update(enclosing_repos(os.path.realpath(os.path.join(cwd, path))))
+                resolved = os.path.realpath(os.path.join(cwd, path))
+                entry = os.path.join(os.path.realpath(os.path.dirname(os.path.join(cwd, path))),
+                                     os.path.basename(path))
+                repo_set.update(enclosing_repos(os.path.dirname(entry)))
+                # Walk lexical ancestors too: resolving the target first can hide
+                # the worktree when a link points outside it.
+                current = lexical
+                worktrees = set(_all_enclosing_repos(resolved))
+                while True:
+                    worktrees.add(current)
+                    parent = os.path.dirname(current)
+                    if parent == current:
+                        break
+                    current = parent
                 def git_component(target: str) -> bool:
                     return any(part.casefold() == ".git" for part in target.split(os.sep))
 
@@ -3426,11 +3942,18 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                     linked = False
                 except (OSError, ValueError):
                     linked = True
-                if (git_component(os.path.join(cwd, path)) or git_component(resolved)
-                        or not _under(resolved, worktree)
-                        or not _under(os.path.dirname(entry), worktree)
-                        or os.pardir in path.split(os.sep) or linked):
-                    repo_set.add(owner)
+                for worktree in worktrees:
+                    if (git_component(os.path.join(cwd, path)) or git_component(resolved)
+                            or not _under(resolved, worktree)
+                            or not _under(os.path.dirname(entry), worktree)
+                            or os.pardir in path.split(os.sep) or linked):
+                        repo_set.update(_charge_owners(worktree, state_root, cache=owner_cache))
+        except _GateStateUnavailable as exc:
+            detail = type(exc.__cause__).__name__ if exc.__cause__ is not None else type(exc).__name__
+            return Decision("deny", "gate_state_unavailable",
+                            f"delegation-first gate: routing state could not be read "
+                            f"({detail}); nothing is implemented until it can",
+                            tuple(sorted(repo_set)))
     repos = tuple(sorted(repo_set))
     if not repos:
         return Decision("allow", "outside_repository",
@@ -3575,6 +4098,7 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
         landing_jobs: dict[str, list[str]] = {}
         # Check shared owners first, still holding all locks in path order.
         # A verified landing can supply a linked checkout's missing receipt.
+        # Keep the strict two-way helper here so an unverified owner lookup cannot grant a landing exemption.
         owners = {repo: owner for repo in repos
                   if kind == "shell" and len(repos) > 1
                   and (owner := _worktree_shared_owner(repo)) in repo_set}
