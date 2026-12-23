@@ -328,6 +328,8 @@ def run_review(
             detail_raw = gemini_task._error_detail(parsed, res_obj, result.stderr, result.returncode, label="Gemini review")
             detail = gemini_task._redact_output(detail_raw.encode("utf-8", "replace"), env).decode("utf-8", "replace")
             raise TaskError(detail[:300])
+        if gemini_backend.print_timed_out(result.stderr):
+            raise TaskError(f"command timed out after {math.ceil(timeout)}s")
         if not isinstance(res_obj, dict) or res_obj.get("status") != "SUCCESS":
             raise TaskError("Gemini review output failed success contract")
         structured = res_obj.get("structured_output")

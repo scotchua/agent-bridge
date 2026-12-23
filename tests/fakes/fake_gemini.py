@@ -273,6 +273,27 @@ def main() -> int:
         })
         return 0
 
+    if mode in ("print_timeout", "migrate_timeout"):
+        if mode == "migrate_timeout":
+            cid = f"agy-migrated-{uuid.uuid4().hex[:8]}"
+        # Recorded from agy 1.6.2: exit 0, SUCCESS, and the cutoff only on stderr.
+        _emit_turn_events(cid, "", resume=resume)
+        _emit({
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "num_turns": 1,
+                "response": os.environ.get("FAKE_GEMINI_PARTIAL", ""),
+                "conversation_id": cid,
+                "usage": {"total_input_tokens": 100, "total_output_tokens": 0},
+            },
+        })
+        sys.stderr.write(
+            "[agy] print timeout after 4m52s with turn in progress; returning partial output\n"
+            'AGY_ERROR: {"short_error":"print timeout after 4m52s","status":"DEADLINE_EXCEEDED",'
+            '"retryable":false,"reason":"print_timeout"}\n')
+        return 0
+
     if mode == "empty":
         _emit_turn_events(cid, "", resume=resume)
         _emit({
