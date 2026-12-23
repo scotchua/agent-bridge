@@ -75,7 +75,7 @@ class ReviewSendTests(unittest.TestCase):
         self.git("commit", "--allow-empty", "-m", "fixture")
         return self.git("rev-parse", "HEAD")
 
-    def fake_run(self, argv, *, cwd, env, timeout, input_bytes=None, line_check=None):
+    def fake_run(self, argv, *, cwd, env, timeout, input_bytes=None, line_check=None, hold=None):
         if argv[0] == self.git_bin:
             return subprocess.run(argv, cwd=cwd, env=env, timeout=timeout, capture_output=True, shell=False)
         self.assertEqual(argv[0], str(self.provider))
