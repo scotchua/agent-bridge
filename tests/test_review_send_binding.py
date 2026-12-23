@@ -638,6 +638,9 @@ class ReviewScanTests(unittest.TestCase):
             ("account", "4111-0 0 612 792 re f"), ("account", "0 0 612 792 re formatted"),
             ("account", "60 0 0 60 100 200 cm"), ("account", "123 456 789 123 456 789 cm wide"),
             ("account", "7 60 0 0 60 100 200 cm /Im Do"),
+            # An image's name is free text.
+            ("account", "60 0 0 60 100 200 cm /Im4111111111111111 Do"), ("account", "1 0 0 1 0 0 cm /img_12345678 Do"),
+            ("account", "1 0 0 1 0 0 cm /12345678901234567890 Do"),
             ("account", "rgb(411 111 111)"), ("account", "rgb(4111 1111 1111 1111)"), ("account", "31 160 192 / 0.10"),
             ("account", "rgb(31 160 192 / 0.10) 4111 1111 1111 1111"), ("account", "rgb(31 160 192 44)"),
             ("account", "4111.111111111111%"), ("account", "1.005000000001"), ("account", "2-1.005000000001%"),
@@ -650,7 +653,8 @@ class ReviewScanTests(unittest.TestCase):
             ("email", "someone@example.test.com"), ("email", "someone@example.test-site.com"),
             ("email", "someone@example.test_site"), ("email", "someone@example.testing"),
             ("email", "jane=example.com@example.test"), ("email", "jane%example.com@example.test"),
-            ("email", "a@example.test b@example.com"),
+            ("email", "a@example.test b@example.com"), ("email", "user@example.test@example.com"),
+            ("email", '"user@example.test"@example.com'), ("email", "<user@example.test>@example.com"),
         ):
             with self.subTest(value=value):
                 with self.assertRaises(send_binding.SendRefused) as exc:
@@ -659,6 +663,9 @@ class ReviewScanTests(unittest.TestCase):
         for lines in ([b"Account number:", b"100 200 300 400 re f"], [b"card", b"1.005000000001%"]):
             with self.subTest(lines=lines), self.assertRaises(send_binding.SendRefused):
                 self.guard(self.body(self.patch(lines)))
+            with self.subTest(brief=lines), self.assertRaises(send_binding.SendRefused):
+                self.guard(self.body(brief=b"\n".join(lines).decode()))
+        self.guard(self.body(brief="The page is\n100 200 300 400 re f"))
 
     def test_the_other_side_of_a_diff_cannot_separate_a_label_from_its_value(self):
         stamp = b"2024-02-29 03:04"
