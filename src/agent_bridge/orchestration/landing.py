@@ -11,9 +11,10 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 from collections import OrderedDict
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Iterable
 
 MAX_PATCH_BYTES = 64 * 1024 * 1024
 _DIGEST_CACHE: OrderedDict[tuple[int, ...], str] = OrderedDict()
@@ -287,7 +288,7 @@ def _matches_patch(repo: str, patches: set[str], branch: str | None = None) -> b
     return False
 
 
-def _excluded_branch(repo: str, branch: str) -> bool:
+def _excluded_branch(repo: str, branch: str, *, timeout: float = 10) -> bool:
     """Allow an exact local name, but never a differently cased alias."""
     folded = branch.casefold()
     if folded in {"main", "master"}:
@@ -295,7 +296,7 @@ def _excluded_branch(repo: str, branch: str) -> bool:
     try:
         result = subprocess.run(
             ["git", "-C", repo, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/"],
-            env=_git_env(), capture_output=True, check=True, timeout=10, shell=False)
+            env=_git_env(), capture_output=True, check=True, timeout=timeout, shell=False)
         return any(name != branch and name.casefold() == folded
                    for name in result.stdout.decode().split("\n"))
     except (OSError, UnicodeError, subprocess.SubprocessError):
@@ -468,3 +469,258 @@ def permits(command: str, cwd: str, repo: str, jobs: list[tuple[str, str]], *,
             return False
         writes += 1
     return writes > 0
+
+
+#: All Git lookups for one command share this, so a slow Git falls back to the
+#: normal rule while the gate still has time to judge.
+OWN_COMMIT_LOOKUP_SECONDS = 1.0
+
+
+#: Git settings in the environment that change neither what a commit holds nor where it goes.
+_HARMLESS_GIT_SETTINGS = ("GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER",
+                          "GIT_ASKPASS", "GIT_SSH", "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "GIT_MERGE_AUTOEDIT")
+
+
+def _redirected() -> bool:
+    """Whether the environment holds a Git setting that a commit would run with and that could change it."""
+    return any(key.upper().startswith("GIT_") and not key.upper().startswith(_HARMLESS_GIT_SETTINGS)
+               for key in os.environ)
+
+
+def _left(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise subprocess.TimeoutExpired("git", 0)
+    return left
+
+
+def _remotes_with_a_default(remotes: Path, deadline: float) -> Iterable[str]:
+    """Every remote that records a default branch. Any error is raised, so none is missed unnoticed.
+
+    os.walk and Path.rglob hide some errors. A link that leads back to itself
+    ends in one, or at the deadline.
+    """
+    folders = [remotes]
+    while folders:
+        _left(deadline)
+        folder = folders.pop()
+        try:
+            entries = os.scandir(folder)
+        except FileNotFoundError:
+            continue
+        with entries:
+            for entry in entries:
+                if entry.is_dir():
+                    folders.append(folder / entry.name)
+                elif entry.name == "HEAD":
+                    yield folder.relative_to(remotes).as_posix()
+
+
+def _own_branch(worktree: str, deadline: float) -> bool:
+    """A linked worktree on a local branch of its own, with no merge or rebase under way."""
+    head = subprocess.run(["git", "-C", worktree, "symbolic-ref", "--quiet", "HEAD"], env=_git_env(),
+                          capture_output=True, check=True, timeout=_left(deadline),
+                          shell=False).stdout.decode().strip()
+    if not head.startswith("refs/heads/"):
+        return False
+    branch = head.removeprefix("refs/heads/")
+    if _excluded_branch(worktree, branch, timeout=_left(deadline)):
+        return False
+    if any(branch.casefold() == (_remote_default(worktree, remote) or branch).casefold()
+           for remote in _remotes_with_a_default(_remote_refs(worktree), deadline)):
+        return False
+    marker = (Path(worktree) / ".git").read_text(encoding="utf-8").strip()
+    admin = Path(worktree) / marker.removeprefix("gitdir: ")
+    return not any(os.path.lexists(admin / name) for name in (
+        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"))
+
+
+def _git_as_user(worktree: str, deadline: float, *args: str) -> str:
+    """Ask Git with the user's own settings, because the commit will use them."""
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    return subprocess.run(["git", "-C", worktree, "-c", "core.fsmonitor=false", *args],
+                          env=dict(env, GIT_OPTIONAL_LOCKS="0"), capture_output=True, check=True,
+                          timeout=_left(deadline), shell=False).stdout.decode("utf-8", "surrogateescape")
+
+
+def _only_files(worktree: str, deadline: float, named: set[str]) -> bool:
+    """Whether each name is one file to Git: tracked as a file, or new.
+
+    A name can also stand for a tracked folder that was removed or replaced,
+    where adding it stages every file that was in it, or for a removed link to
+    another repository.
+    """
+    paths = {Path(entry).relative_to(worktree).as_posix(): os.path.lexists(entry) for entry in named}
+    listed = _git_as_user(worktree, deadline, "ls-files", "--stage", "-z", "--",
+                          *(f":(top,literal){path}" for path in paths))
+    tracked = set()
+    for record in listed.split("\0")[:-1]:
+        details, path = record.split("\t", 1)
+        if details.startswith("160000 ") or path not in paths or any(
+                parent.as_posix() in paths for parent in PurePosixPath(path).parents):
+            return False
+        tracked.add(path)
+    return all(exists or path in tracked for path, exists in paths.items())
+
+
+def _hooks_outside(worktree: str, deadline: float) -> bool:
+    """Git runs hooks on commit, so they must not be files this session can edit."""
+    found = _git_as_user(worktree, deadline, "rev-parse", "--git-path", "hooks")
+    path = found.removesuffix("\n").removesuffix("\r")
+    if not path or "\n" in path:
+        return False
+    hooks = os.path.realpath(os.path.join(worktree, os.path.expanduser(path)))
+    from . import gate
+    if gate._under(hooks, worktree):
+        return False
+    try:
+        with os.scandir(hooks) as entries:
+            return not any(gate._under(os.path.realpath(entry.path), worktree) for entry in entries)
+    except (FileNotFoundError, NotADirectoryError):
+        return True  # no hooks to run
+
+
+def own_worktree_commit(command: str, cwd: str, *, assigned: Callable[[str], bool],
+                        protected: tuple[str, ...] = ()) -> str | None:
+    """The linked worktree whose own assignment covers this whole command, or None.
+
+    Only literal ``cd``, ``git add`` of named files, ``git commit`` and ``git
+    status`` joined by ``&&``, all in one linked worktree, on its own branch.
+    Adding a folder can sweep in another repository inside it. The caller then
+    judges that worktree alone. None on any doubt, which keeps the normal rule
+    that also charges the main repository.
+    """
+    from . import gate
+
+    if "git" not in command or not ("commit" in command or "add" in command):
+        return None
+    if _redirected():
+        return None
+    separators: list[str] = []
+    parsed = gate._shell_commands(command.strip(), separators=separators, preserve_quotes=True)
+    if (parsed is None or any(separator != "&&" for separator in separators)
+            or any(token.group() in {">&", "<&"} for token in gate._SHELL_TOKEN.finditer(command))):
+        return None
+
+    def literal(raw: str) -> bool:
+        return (not raw.startswith(("~", "=")) and "\\\n" not in raw
+                and not gate._shell_target_expands(raw))
+
+    def inside(base: str, path: str) -> bool:
+        """One existing or removed file in the worktree, not Git's own files or a nested repository's."""
+        if not path or path.startswith((":", "~")) or any(char in path for char in "*?[\\"):
+            return False
+        if any(part.casefold() == ".git" for part in Path(path).parts):
+            return False
+        lexical = os.path.normpath(os.path.join(base, path))
+        entry = os.path.join(os.path.realpath(os.path.dirname(lexical)), os.path.basename(lexical))
+        # The link itself is added, never what it points to.
+        if os.path.isdir(entry) and not os.path.islink(entry):
+            return False
+        folder = os.path.dirname(entry)
+        named.add(entry)
+        return (gate._all_enclosing_repos(folder)[:1] == [worktree] and not _inside_git_dir(folder)
+                and not any(gate._under(entry, root) for root in protected))
+
+    current = os.path.realpath(cwd)
+    worktree: str | None = None
+    named: set[str] = set()
+    writes = 0
+    try:
+        for raw_words, redirects in parsed:
+            if redirects or not raw_words or not all(literal(raw) for raw in raw_words):
+                return None
+            words = [gate._shell_words(raw)[0] for raw in raw_words]
+            if words[0] == "cd":
+                # A shell takes ".." from the name it came by, not from where a link led.
+                if (len(words) != 2 or words[1].startswith(("-", "~")) or not words[1]
+                        or os.pardir in Path(words[1]).parts or os.environ.get("CDPATH")):
+                    return None
+                current = os.path.realpath(os.path.join(current, words[1]))
+                continue
+            if words[0] != "git":
+                return None
+            args, base = words[1:], current
+            while args[:1] == ["-C"] and len(args) >= 3:
+                if not args[1] or args[1].startswith("~"):
+                    return None
+                base = os.path.realpath(os.path.join(base, args[1]))
+                args = args[2:]
+            root = (gate._all_enclosing_repos(base) or [None])[0]
+            if root is None or worktree not in (None, root) or not os.path.isdir(base):
+                return None
+            if worktree is None:
+                if gate._worktree_shared_owner(root) is None or not assigned(root):
+                    return None
+                worktree = root
+            if _inside_git_dir(base) or any(gate._under(base, held) for held in protected):
+                return None
+            verb, operands = args[0] if args else "", args[1:]
+            if verb == "status":
+                if any(arg not in {"-s", "--short", "-b", "--branch", "-sb", "--porcelain"} for arg in operands):
+                    return None
+                continue
+            if verb == "add":
+                options, paths = True, []
+                for arg in operands:
+                    if options and arg == "--":
+                        options = False
+                    elif options and arg.startswith("-"):
+                        return None
+                    else:
+                        paths.append(arg)
+                if not paths or not all(inside(base, path) for path in paths):
+                    return None
+            elif verb == "commit":
+                messages = 0
+                while operands:
+                    option, *operands = operands
+                    if option in {"--quiet", "--signoff"} or re.fullmatch(r"-[qs]+", option):
+                        continue
+                    takes_file = option in {"-F", "--file"} or re.fullmatch(r"-[qs]+F", option)
+                    if not (takes_file or option in {"-m", "--message"} or re.fullmatch(r"-[qs]+m", option)) or not operands:
+                        return None
+                    value, *operands = operands
+                    if takes_file:
+                        source = os.path.realpath(os.path.join(base, value))
+                        if value.startswith(("-", "~")) or any(gate._under(source, held) for held in protected):
+                            return None
+                    messages += 1
+                if not messages:
+                    return None
+            else:
+                return None
+            writes += 1
+        if not writes or worktree is None:
+            return None
+        deadline = time.monotonic() + OWN_COMMIT_LOOKUP_SECONDS
+        if (not _own_branch(worktree, deadline) or not _hooks_outside(worktree, deadline)
+                or named and not _only_files(worktree, deadline, named)):
+            return None
+        return worktree
+    except (OSError, ValueError, UnicodeError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def could_be_own_commit(command: str, cwd: str, owner: str, *, directories: Iterable[str],
+                        assigned: Callable[[str], bool]) -> bool:
+    """Whether a refused command holds a commit that the worktree's own assignment would cover if run plainly.
+
+    False unless every folder the command names is in that one worktree.
+    """
+    from . import gate
+
+    if not re.search(r"\bgit\b[^\n;&|]*\bcommit\b", command) or (
+            _redirected() or re.search(r"--(git-dir|work-tree)|GIT_", command)):
+        return False
+    deadline = time.monotonic() + OWN_COMMIT_LOOKUP_SECONDS / 2
+    try:
+        named = set(directories)
+        if not named or not command.lstrip().startswith("cd "):
+            named.add(os.path.realpath(cwd))
+        roots = {(gate._all_enclosing_repos(path) or [""])[0] for path in named}
+        root = roots.pop()
+        return (not roots and gate._worktree_shared_owner(root) == owner and assigned(root)
+                and _own_branch(root, deadline))
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return False
