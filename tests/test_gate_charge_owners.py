@@ -570,7 +570,10 @@ class GateChargeOwners(unittest.TestCase):
 
     def test_padded_git_and_commondir_files_still_charge_owner(self):
         marker = self.worktree / '.git'
-        marker.write_text(marker.read_text(encoding='utf-8') + '\n' * 5000, encoding='utf-8')
+        # Git for Windows hides this file, and Windows refuses to truncate a
+        # hidden file on open. Appending works on every platform.
+        with marker.open('a', encoding='utf-8') as handle:
+            handle.write('\n' * 5000)
         (self.worktree / 's').mkdir()
 
         shell_decision = self.judge('Bash', {'command': 'git commit -m x'}, cwd=self.worktree)
