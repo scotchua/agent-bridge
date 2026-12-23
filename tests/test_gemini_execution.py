@@ -1139,6 +1139,22 @@ class Round2RegressionTests(unittest.TestCase):
                 )
             self.assertIn("zero invocations", str(ructx.exception))
 
+            # 6. a review cut off at agy's own time limit is a timeout, not an approval
+            late_rev = tpath / "late_rev.py"
+            late_rev.write_text(
+                ungated_rev.read_text(encoding="utf-8").replace(
+                    "print(json.dumps({'type':'tool_use','name':'read_file'}))\n",
+                    "sys.stderr.write('AGY_ERROR: {\"reason\":\"print_timeout\"}\\n')\n"),
+                encoding="utf-8",
+            )
+            late_rev.chmod(0o755)
+            with self.assertRaisesRegex(gemini_review.TaskError, r"^command timed out after [0-9]+s$"):
+                gemini_review.run_review(
+                    brief=brief, repo=repo, base=base_sha, head=head_sha,
+                    classification="synthetic", author_provider="codex",
+                    gemini_bin=late_rev, task_root=tpath / "lrt",
+                )
+
     def test_idempotent_retry_mcp_forwarding_and_autodecide_owner_route_binding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
@@ -1718,6 +1734,10 @@ class GeminiEffortAndModelRejectionTests(unittest.TestCase):
 
 
 
+PRINT_TIMEOUT_STDERR = (b"[agy] print timeout after 1s with turn in progress; returning partial output\n"
+                        b'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","retryable":false,"reason":"print_timeout"}\n')
+
+
 class GeminiContinuationTests(unittest.TestCase):
     def setUp(self):
         requires_confinement(self)
@@ -1751,23 +1771,48 @@ class GeminiContinuationTests(unittest.TestCase):
                     print_timeout = int(argv[argv.index('--print-timeout') + 1][:-1])
                     self.assertGreater(kwargs['timeout'] - print_timeout, 13)
                     self.assertLessEqual(kwargs['timeout'] - print_timeout, 15)
+                    app = kwargs['cwd'] / 'app.py'
+                    original = app.read_bytes()
                     if any(arg.startswith('--conversation=') for arg in argv):
+                        if behavior == 'unedited_timeout':
+                            raise gemini_task.TaskError('command timed out after 1s')
                         if behavior == 'timeout':
                             (kwargs['cwd'] / 'app.py').write_text('partial round')
                             raise gemini_task.TaskError('command timed out after 1s')
                         result = real_run(argv, **kwargs)
+                        if behavior == 'print_timeout':
+                            (kwargs['cwd'] / 'app.py').write_text('partial round')
+                            result.stderr = PRINT_TIMEOUT_STDERR
+                        if behavior in ('unedited_print_timeout', 'reverted_print_timeout'):
+                            app.write_bytes(b'initial\n')
+                            result.stderr = PRINT_TIMEOUT_STDERR
                         if behavior == 'mismatch':
                             result.stdout = result.stdout.replace(b'gem-sess-001', b'gem-sess-002')
+                        return result
+                    if behavior == 'first_print_timeout':
+                        result = real_run(argv, **kwargs)
+                        result.stderr = PRINT_TIMEOUT_STDERR
+                        return result
+                    if behavior and behavior.startswith('unedited_'):
+                        result = real_run(argv, **kwargs)
+                        app.write_bytes(original)
                         return result
                 return real_run(argv, **kwargs)
             real_clock = gemini_task.time.monotonic
             offset = [0]
             def release(*args, **kwargs):
                 real_release(*args, **kwargs)
-                if expire and len(release_mock.call_args_list) == 2:
+                if expire is True and len(release_mock.call_args_list) == 2:
                     offset[0] += timeout + 1
+            real_snapshot = gemini_task.claude_task._content_snapshot
+            def snapshot(*args, **kwargs):
+                result = real_snapshot(*args, **kwargs)
+                if expire == "between_rounds" and len(release_mock.call_args_list) == 1:
+                    offset[0] += timeout + 1
+                return result
             with mock.patch.object(gemini_task.time, "monotonic", side_effect=lambda: real_clock() + offset[0]), \
                  mock.patch.object(gemini_task.claude_task, "_release_send", side_effect=release) as release_mock, \
+                 mock.patch.object(gemini_task.claude_task, "_content_snapshot", side_effect=snapshot), \
                  mock.patch.object(gemini_task.claude_task, "_drop_caches", wraps=gemini_task.claude_task._drop_caches) as cache_cleanup, \
                  mock.patch.object(gemini_task.claude_task, "_run", side_effect=run), \
                  mock.patch.object(send_binding, "guard", wraps=send_binding.guard) as guard:
@@ -1778,7 +1823,7 @@ class GeminiContinuationTests(unittest.TestCase):
                     max_continuations=limit, timeout=timeout,
                 )
             receipt = json.loads(next(task_root.glob("*/receipt.json")).read_text())
-            if behavior == "timeout":
+            if behavior in ("timeout", "print_timeout"):
                 self.assertNotIn("partial round", next(task_root.glob("*/changes.patch")).read_text())
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             return receipt, calls, release_mock.call_args_list, guard.call_args_list
@@ -1853,6 +1898,36 @@ class GeminiContinuationTests(unittest.TestCase):
     def test_continuation_timeout_keeps_patch(self):
         receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'", behavior='timeout')
         self.assertEqual((receipt['rounds'], receipt['stop_reason']), (1, 'timeout'))
+
+    def test_tool_time_limit_keeps_the_last_finished_round(self):
+        # agy stops itself before the runner does, exits 0 and says SUCCESS.
+        for text in ("'BRIDGE-STATUS: incomplete'", "'BRIDGE-STATUS: incomplete' if not conv_id else ''"):
+            with self.subTest(text=text):
+                receipt, _, _, _ = self.run_scenario(text, behavior='print_timeout')
+                self.assertEqual((receipt['rounds'], receipt['stop_reason']), (2, 'timeout'))
+                self.assertEqual(receipt['round_status'], ['incomplete', 'timeout'])
+                self.assertEqual(receipt['gemini_session_id'], 'gem-sess-001')
+
+    def test_time_limit_after_a_round_without_edits_is_still_a_timeout(self):
+        for behavior, options in (("unedited_timeout", {}), ("unedited_print_timeout", {}),
+                                  ("unedited_expired", {"timeout": 1, "expire": True}),
+                                  ("unedited_expired", {"expire": "between_rounds"})):
+            with self.subTest(behavior=behavior, **options):
+                with self.assertRaisesRegex(gemini_task.TaskError, r'^command timed out after [0-9]+s$'):
+                    self.run_scenario("'BRIDGE-STATUS: incomplete'", behavior=behavior, **options)
+
+    def test_time_limit_between_rounds_keeps_the_finished_round(self):
+        receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'", expire="between_rounds")
+        self.assertEqual((receipt["stop_reason"], receipt["rounds"], receipt["modified_paths"]),
+                         ("timeout", 1, ["app.py"]))
+
+    def test_time_limit_receipt_lists_the_files_of_the_kept_round(self):
+        receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'", behavior='reverted_print_timeout')
+        self.assertEqual((receipt['stop_reason'], receipt['modified_paths']), ('timeout', ['app.py']))
+
+    def test_tool_time_limit_never_counts_as_a_finished_first_round(self):
+        with self.assertRaisesRegex(gemini_task.TaskError, r'^command timed out after 60s$'):
+            self.run_scenario("'BRIDGE-STATUS: complete'", behavior='first_print_timeout')
 
     def test_continuation_session_mismatch(self):
         with self.assertRaisesRegex(gemini_task.TaskError, 'different session id'):

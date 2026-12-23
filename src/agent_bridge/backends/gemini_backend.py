@@ -99,6 +99,27 @@ def agent_definition(name: str) -> str:
 #: allowed on stdout (review GP2-C2, round 2).
 AGY_ERROR_PREFIX = "AGY_ERROR:"
 
+
+def print_timed_out(stderr: bytes) -> bool:
+    """Whether agy stopped at its own ``--print-timeout``.
+
+    agy 1.6.2 then exits 0 with a ``SUCCESS`` result holding whatever partial
+    text it had, often none. Only its stderr diagnostic says the turn was cut
+    off, so a caller that trusts the result would misread it.
+    """
+    for raw_line in stderr.splitlines():
+        text = raw_line.decode("utf-8", "replace").strip()
+        if not text.startswith(AGY_ERROR_PREFIX):
+            continue
+        try:
+            detail = json.loads(text[len(AGY_ERROR_PREFIX):])
+        except ValueError:
+            continue
+        if isinstance(detail, dict) and detail.get("reason") == "print_timeout":
+            return True
+    return False
+
+
 SAFE_STEP_TYPES = frozenset({
     "user_input",
     "system_message",
@@ -574,6 +595,11 @@ def run_consultation(
             outcome.category = ErrorCategory.PEER_TIMEOUT
         else:
             outcome.category = ErrorCategory.PEER_NONZERO_EXIT
+        return outcome
+
+    if print_timed_out(result.stderr):
+        # A reply from another conversation must not look like one to resume.
+        outcome.category = ErrorCategory.PEER_SESSION_MIGRATED if migrated else ErrorCategory.PEER_TIMEOUT
         return outcome
 
     if not isinstance(res_obj, dict):

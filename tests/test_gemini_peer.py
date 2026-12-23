@@ -304,6 +304,17 @@ class PreflightGeminiTests(unittest.TestCase):
             preflight.assert_peer_mcp_disabled("gemini", bad_fmt, env)
 
 
+class PrintTimeoutTests(unittest.TestCase):
+    def test_only_the_tools_own_timeout_record_counts(self) -> None:
+        hit = b'AGY_ERROR: {"reason":"print_timeout"}'
+        self.assertTrue(gemini_backend.print_timed_out(hit))
+        self.assertTrue(gemini_backend.print_timed_out(b"[agy] note\r\n" + hit + b"\r\n"))
+        for stderr in (b"", b"print timeout after 4m52s", b"AGY_ERROR: print_timeout",
+                       b'AGY_ERROR: ["print_timeout"]', b'AGY_ERROR: {"reason":"other"}',
+                       b'{"reason":"print_timeout"}', b"AGY_ERROR: {broken", b"\xff\xfe"):
+            self.assertFalse(gemini_backend.print_timed_out(stderr), stderr)
+
+
 class GuardedStreamReadTests(unittest.TestCase):
     """Review GP2-C11 / GP2-C12, through the current platform's reader."""
 
@@ -577,19 +588,36 @@ class GeminiPeerLifecycleTests(unittest.TestCase):
                 if mode == "auth_error":
                     self.assertEqual(status["attempts"], 1)
 
+        # agy's own time limit is a timeout, with or without partial text, and
+        # is not sent back to the peer as a badly shaped reply.
+        for partial in ("", "Half an answ"):
+            with self.subTest(partial=partial):
+                self.sb.env(FAKE_GEMINI_MODE="print_timeout", FAKE_GEMINI_PARTIAL=partial)
+                started = self._call("codex", "gemini_start", {
+                    "prompt": "Test print timeout",
+                    "source_classification": "synthetic",
+                })
+                status = self.sb.wait(started["job_id"])
+                self.assertEqual(status["status"], "timed_out", status)
+                self.assertEqual(status["error_category"], ErrorCategory.PEER_TIMEOUT.value)
+                self.assertEqual(status["attempts"], 1)
+
         # Session migration on continue must fail closed with peer_session_migrated.
-        self.sb.env(FAKE_GEMINI_MODE="ok", FAKE_GEMINI_SESSION_ID="agy-orig-1")
-        s1 = self._call("claude", "gemini_start", {"prompt": "t1", "source_classification": "synthetic"})
-        self.assertEqual(self.sb.wait(s1["job_id"])["status"], "complete")
-        self.sb.env(FAKE_GEMINI_MODE="migrate_session", FAKE_GEMINI_SESSION_ID="")
-        s2 = self._call("claude", "gemini_continue", {
-            "conversation_id": s1["conversation_id"],
-            "prompt": "t2",
-            "source_classification": "synthetic",
-        })
-        st2 = self.sb.wait(s2["job_id"])
-        self.assertEqual(st2["status"], "failed")
-        self.assertEqual(st2["error_category"], ErrorCategory.PEER_SESSION_MIGRATED.value)
+        # The same holds when the reply was also cut off by the time limit.
+        for mode in ("migrate_session", "migrate_timeout"):
+            with self.subTest(mode=mode):
+                self.sb.env(FAKE_GEMINI_MODE="ok", FAKE_GEMINI_SESSION_ID=f"agy-orig-{mode}")
+                s1 = self._call("claude", "gemini_start", {"prompt": "t1", "source_classification": "synthetic"})
+                self.assertEqual(self.sb.wait(s1["job_id"])["status"], "complete")
+                self.sb.env(FAKE_GEMINI_MODE=mode, FAKE_GEMINI_SESSION_ID="")
+                s2 = self._call("claude", "gemini_continue", {
+                    "conversation_id": s1["conversation_id"],
+                    "prompt": "t2",
+                    "source_classification": "synthetic",
+                })
+                st2 = self.sb.wait(s2["job_id"])
+                self.assertEqual(st2["status"], "failed")
+                self.assertEqual(st2["error_category"], ErrorCategory.PEER_SESSION_MIGRATED.value)
 
     def test_three_by_three_caller_peer_ownership_isolation(self) -> None:
         self.sb.env(FAKE_GEMINI_MODE="ok")

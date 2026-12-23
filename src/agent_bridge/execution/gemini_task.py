@@ -868,7 +868,8 @@ def run_task(
         deadline = time.monotonic() + timeout
         session_id = resolved_resume_id
         previous_hash = None
-        previous_patch = None
+        previous_patch = b""
+        previous_paths: list[str] = []
         timed_out_patch = None
         flat_rounds = 0
         first_message = (workspace, rules)
@@ -877,6 +878,8 @@ def run_task(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 receipt["stop_reason"] = "timeout"
+                if not previous_patch:
+                    raise TaskError(f"command timed out after {math.ceil(timeout)}s")
                 break
             gen_command = _command(gemini_bin, settings_file=settings_file, agent_name=agent_name,
                                    model=resolved_model, effort=resolved_effort, timeout=remaining,
@@ -893,6 +896,8 @@ def run_task(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 receipt["stop_reason"] = "timeout"
+                if not previous_patch:
+                    raise TaskError(f"command timed out after {math.ceil(timeout)}s")
                 break
             try:
                 r = _run_checked(gen_command, cwd=gen, env=gen_env, timeout=remaining + 15,
@@ -900,7 +905,7 @@ def run_task(
             except TaskError as exc:
                 if str(exc).startswith("command timed out after "):
                     receipt["stop_reason"] = "timeout"
-                    if receipt["rounds"] > 0:
+                    if previous_patch:
                         timed_out_patch = previous_patch
                         break
                 if (str(exc) == UNCHECKED_STEP and receipt["rounds"] == 0 and not resolved_resume_id
@@ -961,6 +966,15 @@ def run_task(
                 detail_raw = _error_detail(parsed, res_obj, r.stderr, r.returncode, label="Gemini")
                 detail = _redact_output(detail_raw.encode("utf-8", "replace"), env).decode("utf-8", "replace")
                 raise TaskError(detail[:300])
+            if gemini_backend.print_timed_out(r.stderr):
+                # agy's own limit ends before the runner's, so this is how a
+                # round normally runs out of time. Keep the last finished round.
+                receipt["stop_reason"] = "timeout"
+                receipt["round_status"][-1] = "timeout"
+                if previous_patch:
+                    timed_out_patch = previous_patch
+                    break
+                raise TaskError(f"command timed out after {math.ceil(timeout)}s")
             if not isinstance(res_obj, dict) or res_obj.get("status") != "SUCCESS":
                 raise TaskError("Gemini output failed success contract")
             resp_text = res_obj.get("response") if isinstance(res_obj.get("response"), str) else ""
@@ -983,7 +997,7 @@ def run_task(
             claude_task._drop_caches(gen, env)
             snapshot_env = {**env, "GIT_INDEX_FILE": str(job / "snapshot-index")}
             claude_task._git(gen, "read-tree", base_sha, env=snapshot_env)
-            previous_patch = b""
+            previous_patch, previous_paths = b"", round_paths
             if round_paths:
                 pathspecs = [":(literal)" + path for path in round_paths]
                 added = claude_task._run(claude_task._git_argv("add", "-N", "--", *pathspecs), cwd=gen, env=snapshot_env, timeout=30)
@@ -1015,9 +1029,11 @@ def run_task(
         elif (gen / ".git").read_bytes() != marker:
             raise TaskError("Gemini altered git metadata")
 
+        # The whole worktree is checked, but the receipt lists the paths of the
+        # patch it comes with: a cut-off round's own edits are not in it.
         receipt["modified_paths"] = _verify_modified_paths(gen, gate_log, gate_nonce, env)
-        if timed_out_patch is not None and not timed_out_patch:
-            raise NoPatchError("provider reported success but produced no patch")
+        if timed_out_patch is not None:
+            receipt["modified_paths"] = previous_paths
         patch = _redact_output(timed_out_patch if timed_out_patch is not None else claude_task._patch(gen, base_sha, env), env)
         if patch and gate_count == 0:
             raise TaskError("Gemini PreToolUse gate recorded zero invocations for edited worktree")
