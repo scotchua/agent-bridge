@@ -133,11 +133,19 @@ def _git_bin()->Path:
         except hostenv.HostCapabilityError as exc: raise TaskError(str(exc)) from None
     return _GIT_BIN
 
-def _run(argv:list[str],*,cwd:Path,env:dict[str,str],timeout:int,input_bytes:bytes|None=None):
+class StreamStopped(TaskError):
+    """A live output check stopped the process. Keeps what it had printed."""
+    def __init__(self,detail,stdout:bytes,stderr:bytes):
+        super().__init__("a live output check stopped the run")
+        self.detail,self.stdout,self.stderr=detail,stdout,stderr
+
+def _run(argv:list[str],*,cwd:Path,env:dict[str,str],timeout:int,input_bytes:bytes|None=None,line_check=None):
     """Use the bridge's measured streaming caps and bounded post-kill drain."""
+    live={"abort_on_stdout_line":line_check} if line_check is not None else {}
     r=runner.run(argv,cwd=str(cwd),env=env,stdin_data=(input_bytes or b"").decode("utf-8"),timeout=timeout,
-                 grace=2,stdout_cap=MAX_STREAM_BYTES,stderr_cap=MAX_STREAM_BYTES)
+                 grace=2,stdout_cap=MAX_STREAM_BYTES,stderr_cap=MAX_STREAM_BYTES,**live)
     if r.spawn_failed: raise TaskError(_spawn_detail(argv))
+    if line_check is not None and r.aborted: raise StreamStopped(r.abort_detail,r.stdout,r.stderr)
     if r.timed_out: raise TaskError(f"command timed out after {timeout}s")
     if r.cap_exceeded: raise TaskError("command output exceeded bounded capture")
     if r.descendant_held_pipes: raise TaskError("command output stream did not close")
