@@ -200,7 +200,7 @@ class LocalWorkerTests(unittest.TestCase):
 
     def test_a_thinking_level_with_no_effect_fails(self):
         server = self.thinking_model("low")
-        for thought in ("", None):
+        for thought in ("", None, "  \n", True):
             _Ollama.generate_response = {**_Ollama.generate_response, "thinking": thought}
             self.assertEqual(self.draft(server, thinking="low")["error"], "thinking_ignored")
         _Ollama.generate_response = {**_Ollama.generate_response, "thinking": "steps", "done_reason": "length"}

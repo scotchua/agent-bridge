@@ -314,7 +314,8 @@ class LocalWorkerServer:
             if result.get("done_reason") == "length":
                 return self._failure("local_model_error", "the model ran out of room before it finished; "
                                                           "send less text, or use a lower thinking level")
-            if not result.get("thinking"):
+            thinking = result.get("thinking")
+            if not isinstance(thinking, str) or not thinking.strip():
                 return self._failure("thinking_ignored", "the model answered without thinking, so the level had no "
                                                          "effect; update Ollama, or leave thinking out")
         actual_model = result.get("model")
