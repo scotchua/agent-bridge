@@ -88,8 +88,12 @@ def _darwin_procargs(lib, pid):
 
 def computer_run():
     """Names this run of the computer, from start to shutdown, or None where
-    it cannot be told. Process numbers begin again with the next one."""
+    it cannot be told. Process numbers begin again with the next one. Windows'
+    fast startup goes on with the same system, and so with the same run."""
     try:
+        if sys.platform == 'win32':
+            from . import win_process
+            return win_process.listed_start(win_process.SYSTEM)
         if sys.platform.startswith('linux'):
             return Path('/proc/sys/kernel/random/boot_id').read_text().strip() or None
         if sys.platform == 'darwin':
@@ -125,6 +129,14 @@ class ProcessTable:
         except OSError:
             pass
         return None
+
+    def start(self, pid):
+        """When a process started, or None. Windows tells it for any process."""
+        if sys.platform == 'win32':
+            from . import win_process
+            return win_process.listed_start(pid)
+        process = self.get(pid)
+        return process.start if process else None
 
     def may_be_local(self, pid):
         if sys.platform == 'win32':

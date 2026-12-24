@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -679,6 +680,24 @@ class WatchTests(CheckCase):
         self.assertEqual(len(self.calls), 1)
         self.assertTrue(self.run_check()[0]['passed'])  # by hand
         self.assertFalse(self.holds())
+
+    def test_a_check_without_a_sign_in_is_retried_now_and_then(self):
+        class Silent(Good):
+            def wake(lab, scenario):
+                return {**super().wake(scenario), 'requests': []}
+        now = [time.time()]
+        self.watch.clock = lambda: now[0]
+        self.lab = Silent
+        for later, calls in ((0, 1), (0, 1), (600, 1), (400, 2)):
+            now[0] += later
+            self.assertTrue(self.holds())
+            self.assertEqual(len(self.calls), calls)
+        self.assertIn('using Claude once renews it', check_result.cause(self.state(), self.home, self.block()))
+        self.lab = Good  # Claude was used
+        now[0] += 1000
+        self.assertTrue(self.holds())
+        self.assertFalse(self.holds())
+        self.assertEqual(len(self.calls), 3)
 
     def test_a_check_that_raises_is_not_retried(self):
         self.watch.run = lambda cfg, **options: self.calls.append(1) or 1 / 0

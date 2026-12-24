@@ -123,7 +123,7 @@ SEE_FOLDER = '(S,X,RA,RC)'  # that it exists; not what is in it
 def _icacls(path, *arguments):
     done = subprocess.run((str(windows_folder() / 'System32' / 'icacls.exe'), os.fspath(path), *arguments),
                           stdin=subprocess.DEVNULL, capture_output=True, timeout=600,
-                          creationflags=subprocess.CREATE_NO_WINDOW)
+                          creationflags=subprocess.CREATE_NO_WINDOW, shell=False)
     if done.returncode:
         raise OSError(f'icacls failed ({done.returncode})')
     return done.stdout

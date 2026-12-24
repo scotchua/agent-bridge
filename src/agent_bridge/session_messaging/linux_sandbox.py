@@ -129,7 +129,7 @@ def spawn(argv, env, cwd, *, stdin=None, stdout=None, stderr=None):
     try:
         try:
             child = subprocess.Popen((argv[0], '--info-fd', str(writer), *argv[1:]), env=env, cwd=cwd, stdin=stdin,
-                                     stdout=stdout, stderr=stderr, start_new_session=True, pass_fds=(writer,))
+                                     stdout=stdout, stderr=stderr, start_new_session=True, pass_fds=(writer,), shell=False)
         finally:
             os.close(writer)
         try:

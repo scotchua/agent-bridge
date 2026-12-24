@@ -79,7 +79,8 @@ Evidence is kept per session folder. The check covers the allowed folders and
 every registered session's folder, without reading them. The delivery service
 runs it by itself before the first wake, after an update, and for a new session
 folder, and holds Claude messages meanwhile. A failure is not retried for the
-same program until you run `check`.
+same program until you run `check`, unless Claude only lacked a valid sign-in.
+Then the service tries again about every 15 minutes while a message waits.
 
 ## Claude updates
 
@@ -100,6 +101,9 @@ program can run a wake, so setup replaces any other configured program.
 - Another program running under the same account can read a wake's environment.
 - The check proves containment for one Claude version on one computer, in scratch
   folders. It does not prove that a real reply works.
+- A wake uses Claude's sign-in but cannot renew it. If it has expired, which
+  can happen when Claude has not been used for some hours, the message waits. It
+  is tried again up to every 15 minutes, and goes through once you use Claude.
 - A message whose wake had started when the computer stopped is not tried again,
   and gets no reply. Send it again.
 - On a Mac, the sandbox lets a wake run the shell and Python the hook needs, and lets

@@ -308,6 +308,16 @@ class WakeProcessTree:
     def _contained(self, wake):
         return wake in self.markers and self.marker_source.contained(self.markers[wake])
 
+    def _over(self, pid, wake):
+        """Whether what has an unreadable number cannot be a running process of
+        this wake: it has exited and runs nothing, or the system says it is
+        outside the wake's sandbox, which no process of the wake can leave."""
+        try:
+            return (self.table.is_zombie(pid) is True
+                    or (self._contained(wake) and self.marker_source.matches(pid, self.markers[wake]) is False))
+        except Exception:
+            return False
+
     def scan(self, wake, marker):
         self._ensure(wake)
         if not marker or (wake in self.markers and self.markers[wake] != marker):
@@ -346,9 +356,9 @@ class WakeProcessTree:
                 db.executemany('DELETE FROM tracker_unconfirmed WHERE wake=? AND pid=? AND start=?', [(wake, pid, start) for pid, start in added])
             remembered.difference_update(added)
         result = [ProcessMatch(pid, start, '', 'unreadable_bound')
-                  for pid, start in bound if pid in unreadable]
+                  for pid, start in bound if pid in unreadable and not self._over(pid, wake)]
         result.extend(ProcessMatch(pid, start, '', 'marker_only')
-                      for pid, start in remembered if pid in unreadable)
+                      for pid, start in remembered if pid in unreadable and not self._over(pid, wake))
         for p in processes.values():
             pair = (p.pid, str(p.start))
             if pair in bound:
@@ -359,6 +369,8 @@ class WakeProcessTree:
                     matches = self.marker_source.matches(p.pid, marker)
                 except Exception:
                     matches = None
+                if matches is None and self._over(p.pid, wake):
+                    continue  # it exited during this scan
                 if pair in remembered or uncertain_parent or matches is not False:
                     reason = 'responsibility_unknown' if matches is None else ('unconfirmed' if uncertain_parent else 'marker_only')
                     result.append(ProcessMatch(p.pid, str(p.start), os.path.basename(p.executable), reason))

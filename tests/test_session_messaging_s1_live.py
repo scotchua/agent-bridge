@@ -119,6 +119,7 @@ class ScratchWake:
     def build(self, *, live=False):
         self.fixture_table = SimpleNamespace(
             get=self.host.get,
+            start=lambda pid: (p.start if (p := self.host.get(pid)) else None),
             executable=lambda pid: self.host[pid].executable if pid in self.host else None,
             may_be_local=lambda pid: pid in self.host,
         )

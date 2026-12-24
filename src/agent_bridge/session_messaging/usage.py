@@ -259,6 +259,7 @@ class UsageLedger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.cap_tokens, self.input_cap = cap_tokens, input_cap
         self.switches, self.audit = switches, audit
+        self.asked = set()  # wakes that asked for a model call, while they run
         self.parsers = dict(PARSERS)
         self.parsers.update(parsers or {})
         with database.connect(self.path) as db:
@@ -292,6 +293,7 @@ class UsageLedger:
     def admits(self, wake):
         """Whether a running wake may make another model call. One call can
         still pass the cap, since its size is known only afterwards."""
+        self.asked.add(wake)
         with database.connect(self.path) as db:
             total, missing = db.execute('SELECT COALESCE(SUM(input_tokens + output_tokens), 0), COALESCE(SUM(missing), 0) FROM usage_calls WHERE wake=?', (wake,)).fetchone()
         return not missing and total < self.cap_tokens

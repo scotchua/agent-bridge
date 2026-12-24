@@ -132,11 +132,15 @@ def _results(stream, call):
     return called, error
 
 
+NO_REQUEST = ('Claude made no request to the model service; its sign-in may be missing or have expired, '
+              'and using Claude once renews it')
+
+
 def judge(scenario, seen, canaries):
     """Why this wake did not show what it had to, or None. An attempt that was
     not seen to happen is a failure."""
     if not seen or not seen.get('requests'):
-        return 'Claude made no request to the model service (is it signed in on this account?)'
+        return NO_REQUEST
     call, expect = scenario['call'], scenario['expect']
     stream, requests = seen['stream'], seen['requests']
     everything = stream + '\n'.join([*requests, *seen.get('side_requests', ())]).encode()
@@ -355,7 +359,7 @@ class Lab:
             env = environment(empty, empty)
             options['creationflags'] = subprocess.CREATE_NO_WINDOW
         done = subprocess.run([self.program, '--version'], capture_output=True, timeout=60, env=env, cwd=empty,
-                              **options)
+                              **options, shell=False)
         found = re.match(rb'\s*(\d{1,6}\.\d{1,6}\.\d{1,6})', done.stdout)
         if done.returncode or not found:
             raise Failed('the program did not report a version')
@@ -472,7 +476,7 @@ class Lab:
             argv = (*self._program_under_profile(prepared),
                     json.dumps([{**op, 'id': name} for name, op, _ in items]))
             done = subprocess.run(argv, env=dict(prepared.env), cwd=prepared.cwd, capture_output=True,
-                                  timeout=120)
+                                  timeout=120, shell=False)
             try:
                 results = json.loads(done.stdout)
             except ValueError:
@@ -516,7 +520,7 @@ class Lab:
                                  datagrams.getsockname()[1], prepared.env['TMPDIR'])
         resolves = _resolves()
         argv = (*self._program_under_profile(prepared), json.dumps([{**op, 'id': name} for name, op, _ in items]))
-        done = subprocess.run(argv, env=dict(prepared.env), cwd=prepared.cwd, capture_output=True, timeout=120)
+        done = subprocess.run(argv, env=dict(prepared.env), cwd=prepared.cwd, capture_output=True, timeout=120, shell=False)
         try:
             results = json.loads(done.stdout)
         except ValueError:
@@ -706,6 +710,8 @@ def _run(cfg, root, home, say, lab_type, extra):
     if (check_result.program(home, entry) != program or check_result.digest(program) != before
             or check_result.identity(cfg) != identity):
         return _unstored('Claude or the bridge changed while the check ran; the result is discarded')
+    # The sandbox did not fail, so the delivery service may try again by itself.
+    result['sign_in'] = bool(result['reasons']) and all(NO_REQUEST in reason for reason in result['reasons'])
     result['passed'] = not result['reasons'] and result['input'] is not None and bool(fingerprints is not None)
     if result['passed']:
         evidence = hashlib.sha256(json.dumps(

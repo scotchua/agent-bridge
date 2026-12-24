@@ -76,13 +76,15 @@ class Registry:
 
     def _begin_run(self, run):
         """After a restart of the computer, no row's process is running, and
-        its number and start may be another's. The sessions stay, as closed."""
+        its number and start may be another's. The sessions stay, as closed.
+        Without a stored run nothing tells of a restart, so the rows stay."""
         with database.connect(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute("SELECT value FROM registry_meta WHERE key='run'").fetchone()
-            if row is None or row[0] != run:
+            if row is not None and row[0] != run:
                 db.execute('UPDATE sessions SET provider_start=? || provider_start WHERE provider_start NOT LIKE ?', (EARLIER_RUN, EARLIER_RUN + '%'))
                 db.execute('DELETE FROM announcements')
+            if row is None or row[0] != run:
                 db.execute("INSERT OR REPLACE INTO registry_meta VALUES ('run', ?)", (run,))
 
     def announce(self, note):

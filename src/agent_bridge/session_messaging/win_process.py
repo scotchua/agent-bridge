@@ -13,7 +13,11 @@ QUERY, VM_READ, SYNCHRONIZE = 0x1000, 0x0010, 0x00100000
 _SET_ASIDE = re.compile(r'(?<=\.exe)\.old(?:\.[0-9]+)+\Z', re.IGNORECASE)
 ACCESS_DENIED, INVALID_PARAMETER, WAIT_TIMEOUT = 5, 87, 258
 BASIC_INFORMATION, COMMAND_LINE_INFORMATION = 0, 60
-PROCESS_ID_INFORMATION = 88
+PROCESS_INFORMATION, PROCESS_ID_INFORMATION = 5, 88
+# Offsets in the 64-bit SYSTEM_PROCESS_INFORMATION.
+LISTED_THREADS, LISTED_START, LISTED_PID = 4, 32, 80
+MAX_LISTING = 1 << 26
+SYSTEM = 4  # the pid of the system itself
 LENGTH_MISMATCH = (0xC0000004, 0xC0000023, 0x80000005)
 MAX_TEXT = 1024 * 1024
 # Offsets in the 64-bit PEB and RTL_USER_PROCESS_PARAMETERS. A 32-bit process
@@ -199,6 +203,34 @@ def image_name(pid):
 def start(pid):
     with _process(pid) as handle:
         return _start(handle) if handle else None
+
+
+def _listing():
+    """The system's list of processes, as bytes."""
+    size = 1 << 20
+    while True:
+        data, needed = ctypes.create_string_buffer(size), wintypes.ULONG()
+        status = _query_system(PROCESS_INFORMATION, data, size, ctypes.byref(needed))
+        if not status:
+            return data.raw[:needed.value]
+        if status not in LENGTH_MISMATCH or size >= MAX_LISTING:
+            return b''
+        size *= 2
+
+
+def listed_start(pid):
+    """When any running process started, even one we may not open, or None."""
+    data, entry = _listing(), 0
+    while entry + LISTED_PID + 8 <= len(data):
+        number = lambda offset, size=8: int.from_bytes(data[entry + offset:entry + offset + size], 'little')
+        if number(LISTED_PID) == pid:
+            # An ended process that someone holds is listed without threads.
+            return str(number(LISTED_START)) if number(LISTED_THREADS, 4) and number(LISTED_START) else None
+        step = number(0, 4)
+        if not step:
+            return None
+        entry += step
+    return None
 
 
 def absent(pid):

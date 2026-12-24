@@ -103,6 +103,23 @@ class WindowsProcessTests(unittest.TestCase):
         self.assertFalse(self.win.absent(4))  # the System process
         self.assertIsNone(ProcessTable().get(4))
 
+    def test_when_any_process_started_even_one_we_may_not_open(self):
+        from agent_bridge.session_messaging.broker import ProcessTable, computer_run
+        own, table = os.getpid(), ProcessTable()
+        self.assertEqual(self.win.listed_start(own), self.win.start(own))
+        self.assertIsNone(self.win.start(4))
+        self.assertEqual(computer_run(), self.win.listed_start(4))
+        self.assertLessEqual(int(computer_run()), int(self.win.start(own)))
+        hidden = [pid for pid in self.win.enumerate_pids() if self.win.start(pid) is None and not self.win.absent(pid)]
+        self.assertTrue(hidden)
+        self.assertEqual([pid for pid in hidden if table.start(pid) is None and not self.win.absent(pid)], [])
+        gone = self.child()
+        self.assertIsNotNone(table.start(gone.pid))
+        gone.kill()
+        gone.wait(10)
+        self.assertIsNone(table.start(gone.pid))  # its handle is still open
+        self.assertIsNone(self.win.listed_start(0xFFFFFFF0))
+
     def test_every_process_can_be_told_from_claude(self):
         from agent_bridge.session_messaging.broker import IdentityBroker, ProcessTable
         from agent_bridge.session_messaging.providers import executable_matches

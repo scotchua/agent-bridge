@@ -1,3 +1,4 @@
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -53,6 +54,8 @@ class EarlierProcessTests(unittest.TestCase):
         self.assertEqual(name, broker_module.computer_run())
         if sys.platform == 'darwin' or sys.platform.startswith('linux'):
             self.assertRegex(name, '^[0-9A-Fa-f-]{36}$')
+        if sys.platform == 'win32':
+            self.assertRegex(name, '^[1-9][0-9]+$')
 
 
 class BrokerTests(unittest.TestCase):
@@ -113,6 +116,16 @@ class BrokerTests(unittest.TestCase):
         self.reopened()
         self.table.others = (1,)
         self.assertTrue(self.broker.start_hook(5, 'one'))
+
+    def test_the_first_run_ever_stored_is_not_a_restart(self):
+        self.assertTrue(self.broker.start_hook(2, 'one'))
+        self.registry.announce(Announcement('third', 'two', 1, 2, 'a', 5.0))
+        with sqlite3.connect(self.registry.path) as db:
+            self.assertEqual(db.execute('SELECT * FROM registry_meta').fetchall(), [])
+        updated = Registry(self.registry.path, self.audit, process_info=self.registry.process_info,
+                           providers=self.registry.providers, run='first')
+        self.assertIsNotNone(updated.lookup_caller(1))
+        self.assertEqual(len(updated.announcements()), 1)
 
     def test_after_a_restart_no_row_is_a_live_process(self):
         path, info = self.registry.path, self.registry.process_info

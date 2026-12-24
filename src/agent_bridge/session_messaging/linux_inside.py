@@ -59,7 +59,7 @@ def main(command):
     listener.listen(16)
     threading.Thread(target=relay, args=(listener, path), daemon=True).start()
     os.environ['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{listener.getsockname()[1]}/{token}'
-    return subprocess.run(command, stdin=0, stdout=1, stderr=2).returncode
+    return subprocess.run(command, stdin=0, stdout=1, stderr=2, shell=False).returncode
 
 
 if __name__ == '__main__':

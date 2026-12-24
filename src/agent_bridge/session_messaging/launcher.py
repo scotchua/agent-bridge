@@ -211,7 +211,7 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
         table = {name: (PROVIDER_CONFIG[name] if not entry and name in PROVIDER_CONFIG else entry)
                  for name, entry in table.items() if entry or name in PROVIDER_CONFIG}
         providers, ceilings, routes = configured_providers(table, cfg.get('store_checks', {}), processes)
-    registry = Registry(root / 'registry.db', audit, providers=ceilings, process_info=lambda pid: (p.start if (p := processes.get(pid)) else None),
+    registry = Registry(root / 'registry.db', audit, providers=ceilings, process_info=processes.start,
                         run=computer_run())
     os.chmod(root / 'registry.db', 0o600)
     verified = cfg.get('verified_launch_paths', {})

@@ -368,6 +368,35 @@ class EarlierRunTests(unittest.TestCase):
             self.assertTrue(tree.confirm_none_survive('an earlier run'))
         self.assertEqual((signals, now[0] < 5), ([], True))
 
+    def test_an_exited_or_outside_program_holds_no_wake(self):
+        """It cannot be read, and has a number that was the wake's or in doubt."""
+        zombies = set()
+        table = SimpleNamespace(get=lambda pid: None, is_zombie=lambda pid: pid in zombies)
+        contained, answer = [False], [None]
+        source = SimpleNamespace(kernel=True, contained=lambda marker: contained[0], ended=lambda marker: False,
+                                 matches=lambda pid, marker: answer[0])
+        with tempfile.TemporaryDirectory() as folder:
+            tree = tracker.WakeProcessTree(
+                table, lambda: [70, 71], lambda pid: None, None, store=str(Path(folder) / 'store'),
+                clock=lambda: 0, sleep=lambda seconds: None, marker_source=source)
+            with tracker.closing(tracker.sqlite3.connect(tree.store)) as db, db:
+                db.execute('INSERT INTO tracker_markers VALUES (?,?)', ('w', 'marker'))
+                db.execute('INSERT INTO tracker_bound VALUES (?,?,?)', ('w', 70, '5'))
+                db.execute('INSERT INTO tracker_unconfirmed VALUES (?,?,?)', ('w', 71, '5'))
+            pids = lambda: [match.pid for match in tree.find('w')]
+            self.assertEqual(pids(), [70, 71])
+            zombies.add(71)
+            self.assertEqual(pids(), [70])
+            zombies.add(70)
+            self.assertTrue(tree.confirm_none_survive('w'))
+            zombies.clear()
+            answer[0] = False  # means nothing where the wake could leave
+            self.assertEqual(pids(), [70, 71])
+            contained[0] = True
+            self.assertEqual(pids(), [])
+            for answer[0] in (None, True):
+                self.assertEqual(pids(), [70, 71])
+
     def test_a_number_that_is_now_another_programs_thread_is_nothing_to_stop(self):
         name = json.dumps([72, '501', 9, 'this run'])
         with patch.object(linux_sandbox, '_boot', lambda: 'this run'):

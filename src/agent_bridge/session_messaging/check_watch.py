@@ -2,19 +2,23 @@
 is installed, and reruns the check once, in the background, when it does not.
 
 A failed check is not retried for the same program; the operator runs "check".
+Only one that failed for want of a sign-in is, now and then: an expired one is
+renewed the next time Claude is used.
 """
 import os
 from pathlib import Path
 import threading
+import time
 
 from . import check_result
 
 _NEVER = object()
+SIGN_IN_RETRY = 900  # seconds
 
 
 class Watch:
-    def __init__(self, say, *, run=None, home=None):
-        self.say, self.home = say, home
+    def __init__(self, say, *, run=None, home=None, clock=time.time):
+        self.say, self.home, self.clock = say, home, clock
         self.run = run
         self.thread = None
         # Each attempt made, and the stored result it left. The same attempt is
@@ -52,15 +56,21 @@ class Watch:
         result = check_result.read(root)
         folder = os.path.realpath(record.cwd)
         same = result is not None and result.get('program') == program and result.get('digest') == current
+        again = False
         if same and not result['passed']:
-            return True
+            at = result.get('checked_at')
+            again = (result.get('sign_in') is True and type(at) is int
+                     and not 0 <= self.clock() - at < SIGN_IN_RETRY)
+            if not again:
+                return True
         # A folder that is missing cannot be covered, and may appear later.
         identity, there = check_result.identity(cfg), os.path.isdir(folder)
-        if (same and result.get('identity') == identity
+        if (same and not again and result.get('identity') == identity
                 and (check_result.covered(result, folder) or not there)):
             return False
         attempt = program, current, folder, there, identity
-        if self.tried.get(attempt, _NEVER) != check_result.stamp(root) and not check_result.running(root):
+        if ((again or self.tried.get(attempt, _NEVER) != check_result.stamp(root))
+                and not check_result.running(root)):
             self._start(cfg, folder, root, attempt)
         return True
 

@@ -27,7 +27,7 @@ def process_rows():
 
     def ps(column):
         done = subprocess.run(['/bin/ps', '-axww', '-o', f'pid=,ppid=,{column}='],
-                              capture_output=True, timeout=30, check=True)
+                              capture_output=True, timeout=30, check=True, shell=False)
         for line in done.stdout.decode('utf-8', 'replace').splitlines():
             parts = line.split(None, 2)
             if len(parts) == 3:

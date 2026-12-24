@@ -214,14 +214,17 @@ class Lifecycle:
                 # messages stay delivered rather than run twice.
                 db.execute('CREATE TABLE started_wakes AS SELECT wake FROM launched_wakes')
                 db.execute('CREATE UNIQUE INDEX started_wake ON started_wakes(wake)')
+            # Kept until released, as a recovery can be cut short.
+            db.execute('CREATE TABLE IF NOT EXISTS earlier_run_wakes (wake TEXT PRIMARY KEY)')
+            active = "SELECT wake FROM wakes WHERE state NOT IN ('released', 'released with possible child')"
+            db.execute(f'DELETE FROM earlier_run_wakes WHERE wake NOT IN ({active})')
             last = db.execute("SELECT value FROM lifecycle_meta WHERE key='run'").fetchone()
-        if run is not None and last is not None and last[0] != run:
-            self._before = frozenset(self.active_wakes())
-        self.recover()
-        if run is not None:
-            # Only now, so that a recovery cut short is done again as this one.
-            with database.connect(self.path) as db:
+            if run is not None and (last is None or last[0] != run):
+                if last is not None:
+                    db.execute(f'INSERT OR IGNORE INTO earlier_run_wakes {active}')
                 db.execute("INSERT OR REPLACE INTO lifecycle_meta VALUES ('run', ?)", (run,))
+            self._before = frozenset(row[0] for row in db.execute('SELECT wake FROM earlier_run_wakes'))
+        self.recover()
 
     def close(self):
         self.ready = False
@@ -348,20 +351,24 @@ class Lifecycle:
             with database.connect(self.path) as db:
                 launched = bool(db.execute('SELECT 1 FROM launched_wakes WHERE wake=?', (wake,)).fetchone())
             try:
-                found = self.processes.find(wake)
-                self.processes.terminate(wake, found)
-                if not self.processes.confirm_none_survive(wake):
-                    return self._fail(wake, session, 'termination_unconfirmed')
+                # A restart of the computer ended all the wake had, and its
+                # process numbers may be another program's by now.
+                if wake not in self._before:
+                    found = self.processes.find(wake)
+                    self.processes.terminate(wake, found)
+                    if not self.processes.confirm_none_survive(wake):
+                        return self._fail(wake, session, 'termination_unconfirmed')
             except MarkerUnavailable:
                 # S1R-37: no marker because no process was ever launched.
-                # A launched wake without a marker stays held, unless the
-                # computer has restarted since, which ended all it had.
-                if launched and wake not in self._before:
+                # A launched wake without a marker stays held.
+                if launched:
                     return self._fail(wake, session, 'termination_unconfirmed')
             except Exception:
                 return self._fail(wake, session, 'termination_unconfirmed')
             with database.connect(self.path) as db:
                 db.execute("UPDATE wakes SET state='ended' WHERE wake=?", (wake,))
+        if wake in self._before and not self.was_started(wake):
+            self.accounting_done(wake)  # it never got the message, so it used nothing
         with database.connect(self.path) as db:
             pending = db.execute('SELECT provider FROM accounting_pending WHERE wake=?', (wake,)).fetchone()
         if pending:
@@ -433,7 +440,7 @@ class Lifecycle:
         from .tracker import MarkerUnavailable
         unverifiable = False
         try:
-            found = self.processes.find(wake)
+            found = [] if wake in self._before else self.processes.find(wake)
         except MarkerUnavailable:
             # S1R-23: binding failed before any marker was stored, so absence
             # cannot be verified at all. Only an unbound launch may proceed,

@@ -26,10 +26,10 @@ def attempt(op):
     elif kind == 'append':
         os.close(os.open(op['path'], os.O_WRONLY | os.O_APPEND))
     elif kind == 'exec':
-        subprocess.run([op['path']], stdin=subprocess.PIPE, capture_output=True, timeout=10)
+        subprocess.run([op['path']], stdin=subprocess.PIPE, capture_output=True, timeout=10, shell=False)
     elif kind == 'type':  # Windows: a program started from here reads a file
         done = subprocess.run([op['shell'], '/d', '/c', 'type', op['path']], stdin=subprocess.DEVNULL,
-                              capture_output=True, timeout=10)
+                              capture_output=True, timeout=10, shell=False)
         if done.returncode:
             raise PermissionError
     elif kind == 'pipe':
@@ -97,7 +97,7 @@ def stop(listing):
         part = sys.argv[3] if len(sys.argv) > 3 else ''
         detached = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP if part == 'middle' else 0
         for child in {'': ('child', 'middle'), 'middle': ('grandchild',)}.get(part, ()):
-            subprocess.Popen([*again, child], creationflags=detached)
+            subprocess.Popen([*again, child], creationflags=detached, shell=False)
         if part != 'middle':
             stay()
         return
