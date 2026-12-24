@@ -343,6 +343,8 @@ class IdentityBroker:
         self.non_interactive = non_interactive
         self._cancel_requested = set()
         self._last_lease = False
+        # callable(path): a slow look at a program, taken before the lock.
+        self.look_first = None
 
     @property
     def verified(self):
@@ -742,10 +744,42 @@ class IdentityBroker:
                     return None
         return None
 
+    def _look_first(self, caller_pid):
+        """Whatever may take a while about the caller's program, outside the lock."""
+        if self.look_first is None:
+            return
+        try:
+            for process in self._chain(caller_pid):
+                if self._provider(process):
+                    self.look_first(process.executable)
+                    return
+        except Exception:
+            pass  # the checks under the lock then refuse it
+
+    def _why_unknown(self, caller_pid):
+        """Told to a session that could not sign up: where its Claude was found,
+        when that is what was refused."""
+        chain = list(self._chain(caller_pid))
+        for index, process in enumerate(chain):
+            name = self._provider(process)
+            if not name:
+                if name is False:
+                    break
+                continue
+            if self._verified_mode(name, process, tuple(chain[index + 1:])) is None:
+                return ('session messaging did not accept how this session was started, or where its program is: '
+                        f'{process.executable}. Run "agent-bridge session-messaging status".')
+            if any(note.provider_start == process.start for note in self.registry.announcements(process.pid)):
+                return 'the program\'s own record does not confirm this session yet. Try once more.'
+            break
+        return 'this session is not known to session messaging. If it was open before messaging was on, start it again.'
+
     def dispatch(self, pid, request):
         if not isinstance(request, dict):
             return {'ok': False}
         action = request.get('action')
+        if action in ('start_hook', 'register_session'):
+            self._look_first(pid)
         if action == 'start_hook':
             session_id = request.get('session_id')
             with self.lock:
@@ -758,7 +792,12 @@ class IdentityBroker:
                 return response
         record = self.identity(pid)
         if not record:
-            return {'ok': False}
+            if action != 'register_session':
+                return {'ok': False}
+            try:
+                return {'ok': False, 'error': self._why_unknown(pid)}
+            except Exception:
+                return {'ok': False}
         try:
             if action in ('register_session', 'deregister_session', 'send_session_message',
                           'read_session_inbox', 'read_session_thread', 'reply_session_message'):

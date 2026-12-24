@@ -85,7 +85,10 @@ Then the service tries again about every 15 minutes while a message waits.
 ## Claude updates
 
 Sessions started from the native installer's version folder, or from the copy
-inside the desktop app, keep registering after an update. A wake runs the newest
+inside the desktop app, keep registering after an update. On a Mac this holds when
+the app moves its copy within its own folder, because macOS is asked whether
+Anthropic signed it. Otherwise signing up says where that session's Claude is, and
+`status` names it as not working. A wake runs the newest
 installer version once the check passes for it. Only the native installer's
 program can run a wake, so setup replaces any other configured program.
 
@@ -112,6 +115,9 @@ program can run a wake, so setup replaces any other configured program.
 
 ## Windows differences
 
+- Only sessions started from the native installer's Claude can sign up. A session
+  started by the desktop app cannot, wherever the app keeps its copy. Signing up
+  is refused and names that program; `status` does not report it.
 - An allowed folder keeps a lasting rule that lets a wake's sandbox read it. The
   folders above it, up to your home, keep one that shows only that they exist.
   `remove-folder` takes back the first, `uninstall` both. A file moved into an

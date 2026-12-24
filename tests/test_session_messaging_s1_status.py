@@ -57,6 +57,13 @@ class StatusTests(HostCase):
         self.assertIn('none recorded', lines['last blocked wake'])
         self.assertNotIn('secret-session-id', out)
 
+    def test_an_app_folder_that_cannot_sign_up_is_named(self):
+        self.assertNotIn('desktop app', self.run_status()[1])
+        self.app_copies.return_value = ['/moved/claude.app/Contents/MacOS/claude']
+        line = self.run_status()[1]['desktop app']
+        self.assertTrue(line.startswith('NOT working'))
+        self.assertIn('/moved/claude.app', line)
+
     def test_each_broken_item(self):
         self.ready()
         self.settings.write_text('{}')
