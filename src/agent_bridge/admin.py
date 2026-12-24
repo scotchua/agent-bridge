@@ -802,19 +802,51 @@ def cmd_operator_settings(cfg: Config, args: argparse.Namespace,
     return 0 if plan["writable"] else 2
 
 
+def _review_queue(args: argparse.Namespace) -> Path | None:
+    if args.queue_dir is not None:
+        return args.queue_dir
+    config_path = drift.discover_config(args.config)
+    raw, _ = _read_raw(config_path) if config_path else (None, None)
+    root = raw.get("execution_queue_root") if raw else None
+    return Path(root) if isinstance(root, str) and os.path.isabs(root) else None
+
+
+def cmd_approve_review(args: argparse.Namespace) -> int:
+    from . import review_approval
+
+    try:
+        queue = _review_queue(args)
+        if queue is None:
+            raise review_approval.ApprovalError("No review queue is set up on this computer.")
+        receipt = review_approval.refused_review(queue, args.job_id)
+        print(review_approval.describe(receipt))
+        if not sys.stdin.isatty():
+            raise review_approval.ApprovalError("Run this yourself in a terminal to approve it.")
+        print("\nLook at each line first. Approving sends this exact review once, within 7 days.")
+        try:
+            answer = input(f"Type {review_approval.PHRASE} to approve: ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() != review_approval.PHRASE:
+            print("Not approved. Nothing changed.")
+            return 1
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        review_approval.grant(receipt, approval_ref=f"operator-terminal:{args.job_id}:{stamp}")
+    except (review_approval.ApprovalError, OSError, ValueError) as exc:
+        print(exc if isinstance(exc, review_approval.ApprovalError) else "The review could not be read.")
+        return 2
+    print("Approved once. Send the same review again, with the same brief and commits.")
+    return 0
+
+
 def cmd_review_check_replay(args: argparse.Namespace) -> int:
     from .review_replay import replay
 
     try:
-        queue = args.queue_dir
+        queue = _review_queue(args)
         if queue is None:
-            config_path = drift.discover_config(args.config)
-            raw, _ = _read_raw(config_path) if config_path else (None, None)
-            root = raw.get("execution_queue_root") if raw else None
-            if not isinstance(root, str) or not os.path.isabs(root):
-                print(json.dumps({"error": "queue_not_configured"}))
-                return 2
-            queue = Path(root)
+            print(json.dumps({"error": "queue_not_configured"}))
+            return 2
         report = replay(queue)
     except (OSError, ValueError, RecursionError):
         print(json.dumps({"error": "queue_unreadable"}))
@@ -835,6 +867,11 @@ def main(argv: list[str] | None = None) -> int:
                             help="Measure the identifier check on stored client-derived reviews.")
     replay.add_argument("--queue-dir", type=Path,
                         help="Execution queue folder. Defaults to the configured execution queue.")
+    approve = sub.add_parser("approve-review",
+                             help="Allow one review that was blocked for a possible identifier, once.")
+    approve.add_argument("job_id", help="The blocked review's job id.")
+    approve.add_argument("--queue-dir", type=Path,
+                         help="Execution queue folder. Defaults to the configured execution queue.")
     token = sub.add_parser("claude-token", help="Show or maintain the non-secret Claude token date record.")
     token_sub = token.add_subparsers(dest="claude_token_command", required=True)
     token_sub.add_parser("status", help="Show credential source and token mint date.")
@@ -895,6 +932,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "review-check-replay":
         return cmd_review_check_replay(args)
+    if args.command == "approve-review":
+        return cmd_approve_review(args)
     if args.command == "archive" and args.stage and not args.item:
         parser.error("--stage applies only to --item")
     if args.command == "project-access":

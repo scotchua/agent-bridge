@@ -2859,7 +2859,8 @@ def _judge_read_path(path: str, client: str, *, policy: "autoroute.Policy",
             extra={"waiver_reason": f"quality_disabled:{task_type}", "bytes_estimate": size})
     readiness = localfirst.readiness(
         policy=policy, state_root=state_root, local_queue_root=local_queue_root,
-        worker_executable=worker_executable, window_bytes=size, clock=clock)
+        worker_executable=worker_executable, window_bytes=size, clock=clock,
+        classification=repo_policy.classification)
     if not readiness.ready:
         return Decision(
             "allow", "local_first_waived",
@@ -2904,7 +2905,15 @@ def _judge_read_path(path: str, client: str, *, policy: "autoroute.Policy",
                 f"({deferred_reason}); read allowed uncompelled", (repo_root,), logged=True,
                 extra={"waiver_reason": f"digest_deferred:{deferred_reason}", "job_id": job_id,
                        "bytes_estimate": size})
-        # queued (not deferred) or running: the digest is in flight.
+        if job_status == "queued" and error.startswith("waiting_on_dependency:"):
+            dependency = error[len("waiting_on_dependency:"):]
+            return Decision(
+                "allow", "local_first_waived",
+                f"delegation-first gate: the local digest of {real_path} waits for a check "
+                f"({dependency}); read allowed uncompelled", (repo_root,), logged=True,
+                extra={"waiver_reason": f"digest_held:{dependency}", "job_id": job_id,
+                       "bytes_estimate": size})
+        # queued (not deferred or held) or running: the digest is in flight.
         return Decision(
             "deny", "local_digest_pending",
             f"delegation-first gate: {real_path} is being digested (job {job_id}, "

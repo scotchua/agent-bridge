@@ -385,6 +385,23 @@ per side. Whatever you choose, including choosing nothing, is recorded on every
 consultation in the ledger, so you can always tell later how hard the model was
 asked to think about an answer you relied on.
 
+### A stronger model for one consultation
+
+Consultations run on the model set for that peer in your config. When a
+question carries a specific risk the usual model may miss, the caller can add
+`named_risk` with a few words naming it. That conversation then uses the
+`review.named_risk` row and the model lists described below, for example Opus
+at high effort for Claude. Reserved and excluded models are never chosen. The
+reply to the start call says which model was picked, or that the configured
+one was used because no stronger model could be chosen.
+
+A Claude or Gemini conversation can name the risk in a later question too. A
+Codex conversation stays on the model it started with, so name the risk when
+you start it. Reservations are checked again on every question.
+
+A stronger model costs more per answer. If Claude consultations with a named
+risk stop at the spending limit, raise `peers.claude.max_budget_usd`.
+
 ### Automatic dispatch settings
 
 `execution_dispatch` and `review_dispatch` accept `auto` or omission for
@@ -400,7 +417,7 @@ overlay (`config/local.json` for a checkout).
     "table": {"production.hard": ["top", "high"]},
     "candidates": {
       "claude": {"top": ["opus", "sonnet"]},
-      "codex": {"standard": ["gpt-5", "gpt-codex"]}
+      "codex": {"standard": ["gpt-6-sol", "gpt-sol"]}
     },
     "profile_candidates": {
       "gemini": {"production.hard": {"top": ["neon"]}}
@@ -416,7 +433,7 @@ fail configuration loading. Each list replaces the entire tier's preferences.
 An empty list skips that tier.
 
 Use Claude aliases (`haiku`, `sonnet`, `opus`), catalog IDs, or family tokens.
-For example, `gpt-codex` matches versioned IDs such as `gpt-5-codex`,
+For example, `gpt-sol` matches versioned IDs such as `gpt-6-sol`,
 and Gemini `pro` and `flash` select compatible effort variants.
 Candidate order wins, then CLI catalog order within a family.
 Optional `profile_candidates` entries replace the provider's tier lists for
@@ -754,6 +771,12 @@ Run these as `./bin/agent-bridge-admin <command>`. On Windows use
   archives finished stage history. A dry run until you add `--apply`. It reads
   the orchestration config, so it applies only where automatic delegation is
   set up.
+- `approve-review JOB_ID`: allows one client-derived code review that was
+  blocked because something in it looks like a real identifier, such as an
+  invented Social Security number in a test. It lists the file and line of each
+  match, never the value, and asks you to type `allow once`. Then have the same
+  review sent again unchanged. The approval covers that exact brief, commit
+  range and reviewer, works for one send and expires after 7 days.
 - `claude-token`: shows or maintains the non-secret Claude token date record
   (`status`, `mark-set`, `clear-date`). See
   [docs/bridge-health.md](docs/bridge-health.md).

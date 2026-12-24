@@ -171,6 +171,7 @@ class ReviewSendRefused(TaskError):
         self.reason = refusal.reason
         self.classes = list(refusal.classes)
         self.locations = refusal.locations
+        self.review_sha256 = refusal.review_sha256
         self.receipt_path = job / "receipt.json"
 
     def result(self) -> dict[str, Any]:
@@ -179,6 +180,8 @@ class ReviewSendRefused(TaskError):
 
     def record(self, receipt: dict[str, Any]) -> None:
         receipt.update(self.result(), identifier_locations=self.locations)
+        if self.review_sha256:
+            receipt["review_sha256"] = self.review_sha256
         receipt["repo"] = send_binding.safe_review_path(receipt["repo"])
         receipt["paths"] = [
             {**item, "path": send_binding.safe_review_path(item["path"])} for item in receipt["paths"]

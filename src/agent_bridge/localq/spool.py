@@ -402,6 +402,10 @@ class SubprocessBackend:
         return True
 
 
+#: Changes that hold only client-derived jobs. Everything else keeps running.
+CLIENT_ONLY_DEPENDENCIES = frozenset({"gemma_model"})
+
+
 class LocalQueue:
     """SQLite/WAL queue with content-addressed JSON blobs and one lease owner."""
 
@@ -658,11 +662,17 @@ class LocalQueue:
         return task_type in quality.disabled_types(self.state_root, self.backend_id)
 
     def hold_quality(self) -> None:
-        """Keep queued jobs durable and unclaimed while below the quality bar."""
+        """Keep queued jobs durable and unclaimed while below the quality bar.
+
+        A job waiting on a dependency keeps that mark. Replacing it would let
+        the job run as soon as its type is allowed again, check or no check.
+        """
         disabled = quality.disabled_types(self.state_root, self.backend_id)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             for row in db.execute("SELECT job_id,task_type,error FROM jobs WHERE status='queued'").fetchall():
+                if str(row["error"] or "").startswith("waiting_on_dependency:"):
+                    continue
                 if row["task_type"] in disabled:
                     db.execute("UPDATE jobs SET error=?,updated_at=? WHERE job_id=?",
                                ("quality_disabled:" + row["task_type"], self.clock(), row["job_id"]))
@@ -716,7 +726,13 @@ class LocalQueue:
         """Annotate queued local work without claiming or failing it."""
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if dependency:
+            if dependency in CLIENT_ONLY_DEPENDENCIES:
+                db.execute("UPDATE jobs SET error=?,updated_at=? WHERE status='queued' AND classification='client_derived'",
+                           ("waiting_on_dependency:" + str(dependency), self.clock()))
+                db.execute("UPDATE jobs SET error=NULL,updated_at=? WHERE status='queued' "
+                           "AND classification!='client_derived' AND error LIKE 'waiting_on_dependency:%'",
+                           (self.clock(),))
+            elif dependency:
                 db.execute("UPDATE jobs SET error=?,updated_at=? WHERE status='queued'",
                            ("waiting_on_dependency:" + dependency, self.clock()))
             else:
@@ -810,19 +826,24 @@ class LocalQueue:
             return True
         return False
 
-    def run_once(self, owner: str | None = None) -> dict[str, Any] | None:
-        """Run at most one job while holding an OS file lock and SQLite lease."""
+    def run_once(self, owner: str | None = None, *,
+                 skip_client_derived: bool = False) -> dict[str, Any] | None:
+        """Run at most one job while holding an OS file lock and SQLite lease.
+
+        ``skip_client_derived`` keeps the claim itself off those jobs, so one
+        submitted after the hold was marked, or whose mark was replaced, waits.
+        """
         try:
             import fcntl
         except ImportError:  # pragma: no cover - supported POSIX deployments use flock
-            return self._run_once_under_lock(owner)
+            return self._run_once_under_lock(owner, skip_client_derived)
         fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return None
-            return self._run_once_under_lock(owner)
+            return self._run_once_under_lock(owner, skip_client_derived)
         finally:
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -863,7 +884,7 @@ class LocalQueue:
                 # A busy database skips this beat; the next one retries.
                 continue
 
-    def _run_once_under_lock(self, owner: str | None = None) -> dict[str, Any] | None:
+    def _run_once_under_lock(self, owner: str | None = None, skip_client_derived: bool = False) -> dict[str, Any] | None:
         if self.backend is None:
             raise RuntimeError("no local executor configured")
         self.hold_quality()
@@ -877,7 +898,8 @@ class LocalQueue:
             self._recover_locked(db, now)
             db.execute("UPDATE jobs SET status='expired',updated_at=?,disposition_json=? WHERE status='queued' AND expires_at IS NOT NULL AND expires_at < ?",
                        (now, self._normalized({"outcome": "expired"}), now))
-            row = db.execute("SELECT * FROM jobs WHERE status='queued' AND (error IS NULL OR (error NOT LIKE 'waiting_on_dependency:%' AND error NOT LIKE 'quality_disabled:%')) ORDER BY CASE priority WHEN 'interactive' THEN 0 ELSE 1 END,submitted_at LIMIT 1").fetchone()
+            row = db.execute("SELECT * FROM jobs WHERE status='queued' AND (error IS NULL OR (error NOT LIKE 'waiting_on_dependency:%' AND error NOT LIKE 'quality_disabled:%')) AND (?=0 OR classification!='client_derived') ORDER BY CASE priority WHEN 'interactive' THEN 0 ELSE 1 END,submitted_at LIMIT 1",
+                             (int(skip_client_derived),)).fetchone()
             if row is None:
                 db.execute("COMMIT")
                 return None

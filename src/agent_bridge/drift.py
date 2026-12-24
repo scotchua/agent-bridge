@@ -1408,6 +1408,36 @@ def _audit(home: str, **entry: Any) -> None:
         handle.write(json.dumps({"at": time.time(), **entry}, sort_keys=True) + "\n")
 
 
+def _log_local_model_change(home: str, baseline: dict[str, Any] | None, current: dict[str, Any]) -> None:
+    """Record each local model change once. Logging never affects the work."""
+    fields = ("configured_digest", "model_present")
+    new = {key: (current.get("ollama") or {}).get(key) for key in fields}
+    old = {key: ((baseline or {}).get("ollama") or {}).get(key) for key in fields}
+    try:
+        store.secure_mkdir(paths(home)["root"])
+        # Every chat runs this check, so read and append under one lock.
+        with store.file_lock(paths(home)["attention_lock"], timeout=2.0):
+            last = None
+            if os.path.exists(paths(home)["audit"]):
+                with open(paths(home)["audit"], encoding="utf-8", errors="replace") as handle:
+                    for line in handle:
+                        try:
+                            row = json.loads(line)
+                        except (ValueError, RecursionError):
+                            continue
+                        if isinstance(row, dict) and row.get("action") == "local_model_changed":
+                            last = row
+            seen = last.get("model") if last is not None and last.get("previous") == old else None
+            if isinstance(seen, dict) and seen.get("configured_digest") == new["configured_digest"]:
+                # Ollama stopping or starting again is not another change.
+                pair = (seen.get("model_present"), new["model_present"])
+                if pair[0] == pair[1] or pair[1] == "unknown" or pair == ("unknown", True):
+                    return
+            _audit(home, action="local_model_changed", model=new, previous=old)
+    except Exception:  # noqa: BLE001 - a log must never stop the work
+        pass
+
+
 def doctor(config_path: str | None = None, *, home: str | None = None, accept_requalified: bool = False,
            force_checks: bool = False, bridge: Any | None = None, runner: Any = _run,
            prequalified_codex: bool = False, live_components: set[str] | None = None) -> dict[str, Any]:
@@ -1696,9 +1726,11 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
                 pass
         if model_check.get("status") == "needs_you":
             attention.append(model_check["reason"])
-    local_blocking = [name for name in ("gemma_model", "gemma_delegate", "gemma_validator") if name in names]
+    # Files first: a changed file holds everything, a changed model does not.
+    local_blocking = [name for name in ("gemma_delegate", "gemma_validator", "gemma_model") if name in names]
     if "gemma_model" in names:
-        attention.append("Gemma model changed. Local work is held until the Gemma check passes.")
+        attention.append("Gemma model changed. Local work continues, but client-derived jobs wait until the Gemma check passes.")
+        _log_local_model_change(home, baseline, current)
     # Ollama itself never holds local work: neither a runtime update nor the
     # runtime being down (Scott, 2026-12-13). A job sent while Ollama is down
     # fails at the worker with its own error instead of waiting here.
