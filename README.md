@@ -226,6 +226,11 @@ The worker accepts bounded inline text tasks. It does not read files, run shell
 commands, download models or provide a cloud fallback. Other local runtimes
 need a separately tested adapter.
 
+It works with models Ollama stores as GGUF or safetensors. A request can ask the
+model to reason first with `thinking` set to `low`, `medium` or `high`, which is
+slower and often more accurate. The worker refuses a level the model does not
+have. Without it, the worker asks the model not to reason.
+
 Guided setup registers this worker as `local-peer`. To start it by hand, run
 `python3 setup_bridge.py serve-local --model <installed model name>`. It also
 takes `--endpoint` (default `http://127.0.0.1:11434`, loopback only) and

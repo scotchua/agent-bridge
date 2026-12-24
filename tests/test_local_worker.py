@@ -104,11 +104,11 @@ class LocalWorkerTests(unittest.TestCase):
         self.assertEqual(result["structuredContent"]["model_admission"], "metadata_checked")
         self.assertIsNone(_Ollama.received)
 
-    def draft(self, server):
+    def draft(self, server, **extra):
         return self.call(server, "local_worker_process", {
             "task": "summary", "text": "synthetic", "instructions": "One line.",
             "source_classification": "synthetic", "purpose": "test",
-            "caller": "claude"})["structuredContent"]
+            "caller": "claude", **extra})["structuredContent"]
 
     def test_a_slow_first_answer_is_allowed_while_metadata_stays_quick(self):
         server, waits = LocalWorkerServer(self.endpoint, "chosen"), []
@@ -150,6 +150,65 @@ class LocalWorkerTests(unittest.TestCase):
         _Ollama.refuse_think = True
         self.assertTrue(self.draft(LocalWorkerServer(self.endpoint, "chosen"))["ok"])
         self.assertNotIn("think", _Ollama.asked[-1])
+
+    def test_both_local_model_formats_are_admitted_and_no_other(self):
+        server = LocalWorkerServer(self.endpoint, "chosen")
+        for stored, admitted in (("gguf", True), ("safetensors", True), ("", False), ("other", False),
+                                 (None, False), (["gguf"], False)):
+            with self.subTest(format=stored):
+                _Ollama.received = None
+                _Ollama.show_response = {"details": {"format": stored}}
+                self.assertEqual(self.draft(server)["ok"], admitted)
+                self.assertEqual(_Ollama.received is not None, admitted)
+        _Ollama.received = None
+        _Ollama.show_response = {"details": {"format": "safetensors"}, "remote_host": "example.invalid"}
+        self.assertEqual(self.draft(server)["error"], "local_model_refused")
+        self.assertIsNone(_Ollama.received)
+
+    def thinking_model(self, *values):
+        _Ollama.show_response = {"details": {"format": "safetensors"}, "capabilities": ["completion", "thinking"],
+                                 "thinking": {"values": list(values), "default": values[-1]}}
+        _Ollama.generate_response = {**_Ollama.generate_response, "thinking": "private steps"}
+        return LocalWorkerServer(self.endpoint, "chosen")
+
+    def test_a_thinking_level_is_sent_and_reported(self):
+        server = self.thinking_model("low", "medium", "high", "xhigh")
+        for level in ("low", "medium", "high"):
+            with self.subTest(level=level):
+                answer = self.draft(server, thinking=level)
+                self.assertEqual(_Ollama.asked[-1]["think"], level)
+                self.assertEqual(answer["metadata"]["thinking"], level)
+                self.assertNotIn("private steps", json.dumps(answer))
+        answer = self.draft(server)  # with no level, nothing changes
+        self.assertIs(_Ollama.asked[-1]["think"], False)
+        self.assertNotIn("thinking", answer["metadata"])
+
+    def test_a_thinking_level_the_model_lacks_is_refused_before_any_text_is_sent(self):
+        for shown, said in (({"values": [False, True]}, "lists no thinking levels"), (None, "lists no thinking levels"),
+                            ({"values": "low"}, "lists no thinking levels"), ({"values": ["high"]}, "levels are high")):
+            with self.subTest(shown=shown):
+                server = self.thinking_model("low")
+                _Ollama.show_response["thinking"] = shown
+                answer = self.draft(server, thinking="low")
+                self.assertEqual(answer["error"], "thinking_refused")
+                self.assertIn(said, answer["detail"])
+                self.assertIsNone(_Ollama.received)
+        for level in ("xhigh", "off", "", None, True, ["low"]):
+            with self.subTest(level=level):
+                self.assertEqual(self.draft(self.thinking_model("low", "xhigh"), thinking=level)["error"], "input_invalid")
+                self.assertIsNone(_Ollama.received)
+
+    def test_a_thinking_level_with_no_effect_fails(self):
+        server = self.thinking_model("low")
+        for thought in ("", None):
+            _Ollama.generate_response = {**_Ollama.generate_response, "thinking": thought}
+            self.assertEqual(self.draft(server, thinking="low")["error"], "thinking_ignored")
+        _Ollama.generate_response = {**_Ollama.generate_response, "thinking": "steps", "done_reason": "length"}
+        self.assertIn("ran out of room", self.draft(server, thinking="low")["detail"])
+        self.assertTrue(self.draft(server)["ok"])
+        _Ollama.refuse_think, _Ollama.asked = True, []
+        self.assertIn("HTTP 400", self.draft(server, thinking="low")["detail"])
+        self.assertEqual(len(_Ollama.asked), 1)  # not asked again without the level
 
     def request(self, number):
         return json.dumps({"jsonrpc": "2.0", "id": number, "method": "tools/call", "params": {
@@ -291,7 +350,7 @@ class LocalWorkerTests(unittest.TestCase):
         _Ollama.redirect_show = False
         args = {"task": "summary", "text": "public text", "instructions": "brief",
                 "source_classification": "public", "purpose": "test", "caller": "codex"}
-        for metadata in ({}, {"details": {"format": "safetensors"}}):
+        for metadata in ({}, {"details": {"format": "unknown"}}):
             _Ollama.show_response = metadata
             result = self.call(LocalWorkerServer(self.endpoint, "chosen"), "local_worker_process", args)
             self.assertEqual(result["structuredContent"]["error"], "local_model_refused")
