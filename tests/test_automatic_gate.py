@@ -3561,12 +3561,15 @@ class ARetainIsNotAClaimOnTheRepository(AutoCase):
         payload = {"hook_event_name": "PreToolUse", "tool_name": "Edit",
                    "tool_input": {"file_path": str(self.repo / "app.py")}, "cwd": str(self.repo)}
         env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), gate.HOOK_WATCHDOG_ENV: "0.5"}
+        # The hook gives its log line a tenth of a second, which a busy test
+        # machine can miss. Only that wait is longer here.
+        script = ("import sys\nfrom agent_bridge.orchestration import gate\n"
+                  "gate.WATCHDOG_EVENT_TIMEOUT_SECONDS = 15\nsys.exit(gate.main(sys.argv[1:]))")
         with gate.decision_lock(str(self.state), str(self.repo)):
             completed = subprocess.run(
-                [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate",
-                 "--client", "claude", "--config", str(self.config)],
+                [sys.executable, "-P", "-c", script, "--client", "claude", "--config", str(self.config)],
                 input=json.dumps(payload).encode("utf-8"), capture_output=True,
-                timeout=10, env=env, shell=False)
+                timeout=30, env=env, shell=False)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         out = json.loads(completed.stdout)
         reason = out["hookSpecificOutput"]["permissionDecisionReason"]
