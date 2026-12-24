@@ -97,6 +97,7 @@ READINESS_CODES = frozenset({
     "calibration_stale",
     "calibration_worker_changed",
     "executor_not_running",
+    "dependency_held",
     "resource_deferred",
     "load_unknown",
     "load_high",
@@ -308,11 +309,12 @@ def _not_ready(code: str, reason: str, considered: dict[str, Any]) -> Readiness:
 def readiness(*, policy: "autoroute.Policy", state_root: str, local_queue_root: str,
              worker_executable: str, window_bytes: int,
              clock: Callable[[], float] = time.time,
-             load: "autoroute.Load | None" = None) -> Readiness:
+             load: "autoroute.Load | None" = None,
+             classification: str | None = None) -> Readiness:
     """Whether the local lane is ready to digest a window of ``window_bytes``.
 
-    Ten reasons a caller cannot be compelled, checked in the order the
-    design table fixes, first failure wins; the tenth (``over_latency_budget``)
+    Reasons a caller cannot be compelled are checked in the order the
+    design table fixes, first failure wins; the last (``over_latency_budget``)
     is deliberately last, because it is the only one that needs the
     calibration record's own numbers rather than just its presence, and
     every earlier check has to pass before those numbers mean anything.
@@ -410,6 +412,13 @@ def readiness(*, policy: "autoroute.Policy", state_root: str, local_queue_root: 
              "heartbeat_backend": heartbeat.get("backend_id")})
 
     queue_state = heartbeat.get("queue")
+    hold = queue_state.get("dependency_hold") if isinstance(queue_state, dict) else None
+    if isinstance(hold, dict) and (classification == "client_derived"
+                                   or hold.get("client_derived_only") is not True):
+        return _not_ready(
+            "dependency_held",
+            f"local jobs of this kind wait for a check ({hold.get('dependency')})",
+            considered)
     resource = queue_state.get("resource") if isinstance(queue_state, dict) else None
     verdict = resource.get("verdict") if isinstance(resource, dict) else None
     if isinstance(verdict, dict):

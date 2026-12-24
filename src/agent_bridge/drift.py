@@ -1419,7 +1419,7 @@ def _log_local_model_change(home: str, baseline: dict[str, Any] | None, current:
         with store.file_lock(paths(home)["attention_lock"], timeout=2.0):
             last = None
             if os.path.exists(paths(home)["audit"]):
-                with open(paths(home)["audit"], encoding="utf-8") as handle:
+                with open(paths(home)["audit"], encoding="utf-8", errors="replace") as handle:
                     for line in handle:
                         try:
                             row = json.loads(line)
@@ -1427,9 +1427,14 @@ def _log_local_model_change(home: str, baseline: dict[str, Any] | None, current:
                             continue
                         if isinstance(row, dict) and row.get("action") == "local_model_changed":
                             last = row
-            if last is None or last.get("model") != new or last.get("previous") != old:
-                _audit(home, action="local_model_changed", model=new, previous=old)
-    except (OSError, TimeoutError):
+            seen = last.get("model") if last is not None and last.get("previous") == old else None
+            if isinstance(seen, dict) and seen.get("configured_digest") == new["configured_digest"]:
+                # Ollama stopping or starting again is not another change.
+                pair = (seen.get("model_present"), new["model_present"])
+                if pair[0] == pair[1] or pair[1] == "unknown" or pair == ("unknown", True):
+                    return
+            _audit(home, action="local_model_changed", model=new, previous=old)
+    except Exception:  # noqa: BLE001 - a log must never stop the work
         pass
 
 
@@ -1721,7 +1726,8 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
                 pass
         if model_check.get("status") == "needs_you":
             attention.append(model_check["reason"])
-    local_blocking = [name for name in ("gemma_model", "gemma_delegate", "gemma_validator") if name in names]
+    # Files first: a changed file holds everything, a changed model does not.
+    local_blocking = [name for name in ("gemma_delegate", "gemma_validator", "gemma_model") if name in names]
     if "gemma_model" in names:
         attention.append("Gemma model changed. Local work continues, but client-derived jobs wait until the Gemma check passes.")
         _log_local_model_change(home, baseline, current)

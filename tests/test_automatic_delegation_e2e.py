@@ -1467,7 +1467,8 @@ class LocalBackendFailureLoop(unittest.TestCase):
         service.queue.hold_dependency("gemma_model")
         client = self.submit(service, "client_derived")
         self.assertIsNone(service.queue.run_once("late"))
-        self.assertEqual(service.queue.status(client)["status"], "queued")
+        held = service.queue.status(client)
+        self.assertEqual((held["status"], held["error"]), ("queued", "waiting_on_dependency:gemma_model"))
         self.assertEqual(self.sent, [])
 
     def test_changed_delegate_still_holds_everything(self):
@@ -1475,8 +1476,8 @@ class LocalBackendFailureLoop(unittest.TestCase):
         self.current["gemma"]["delegate"] = {"path": "/synthetic/delegate.py", "pin_matches": False}
         service = self.gated_service()
         jobs = [self.submit(service, name) for name in ("synthetic", "client_derived")]
-        with mock.patch.object(self, "dependency", return_value="gemma_delegate"):
-            self.run_loop(service)
+        self.assertEqual(self.dependency(), "gemma_delegate")
+        self.run_loop(service)
         for job_id in jobs:
             self.assertEqual(service.queue.status(job_id)["error"], "waiting_on_dependency:gemma_delegate")
         # When only the model is still changed, the other work is released.
@@ -1495,9 +1496,27 @@ class LocalBackendFailureLoop(unittest.TestCase):
         self.assertEqual([(row["action"], row["previous"]["configured_digest"], row["model"]["configured_digest"])
                           for row in rows],
                          [("local_model_changed", "old", "new"), ("local_model_changed", "old", "newer")])
-        with mock.patch.object(drift, "_audit", side_effect=OSError):
-            self.current["ollama"]["configured_digest"] = "third"
+        # Ollama stopping and starting again is the same change.
+        for present in ("unknown", True):
+            self.current["ollama"]["model_present"] = present
+            self.dependency()
+        self.assertEqual(len(audit.read_text().splitlines()), 2)
+        self.current["ollama"]["model_present"] = False
+        self.dependency()
+        self.assertEqual(len(audit.read_text().splitlines()), 3)
+
+    def test_a_logging_failure_never_affects_work(self):
+        from agent_bridge import drift
+        audit = Path(drift.paths(str(self.root))["audit"])
+        audit.parent.mkdir(parents=True, exist_ok=True)
+        self.current["ollama"]["configured_digest"] = "new"
+        for text in (b"\xff\xfe broken\n", b"[" * 200000 + b"\n"):
+            audit.write_bytes(text)
             self.assertEqual(self.dependency(), "gemma_model")
+        for error in (OSError, TypeError, RecursionError):
+            with mock.patch.object(drift, "_audit", side_effect=error):
+                self.current["ollama"]["configured_digest"] = error.__name__
+                self.assertEqual(self.dependency(), "gemma_model")
 
 
 if __name__ == "__main__":

@@ -440,6 +440,17 @@ class OutputRouterTests(unittest.TestCase):
         self.assertEqual(self.rows()[-1]["caller"], "codex")
         self.assertNotIn("work_feedback", captured.getvalue())
 
+    def test_a_held_job_returns_the_raw_output_at_once(self):
+        source = b"x\n" * 3000
+        queue, intake = self.queue()
+        queue.hold_dependency("gemma_delegate")
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
+            output_router.route_output(source, state_root=str(self.state), repo=str(self.repo),
+                                       classification="internal_nonclient", intake=intake)
+        self.assertTrue(captured.getvalue().endswith(source.decode()))
+        self.assertEqual(self.rows()[-1]["waiver_reason"], "waiting_on_dependency:gemma_delegate")
+
     def test_client_data_health_deferral_is_preserved_for_both_callers(self):
         queue = LocalQueue(self.base / "health-queue", sampler=GoodSampler(), backend=FakeBackend(),
                            backend_id="gemma_certified", clock=lambda: 0.0)

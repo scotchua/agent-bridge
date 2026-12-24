@@ -406,6 +406,13 @@ class SubprocessBackend:
 CLIENT_ONLY_DEPENDENCIES = frozenset({"gemma_model"})
 
 
+def _hold_error(dependency: str | None, classification: str) -> str | None:
+    """The error a queued job carries under this hold, or None if it may run."""
+    if not dependency or (dependency in CLIENT_ONLY_DEPENDENCIES and classification != "client_derived"):
+        return None
+    return "waiting_on_dependency:" + dependency
+
+
 class LocalQueue:
     """SQLite/WAL queue with content-addressed JSON blobs and one lease owner."""
 
@@ -427,7 +434,6 @@ class LocalQueue:
             raise ValueError("backend_id_invalid")
         self.backend_id = backend_id
         self.client_data_health_gate = client_data_health_gate
-        self._hold_client_derived = False
         # The kinds *this* backend actually carries. Defaults to every
         # mechanical task, unchanged from before this existed. A backend
         # that supports fewer kinds (``gemma_certified`` supports only
@@ -475,6 +481,8 @@ class LocalQueue:
                     if "backend_id" not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
                         raise
             db.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, submitted_at)")
+            db.execute("""CREATE TABLE IF NOT EXISTS dependency_hold (
+                id INTEGER PRIMARY KEY CHECK (id=1), dependency TEXT)""")
             db.execute("""CREATE TABLE IF NOT EXISTS executor_lock (
                 name TEXT PRIMARY KEY, owner TEXT NOT NULL, lease_until REAL NOT NULL)""")
 
@@ -644,10 +652,11 @@ class LocalQueue:
                     if reason is not None:
                         raise AdmissionError(reason)
                 blob = self._blob(input)
-                db.execute("""INSERT INTO jobs(job_id,idem_key,content_key,task_type,priority,classification,caller,purpose,params_json,input_blob,status,submitted_at,updated_at,expires_at,backend_id)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                db.execute("""INSERT INTO jobs(job_id,idem_key,content_key,task_type,priority,classification,caller,purpose,params_json,input_blob,status,submitted_at,updated_at,expires_at,backend_id,error)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (job_id, idem, content_key, task_type, priority, classification, caller, purpose, self._normalized(params or {}), blob,
-                     "queued", now, now, expires, self.backend_id))
+                     "queued", now, now, expires, self.backend_id,
+                     _hold_error(self._held_dependency(db), classification)))
                 db.execute("COMMIT")
         except sqlite3.IntegrityError:
             with self._db() as db:
@@ -667,8 +676,14 @@ class LocalQueue:
         disabled = quality.disabled_types(self.state_root, self.backend_id)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            for row in db.execute("SELECT job_id,task_type,error FROM jobs WHERE status='queued'").fetchall():
-                if row["task_type"] in disabled:
+            dependency = self._held_dependency(db)
+            for row in db.execute("SELECT job_id,task_type,classification,error FROM jobs WHERE status='queued'").fetchall():
+                held = _hold_error(dependency, row["classification"])
+                if held:  # The dependency hold is the one to clear first.
+                    if row["error"] != held:
+                        db.execute("UPDATE jobs SET error=?,updated_at=? WHERE job_id=?",
+                                   (held, self.clock(), row["job_id"]))
+                elif row["task_type"] in disabled:
                     db.execute("UPDATE jobs SET error=?,updated_at=? WHERE job_id=?",
                                ("quality_disabled:" + row["task_type"], self.clock(), row["job_id"]))
                 elif str(row["error"] or "").startswith("quality_disabled:"):
@@ -717,15 +732,21 @@ class LocalQueue:
         with self._db() as db:
             return self._public(self._get(db, job_id))
 
+    def _held_dependency(self, db: sqlite3.Connection) -> str | None:
+        row = db.execute("SELECT dependency FROM dependency_hold WHERE id=1").fetchone()
+        return row["dependency"] if row is not None else None
+
     def hold_dependency(self, dependency: str | None) -> None:
-        """Annotate queued local work without claiming or failing it."""
-        client_only = dependency in CLIENT_ONLY_DEPENDENCIES
-        # run_once reads this too, so a client-derived job submitted between
-        # this call and the next claim is not picked up either.
-        self._hold_client_derived = client_only
+        """Annotate queued local work without claiming or failing it.
+
+        The hold is stored with the queue, so submissions, claims and quality
+        checks made by any process respect it until a check clears it.
+        """
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if client_only:
+            db.execute("INSERT INTO dependency_hold(id,dependency) VALUES(1,?) "
+                       "ON CONFLICT(id) DO UPDATE SET dependency=excluded.dependency", (dependency or None,))
+            if dependency in CLIENT_ONLY_DEPENDENCIES:
                 db.execute("UPDATE jobs SET error=?,updated_at=? WHERE status='queued' AND classification='client_derived'",
                            ("waiting_on_dependency:" + str(dependency), self.clock()))
                 db.execute("UPDATE jobs SET error=NULL,updated_at=? WHERE status='queued' "
@@ -892,8 +913,12 @@ class LocalQueue:
             self._recover_locked(db, now)
             db.execute("UPDATE jobs SET status='expired',updated_at=?,disposition_json=? WHERE status='queued' AND expires_at IS NOT NULL AND expires_at < ?",
                        (now, self._normalized({"outcome": "expired"}), now))
+            dependency = self._held_dependency(db)
+            if _hold_error(dependency, "") is not None:
+                db.execute("COMMIT")
+                return None
             row = db.execute("SELECT * FROM jobs WHERE status='queued' AND (error IS NULL OR (error NOT LIKE 'waiting_on_dependency:%' AND error NOT LIKE 'quality_disabled:%')) AND (?=0 OR classification!='client_derived') ORDER BY CASE priority WHEN 'interactive' THEN 0 ELSE 1 END,submitted_at LIMIT 1",
-                             (int(self._hold_client_derived),)).fetchone()
+                             (int(dependency is not None),)).fetchone()
             if row is None:
                 db.execute("COMMIT")
                 return None
@@ -974,6 +999,7 @@ class LocalQueue:
             rows = db.execute("SELECT status,COUNT(*) AS count FROM jobs GROUP BY status").fetchall()
             classes = db.execute("SELECT priority,COUNT(*) AS count FROM jobs WHERE status NOT IN ('complete','failed','cancelled','expired','unknown') GROUP BY priority").fetchall()
             held = db.execute("SELECT job_id,error FROM jobs WHERE status='queued' AND (error LIKE 'waiting_on_dependency:%' OR error LIKE 'quality_disabled:%')").fetchall()
+            dependency = self._held_dependency(db)
         try:
             snapshot = self.sampler.sample()
             age = self.clock() - snapshot.observed_at
@@ -994,5 +1020,8 @@ class LocalQueue:
         return {"schema": 1, "state": "local_queue", "counts": {row["status"]: row["count"] for row in rows},
                 "queue_depth_by_class": {row["priority"]: row["count"] for row in classes},
                 "waiting_jobs": {row["job_id"]: row["error"] for row in held},
+                "dependency_hold": ({"dependency": dependency,
+                                     "client_derived_only": dependency in CLIENT_ONLY_DEPENDENCIES}
+                                    if dependency else None),
                 "disabled_for_quality": sorted(quality.disabled_types(self.state_root, self.backend_id)),
                 "resource": sample, "caps": asdict(self.caps), "executor": "single_flock_lease"}
