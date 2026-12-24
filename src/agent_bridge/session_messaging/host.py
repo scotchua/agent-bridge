@@ -206,6 +206,7 @@ class Host:
                       '.aws', '.azure', '.gnupg', '.kube', '.docker', '.netrc', '.local/share/claude',
                       '.git-credentials', '.npmrc', '.pypirc', 'Library/Application Support/Claude',
                       'Library/Cookies', 'AppData/Roaming', 'AppData/Local/Microsoft',
+                      'AppData/Local/Claude-Data', 'AppData/Local/Claude', 'AppData/Local/Packages',
                       '.local/share/keyrings', '.mozilla', '.pki', '.password-store', 'snap', '.var/app')]
         # The checkout's config folder holds the settings this check protects.
         protected += [self.repo / 'config', self.state_dir(block), self.socket(block).parent]
