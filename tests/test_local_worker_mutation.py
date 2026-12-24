@@ -54,24 +54,11 @@ class PostJsonTests(unittest.TestCase):
         server = worker.LocalWorkerServer("http://127.0.0.1:11434", "fictional-model")
         body = json.dumps({"draft": "x" * 1_048_577}).encode()
 
-        class Response:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                pass
-
-            def geturl(self):
-                return server.endpoint + "/api/show"
-
-            def read(self, count):
-                return body[:count]
-
-        class Opener:
-            def open(self, request, timeout):
-                return Response()
-
-        with patch.object(worker, "build_opener", return_value=Opener()):
+        with patch.object(worker, "HTTPConnection") as connection, \
+                patch.object(server, "_wait_for_answer"):
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.side_effect = lambda count: body[:count]
             with self.assertRaisesRegex(ValueError, "local response exceeded 1 MiB"):
                 server._post_json("/api/show", {"model": "fictional-model"})
 
