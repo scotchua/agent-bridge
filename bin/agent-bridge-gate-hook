@@ -58,19 +58,26 @@ done
 # Kept in memory, never on disk: it can hold the text of an edit.
 payload=$(cat)
 
+# Whether the call names this path, in full or from the home folder.
+payload_names() {
+  case "$payload" in *"$1"*) return 0 ;; esac
+  from_home=${1#"${HOME:-/}/"}
+  [ "$from_home" != "$1" ] || return 1
+  case "$payload" in *"~/$from_home"*|*"\$HOME/$from_home"*|*"\${HOME}/$from_home"*) return 0 ;; esac
+  return 1
+}
+
 # Whether the call names a protected file. Used only when the check cannot run.
 names_protected() {
   case "$payload" in
     *.claude/settings.json*|*.codex/hooks.json*|*.codex/config.toml*) return 0 ;;
-    *.gemini/config/hooks.json*|*.agent-bridge/*) return 0 ;;
+    *.gemini/config/hooks.json*|*.agent-bridge*) return 0 ;;
   esac
   if [ -n "$config" ]; then
-    case "$payload" in *"$config"*) return 0 ;; esac
+    payload_names "$config" && return 0
     for field in state_root capacity_db local_queue_root; do
       value=$(sed -n "s/.*\"$field\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$config" 2>/dev/null | head -n 1)
-      if [ -n "$value" ]; then
-        case "$payload" in *"$value"*) return 0 ;; esac
-      fi
+      if [ -n "$value" ] && payload_names "$value"; then return 0; fi
     done
   fi
   return 1

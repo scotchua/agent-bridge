@@ -4482,8 +4482,9 @@ def judge_protected_files(client: str, tool_name: str, tool_input: Any, cwd: str
     if client not in CLIENTS:
         return Decision("allow", "not_gated", "unknown client", logged=False)
     if tool_name in EDIT_TOOLS[client]:
-        paths = _edit_paths(client, tool_input, cwd)
-        hits = protected_files.edit_hits(paths, protected)
+        paths = [path.replace("\0", "") for path in _edit_paths(client, tool_input, cwd)]
+        hits = protected_files.edit_hits(
+            [*paths, *(protected_files.as_written(path, cwd) for path in paths)], protected)
         extra = {"paths": sorted({os.path.realpath(path) for path in paths})[:50]}
     elif tool_name in SHELL_TOOLS[client]:
         command = _command_text(tool_input)
@@ -4506,9 +4507,25 @@ def judge_protected_files(client: str, tool_name: str, tool_input: Any, cwd: str
 
 def names_protected_file(raw: str, protected: tuple[str, ...]) -> bool:
     """Whether a call that could not be judged names a protected file at all."""
-    home = os.path.expanduser("~")
-    text = raw.replace("\\/", "/").replace("$HOME", home).replace("~/", home + "/")
-    return any(root in text or json.dumps(root)[1:-1] in text for root in protected)
+    from . import protected_files
+
+    text = raw.replace("\\/", "/")
+    if protected_files.mentioned(text, protected):
+        return True
+    # The whole folder, as in ``rm -rf ~/.claude``.
+    return bool(re.search(r"(?:~|\$HOME|\$\{HOME\}|" + re.escape(os.path.expanduser("~"))
+                          + r")[\\/]+\.(?:claude|codex|gemini|agent-bridge)[\\/]*(?![\w./\\-])", text))
+
+
+def _paths_in_broken_config(config_path: str | None) -> list[str]:
+    """The protected locations a configuration names, read even if it is damaged."""
+    try:
+        with open(config_path or "", encoding="utf-8", errors="replace") as handle:
+            text = handle.read(1_000_000)
+    except OSError:
+        return []
+    found = re.findall(r'"(?:state_root|capacity_db|local_queue_root)"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
+    return [os.path.expanduser(value.replace("\\\\", "\\").replace("\\/", "/")) for value in found if value]
 
 
 def unjudged_decision(raw: str, protected: tuple[str, ...], code: str) -> Decision:
@@ -4945,13 +4962,20 @@ def gate_mode_from_config(config_path: str | None) -> str:
     an unreadable file included, is the mode that refuses less."""
     try:
         loaded = store.read_json(config_path) if config_path else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         loaded = {}
     mode = loaded.get("gate_mode") if isinstance(loaded, dict) else None
     return "routing" if mode == "routing" else "protected_files"
 
 
-def _hook_input() -> str:
+def _paths_without_config(home: str, config_path: str | None) -> tuple[str, ...]:
+    """What to guard when the configuration cannot be used."""
+    return tuple({*map(os.path.realpath, [
+        *install_paths(home).values(), python_runtime.record_path(home),
+        *([config_path] if config_path else []), *_paths_in_broken_config(config_path)])})
+
+
+def _hook_input(errors: str = "strict") -> str:
     r"""The PreToolUse payload, decoded as UTF-8 whatever the locale says.
 
     This was ``sys.stdin.read()``, which decodes with the locale encoding. On
@@ -4983,7 +5007,7 @@ def _hook_input() -> str:
     raw = buffer.read()
     if raw.startswith(b"\xef\xbb\xbf"):
         raw = raw[3:]
-    return raw.decode("utf-8")
+    return raw.decode("utf-8", errors)
 
 
 def run_hook(client: str, state_root: str, payload: dict[str, Any], *,
@@ -5673,9 +5697,15 @@ def main(argv: list[str] | None = None) -> int:
         if any(a == "--event" and b == "PostToolUse" for a, b in zip(words, words[1:])):
             sys.stdout.write(json.dumps({}) + "\n")
             return 0
-        sys.stdout.write(json.dumps(hook_output(Decision(
+        given = dict(zip(words, words[1:]))
+        decision = Decision(
             "deny", "gate_error", "delegation-first gate: the hook was started with arguments it "
-            "cannot use; nothing is implemented until the installation is repaired")), sort_keys=True) + "\n")
+            "cannot use; nothing is implemented until the installation is repaired")
+        if given.get("--config") and gate_mode_from_config(given["--config"]) == "protected_files":
+            decision = unjudged_decision(_hook_input(errors="replace"), _paths_without_config(
+                os.path.expanduser("~"), given["--config"]), "gate_error")
+        sys.stdout.write(json.dumps(client_hook_output(given.get("--client", "unknown"), decision, None),
+                                    sort_keys=True) + "\n")
         return 0
     home = os.path.expanduser("~")
     if args.command == "install":
@@ -5739,8 +5769,7 @@ def main(argv: list[str] | None = None) -> int:
     mode = "routing" if args.state_root and not args.config else gate_mode_from_config(args.config)
     protected = ()
     if mode == "protected_files":
-        protected = tuple({*map(os.path.realpath, install_paths(home).values()),
-                           *([os.path.realpath(args.config)] if args.config else [])})
+        protected = _paths_without_config(home, args.config)
 
     def unjudged(code: str) -> tuple[str, Decision] | None:
         if mode != "protected_files":
@@ -5753,7 +5782,7 @@ def main(argv: list[str] | None = None) -> int:
         lambda: unjudged("gate_timeout"))
     try:
         if mode == "protected_files":
-            raw = _hook_input()
+            raw = _hook_input(errors="replace")
         if not args.client:
             raise ValueError("--client is required in hook mode")
         if args.state_root:
@@ -5770,7 +5799,8 @@ def main(argv: list[str] | None = None) -> int:
         payload = json.loads((raw if mode == "protected_files" else _hook_input()) or "{}")
         if not isinstance(payload, dict):
             raise ValueError("hook input is not a JSON object")
-        if not args.no_automatic_routing and capacity_db:
+        if not args.no_automatic_routing and capacity_db and (
+                mode == "routing" or os.path.exists(capacity_db)):
             # Before judging, so a receipt held by the other client is compared
             # against capacity that includes this one. See the helper for why
             # a failure is logged rather than denied.

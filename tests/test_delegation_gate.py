@@ -1226,7 +1226,7 @@ class TheHookPayloadIsUtf8WhateverTheLocaleSays(unittest.TestCase):
         Linux CI runner this project has."""
         import inspect
         source = inspect.getsource(gate._hook_input)
-        self.assertIn('decode("utf-8")', source)
+        self.assertIn('decode("utf-8", errors)', source)
         self.assertIn("sys.stdin", source)
         self.assertNotIn("sys.stdin.read()", inspect.getsource(gate.main))
 

@@ -42,9 +42,10 @@ runs out of time), the call goes ahead unless it names a protected file. On
 Windows, if Python cannot start, the launcher cannot look for a protected file,
 so the call goes ahead.
 
-**Limits.** A command is judged by reading its text. This stops mistakes. It
-does not stop a program that builds the path as it runs, or an agent that means
-to get around it. Google's hook contract runs the tool if a hook crashes or
+**Limits.** A command is judged by reading its text. When it writes something
+that cannot be worked out, it is refused only if it also names a protected file.
+This stops mistakes. It does not stop a program that builds the path as it runs,
+or an agent that means to get around it. Google's hook contract runs the tool if a hook crashes or
 times out, so for Gemini a failed check protects nothing. Gemini's hook is
 installed only when asked for:
 

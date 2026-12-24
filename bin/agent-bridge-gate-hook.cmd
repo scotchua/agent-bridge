@@ -20,6 +20,7 @@ set "PYTHONUTF8=1"
 if not defined AGENT_BRIDGE_PYTHON set "AGENT_BRIDGE_PYTHON=python"
 set "GATE_CONFIG="
 set "GATE_STATE="
+set "GATE_CLIENT="
 set "SUB=%~1"
 REM These are operator commands, so retain their ordinary stdout and exit
 REM status instead of treating them as a hook decision.
@@ -40,7 +41,7 @@ goto phase5_check
 :validate_decision
 REM json.load requires one complete JSON document.  It accepts the gate's
 REM empty allow or a single PreToolUse allow/deny and emits no raw output.
-"%AGENT_BRIDGE_PYTHON%" -P -c "import json,sys; value=json.load(sys.stdin); decision=value.get('hookSpecificOutput') if isinstance(value,dict) else None; sys.exit(0 if isinstance(value,dict) and (not value or value.get('decision') in ('allow','deny') or (isinstance(decision,dict) and decision.get('hookEventName') == 'PreToolUse' and decision.get('permissionDecision') in ('allow','deny'))) else 1)" < "%OUTPUT%" >nul 2>&1
+"%AGENT_BRIDGE_PYTHON%" -P -c "import json,sys; value=json.load(sys.stdin); decision=value.get('hookSpecificOutput') if isinstance(value,dict) else None; sys.exit(0 if isinstance(value,dict) and (not value or ('gemini' in sys.argv and value.get('decision') in ('allow','deny')) or (isinstance(decision,dict) and decision.get('hookEventName') == 'PreToolUse' and decision.get('permissionDecision') in ('allow','deny'))) else 1)" %* < "%OUTPUT%" >nul 2>&1
 if not errorlevel 1 (
   type "%OUTPUT%"
   del "%OUTPUT%" >nul 2>&1
@@ -69,6 +70,7 @@ REM %SUB% above already relies on.
 if "%~1"=="" goto phase5_not_post
 if /i "%~1"=="--config" set "GATE_CONFIG=%~2"
 if /i "%~1"=="--state-root" set "GATE_STATE=%~2"
+if /i "%~1"=="--client" set "GATE_CLIENT=%~2"
 if /i "%~1"=="--event" if /i "%~2"=="PostToolUse" goto phase5_is_post
 shift
 goto phase5_check
@@ -88,6 +90,10 @@ findstr /r /c:"\"gate_mode\" *: *\"routing\"" "%GATE_CONFIG%" >nul 2>&1
 if errorlevel 1 goto launcher_allow
 :launcher_deny
 if not defined FAILURE set "FAILURE=child exit %RC%"
+if /i "%GATE_CLIENT%"=="gemini" (
+  echo {"decision": "deny", "reason": "delegation-first gate: the hook failed [gate_launcher_failed]"}
+  exit /b 0
+)
 echo {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "delegation-first gate: the hook failed (%FAILURE%); nothing is implemented until the installation is repaired [gate_launcher_failed]"}}
 exit /b 0
 

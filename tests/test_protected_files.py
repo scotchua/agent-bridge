@@ -132,6 +132,74 @@ class Commands(Case):
             with self.subTest(command=command):
                 self.assertEqual(self.shell(command).code, "gate_state_protected")
 
+    def test_less_obvious_ways_to_write_a_protected_file(self):
+        state, home, base = self.state.as_posix(), self.home.as_posix(), self.base.as_posix()
+        settings, database = f"{home}/.claude/settings.json", f"{base}/capacity.sqlite3"
+        many = " ".join(f"f{n}" for n in range(600))
+        (self.home / ".git").mkdir()
+        for command in (
+                # The program reads its commands from somewhere else.
+                f"sqlite3 {database} <<'EOF'\nDELETE FROM stages;\nEOF", f"echo 'DELETE FROM stages;' | sqlite3 {database}",
+                f"sqlite3 {database} < fix.sql", f"cat fix.sql | sqlite3 {database}",
+                f"sqlite3 /tmp/other.db '.backup {database}'",
+                # A wrapper with an option that takes a value.
+                f"env -u FOO rm {settings}", f"sudo -u root rm {settings}", f"env -C {state} rm routing/audit.jsonl",
+                f"timeout -s TERM 10 rm {settings}", f"timeout 10 rm {settings}", f"stdbuf -o L rm {settings}",
+                f"nice -n 5 rm {settings}", f"time -p rm {settings}", f"echo {settings} | xargs -n 1 rm",
+                f"echo {settings} | xargs -I {{}} rm {{}}",
+                # Program text spread out, or a path built in parts.
+                f"python3 - <<'PY'\nwith open(\n    '{settings}',\n    'w',\n) as f:\n    f.write('x')\nPY",
+                "python3 -c 'from pathlib import Path; (Path.home() / \".claude\" / \"settings.json\").write_text(\"x\")'",
+                "python3 - <<'PY'\nimport os\np = os.path.join(os.path.expanduser('~'), '.claude', 'settings.json')\n"
+                "open(p, 'w').write('x')\nPY",
+                "python3 -c 'import os; open(os.path.join(os.path.expanduser(\"~\"), \".claude\", \"settings.json\"), \"w\")'",
+                f"python3 - <<\\PY\nopen('{settings}', 'w').write('x')\nPY",
+                f"python3 - <<'END-PY'\nopen('{settings}', 'w').write('x')\nEND-PY",
+                f"perl -e 'open my $f, \">\", \"{settings}\"; print $f \"x\"'",
+                f"php -r \"file_put_contents('{settings}', 'x');\"",
+                # A target inside an option or a program's own language.
+                f"sort -o{settings} in.txt", f"sort in.txt -o {settings}", f"sort --output={settings} in.txt",
+                f"sed -n '1,5w {settings}' README.md", f"awk '{{print \"x\" > \"{settings}\"}}' README.md",
+                f"uniq in.txt {settings}", f"for f in {many} {settings}; do rm \"$f\"; done",
+                f"cd {home} && git rm .claude/settings.json", f"git -C {home} restore .claude/settings.json",
+                f"git -C {home} clean -fd", f"git -C {home} mv .claude/settings.json x"):
+            with self.subTest(command=command[:120]):
+                self.assertEqual(self.shell(command).code, "gate_state_protected")
+
+    def test_commands_that_only_mention_a_protected_file(self):
+        settings, database = (path.as_posix() for path in (self.home / ".claude" / "settings.json",
+                                                          self.base / "capacity.sqlite3"))
+        for command in (
+                "grep '`rm ~/.claude/settings.json`' docs/", "echo 'Do not run $(rm ~/.claude/settings.json)'",
+                "git commit -m 'Document `~/.gemini/config/hooks.json` in gate docs'",
+                "git commit -m 'Fix $PY fallback for ~/.claude/settings.json'",
+                "git commit -m \"Document \\`~/.claude/settings.json\\`\"",
+                f"echo 'select 1' | sqlite3 {database}", f"sqlite3 {database} '.backup copy.db'",
+                f"sqlite3 {database} <<'EOF'\nselect 1;\nEOF", f"sort {settings} -o out.txt",
+                f"sed -n '1,5w out.txt' {settings}", f"awk '{{print > \"out.txt\"}}' {settings}",
+                f"rm {settings}.old", "python3 -c \"open('.claude/settings.json', 'w').write('x')\"",
+                "git rm notes.md", "git clean -fd", "env -u FOO make", "timeout 10 make > build.log"):
+            with self.subTest(command=command):
+                self.assertTrue(self.shell(command).allowed, self.shell(command).reason)
+
+    def test_odd_input_is_judged(self):
+        for command in ("cat <<< '\u00b2'", "echo a\0b > out.txt", "echo 'unfinished"):
+            self.assertTrue(self.shell(command).allowed)
+        self.assertTrue(self.edit(f"{self.repo}/a\0b", "claude").allowed)
+        for path in ("~/.claude/settings.json", f" {self.home}/.claude/settings.json"):
+            for client in ("claude", "gemini"):
+                self.assertEqual(self.edit(path, client).code, "gate_state_protected", path)
+
+    def test_windows_spellings_name_the_same_file(self):
+        root = r"C:\Users\me\.claude\settings.json"
+        with mock.patch.object(protected_files.os, "name", "nt"), \
+                mock.patch.object(protected_files.os.path, "expanduser", return_value=r"C:\Users\me"):
+            for text in ("open('C:/Users/me/.claude/settings.json', 'w')", "open('c:/users/ME/.claude/settings.json')",
+                         r'{"file_path": "C:\\Users\\me\\.claude\\settings.json"}', "~/.claude/settings.json"):
+                with self.subTest(text=text):
+                    self.assertEqual(protected_files.mentioned(text, (root,)), [root])
+            self.assertEqual(protected_files.mentioned("C:/Users/me/repo/settings.json", (root,)), [])
+
     def test_ordinary_commands_the_older_gate_refused(self):
         state = self.state.as_posix()
         for command in (
@@ -152,7 +220,10 @@ class Commands(Case):
         command = "\n".join(f"echo line-{n} >> notes-{n}.txt" for n in range(1500))
         start = time.monotonic()
         self.assertTrue(self.shell(command).allowed)
-        self.assertLess(time.monotonic() - start, 5)
+        self.shell("echo " + "0" * 100_000)
+        self.shell("python3 -c 'x = \"" + "a/" * 40_000 + " \"; open(\"out\", \"w\")'", cwd=self.home)
+        self.shell("python3 - <<'PY'\n" + "open(" * 5_000 + "\nPY")
+        self.assertLess(time.monotonic() - start, 6)
 
 
 class TheHook(Case):
@@ -187,6 +258,36 @@ class TheHook(Case):
                 self.assertFalse(self.refused(self.run_module("claude", work, config)))
                 self.assertTrue(self.refused(self.run_module("claude", guarded, config)))
         self.assertFalse(self.refused(self.run_module("claude", b"not json")))
+        deep = self.base / "deep.json"
+        deep.write_text("[" * 100_000, encoding="utf-8")
+        self.assertFalse(self.refused(self.run_module("claude", work, deep)))
+        self.assertTrue(self.refused(self.run_module(
+            "claude", json.dumps(guarded).encode()[:-1] + b', "x": "\xff"}')))
+        damaged = self.base / "damaged.json"
+        damaged.write_text(self.config.read_text(encoding="utf-8")[:-1] + ", oops", encoding="utf-8")
+        for path in (self.state / "a", self.home / ".agent-bridge" / "launcher-python"):
+            with self.subTest(path=path.name):
+                self.assertTrue(self.refused(self.run_module(
+                    "claude", self.payload("claude", "Write", {"file_path": str(path)}), damaged)))
+
+    def test_unusable_arguments_do_not_stop_work(self):
+        for client in ("claude", "gemini"):
+            tool, key = SHELL[client]
+            for command, expected in (("echo x > out.txt", False), ("rm ~/.claude/settings.json", True)):
+                done = subprocess.run(
+                    [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", client,
+                     "--config", str(self.config), "--no-such-option"],
+                    input=json.dumps(self.payload(client, tool, {key: command})), text=True,
+                    capture_output=True, timeout=60, env=self.env, cwd=self.repo)
+                answer = json.loads(done.stdout)
+                with self.subTest(client=client, command=command):
+                    self.assertEqual(self.refused(answer), expected)
+                    if expected:
+                        self.assertEqual("decision" in answer, client == "gemini")
+
+    def test_nothing_is_recorded_for_a_router_that_was_never_set_up(self):
+        self.run_module("claude", self.payload("claude", "Bash", {"command": "ls"}))
+        self.assertEqual(list(self.state.rglob("presence-failures.jsonl")), [])
 
     def test_a_ledger_that_cannot_be_written_does_not_stop_work(self):
         with mock.patch.object(gate, "record_event", side_effect=OSError("full")):
@@ -214,6 +315,7 @@ class TheHook(Case):
             for client in gate.CLIENTS:
                 tool, key = SHELL[client]
                 for command, expected in (("echo x > ~/.claude/settings.json", True), (f"rm {self.state}/a", True),
+                                          ("rm -rf ~/.agent-bridge/onboarding", True),
                                           ("echo x > out.txt", False)):
                     with self.subTest(python=os.path.basename(python), client=client, command=command):
                         done = subprocess.run(
