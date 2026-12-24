@@ -713,7 +713,8 @@ counts. For a match within a longer alphanumeric token, it reports the
 token's length and whether all its characters are hexadecimal.
 
 For client-derived reviews, the prompt omits binary contents and the receipt
-lists the affected paths. The check covers what the bridge sends. A reviewer
+lists the affected paths. A PDF always counts as binary. The check covers what
+the bridge sends. A reviewer
 can still open other files in its read-only worktree, as execution jobs can.
 The full range, including binary changes, remains bound to the receipt.
 `review_verify` requires the exact reviewed head plus a disposition for
