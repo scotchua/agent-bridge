@@ -1466,10 +1466,34 @@ class LocalBackendFailureLoop(unittest.TestCase):
         service = self.gated_service()
         service.queue.hold_dependency("gemma_model")
         client = self.submit(service, "client_derived")
-        self.assertIsNone(service.queue.run_once("late"))
-        held = service.queue.status(client)
-        self.assertEqual((held["status"], held["error"]), ("queued", "waiting_on_dependency:gemma_model"))
+        self.assertIsNone(service.once("gemma_model")["last_result"])
+        self.assertEqual(service.queue.status(client)["status"], "queued")
         self.assertEqual(self.sent, [])
+
+    def test_a_mark_replaced_by_a_quality_check_does_not_release_the_job(self):
+        self.current["ollama"]["configured_digest"] = "new"
+        service = self.gated_service()
+        client = self.submit(service, "client_derived")
+        for disabled in ({"summarize"}, set(), set()):
+            with mock.patch("agent_bridge.localq.quality.disabled_types", return_value=disabled):
+                self.run_loop(service)
+            self.assertEqual(service.queue.status(client)["status"], "queued")
+        self.assertEqual(service.queue.status(client)["error"], "waiting_on_dependency:gemma_model")
+        self.assertEqual(self.sent, [])
+
+    def test_the_heartbeat_names_the_hold_only_while_it_lasts(self):
+        service = self.gated_service()
+        hold = lambda: json.loads(Path(service.state_path).read_text())["queue"]["dependency_hold"]
+        self.current["ollama"]["configured_digest"] = "new"
+        self.run_loop(service)
+        self.assertEqual(hold(), {"dependency": "gemma_model", "client_derived_only": True})
+        self.current["gemma"]["delegate"] = {"path": "/synthetic/delegate.py", "pin_matches": False}
+        self.run_loop(service)
+        self.assertEqual(hold(), {"dependency": "gemma_delegate", "client_derived_only": False})
+        self.current["gemma"]["delegate"] = {}
+        self.current["ollama"]["configured_digest"] = "old"
+        self.run_loop(service)
+        self.assertIsNone(hold())
 
     def test_changed_delegate_still_holds_everything(self):
         self.current["ollama"]["configured_digest"] = "new"
@@ -1513,6 +1537,7 @@ class LocalBackendFailureLoop(unittest.TestCase):
         for text in (b"\xff\xfe broken\n", b"[" * 200000 + b"\n"):
             audit.write_bytes(text)
             self.assertEqual(self.dependency(), "gemma_model")
+            self.assertIn(b"local_model_changed", audit.read_bytes())
         for error in (OSError, TypeError, RecursionError):
             with mock.patch.object(drift, "_audit", side_effect=error):
                 self.current["ollama"]["configured_digest"] = error.__name__

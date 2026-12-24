@@ -64,7 +64,7 @@ class WorkerMutationTests(unittest.TestCase):
         server._stop.is_set.side_effect = [False, True]
         server._executor()
         server.service.queue.hold_dependency.assert_called_once_with("gemma_validator")
-        server.service.once.assert_not_called()
+        server.service.once.assert_called_once_with("gemma_validator")
         server._stop.wait.assert_called_once_with(server.interval)
 
     def test_worker_loop_releases_persisted_ollama_hold_and_runs_job(self):
@@ -78,7 +78,7 @@ class WorkerMutationTests(unittest.TestCase):
             queue.hold_dependency("ollama")
             self.assertIn("waiting_on_dependency", str(queue.status(job["job_id"])))
             server = make_server(dependency_check=lambda: None)
-            server.service = SimpleNamespace(queue=queue, once=queue.run_once)
+            server.service = SimpleNamespace(queue=queue, once=lambda hold: queue.run_once())
             server._stop = mock.Mock()
             server._stop.is_set.side_effect = [False, True]
             server._executor()

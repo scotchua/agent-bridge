@@ -98,14 +98,11 @@ class Server:
                         queue.hold_quality()
                     except Exception:
                         self._record_loop_error()
+                held = None
                 if self._dependency_check is not None:
-                    from ..localq.spool import CLIENT_ONLY_DEPENDENCIES
-                    held = self._dependency_check()
+                    held = self._dependency_check() or None
                     self.service.queue.hold_dependency(held)
-                    if held and held not in CLIENT_ONLY_DEPENDENCIES:
-                        self._stop.wait(self.interval)
-                        continue
-                self.service.once()
+                self.service.once(held)
             except Exception:
                 self._record_loop_error()
             self._stop.wait(self.interval)

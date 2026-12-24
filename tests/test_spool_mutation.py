@@ -141,36 +141,6 @@ class LocalQueueMutationTests(unittest.TestCase):
         self.assertIsNone(self.queue.status(job["job_id"])["error"])
         self.assertEqual(self.queue.run_once("runner")["status"], "complete")
 
-    def test_a_stored_hold_covers_later_jobs_and_other_processes(self):
-        other = LocalQueue(self.queue.root, sampler=self.sampler, backend=self.queue.backend, clock=self.clock)
-        for name, runs in (("gemma_delegate", False), ("gemma_model", True)):
-            with self.subTest(hold=name):
-                self.queue.hold_dependency(name)
-                job = self.submit(input=f"Invented later job {name}")
-                error = other.status(job["job_id"])["error"]
-                self.assertEqual(error, None if runs else "waiting_on_dependency:" + name)
-                result = other.run_once("other")
-                self.assertEqual(result is not None and result["status"] == "complete", runs)
-                self.assertEqual(self.queue.state_report()["dependency_hold"],
-                                 {"dependency": name, "client_derived_only": runs})
-                self.queue.hold_dependency(None)
-                self.queue.run_once("cleanup")
-        self.assertIsNone(self.queue.state_report()["dependency_hold"])
-
-    def test_a_quality_check_keeps_the_dependency_hold(self):
-        job = self.submit()
-        with self.queue._db() as db:
-            db.execute("UPDATE jobs SET classification='client_derived' WHERE job_id=?", (job["job_id"],))
-        self.queue.hold_dependency("gemma_model")
-        for disabled in ({"summarize"}, set()):
-            with mock.patch("agent_bridge.localq.quality.disabled_types", return_value=disabled):
-                self.assertIsNone(self.queue.run_once("runner"))
-            self.assertEqual(self.queue.status(job["job_id"])["error"], "waiting_on_dependency:gemma_model")
-        self.queue.hold_dependency(None)
-        with mock.patch("agent_bridge.localq.quality.disabled_types", return_value={"summarize"}):
-            self.assertIsNone(self.queue.run_once("runner"))
-        self.assertEqual(self.queue.status(job["job_id"])["error"], "quality_disabled:summarize")
-
     def test_recover_locked_counts_only_lease_that_has_passed(self):
         expired = self.submit(input="Invented expired lease")
         current = self.submit(input="Invented current lease")

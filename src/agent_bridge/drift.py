@@ -1423,7 +1423,7 @@ def _log_local_model_change(home: str, baseline: dict[str, Any] | None, current:
                     for line in handle:
                         try:
                             row = json.loads(line)
-                        except ValueError:
+                        except (ValueError, RecursionError):
                             continue
                         if isinstance(row, dict) and row.get("action") == "local_model_changed":
                             last = row
