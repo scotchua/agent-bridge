@@ -36,7 +36,6 @@ import math
 import os
 import stat
 import subprocess
-import sys
 from dataclasses import dataclass, field, replace
 from collections.abc import Callable
 from pathlib import Path
@@ -486,15 +485,16 @@ def disk_path(path: str | os.PathLike[str]) -> str:
     entries. Windows already answers with the name on disk.
     """
     resolved = os.path.realpath(path)
-    if sys.platform != "darwin":
+    try:
+        from fcntl import F_GETPATH, fcntl          # only a Mac has F_GETPATH
+    except ImportError:
         return resolved
-    import fcntl
     try:
         handle = os.open(resolved, os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
         return resolved
     try:
-        name = fcntl.fcntl(handle, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
+        name = fcntl(handle, F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
         return os.fsdecode(name) or resolved
     except OSError:
         return resolved

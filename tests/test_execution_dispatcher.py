@@ -1851,7 +1851,9 @@ class ExplicitProjectAccessTests(unittest.TestCase):
         original = marker.read_text(encoding="utf-8")
         for spelling in (original, original.replace("/.git/", "/.GIT/"),
                          original.replace("/worktrees/", "/WORKTREES/")):
-            marker.write_text(spelling, encoding="utf-8")
+            # Git hides this file on Windows, which then refuses to recreate it.
+            with marker.open("r+", encoding="utf-8") as handle:
+                handle.write(spelling)
             if not os.path.isdir(spelling.partition(":")[2].strip()):
                 continue  # this disk tells letter case apart
             self.check_dispatch(linked, reason="classification_not_allowed_for_route")
@@ -1872,6 +1874,7 @@ class ExplicitProjectAccessTests(unittest.TestCase):
         for checkout in (first, second, first / "main", second / "main"):
             self.assertEqual(policy.for_explicit_repo(str(checkout)).rule, "none")
 
+    @unittest.skipIf(os.name == "nt", "Windows refuses every client permission file")
     def test_client_permission_changed_after_the_worker_started(self):
         repo = make_git_repo(self.projects / "main")
         settings = Path(operator_settings.settings_path())
