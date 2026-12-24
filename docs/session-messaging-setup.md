@@ -120,6 +120,9 @@ program can run a wake, so setup replaces any other configured program.
   `.claude.json`, as Claude has no keychain there. Its file tools may not.
 - A wake can start programs in System32. They stay in the same sandbox.
 - Another account's running Claude blocks wakes, as it cannot be identified.
+- On Windows Server 2025, as GitHub's test machines run it, a sandbox was not told
+  where a path really leads. A wake is then refused every file, in allowed folders
+  too. Use Windows 11, where this was tested.
 
 ## Linux differences
 

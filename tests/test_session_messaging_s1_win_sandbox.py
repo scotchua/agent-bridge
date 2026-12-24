@@ -178,8 +178,16 @@ class WindowsSandboxTest(unittest.TestCase):
                                                         'shared/link/c.txt', 'shared/../private/c.txt')]
             status, output = self.code(code, json.dumps(paths), str(self.base / 'branch'), *self.python, str(script),
                                        'claude', pipe, json.dumps([shared]))
-        self.assertEqual((status, output.split()), (0, [b'0', b'0', b'2', b'2', b'2']), output)
-        self.assertEqual([reports.complete(f'c{n}', 'Read') for n in range(5)], ['allow', 'allow', *['deny'] * 3])
+        # A known limit: Windows Server 2025 may not tell a sandbox where a
+        # path really leads. The hook must then refuse every file. Nowhere
+        # else is that accepted.
+        allowed = 2
+        if sys.getwindowsversion().product_type != 1 and self.code(
+                'import os, sys; os.path.realpath(sys.argv[1], strict=True)', paths[0])[0]:
+            allowed = 0
+        answers = ['allow'] * allowed + ['deny'] * (5 - allowed)
+        self.assertEqual((status, output.split()), (0, [b'0' if a == 'allow' else b'2' for a in answers]), output)
+        self.assertEqual([reports.complete(f'c{n}', 'Read') for n in range(5)], answers)
 
     def test_a_search_pattern_cannot_name_a_drive(self):
         for pattern, confined in (('*.txt', True), ('C:*', False), ('C:/Users/*', False), ('../*', False),
@@ -348,13 +356,13 @@ class WindowsSandboxTest(unittest.TestCase):
         source, writer = os.pipe()
         reader, out = os.pipe()
         try:
+            self.assertRaises(BlockingIOError, win_sandbox.read_available, reader, 10)
             with win_sandbox.Feed(writer) as feed:
                 pid = win_sandbox.spawn((*self.python, '-c', text), self.env, self.base / 'branch',
                                         sandbox=self.sandbox, stdin=source, stdout=out, stderr=out)
                 self.addCleanup(win_sandbox.release, pid)
                 os.close(source)
                 os.close(out)
-                self.assertRaises(BlockingIOError, win_sandbox.read_available, reader, 10)
                 self.assertEqual(feed.write(b'x' * 300000), 300000)
             self.assertEqual(win_sandbox.reap(pid), (pid, 7))
             # Python may first say that it could not look up its own path.
