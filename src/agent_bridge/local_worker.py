@@ -13,9 +13,11 @@ import json
 import os
 import queue
 import re
+import select
 import socket
 import sys
 import threading
+import time
 from http.client import HTTPConnection, HTTPException
 from typing import Any
 from urllib.parse import urlsplit
@@ -33,6 +35,7 @@ METADATA_TIMEOUT_SECONDS = 30.0
 # also loads the whole model from disk, and a slow computer may then need
 # minutes for the largest input.
 GENERATE_TIMEOUT_SECONDS = 600.0
+STOP_CHECK_SECONDS = 0.25  # how soon a cancelled request is noticed
 TASKS = ("summary", "extract", "classify", "checklist", "log_triage")
 CLASSIFICATIONS = ("synthetic", "public", "internal")
 
@@ -150,8 +153,7 @@ class LocalWorkerServer:
         self.tools = build_tools(allow_internal)
         self._can_think = False  # set from the model's own metadata
         self._lock = threading.Lock()
-        self._socket: Any = None  # the request in progress, so a cancel can end it
-        self._stopped = False
+        self._stopped = False  # the call in progress is to end
 
     def _content(self, payload: dict[str, Any], error: bool = False) -> dict[str, Any]:
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=True,
@@ -174,25 +176,37 @@ class LocalWorkerServer:
         connection = HTTPConnection(target.hostname or "", target.port, timeout=timeout)
         try:
             connection.connect()
-            with self._lock:
-                if self._stopped:
-                    raise ConnectionAbortedError("cancelled")
-                self._socket = connection.sock
+            if self._stopped:
+                raise ConnectionAbortedError("cancelled")
             connection.request("POST", path, body, {"Content-Type": "application/json"})
+            self._wait_for_answer(connection.sock, timeout)
             response = connection.getresponse()
             if response.status != 200:
                 raise _Status(response.status)
             raw = response.read(1_048_577)
         finally:
-            with self._lock:
-                self._socket = None
-            connection.close()
+            connection.close()  # Ollama stops working when its caller hangs up
         if len(raw) > 1_048_576:
             raise ValueError("local response exceeded 1 MiB")
         result = json.loads(raw.decode("utf-8"))
         if not isinstance(result, dict):
             raise ValueError("local response was not an object")
         return result
+
+    def _wait_for_answer(self, answer: socket.socket, timeout: float) -> None:
+        """Wait until the answer starts, the time is up, or the call is stopped.
+
+        On Windows a thread that waits on a connection does not notice when
+        another thread shuts it down, so this one looks for itself.
+        """
+        deadline = time.monotonic() + timeout
+        while not self._stopped:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("no answer")
+            if select.select([answer], [], [], min(left, STOP_CHECK_SECONDS))[0]:
+                return
+        raise ConnectionAbortedError("cancelled")
 
     @staticmethod
     def _has_cloud_marker(value: Any, depth: int = 0) -> bool:
@@ -330,18 +344,6 @@ class LocalWorkerServer:
             return self._error(request_id, -32601, "method not found")
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
-    def _stop_request(self) -> None:
-        """End the request in progress. Ollama stops working when its caller hangs up.
-
-        The caller holds ``_lock``, so the request cannot change to the next one first.
-        """
-        self._stopped = True
-        if self._socket is not None:
-            try:
-                self._socket.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass  # it had already ended
-
     def serve(self, stdin: Any = None, stdout: Any = None) -> int:
         """Answer messages until the input ends.
 
@@ -366,7 +368,7 @@ class LocalWorkerServer:
                 except OSError:
                     caller_gone.set()
                     with self._lock:
-                        self._stop_request()  # nobody is left to answer
+                        self._stopped = True  # nobody is left to answer
                     try:  # so the interpreter's own flush at exit stays quiet
                         with open(os.devnull, "wb") as nowhere:
                             os.dup2(nowhere.fileno(), stdout.fileno())
@@ -405,7 +407,7 @@ class LocalWorkerServer:
                     if json.dumps(call["message"]["id"]) == wanted:
                         call["cancelled"] = True
                         if any(call is other for other in running):
-                            self._stop_request()
+                            self._stopped = True
 
         caller = threading.Thread(target=run_calls, daemon=True)
         caller.start()

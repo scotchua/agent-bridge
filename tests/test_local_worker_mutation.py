@@ -54,7 +54,8 @@ class PostJsonTests(unittest.TestCase):
         server = worker.LocalWorkerServer("http://127.0.0.1:11434", "fictional-model")
         body = json.dumps({"draft": "x" * 1_048_577}).encode()
 
-        with patch.object(worker, "HTTPConnection") as connection:
+        with patch.object(worker, "HTTPConnection") as connection, \
+                patch.object(server, "_wait_for_answer"):
             response = connection.return_value.getresponse.return_value
             response.status = 200
             response.read.side_effect = lambda count: body[:count]
