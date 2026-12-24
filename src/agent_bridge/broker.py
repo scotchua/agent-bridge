@@ -204,6 +204,11 @@ def _receipt_duration(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
+def _receipt_think(value):
+    """Off or on, or the level a model was asked to reason at."""
+    return type(value) is bool or value in ("low", "medium", "high")
+
+
 def _receipt_hash(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
 
@@ -255,7 +260,8 @@ def _validate_delegation_receipt(record):
         if (not isinstance(options, dict) or set(options) != RECEIPT_OPTION_FIELDS
                 or not _receipt_count(options["chunk_chars"]) or options["chunk_chars"] < 500
                 or not _receipt_duration(options["job_timeout"]) or options["job_timeout"] == 0
-                or any(type(options[k]) is not bool for k in ("think", "schema", "second_pass"))
+                or any(type(options[k]) is not bool for k in ("schema", "second_pass"))
+                or not _receipt_think(options["think"])
                 or type(options["repair_retries"]) is not int or options["repair_retries"] not in (0, 2)
                 or options["map_scope"] not in ("run", "file")
                 or (options["roster_sha256"] is not None and not _receipt_hash(options["roster_sha256"]))):
@@ -266,7 +272,7 @@ def _validate_delegation_receipt(record):
     for request in requests:
         if (not isinstance(request, dict) or set(request) != {"num_ctx", "think", "schema", "prompt_version"}
                 or not _receipt_count(request["num_ctx"]) or request["num_ctx"] == 0
-                or type(request["think"]) is not bool or type(request["schema"]) is not bool
+                or not _receipt_think(request["think"]) or type(request["schema"]) is not bool
                 or not _receipt_hash(request["prompt_version"])):
             raise ValueError("invalid request options")
     chunks = record["chunks"]

@@ -164,7 +164,8 @@ set. It exposes no document text, task id or content hash. This is auditable
 instruction/tool enforcement for desktop chats; only supported CLI hook
 surfaces can be hard-gated before a read or edit.
 
-Coordinator chores default to the local lane even below the general size floor:
+Chats use the local lane when the user asks for local work, or when the gate asks
+for a local digest. Two kinds of short text are accepted below the general size floor:
 use `log_triage` for test/CI output (preserve pass/fail and failing test names),
 and `summarize` for execution receipts, Codex last messages, or a short PR body,
 commit message or checkpoint draft from a diff stat and bullet facts. The latter
@@ -174,7 +175,7 @@ this change after classification, risk, backend capability and quality checks.
 Every work call still creates or consumes an exact checkpoint. Local results
 remain drafts to review and rate with `work_feedback`.
 
-If the coordinator handles one of these chores in cloud, it must call
+If local work was asked for and the coordinator does it in cloud instead, it calls
 `work_chore_waiver` with the same checkpoint and one fixed reason:
 `local_unavailable`, `local_refused`, `local_failed`, `local_timeout`,
 `quality_rejected`, `operator_requested_cloud`, or `requires_judgment`.
@@ -220,6 +221,13 @@ is not yet available for this adapter. This route is intentionally narrow:
   the exact invocation, input, output, options and parent queue job;
 - timeout and cancellation terminate the adapter process group on POSIX; and
 - refusal or failure has no Qwen, Apple or cloud fallback.
+
+Any Ollama model the installed delegate supports can sit behind this backend; the
+`gemma` in the setting names is historical. If the model reasons in levels, set
+`local_model_thinking` to `low`, `medium` or `high`. Leave it out to ask the model
+not to reason, as before. It needs a delegate that accepts `--think-level`, and
+the receipt must name the same level or the result is refused. Changing it needs
+a worker restart and a new calibration.
 
 Configuration is server-owned. No request can select a backend or model. The
 receipt directory must already exist as a private ordinary directory, and all

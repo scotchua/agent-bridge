@@ -60,6 +60,8 @@ class OrchestrationConfig:
     gemma_receipt_validator_sha256: str | None = None
     gemma_model_digest: str | None = None
     gemma_timeout_seconds: float = 600.0
+    #: How hard the local model reasons first: low, medium or high. None asks it not to.
+    local_model_thinking: str | None = None
     # The client-data health check is optional as a group.  If absent, the
     # queue deliberately fails closed for client-derived work; if present,
     # every value is protected operator configuration.
@@ -88,7 +90,7 @@ _KEYS = frozenset({
     "local_backend", "gemma_delegate_executable", "gemma_python_executable",
     "gemma_receipt_root", "gemma_receipt_validator_executable", "gemma_timeout_seconds",
     "gemma_delegate_sha256", "gemma_receipt_validator_sha256", "gemma_model_digest",
-    "client_data_health_command", "client_data_health_path",
+    "local_model_thinking", "client_data_health_command", "client_data_health_path",
     "client_data_health_timeout_seconds", "client_data_health_record",
     "client_derived_routes",
     "gemma_pilot_tasks",
@@ -104,6 +106,8 @@ _GEMMA_REQUIRED_FIELDS = ("gemma_delegate_executable", "gemma_python_executable"
                          "gemma_receipt_root", "gemma_receipt_validator_executable",
                          "gemma_delegate_sha256", "gemma_receipt_validator_sha256",
                          "gemma_model_digest")
+
+THINKING_LEVELS = ("low", "medium", "high")
 
 #: The three paths Windows delegation cannot run without. All or none: a
 #: half-configured runtime would be discovered at dispatch time, when the
@@ -192,7 +196,7 @@ def _gemma_paths(raw: dict[str, Any]) -> dict[str, Any]:
         # the kind of ambiguity "validate strictly and fail closed" rules
         # out, rather than silently ignoring it.
         if (any(value is not None for value in supplied) or "gemma_timeout_seconds" in raw
-                or "gemma_pilot_tasks" in raw):
+                or "gemma_pilot_tasks" in raw or "local_model_thinking" in raw):
             raise OrchestrationConfigError("gemma_certified_configuration_must_be_absent")
         return {"local_backend": local_backend, "gemma_delegate_executable": None,
                "gemma_python_executable": None, "gemma_receipt_root": None,
@@ -200,7 +204,7 @@ def _gemma_paths(raw: dict[str, Any]) -> dict[str, Any]:
                "gemma_delegate_sha256": None, "gemma_receipt_validator_sha256": None,
                "gemma_model_digest": None,
                "gemma_timeout_seconds": GEMMA_CERTIFIED_MIN_TIMEOUT_SECONDS,
-               "gemma_pilot_tasks": ()}
+               "local_model_thinking": None, "gemma_pilot_tasks": ()}
     if any(value is None for value in supplied):
         raise OrchestrationConfigError("gemma_certified_configuration_incomplete")
     delegate = _existing_file(raw.get("gemma_delegate_executable"), "gemma_delegate_executable")
@@ -227,6 +231,9 @@ def _gemma_paths(raw: dict[str, Any]) -> dict[str, Any]:
     if not math.isfinite(timeout) or timeout < GEMMA_CERTIFIED_MIN_TIMEOUT_SECONDS:
         # Never silently shorten the delegate's own certified budget.
         raise OrchestrationConfigError("gemma_timeout_seconds_below_certified_budget")
+    thinking = raw.get("local_model_thinking")
+    if "local_model_thinking" in raw and thinking not in THINKING_LEVELS:
+        raise OrchestrationConfigError("local_model_thinking_invalid")
     pilot_tasks = raw.get("gemma_pilot_tasks", [])
     if (not isinstance(pilot_tasks, list)
             or any(not isinstance(task, str) or task not in {"extract", "classify", "log_triage"}
@@ -236,7 +243,7 @@ def _gemma_paths(raw: dict[str, Any]) -> dict[str, Any]:
     return {"local_backend": local_backend, "gemma_delegate_executable": delegate,
            "gemma_python_executable": python_executable, "gemma_receipt_root": receipt_root,
            "gemma_receipt_validator_executable": validator,
-           **digests, "gemma_timeout_seconds": timeout,
+           **digests, "gemma_timeout_seconds": timeout, "local_model_thinking": thinking,
            "gemma_pilot_tasks": tuple(pilot_tasks)}
 
 

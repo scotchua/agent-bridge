@@ -26,6 +26,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--invocation-id", required=True)
     parser.add_argument("--parent-task-id", required=True)
     parser.add_argument("--job-timeout", required=True, type=float)
+    parser.add_argument("--think-level", choices=("low", "medium", "high"))
     args = parser.parse_args(argv)
     here = Path(__file__).resolve().parent
     (here / "observed-argv.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
@@ -67,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
         "model-missing": "delegate: model is missing or has no unique digest\n",
         "endpoint-unreachable": "delegate: could not reach the configured Ollama endpoint\n",
         "input-invalid": "delegate: input must be valid UTF-8\n",
+        "level-missing": "delegate: this model has no thinking level 'low'\n",
+        "level-ignored": "delegate: the model answered without thinking\n",
     }
     if mode in failures:
         sys.stderr.write(failures[mode])
@@ -152,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
         "effective_options": {
             "chunk_chars": 24000, "job_timeout": float(args.job_timeout),
             # Mirror the installed delegate's derivation (delegate.py).
-            "think": False, "schema": args.task == "extract", "second_pass": False,
+            "think": args.think_level or False, "schema": args.task == "extract", "second_pass": False,
             "repair_retries": 2 if args.task == "triage" else 0, "map_scope": "run", "roster_sha256": None,
         },
         # Mirror the installed delegate's documented CLI contract: callers

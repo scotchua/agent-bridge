@@ -216,7 +216,7 @@ class GemmaPinRefreshTests(unittest.TestCase):
     def test_other_startup_settings_require_restart(self):
         self.configure_client_fixture()
         original = dict(self.doc)
-        changes = {"gemma_timeout_seconds": 720, "gemma_pilot_tasks": ["extract"],
+        changes = {"gemma_timeout_seconds": 720, "local_model_thinking": "low", "gemma_pilot_tasks": ["extract"],
                    "client_data_health_command": [sys.executable, "changed.py", "status", "--json"],
                    "client_data_health_path": os.defpath + os.pathsep + str(self.root),
                    "client_data_health_timeout_seconds": 3,

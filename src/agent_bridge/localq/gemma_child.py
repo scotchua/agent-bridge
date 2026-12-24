@@ -147,7 +147,7 @@ def _load_validator(path: Path):
         sys.path[:] = original_path
 
 
-def _effective_options(timeout: float, task: str) -> dict[str, Any]:
+def _effective_options(timeout: float, task: str, thinking: str | None = None) -> dict[str, Any]:
     """Exact options the installed delegate records for this fixed invocation.
 
     Mirrors the delegate's own derivation for the flags this adapter never
@@ -157,7 +157,7 @@ def _effective_options(timeout: float, task: str) -> dict[str, Any]:
     return {
         "chunk_chars": 24000,
         "job_timeout": float(timeout),
-        "think": False,
+        "think": thinking or False,
         "schema": task == "extract",
         "second_pass": False,
         "repair_retries": 2 if task == "triage" else 0,
@@ -188,7 +188,7 @@ def params_refusal(params: dict[str, Any], task: str = "summarize") -> str | Non
 def invoke(payload: dict[str, Any], *, delegate: str, python: str,
            receipt_root: str, receipt_validator: str, model_digest: str,
            delegate_sha256: str, validator_sha256: str,
-           timeout: float = 600.0) -> dict[str, Any]:
+           timeout: float = 600.0, thinking: str | None = None) -> dict[str, Any]:
     """Invoke the certified delegate and validate each attempt's exact receipt."""
     task = payload.get("task_type")
     if task not in SUPPORTED_TASKS:
@@ -211,6 +211,8 @@ def invoke(payload: dict[str, Any], *, delegate: str, python: str,
         raise ValueError("job_id_invalid")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
         raise ValueError("timeout_invalid")
+    if thinking not in (None, "low", "medium", "high"):
+        raise ValueError("thinking_invalid")
     for name, digest in (("model_digest", model_digest),
                          ("delegate_sha256", delegate_sha256),
                          ("validator_sha256", validator_sha256)):
@@ -237,19 +239,20 @@ def invoke(payload: dict[str, Any], *, delegate: str, python: str,
                     raise GemmaRefusal("gemma_delegate_timeout")
                 call = _invoke_validated(
                     text, job_id, delegate_path, python_path, receipt_root_path,
-                    model_digest, timeout, validator, task, capture_timeout=remaining)
+                    model_digest, timeout, validator, task, capture_timeout=remaining,
+                    thinking=thinking)
                 if call["output"]["text"].strip():
                     return call
                 if attempt == 1:
                     raise GemmaRefusal("summary_empty_output")
         if task == "classify":
             return _classify(text, job_id, delegate_path, python_path, receipt_root_path,
-                             model_digest, timeout, validator)
+                             model_digest, timeout, validator, thinking)
         if task == "log_triage":
             return _log_triage(text, job_id, delegate_path, python_path, receipt_root_path,
-                               model_digest, timeout, validator)
+                               model_digest, timeout, validator, thinking)
         return _extract(text, params["documents"], job_id, delegate_path, python_path,
-                        receipt_root_path, model_digest, timeout, validator)
+                        receipt_root_path, model_digest, timeout, validator, thinking)
 
 
 _CERTIFICATION_REFUSAL = re.compile(
@@ -294,6 +297,12 @@ _DELEGATE_FAILURE_PREFIXES = (
     ("gemma_delegate_model_mismatch", (
         b"delegate: model digest does not match config.json",
         b"delegate: model is missing or has no unique digest",
+    )),
+    ("local_model_thinking_unavailable", (
+        b"delegate: this model has no thinking level ",
+    )),
+    ("local_model_thinking_ignored", (
+        b"delegate: the model answered without thinking",
     )),
     ("gemma_delegate_endpoint_unreachable", (
         b"delegate: could not reach the configured Ollama endpoint",
@@ -378,7 +387,8 @@ def _invoke_validated(text: str, job_id: str, delegate_path: Path,
                       python_path: Path, receipt_root_path: Path,
                       model_digest: str, timeout: float, validator: Any,
                       task: str = "summarize",
-                      capture_timeout: float | None = None) -> dict[str, Any]:
+                      capture_timeout: float | None = None,
+                      thinking: str | None = None) -> dict[str, Any]:
     """Run one delegate call after validator preflight succeeds.
 
     ``timeout`` is the job timeout passed to the delegate. It is part of the
@@ -399,6 +409,8 @@ def _invoke_validated(text: str, job_id: str, delegate_path: Path,
     argv = [str(python_path), str(delegate_path), "--task", task,
             "--invocation-id", invocation_id, "--parent-task-id", job_id,
             "--job-timeout", str(timeout)]
+    if thinking is not None:
+        argv += ["--think-level", thinking]
     env = {"PATH": os.defpath, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
            "CODEX_BRIDGE_RECEIPTS_DIR": str(receipt_root_path)}
 
@@ -459,7 +471,7 @@ def _invoke_validated(text: str, job_id: str, delegate_path: Path,
             invocation_id=invocation_id,
             input_sha256=input_sha256,
             canonical_input_sha256=input_sha256,
-            effective_options=_effective_options(timeout, task),
+            effective_options=_effective_options(timeout, task, thinking),
             parent_task_id=parent_task_id,
             attempt_id=None)
     except Exception as exc:
@@ -575,7 +587,8 @@ def _extract_records(output: str, text: str, position: int) -> list[dict[str, An
 
 
 def _extract(text: str, documents: Any, job_id: str, delegate: Path, python: Path,
-             receipt_root: Path, model_digest: str, timeout: float, validator: Any) -> dict[str, Any]:
+             receipt_root: Path, model_digest: str, timeout: float, validator: Any,
+             thinking: str | None = None) -> dict[str, Any]:
     """Process explicit documents; retry an unusable draft once within the batch deadline."""
     valid_documents = _document_params(documents)
     deadline = time.monotonic() + timeout
@@ -591,7 +604,7 @@ def _extract(text: str, documents: Any, job_id: str, delegate: Path, python: Pat
                 # Keep the certified options and exact source bytes on retry.
                 call = _invoke_validated(document["text"], f"{job_id}:{position}", delegate,
                                          python, receipt_root, model_digest, timeout, validator,
-                                         "extract", capture_timeout=remaining)
+                                         "extract", capture_timeout=remaining, thinking=thinking)
             except (GemmaRefusal, GemmaReceiptError, ValueError) as exc:
                 # Receipt, certification and execution failures are final.
                 raise GemmaRefusal(
@@ -622,10 +635,11 @@ def _extract(text: str, documents: Any, job_id: str, delegate: Path, python: Pat
 
 
 def _classify(text: str, job_id: str, delegate: Path, python: Path, receipt_root: Path,
-              model_digest: str, timeout: float, validator: Any) -> dict[str, Any]:
+              model_digest: str, timeout: float, validator: Any,
+              thinking: str | None = None) -> dict[str, Any]:
     try:
         call = _invoke_validated(text, job_id, delegate, python, receipt_root, model_digest,
-                                 timeout, validator, "classify")
+                                 timeout, validator, "classify", thinking=thinking)
     except (GemmaRefusal, GemmaReceiptError, ValueError) as exc:
         raise GemmaRefusal(f"classify_failed:{_failure_reason(exc)}") from exc
     labels = {"INCOME", "COGS", "PAYROLL", "OPEX", "OWNER", "TRANSFER", "FEE", "UNSURE", "SKIP"}
@@ -663,10 +677,11 @@ def _triage_input_ids(text: str) -> set[str]:
 
 
 def _log_triage(text: str, job_id: str, delegate: Path, python: Path, receipt_root: Path,
-                model_digest: str, timeout: float, validator: Any) -> dict[str, Any]:
+                model_digest: str, timeout: float, validator: Any,
+                thinking: str | None = None) -> dict[str, Any]:
     ids = _triage_input_ids(text)
     call = _invoke_validated(text, job_id, delegate, python, receipt_root, model_digest,
-                             timeout, validator, "triage")
+                             timeout, validator, "triage", thinking=thinking)
     # A success receipt binds bytes and invocation, not record completeness.
     # Independently require sections and a bijection with the input ids.
     sections: set[str] = set()
@@ -709,6 +724,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--validator-sha256", required=True)
     parser.add_argument("--model-digest", required=True)
     parser.add_argument("--timeout", type=float, default=600.0)
+    parser.add_argument("--thinking", choices=("low", "medium", "high"))
     args = parser.parse_args(argv)
     try:
         payload = json.load(sys.stdin)
@@ -720,7 +736,7 @@ def main(argv: list[str] | None = None) -> int:
             receipt_validator=args.receipt_validator,
             delegate_sha256=args.delegate_sha256,
             validator_sha256=args.validator_sha256,
-            model_digest=args.model_digest, timeout=args.timeout)
+            model_digest=args.model_digest, timeout=args.timeout, thinking=args.thinking)
         print(json.dumps(result, ensure_ascii=True))
         return 0
     except Exception as exc:  # parent consumes only fixed adapter reasons

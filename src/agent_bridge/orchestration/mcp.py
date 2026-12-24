@@ -641,8 +641,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         "work_checkpoint_no_eligible_unit": {
             "description": ("Record, append-only, that a search for local mechanical work found "
                             "no eligible unit. Distinct from a refusal: no content was declared "
-                            "and none is invented. Do not use this when logs, execution results or "
-                            "facts for a change draft exist: checkpoint and route those chores. "
+                            "and none is invented. Only needed when local work was asked for. "
                             "Counted separately by work_checkpoint_audit."),
             "inputSchema": no_eligible_unit_schema,
             "handler": lambda args: call(intake.checkpoint, {
@@ -657,10 +656,9 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             "handler": lambda args: call(intake.audit, {}),
         },
         "work_route_local": {
-            "description": (f"Default for coordinator chores even when short: {log_triage_chore}"
-                            "summarize for execution receipts, "
-                            "Codex last messages, and short PR/commit/checkpoint drafts from diff stats "
-                            "and bullet facts. Other mechanical work retains its size floor. "
+            "description": (f"Send bounded mechanical text to the local model when the user asks for local work: "
+                            f"{log_triage_chore}summarize for a short factual summary. "
+                            "Those two may be short; other kinds keep a size floor. "
                             "Pass a prior work_checkpoint checkpoint_id for the same unit, or omit it and this call "
                             "creates the checkpoint automatically. Keep true classification and risk flags. "
                             "Certified backend contracts and opt-ins still apply. Review local output; "

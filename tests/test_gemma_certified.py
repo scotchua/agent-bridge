@@ -145,6 +145,29 @@ class ConfigAndSelectionTests(unittest.TestCase):
                 doc["gemma_timeout_seconds"] = timeout
                 self.assertEqual(load(self.write(doc)).gemma_timeout_seconds, timeout)
 
+    def test_thinking_is_off_unless_set_and_takes_only_a_known_level(self):
+        doc = config_doc(self.root, self.fx)
+        self.assertIsNone(load(self.write(doc)).local_model_thinking)
+        for level in ("low", "medium", "high"):
+            with self.subTest(level=level):
+                self.assertEqual(load(self.write({**doc, "local_model_thinking": level})).local_model_thinking, level)
+        for value in (None, True, False, "", "LOW", "xhigh", 1, ["low"], {}):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(OrchestrationConfigError, "local_model_thinking_invalid"):
+                    load(self.write({**doc, "local_model_thinking": value}))
+        other = {**config_doc(self.root, self.fx, "private_worker"), "local_model_thinking": "low"}
+        with self.assertRaisesRegex(OrchestrationConfigError, "configuration_must_be_absent"):
+            load(self.write(other))
+
+    @unittest.skipUnless(os.name == "posix", "certified Gemma backend requires POSIX process groups")
+    def test_the_queue_passes_the_level_only_when_it_is_set(self):
+        doc = config_doc(self.root, self.fx)
+        backend, _, _ = backend_select.build_backend_and_caps(load(self.write(doc)), str(self.root / "queue"))
+        self.assertNotIn("--thinking", backend.command)
+        doc["local_model_thinking"] = "low"
+        backend, _, _ = backend_select.build_backend_and_caps(load(self.write(doc)), str(self.root / "queue"))
+        self.assertEqual(backend.command[backend.command.index("--thinking") + 1], "low")
+
     def test_selected_backend_is_fixed_and_summarize_only_by_default(self):
         cfg = load(self.write(config_doc(self.root, self.fx)))
         if os.name != "posix":
@@ -411,7 +434,7 @@ class GemmaInvokeTests(unittest.TestCase):
         self.fx = fixture(self.root)
 
     def invoke(self, text: str = "raw café → 世界\n", *, params=None,
-               task_type: str = "summarize", timeout: float = 5.0):
+               task_type: str = "summarize", timeout: float = 5.0, **options):
         return gemma_child.invoke(
             {"task_type": task_type, "input": text, "params": params or {}, "job_id": "job-1"},
             delegate=str(self.fx["delegate"]), python=REAL_PYTHON,
@@ -419,7 +442,7 @@ class GemmaInvokeTests(unittest.TestCase):
             receipt_validator=str(self.fx["validator"]),
             delegate_sha256=file_sha256(self.fx["delegate"]),
             validator_sha256=file_sha256(self.fx["validator"]),
-            model_digest=MODEL_DIGEST, timeout=timeout)
+            model_digest=MODEL_DIGEST, timeout=timeout, **options)
 
     def mode(self, value: str) -> None:
         (self.fx["install"] / "mode.txt").write_text(value, encoding="utf-8")
@@ -747,6 +770,10 @@ class GemmaInvokeTests(unittest.TestCase):
     def test_delegate_endpoint_unreachable(self):
         self.assert_delegate_failure("endpoint-unreachable", "gemma_delegate_endpoint_unreachable")
 
+    def test_delegate_thinking_level_problems_have_their_own_reasons(self):
+        self.assert_delegate_failure("level-missing", "local_model_thinking_unavailable")
+        self.assert_delegate_failure("level-ignored", "local_model_thinking_ignored")
+
     def test_delegate_input_invalid(self):
         self.assert_delegate_failure("input-invalid", "gemma_delegate_input_invalid")
 
@@ -888,6 +915,34 @@ class GemmaInvokeTests(unittest.TestCase):
             with self.subTest(task=task):
                 self.assertEqual(gemma_child._effective_options(5, delegate_task),
                                  self._full_options(delegate_task))
+
+    def test_every_task_asks_for_the_level_and_checks_the_receipt_says_so(self):
+        documents = [{"id": "one", "text": "Alpha invoice"}]
+        source = json.dumps(documents, separators=(",", ":"))
+        calls = {"summarize": ("Synthetic text", {}), "extract": (source, {"documents": documents}),
+                 "classify": ("Synthetic line", {}), "log_triage": ("[A1] Synthetic", {})}
+        for task, (text, params) in calls.items():
+            with self.subTest(task=task):
+                self.invoke(text, task_type=task, params=params, thinking="low")
+                argv = json.loads((self.fx["install"] / "observed-argv.json").read_text())
+                self.assertEqual(argv[argv.index("--think-level") + 1], "low")
+                self.invoke(text, task_type=task, params=params)
+                argv = json.loads((self.fx["install"] / "observed-argv.json").read_text())
+                self.assertNotIn("--think-level", argv)
+
+    def test_a_receipt_for_another_level_is_refused(self):
+        for asked, recorded in (("low", False), ("low", True), ("low", "high"), (None, "low")):
+            with self.subTest(asked=asked, recorded=recorded):
+                self.override({"effective_options": {**self._full_options("summarize"), "think": recorded}})
+                with self.assertRaisesRegex(gemma_child.GemmaReceiptError, "receipt_invalid"):
+                    self.invoke("Synthetic text", thinking=asked)
+
+    def test_an_unknown_level_never_starts_the_model(self):
+        for value in ("", "xhigh", True, False, 1):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "thinking_invalid"):
+                    self.invoke("Synthetic text", thinking=value)
+        self.assertFalse((self.fx["install"] / "calls.txt").exists())
 
     def test_extract_receipt_binds_schema_on(self):
         documents = [{"id": "one", "text": "Alpha invoice"}]
