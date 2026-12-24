@@ -136,7 +136,7 @@ portable guided commands, see [SETUP-WITH-AN-AGENT.md](docs/SETUP-WITH-AN-AGENT.
 | Privacy choices | Baseline, strict, or custom eligibility rules for each receiving peer. |
 | Optional local worker | Bounded summarization, extraction, classification, checklists and log triage through an existing Ollama model. |
 | Advanced orchestration | Durable stage ownership, capacity the operator declares or the hook observes first-hand, automatic admission for eligible mechanical work sent to a local model, and bounded cross-provider implementation jobs. |
-| Delegation-first gate | The routing decision is made automatically before implementation, from your own policy, and no edit happens without a receipt naming the route. Includes an audit of what was eligible, routed, retained and bypassed. |
+| Protected-files gate | Stops the editing tools of Claude Code, the Codex CLI and Gemini from changing the bridge's own records and the hook settings. Commands are not checked. An optional stricter mode, `"gate_mode": "routing"`, also refuses an edit until a receipt names the route that owns the work. |
 | Agent Room (optional) | A local, loopback-only room where you approve one selected question to several assistants and read their replies together. |
 | Optional third-party providers | Hermes (installed CLI, default profile) and Grok (a local queue a Grok Bot works through two approved commands). Off unless you opt in at launch; never pre-selected in a room. |
 | Output router (optional) | Large read-only command output (logs, test runs, `git log`/`diff`) summarized by your local model before it reaches the cloud assistant; the full output stays on disk. Off by default. |
@@ -225,6 +225,11 @@ worker may receive non-client internal text.
 The worker accepts bounded inline text tasks. It does not read files, run shell
 commands, download models or provide a cloud fallback. Other local runtimes
 need a separately tested adapter.
+
+It works with models Ollama stores as GGUF or safetensors. A request can ask the
+model to reason first with `thinking` set to `low`, `medium` or `high`, which is
+slower and often more accurate. The worker refuses a level the model does not
+have. Without it, the worker asks the model not to reason.
 
 Guided setup registers this worker as `local-peer`. To start it by hand, run
 `python3 setup_bridge.py serve-local --model <installed model name>`. It also
@@ -387,8 +392,10 @@ recertification on the new runtime passes; this repository only reports that
 refusal. See
 [Orchestration and local-worker MCP](docs/orchestration-mcp.md#certified-gemma-local-backend).
 
-Saying yes also installs the **delegation-first gate**, which is the part that
-makes delegation automatic rather than available.
+Saying yes also installs the **gate**. By default it refuses only an edit to a
+[protected file](docs/DELEGATION-GATE.md#protected-files) and lets everything
+else through, commands included. The rest of this section describes its optional stricter mode, the
+**delegation-first gate**, which you turn on with `"gate_mode": "routing"`.
 
 **What it is, named precisely: automatic routing in Claude Code and the Codex
 CLI, with assistant-mediated dispatch.** Three qualifications carried in that

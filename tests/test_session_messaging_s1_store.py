@@ -744,7 +744,10 @@ class ResumeAnnouncementTests(TemporaryHome):
         self.claude(30)
         self.assertFalse(self.hook(30, 'target'))
         for action in ('identity', 'read_session_inbox', 'register_session'):
-            self.assertEqual(self.broker.dispatch(31, {'action': action}), {'ok': False}, action)
+            response = self.broker.dispatch(31, {'action': action})
+            if action == 'register_session':  # the only one that says why
+                self.assertNotIn('target', response.pop('error'))
+            self.assertEqual(response, {'ok': False}, action)
 
     def test_unusable_id_is_not_announced(self):
         for sid in (None, '../x', 'a' * 129, 7):

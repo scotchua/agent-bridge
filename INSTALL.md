@@ -679,7 +679,11 @@ can turn on.
 `onboard apply` installs this for you when you enable automatic delegation.
 The steps below are the manual path, and what to do next either way.
 
-A PreToolUse hook makes the routing decision mandatory *and* automatic.
+By default the hook refuses only an edit to a
+[protected file](docs/DELEGATION-GATE.md#protected-files). It does not check
+commands, and there is nothing to set up after installing it. Add `gemini` to `--clients` to cover Gemini too.
+
+With `"gate_mode": "routing"` in the orchestration configuration, the hook makes the routing decision mandatory *and* automatic.
 Claude Code and the Codex CLI refuse to edit a repository unless a durable
 receipt names the route that owns the work, and when there is no receipt the
 hook computes one itself from your routing policy, the routes with fresh
@@ -698,7 +702,11 @@ measures inline command output for the output router. It applies to Claude
 Code only and is off by default. A later install without the flag leaves an
 entry you already registered as it is. `--remove` uninstalls the hook.
 
-Then do three things, in this order:
+Codex shows "New hook - review required" the next time it starts. Accept the
+hook in its `/hooks` view. Until then it does not run for Codex.
+
+That is all, unless you use `"gate_mode": "routing"`. That mode also needs
+these steps, in this order:
 
 1. **Classify the repositories you want delegated**, in
    `<state_root>/routing/routing-policy.json`. `onboard apply` writes an inert

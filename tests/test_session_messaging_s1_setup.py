@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -85,6 +86,10 @@ class HostCase(unittest.TestCase):
         sandbox = patch.object(status, 'SANDBOX_EXEC', sys.executable)
         sandbox.start()
         self.addCleanup(sandbox.stop)
+        # Not what the app is really running on the computer the tests run on.
+        apps = patch.object(status, '_app_copies', return_value=[])
+        self.app_copies = apps.start()
+        self.addCleanup(apps.stop)
 
     def install(self, version):
         path = self.home.joinpath(*install_paths.INSTALLER, version)
@@ -854,8 +859,8 @@ class ControlTests(HostCase):
 
 
 class InstallPathTests(HostCase):
-    def desktop(self, *parts):
-        path = self.home.joinpath(*install_paths.DESKTOP, *parts, 'claude.app', 'Contents', 'MacOS', 'claude')
+    def desktop(self, *parts, folder=install_paths.DESKTOP):
+        path = self.home.joinpath(*folder, *parts, 'claude.app', 'Contents', 'MacOS', 'claude')
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('x')
         path.chmod(0o755)
@@ -877,6 +882,87 @@ class InstallPathTests(HostCase):
             self.assertIsNone(accepted(self.claude))
             target.chmod(mode)
         self.assertIsNone(install_paths.accepted(str(self.claude), self.home, uid=os.geteuid() + 1))
+
+    def test_a_signed_app_copy_counts_wherever_the_app_keeps_it(self):
+        accepted = lambda path: install_paths.accepted(str(path), self.home)
+        path = self.desktop('new-folder', 'a', folder=install_paths.APP_FOLDER)
+        with patch.object(install_paths.sys, 'platform', 'darwin'):
+            with patch.object(install_paths, '_signed', return_value=False):
+                self.assertIsNone(accepted(path))
+            with patch.object(install_paths, '_signed', return_value=True) as signed, \
+                    patch.object(install_paths, '_known_signed', return_value=False) as known:
+                self.assertEqual(accepted(path), ('desktop', None))
+                self.assertFalse(install_paths.is_installer_layout(str(path), self.home))
+                self.assertIsNone(accepted(self.desktop('a', folder=('elsewhere',))))
+                other = path.with_name('other')
+                other.write_text('x')
+                other.chmod(0o755)
+                self.assertIsNone(accepted(other))
+                cfg = {'state_dir': str(self.root / 'state'), 'claude_installed_paths': True}
+                with patch.object(install_paths, 'account_home', return_value=self.home):
+                    broker = launcher.build_broker(cfg, 8000)
+                    process = Process(9, 8, '1', str(path), (str(path), '--args-from-env'), str(self.project))
+                    app = Process(8, 1, '1', '/Applications/Claude.app/Contents/Helpers/disclaimer', ('disclaimer',), '/')
+                    shell = Process(8, 1, '1', '/bin/zsh', ('zsh',), str(self.project))
+                    signed.reset_mock()
+                    # Under the lock nothing is asked, only remembered.
+                    self.assertIsNone(broker._verified_mode('claude', process, (app,)))
+                    signed.assert_not_called()
+                    broker.look_first(str(path))
+                    signed.assert_called_once()
+                    known.return_value = True
+                    self.assertEqual(broker._verified_mode('claude', process, (app,)), 'desktop')
+                    self.assertIsNone(broker._verified_mode('claude', process, (shell,)))
+                signed.reset_mock()
+                folder = path.parents[3]
+                folder.chmod(folder.stat().st_mode | 0o020)
+                self.assertIsNone(accepted(path))
+                signed.assert_not_called()
+        with patch.object(install_paths.sys, 'platform', 'linux'), patch.object(install_paths, '_signed') as signed:
+            self.assertIsNone(accepted(path))
+            signed.assert_not_called()
+
+    def test_the_signature_is_asked_about_once_for_an_unchanged_file(self):
+        path = str(self.desktop('a', folder=install_paths.APP_FOLDER))
+        done = subprocess.CompletedProcess((), 0)
+        with patch.object(install_paths.subprocess, 'run', return_value=done) as run:
+            self.assertTrue(install_paths._signed(path) and install_paths._signed(path))
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][-1], str(Path(path).parents[2]))
+            self.assertTrue(install_paths._known_signed(path))
+            Path(path).write_text('changed')
+            self.assertFalse(install_paths._known_signed(path))
+            run.return_value = subprocess.CompletedProcess((), 3)
+            self.assertFalse(install_paths._signed(path))
+            run.side_effect = subprocess.TimeoutExpired('codesign', 4)
+            self.assertFalse(install_paths._signed(path))
+
+    def test_sessions_opened_together_share_one_look(self):
+        path = str(self.desktop('a', folder=install_paths.APP_FOLDER))
+        def slow(*args, **options):
+            time.sleep(0.2)
+            return subprocess.CompletedProcess((), 0)
+        with patch.object(install_paths.subprocess, 'run', side_effect=slow) as run:
+            found = []
+            threads = [threading.Thread(target=lambda: found.append(install_paths._signed(path))) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual((found, run.call_count), ([True] * 4, 1))
+        self.assertLess(install_paths.SIGNATURE_SECONDS, launcher.SIGN_UP_SECONDS)
+        self.assertLess(0.5 + launcher.SIGN_UP_SECONDS, 5)  # the hook's own limit
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'codesign is part of macOS')
+    def test_macos_refuses_programs_anthropic_did_not_sign(self):
+        path = self.desktop('a', folder=install_paths.APP_FOLDER)
+        self.assertFalse(install_paths._signed(str(path)))
+        shutil.copyfile('/bin/ls', path)
+        self.assertFalse(install_paths._signed(str(path)))
+        # The requirement itself must be readable, or everything is refused.
+        check = subprocess.run(['/usr/bin/csreq', f'-r={install_paths._REQUIREMENT}', '-t'],
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(check.returncode, 0, check.stderr)
 
     def test_newest_skips_untrusted_versions(self):
         self.install('2.1.400').chmod(0o777)

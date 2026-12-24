@@ -36,6 +36,11 @@ def _connected(path, timeout):
     return sock
 
 
+# A sign-up may have to wait for macOS to check a signature. With the half
+# second for its input, the hook still ends within its own limit of 5.
+SIGN_UP_SECONDS = 4
+
+
 def request(path, payload, timeout=0.5):
     deadline = time.monotonic() + timeout
     with _connected(path, timeout) as sock:
@@ -101,7 +106,8 @@ def start_hook():
         payload = json.loads(data)
         session_id = payload.get('session_id') if isinstance(payload, dict) else None
         if isinstance(session_id, str) and session_id:
-            response = request(cfg['socket'], {'action': 'start_hook', 'session_id': session_id})
+            response = request(cfg['socket'], {'action': 'start_hook', 'session_id': session_id},
+                               SIGN_UP_SECONDS)
             # S1R-3: tell the person (hook stdout reaches the session) that an
             # automatic wake was running for this session and is being cancelled.
             if isinstance(response, dict) and response.get('wake_running') is True:
@@ -242,6 +248,8 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
         for mode, kind in (('tui', 'installer'), ('resume', 'installer'), ('desktop', 'desktop')):
             verified['claude', mode] = (*verified.get(('claude', mode), ()), install_paths.matcher(kind))
     broker = IdentityBroker(registry, providers, verified, process_table=processes, wake_lease=lease)
+    if cfg.get('claude_installed_paths') is True:
+        broker.look_first = install_paths.accepted
     broker.cancel_sink = write_cancel
     broker.switches = switches
     broker.provider_routes = routes

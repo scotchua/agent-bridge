@@ -38,6 +38,8 @@ GENERATE_TIMEOUT_SECONDS = 600.0
 STOP_CHECK_SECONDS = 0.25  # how soon a cancelled request is noticed
 TASKS = ("summary", "extract", "classify", "checklist", "log_triage")
 CLASSIFICATIONS = ("synthetic", "public", "internal")
+LOCAL_FORMATS = ("gguf", "safetensors")  # how Ollama stores a model on this computer
+THINKING_LEVELS = ("low", "medium", "high")
 
 
 class EndpointError(ValueError):
@@ -107,7 +109,7 @@ def build_tools(allow_internal: bool) -> dict[str, dict[str, Any]]:
         "local_worker_info": {
             "description": (
                 "Return this worker's configured local model and endpoint. This is "
-                "configuration plus a no-source-text local-GGUF admission check; it "
+                "configuration plus a no-source-text local-model admission check; it "
                 "does not claim general model availability."),
             "inputSchema": _schema({}, []),
         },
@@ -129,6 +131,9 @@ def build_tools(allow_internal: bool) -> dict[str, dict[str, Any]]:
                                           "description": "Synthetic or public; internal non-client only with --allow-internal. Client-derived material is refused."},
                 "purpose": {"type": "string", "enum": ["work", "test"]},
                 "caller": {"type": "string", "enum": ["codex", "claude"]},
+                "thinking": {"type": "string", "enum": list(THINKING_LEVELS),
+                             "description": "Optional. How much the model reasons first: slower, often more "
+                                            "accurate. Refused if the model has no such level."},
             }, ["task", "text", "instructions", "source_classification", "purpose", "caller"]),
         },
     }
@@ -152,6 +157,7 @@ class LocalWorkerServer:
         self.timeout_seconds = timeout_seconds
         self.tools = build_tools(allow_internal)
         self._can_think = False  # set from the model's own metadata
+        self._levels: list[str] = []  # the thinking levels it lists, likewise
         self._lock = threading.Lock()
         self._stopped = False  # the call in progress is to end
 
@@ -229,7 +235,7 @@ class LocalWorkerServer:
         return False
 
     def _model_preflight(self) -> tuple[bool, str]:
-        """Require local GGUF evidence before a request contains caller text."""
+        """Require evidence of a local model before a request contains caller text."""
         if "cloud" in self.model.lower():
             return False, "configured model name indicates a cloud model"
         timeout = min(METADATA_TIMEOUT_SECONDS, self.timeout_seconds)
@@ -239,20 +245,28 @@ class LocalWorkerServer:
             return False, "model metadata unavailable: " + _explain(exc, timeout)
         capabilities = shown.get("capabilities")
         self._can_think = isinstance(capabilities, list) and "thinking" in capabilities
+        thinking = shown.get("thinking")
+        values = thinking.get("values") if isinstance(thinking, dict) else None
+        self._levels = [value for value in values if isinstance(value, str)] if isinstance(values, list) else []
         details = shown.get("details")
-        if not isinstance(details, dict) or str(details.get("format", "")).lower() != "gguf":
-            return False, "model metadata lacks local GGUF evidence"
+        if not isinstance(details, dict) or str(details.get("format", "")).lower() not in LOCAL_FORMATS:
+            return False, "model metadata lacks evidence of a local model (GGUF or safetensors)"
         if self._has_cloud_marker(shown):
             return False, "model metadata indicates cloud/remote execution or exceeds inspection depth"
-        return True, "local GGUF metadata checked; this is not proof of execution behavior"
+        return True, "local model metadata checked; this is not proof of execution behavior"
 
     def _process(self, args: Any) -> dict[str, Any]:
-        if not isinstance(args, dict) or set(args) != {"task", "text", "instructions", "source_classification", "purpose", "caller"}:
-            return self._failure("input_invalid", "provide exactly task, text, instructions, source_classification, purpose, and caller")
+        required = {"task", "text", "instructions", "source_classification", "purpose", "caller"}
+        if not isinstance(args, dict) or not required <= set(args) <= required | {"thinking"}:
+            return self._failure("input_invalid", "provide exactly task, text, instructions, source_classification, "
+                                                  "purpose, and caller; thinking is optional")
         task, text, instructions = args["task"], args["text"], args["instructions"]
         classification, purpose, caller = (args["source_classification"], args["purpose"], args["caller"])
         if task not in TASKS or purpose not in ("work", "test") or caller not in ("codex", "claude"):
             return self._failure("input_invalid", "task, purpose, or caller is invalid")
+        level = args.get("thinking")
+        if "thinking" in args and level not in THINKING_LEVELS:
+            return self._failure("input_invalid", "thinking must be low, medium, or high")
         if classification not in CLASSIFICATIONS or (classification == "internal" and not self.allow_internal):
             return self._failure("classification_refused", "only synthetic and public are admitted; internal requires --allow-internal")
         if not isinstance(text, str) or not isinstance(instructions, str):
@@ -266,9 +280,16 @@ class LocalWorkerServer:
         local, detail = self._model_preflight()
         if not local:
             return self._failure("local_model_refused", detail)
+        if level is not None and level not in self._levels:
+            # Ollama accepts any level and then ignores one the model lacks.
+            return self._failure("thinking_refused", (
+                "this model's thinking levels are " + ", ".join(self._levels) if self._levels else
+                "Ollama lists no thinking levels for this model") + "; leave thinking out, or use another model")
         prompt = "Task: " + task + "\nInstructions: " + instructions + "\n\nSource text:\n" + text
         request: dict[str, Any] = {"model": self.model, "prompt": prompt, "stream": False}
-        if self._can_think:
+        if level is not None:
+            request["think"] = level
+        elif self._can_think:
             # These are settled mechanical tasks. A model's reasoning is never
             # returned, so asking for less of it only saves time.
             request["think"] = False
@@ -276,7 +297,7 @@ class LocalWorkerServer:
             try:
                 result = self._post_json("/api/generate", request, self.timeout_seconds)
             except _Status as exc:
-                if exc.code != 400 or "think" not in request:
+                if exc.code != 400 or request.get("think") is not False:
                     raise
                 # Some models cannot turn their reasoning off.
                 del request["think"]
@@ -289,6 +310,14 @@ class LocalWorkerServer:
             return self._failure("local_model_error", "Ollama response did not contain text")
         if result.get("done") is not True:
             return self._failure("local_model_error", "Ollama response was incomplete")
+        if level is not None:
+            if result.get("done_reason") == "length":
+                return self._failure("local_model_error", "the model ran out of room before it finished; "
+                                                          "send less text, or use a lower thinking level")
+            thinking = result.get("thinking")
+            if not isinstance(thinking, str) or not thinking.strip():
+                return self._failure("thinking_ignored", "the model answered without thinking, so the level had no "
+                                                         "effect; update Ollama, or leave thinking out")
         actual_model = result.get("model")
         if not isinstance(actual_model, str) or len(actual_model) > MAX_MODEL_BYTES:
             actual_model = "unknown"
@@ -297,6 +326,7 @@ class LocalWorkerServer:
         if output_truncated:
             output = output[:MAX_OUTPUT_CHARS]
         return self._content({"ok": True, "output": output, "metadata": {
+            **({"thinking": level} if level is not None else {}),
             "task": task, "caller": caller, "purpose": purpose,
             "source_classification": classification, "configured_model": self.model,
             "actual_model": actual_model, "endpoint": self.endpoint,

@@ -1,7 +1,9 @@
 """Which installed Claude programs are accepted, so an update needs no hand edit.
 
 Only two layouts count: the native installer's version folder and the copy the
-desktop app keeps in its own bundle. Both must be owned by this account or root
+desktop app keeps in its own bundle. On a Mac the app moves that copy, so one
+found elsewhere in the app's own folder counts too, if macOS confirms that
+Anthropic signed it. All must be owned by this account or root
 with no part of the path writable by anyone else. Accepting a path lets a
 session register; it never allows a wake, which needs its own evidence.
 """
@@ -9,7 +11,10 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
+import threading
+import time
 
 from . import account
 
@@ -17,7 +22,17 @@ _VERSION = re.compile(r'(\d{1,6})\.(\d{1,6})\.(\d{1,6})')
 LAUNCHER = ('.local', 'bin', 'claude.exe')
 INSTALLER = ('.local', 'share', 'claude', 'versions')
 DESKTOP = ('Library', 'Application Support', 'Claude', 'claude-code')
+APP_FOLDER = DESKTOP[:-1]
 _BUNDLE = ('claude.app', 'Contents', 'MacOS', 'claude')
+# Claude Code's own identifier, under Anthropic's Developer ID certificate.
+_REQUIREMENT = ('identifier "com.anthropic.claude-code" and anchor apple generic'
+                ' and certificate 1[field.1.2.840.113635.100.6.2.6] exists'
+                ' and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+                ' and certificate leaf[subject.OU] = Q6L2SF6YDW')
+_signed_files = {}
+_asking = threading.Lock()
+# Within what the session hook waits for the broker (launcher.SIGN_UP_SECONDS).
+SIGNATURE_SECONDS = 3
 
 
 def account_home():
@@ -46,6 +61,52 @@ def _shape(path, home):
     return None
 
 
+def is_app_copy(path):
+    """Whether a path is named like the program inside the app's Claude bundle."""
+    return Path(path).parts[-len(_BUNDLE):] == _BUNDLE
+
+
+def _state(path):
+    info = os.lstat(path)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _known_signed(path):
+    """Whether this file, unchanged since, was found to be signed. Never slow."""
+    try:
+        return _signed_files.get(path) == _state(path)
+    except OSError:
+        return False
+
+
+def _signed(path):
+    """Whether macOS confirms Anthropic signed the bundle this program is in.
+
+    The first look at a file takes about a second. Only a yes is kept."""
+    end = time.monotonic() + SIGNATURE_SECONDS
+    if _known_signed(path):
+        return True
+    # Sessions opened together wait for one look instead of each starting one.
+    if not _asking.acquire(timeout=SIGNATURE_SECONDS):
+        return False
+    try:
+        if _known_signed(path):
+            return True
+        state = _state(path)
+        done = subprocess.run(['/usr/bin/codesign', '--verify', '--strict', f'-R={_REQUIREMENT}',
+                               str(Path(path).parents[2])], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, env={}, timeout=max(0.1, end - time.monotonic()),
+                              shell=False)
+        if done.returncode != 0:
+            return False
+        _signed_files[path] = state
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        _asking.release()
+
+
 def _trusted(path, uid):
     try:
         info = os.lstat(path)
@@ -63,15 +124,19 @@ def _trusted(path, uid):
     return True
 
 
-def accepted(path, home=None, *, uid=None):
-    """(kind, version) when this exact resolved path may be registered."""
+def accepted(path, home=None, *, uid=None, look=True):
+    """(kind, version) when this exact resolved path may be registered.
+
+    With look false a signature nobody has asked about yet counts as none."""
     home = account_home() if home is None else Path(os.path.realpath(home))
     path = os.fspath(path)
     if os.path.realpath(path) != path:
         return None
     shape = _shape(path, home)
     if shape is None:
-        return None
+        moved = (sys.platform == 'darwin' and is_app_copy(path) and home.joinpath(*APP_FOLDER) in Path(path).parents
+                 and _trusted(path, os.geteuid() if uid is None else uid) and (_signed if look else _known_signed)(path))
+        return ('desktop', None) if moved else None
     if sys.platform == 'win32':
         from .win_files import ours_below
         trusted = ours_below(path, home)
@@ -81,9 +146,12 @@ def accepted(path, home=None, *, uid=None):
 
 
 def matcher(kind, home=None):
-    """A launch-path check for the registry, evaluated at every registration."""
+    """A launch-path check for the registry, evaluated at every registration.
+
+    It runs under the broker's lock, so it never waits for macOS: the broker
+    asks first, through ``accepted``, before it takes the lock."""
     def match(path):
-        found = accepted(path, home)
+        found = accepted(path, home, look=False)
         return found is not None and found[0] == kind
     return match
 
