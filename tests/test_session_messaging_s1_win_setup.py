@@ -75,6 +75,48 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertEqual(installer.setup(host, [str(self.project)]), 0, host.stdout.getvalue())
         return host
 
+    def test_the_desktop_apps_program_can_sign_up_and_its_window_is_no_session(self):
+        from agent_bridge.session_messaging import install_paths, launcher
+        from agent_bridge.session_messaging.broker import Process
+        from agent_bridge.session_messaging.providers import app_window, executable_matches
+        def program(*parts):
+            path = self.home.joinpath(*parts)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'MZ')
+            return path
+        folder = install_paths.WINDOWS_DESKTOP
+        good = program(*folder, '2.1.355', '081c14f6eb49', 'claude.exe')
+        self.assertEqual(install_paths.accepted(good, self.home), ('desktop', '2.1.355'))
+        self.assertFalse(install_paths.is_installer_layout(str(good), self.home))
+        self.assertTrue(install_paths.is_app_copy(good))
+        for parts in ((*folder, 'latest', 'claude.exe'), (*folder, '2.1.355', 'a', 'b', 'claude.exe'),
+                      (*folder, '2.1.355', 'other.exe'),
+                      ('AppData', 'Local', 'Claude-Data', 'claude_other', 'claude-code', '2.1.355', 'claude.exe')):
+            with self.subTest(parts=parts):
+                self.assertIsNone(install_paths.accepted(program(*parts), self.home))
+
+        apps = Path(os.environ['ProgramFiles'], 'WindowsApps')
+        window = apps / 'Claude_19.56994.1.0_arm64__pzs8sxrjxfjjc' / 'app' / 'Claude.exe'
+        self.assertTrue(app_window(window))
+        self.assertFalse(executable_matches(window, 'claude'))
+        for path in (good, self.home / 'WindowsApps' / window.parent.parent.name / 'app' / 'Claude.exe',
+                     apps / 'Claude_19.56994.1.0_arm64__other' / 'app' / 'Claude.exe', window.parent / 'x' / 'Claude.exe'):
+            with self.subTest(path=path):
+                self.assertFalse(app_window(path))
+                self.assertTrue(executable_matches(path, 'claude'))
+
+        cfg = {'state_dir': str(self.home / 'state'), 'claude_installed_paths': True}
+        with patch.object(install_paths, 'account_home', return_value=self.home):
+            broker = launcher.build_broker(cfg, 8000)
+            app = Process(8, 1, '1', str(window), ('Claude.exe',), str(self.home))
+            shell = Process(8, 1, '1', r'C:\Windows\System32\cmd.exe', ('cmd.exe',), str(self.home))
+            def mode(*arguments, above=app):
+                return broker._verified_mode('claude', Process(9, 8, '1', str(good), (str(good), *arguments), str(self.project)), (above,))
+            self.assertEqual(mode('--session-id', 'x'), 'desktop')
+            self.assertEqual(mode('--resume', 'x'), 'desktop')
+            self.assertIsNone(mode('-p'))
+            self.assertIsNone(mode(above=shell))
+
     def test_setup_then_uninstall_puts_everything_back(self):
         from agent_bridge.session_messaging import installer, services
         from agent_bridge.session_messaging.win_sandbox import READ_TREE, Grants

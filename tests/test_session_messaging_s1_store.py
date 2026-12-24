@@ -1,9 +1,12 @@
 """The real Claude session check, against a temporary home and real files."""
+import contextlib
 import ctypes
+import dataclasses
 import itertools
 import json
 import os
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -270,6 +273,86 @@ class BuiltBrokerTests(TemporaryHome):
         self.claude(10, 'target')
         self.assertTrue(self.hook(10, 'target'))
         self.assertEqual(self.broker.identity(11).session_id, 'target')
+
+    def test_a_session_whose_hook_was_missed_signs_up_later(self):
+        self.claude(10, 'target')
+        sign_up = lambda pid=11: self.broker.dispatch(pid, {'action': 'register_session'})
+        self.assertIn('call register_session', self.broker.dispatch(11, {'action': 'read_session_inbox'})['error'])
+        self.assertIsNone(self.broker.registry.lookup_session('target'))
+        cancelled = []
+        self.broker.wake_lease, self.broker.cancel_sink = lambda session: True, cancelled.append
+        self.assertEqual(sign_up(), {'ok': True, 'session_id': 'target'})
+        self.assertEqual(cancelled, ['target'])  # a person's open session ends its wake
+        self.assertTrue(self.broker.registry.is_opted_in('target'))
+        # Cleared without a hook: the row follows the program's own record.
+        self.write(10, 'after')
+        self.assertEqual(sign_up()['session_id'], 'after')
+        self.assertIsNone(self.broker.registry.lookup_session('target'))
+
+    def test_a_late_sign_up_passes_the_same_checks(self):
+        refused = lambda: self.assertFalse(self.broker.dispatch(11, {'action': 'register_session'})['ok'])
+        self.claude(10)
+        refused()  # no record of its own
+        self.write(10, 'target')
+        for change in ({'argv': ('claude', '-p')}, {'cwd': '/'}, {'executable': '/other/claude'}, {'start': '9.000000'}):
+            with self.subTest(change=change):
+                self.host[10] = dataclasses.replace(process(10), **change)
+                refused()
+        self.assertIsNone(self.broker.registry.lookup_session('target'))
+
+    def test_a_hook_that_ends_during_the_slow_look_still_registers(self):
+        self.claude(10, 'target')
+        self.broker.look_first = lambda path: self.host.pop(11)
+        self.assertTrue(self.hook(10, 'target'))
+        self.assertEqual(self.broker.registry.lookup_session('target').provider_pid, 10)
+
+    def test_a_program_that_changes_during_the_slow_look_does_not(self):
+        self.claude(10, 'target')
+        self.broker.look_first = lambda path: self.host.update({10: dataclasses.replace(process(10), start='9.000000')})
+        self.assertFalse(self.hook(10, 'target'))
+
+    def test_a_resume_is_announced_before_the_slow_look(self):
+        seen = []
+        self.claude(10, 'before')
+        self.broker.look_first = lambda path: seen.extend(n.session_id for n in self.broker.registry.announcements())
+        self.assertFalse(self.hook(10, 'target'))
+        self.assertEqual(seen, ['target'])
+
+    def test_an_open_chat_is_not_sent_to_by_claude(self):
+        target = self.register_closed_target()
+        with contextlib.closing(sqlite3.connect(self.broker.registry.path)) as db, db:
+            db.execute("UPDATE sessions SET opted_in=1 WHERE session_id='target'")
+        self.broker.switches = None  # as if turned on
+        self.claude(20, 'sender')
+        self.broker.dispatch(21, {'action': 'register_session'})
+        send = lambda kind='question': self.broker.dispatch(21, {'action': 'send_session_message', 'arguments': {
+            'target': 'target', 'body': 'hello', 'classification': 'synthetic', 'thread': 'x', 'kind': kind}})
+        with patch('agent_bridge.session_messaging.tracker.enumerate_pids', lambda: list(self.host)):
+            self.assertIn('closed', send()['delivery'])
+            self.claude(30, 'target')
+            answer = send()
+            self.assertFalse(answer['ok'])
+            self.assertIn('SendMessage', answer['error'])
+            with patch.object(self.broker, 'session_ownership', return_value='unknown'):
+                self.assertIn('could not be told', send()['delivery'])
+        self.assertEqual(len(self.broker.messages.pending_wakes()), 2)
+        now = time.time()
+        self.broker.messages.clock = lambda: now + 86401
+        page = self.broker.dispatch(21, {'action': 'read_session_inbox'})
+        self.assertEqual([row['target'] for row in page['not_delivered']], [target.session_id] * 2)
+        self.broker.messages.clock = lambda: now + 4 * 86400
+        self.assertNotIn('not_delivered', self.broker.dispatch(21, {'action': 'read_session_inbox'}))
+
+    def test_a_refused_message_says_why(self):
+        self.broker.switches = None  # as if turned on
+        self.claude(20, 'sender')
+        self.broker.dispatch(21, {'action': 'register_session'})
+        base = {'target': 'nobody', 'body': 'hello', 'classification': 'synthetic', 'thread': 'x', 'kind': 'question'}
+        for change, reason in (({}, 'not signed up'), ({'kind': 'chat'}, 'kind must be'), ({'extra': '1'}, 'unknown argument'),
+                               ({'target': 'sender', 'thread': 'a b'}, 'thread takes only'), ({'body': 5}, 'body has the wrong type')):
+            with self.subTest(change=change):
+                answer = self.broker.dispatch(21, {'action': 'send_session_message', 'arguments': {**base, **change}})
+                self.assertIn(reason, answer['error'])
 
     def test_registration_needs_a_matching_record(self):
         self.claude(10)
@@ -745,8 +828,7 @@ class ResumeAnnouncementTests(TemporaryHome):
         self.assertFalse(self.hook(30, 'target'))
         for action in ('identity', 'read_session_inbox', 'register_session'):
             response = self.broker.dispatch(31, {'action': action})
-            if action == 'register_session':  # the only one that says why
-                self.assertNotIn('target', response.pop('error'))
+            self.assertNotIn('target', response.pop('error', ''))
             self.assertEqual(response, {'ok': False}, action)
 
     def test_unusable_id_is_not_announced(self):

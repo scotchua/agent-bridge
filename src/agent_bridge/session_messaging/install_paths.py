@@ -3,7 +3,7 @@
 Only two layouts count: the native installer's version folder and the copy the
 desktop app keeps in its own bundle. On a Mac the app moves that copy, so one
 found elsewhere in the app's own folder counts too, if macOS confirms that
-Anthropic signed it. All must be owned by this account or root
+Anthropic signed it. On Windows the app keeps its copy in one folder. All must be owned by this account or root
 with no part of the path writable by anyone else. Accepting a path lets a
 session register; it never allows a wake, which needs its own evidence.
 """
@@ -23,6 +23,11 @@ LAUNCHER = ('.local', 'bin', 'claude.exe')
 INSTALLER = ('.local', 'share', 'claude', 'versions')
 DESKTOP = ('Library', 'Application Support', 'Claude', 'claude-code')
 APP_FOLDER = DESKTOP[:-1]
+# The app's package name ends in its publisher's id. Windows gives that name to
+# no other publisher's package, and the app names this folder after it.
+WINDOWS_PACKAGE = 'pzs8sxrjxfjjc'
+WINDOWS_DATA = ('AppData', 'Local', 'Claude-Data')
+WINDOWS_DESKTOP = (*WINDOWS_DATA, f'claude_{WINDOWS_PACKAGE}', 'claude-code')
 _BUNDLE = ('claude.app', 'Contents', 'MacOS', 'claude')
 # Claude Code's own identifier, under Anthropic's Developer ID certificate.
 _REQUIREMENT = ('identifier "com.anthropic.claude-code" and anchor apple generic'
@@ -50,6 +55,11 @@ def _shape(path, home):
         # Windows runs a copy with a plain name; wakes run the versioned file.
         if parts == LAUNCHER:
             return 'installer', None
+        rest = parts[len(WINDOWS_DESKTOP):]
+        # <version>/claude.exe, with at most one folder between them.
+        if (parts[:len(WINDOWS_DESKTOP)] == WINDOWS_DESKTOP and len(rest) in (2, 3)
+                and rest[-1] == 'claude.exe' and _VERSION.fullmatch(rest[0])):
+            return 'desktop', rest[0]
         parts = (*parts[:-1], *(part.removesuffix('.exe') for part in parts[-1:]))
     if len(parts) == len(INSTALLER) + 1 and parts[:-1] == INSTALLER and _VERSION.fullmatch(parts[-1]):
         return 'installer', parts[-1]
@@ -62,7 +72,10 @@ def _shape(path, home):
 
 
 def is_app_copy(path):
-    """Whether a path is named like the program inside the app's Claude bundle."""
+    """Whether a path is named like the Claude program the desktop app keeps."""
+    if sys.platform == 'win32':
+        parts = tuple(part.lower() for part in Path(path).parts)
+        return parts[-1:] == ('claude.exe',) and WINDOWS_DATA[-1].lower() in parts
     return Path(path).parts[-len(_BUNDLE):] == _BUNDLE
 
 

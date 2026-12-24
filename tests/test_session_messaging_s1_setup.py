@@ -827,7 +827,7 @@ class ControlTests(HostCase):
         request = {'action': 'send_session_message', 'arguments': {
             'target': 't', 'body': 'b', 'classification': 'synthetic', 'thread': 'x', 'kind': 'question'}}
         with patch('agent_bridge.session_messaging.mcp_tools.tools') as tools:
-            self.assertEqual(broker.dispatch(1, request), {'ok': False})
+            self.assertIn('switched off', broker.dispatch(1, request)['error'])
             tools.assert_not_called()
 
     def test_allow_and_remove_folder(self):

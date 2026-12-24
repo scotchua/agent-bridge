@@ -14,12 +14,18 @@ import threading
 import time
 import inspect
 
+TOOLS = frozenset(('register_session', 'deregister_session', 'send_session_message',
+                   'read_session_inbox', 'read_session_thread', 'reply_session_message'))
 MODES = frozenset(('desktop', 'tui', 'headless', 'resume', 'nested'))
 # How long an unconfirmed announcement holds its session open.
 ANNOUNCEMENT_SECONDS = 30
 # A process that is just starting or exiting can be unreadable for a moment.
 SCAN_LOOKS, SCAN_PAUSE = 5, 0.05
 PASSING = frozenset(('unreadable_executable', 'unreadable_process', 'process_changed'))
+
+
+def _no(reason):
+    return {'ok': False, 'error': reason}
 
 
 @dataclass(frozen=True)
@@ -374,29 +380,54 @@ class IdentityBroker:
         return False
 
     def start_hook(self, hook_pid, session_id):
-        from .registry import SessionRecord
+        return self._start(hook_pid, session_id)[0]
+
+    def _start(self, hook_pid, session_id):
+        """(registered, whether a wake was running for the session)."""
+        # Many sessions may open at once, and a hook that waited too long ends.
+        # So who it is, and that its session is open, is noted before the slow
+        # look at the program, which happens outside the lock.
         with self.lock:
             chain = list(self._chain(hook_pid))
             if len(chain) < 2 or not (name := self._provider(chain[1])):
-                return self._refuse('invalid', session_id)
+                return self._refuse('invalid', session_id), False
+            refused = self._note_start(name, chain[1], hook_pid, session_id)
+            leased = self._last_lease
+        if refused:
+            return False, leased
+        self._look(chain[1].executable)
+        with self.lock:
+            registered = self._register_start(name, chain, hook_pid, session_id)
+            return registered, leased or self._last_lease
+
+    def _note_start(self, name, process, hook_pid, session_id):
+        """Announce an unconfirmed session and cancel its wake. True if refused."""
+        provider = self.providers[name]
+        self._last_lease = False
+        if provider.session_of is not None:
+            # Before any refusal that follows: a person may be opening this
+            # session in a way that cannot register, and a wake must still give
+            # way. This grants nothing, so an unverified launch counts too.
+            try:
+                if self._session_of(provider, process) != session_id:
+                    self._announce(name, process, hook_pid, session_id)
+                else:
+                    self._probe_wake(name, process, session_id)
+            except Exception:
+                self._refuse('invalid', session_id)
+                return True
+        return False
+
+    def _register_start(self, name, chain, hook_pid, session_id):
+        from .registry import SessionRecord
+        with self.lock:
             index, process = 1, chain[1]
             provider = self.providers[name]
             current = self._session_of(provider, process)
             # /resume keeps the process, and its record still names the old
             # session while the hook runs.
             unconfirmed = provider.session_of is not None and current != session_id
-            # Before any refusal below: a person may be opening this session
-            # in a way that cannot register, and a wake must still give way.
-            # This grants nothing, so an unverified launch counts too.
             self._last_lease = False
-            if provider.session_of is not None:
-                try:
-                    if unconfirmed:
-                        self._announce(name, process, hook_pid, session_id)
-                    else:
-                        self._probe_wake(name, process, session_id)
-                except Exception:
-                    return self._refuse('invalid', session_id)
             if not process.cwd or not os.path.isabs(process.cwd) or os.path.normpath(process.cwd) == '/':
                 return self._refuse('invalid', session_id)
             old = self.registry.lookup_session_by_pid(process.pid)
@@ -545,7 +576,6 @@ class IdentityBroker:
     def _confirm(self, name, chain):
         """Register an announced session once the provider's record names it.
         ``chain`` starts at the provider process."""
-        from .registry import SessionRecord
         provider, process = self.providers[name], chain[0]
         if provider.session_of is None:
             return
@@ -555,24 +585,51 @@ class IdentityBroker:
                 continue
             old = self.registry.lookup_session_by_pid(process.pid)
             same = old is not None and old.provider_start == process.start
-            if same and old.provider != name:
-                continue
             if same and old.session_id == note.session_id:
                 self.registry.drop_announcement(note)
                 continue
-            if not process.cwd or not os.path.isabs(process.cwd) or os.path.normpath(process.cwd) == '/':
-                continue
-            mode = self._verified_mode(name, process, tuple(chain[1:]))
-            if mode is None:
-                continue
-            record = SessionRecord(name, note.session_id, process.pid, note.hook_pid, process.executable, process.cwd, process.start)
-            if not provider.store(note.session_id, record):
-                continue
-            if old and not same:
-                self.registry.remove_stale_pid(process.pid, old.provider_start)
             # Also removes the announcement, in the same transaction.
-            self.registry.register(record, verified_mode=(name, mode), replaces=old if same else None,
-                                   moved=self._moved)
+            self._enter(name, chain, note.session_id, note.hook_pid)
+
+    def _enter(self, name, chain, session_id, caller_pid):
+        """Register the session the provider's own record gives this process.
+        ``chain`` starts at the provider process."""
+        from .registry import SessionRecord
+        provider, process = self.providers[name], chain[0]
+        old = self.registry.lookup_session_by_pid(process.pid)
+        same = old is not None and old.provider_start == process.start
+        if same and (old.provider != name or old.session_id == session_id):
+            return
+        if not process.cwd or not os.path.isabs(process.cwd) or os.path.normpath(process.cwd) == '/':
+            return
+        mode = self._verified_mode(name, process, tuple(chain[1:]))
+        if mode is None:
+            return
+        record = SessionRecord(name, session_id, process.pid, caller_pid, process.executable, process.cwd, process.start)
+        if not provider.store(session_id, record):
+            return
+        if old and not same:
+            self.registry.remove_stale_pid(process.pid, old.provider_start)
+        self.registry.register(record, verified_mode=(name, mode), replaces=old if same else None,
+                               moved=self._moved)
+
+    def _sign_up_late(self, caller_pid):
+        """Register a session whose start hook never got through, such as one
+        opened before messaging was on or while many opened at once. The same
+        checks apply: the provider's record must name this very process."""
+        with self.lock:
+            chain = list(self._chain(caller_pid))
+            for index, process in enumerate(chain):
+                name = self._provider(process)
+                if name is None:
+                    continue
+                session_id = self._session_of(self.providers[name], process) if name else None
+                if session_id is None:
+                    return None
+                self._probe_wake(name, process, session_id)
+                self._enter(name, chain[index:], session_id, caller_pid)
+                return self.identity(caller_pid)
+        return None
 
     def _announced(self, target):
         """'open' or 'unknown' while a fresh announcement names the target,
@@ -744,17 +801,29 @@ class IdentityBroker:
                     return None
         return None
 
-    def _look_first(self, caller_pid):
-        """Whatever may take a while about the caller's program, outside the lock."""
+    def _look(self, path):
+        """Whatever may take a while about a program, outside the lock."""
         if self.look_first is None:
             return
         try:
-            for process in self._chain(caller_pid):
-                if self._provider(process):
-                    self.look_first(process.executable)
-                    return
+            self.look_first(path)
         except Exception:
             pass  # the checks under the lock then refuse it
+
+    def _look_first(self, caller_pid):
+        for process in self._chain(caller_pid):
+            if self._provider(process):
+                self._look(process.executable)
+                return
+
+    def _open_now(self, target_session):
+        """'open', 'closed' or 'unknown', for telling a sender. Grants nothing."""
+        from .tracker import enumerate_pids
+        target = self.registry.lookup_session(target_session)
+        try:
+            return 'unknown' if target is None else self.session_ownership(target, enumerate_pids)
+        except Exception:
+            return 'unknown'
 
     def _why_unknown(self, caller_pid):
         """Told to a session that could not sign up: where its Claude was found,
@@ -778,20 +847,21 @@ class IdentityBroker:
         if not isinstance(request, dict):
             return {'ok': False}
         action = request.get('action')
-        if action in ('start_hook', 'register_session'):
-            self._look_first(pid)
         if action == 'start_hook':
-            session_id = request.get('session_id')
-            with self.lock:
-                self._last_lease = False
-                ok = self.start_hook(pid, session_id)
-                response = {'ok': ok}
-                # Reported only from this call's verified lease probe.
-                if self._last_lease:
-                    response['wake_running'] = True
-                return response
+            ok, leased = self._start(pid, request.get('session_id'))
+            # Reported only from this call's verified lease probe.
+            return {'ok': ok, 'wake_running': True} if leased else {'ok': ok}
+        if action == 'register_session':
+            self._look_first(pid)
         record = self.identity(pid)
+        if not record and action == 'register_session':
+            try:
+                record = self._sign_up_late(pid)
+            except Exception:
+                record = None
         if not record:
+            if action in TOOLS and action != 'register_session':
+                return _no('this session is not signed up; call register_session first')
             if action != 'register_session':
                 return {'ok': False}
             try:
@@ -799,32 +869,33 @@ class IdentityBroker:
             except Exception:
                 return {'ok': False}
         try:
-            if action in ('register_session', 'deregister_session', 'send_session_message',
-                          'read_session_inbox', 'read_session_thread', 'reply_session_message'):
+            if action in TOOLS:
                 from .mcp_tools import tools
                 args = request.get('arguments', {})
                 if not isinstance(args, dict):
-                    return {'ok': False}
+                    return _no('the arguments must be an object')
                 # "off" holds what is queued; nothing may be queued after it.
                 switches = getattr(self, 'switches', None)
                 if (switches is not None and action in ('send_session_message', 'reply_session_message')
                         and not switches.global_enabled()):
-                    return {'ok': False}
+                    return _no('session messaging is switched off, so nothing was sent')
                 if action == 'register_session' and not self.providers[record.provider].store(record.session_id, record):
-                    return {'ok': False}
-                spec = tools(self.registry, self.messages, resolver=lambda: record)[action]
+                    return _no('the program\'s own record does not confirm this session. Try once more.')
+                spec = tools(self.registry, self.messages, resolver=lambda: record, open_now=self._open_now)[action]
                 shape = spec['inputSchema']
-                if set(args) - shape['properties'].keys() or not set(shape['required']) <= args.keys():
-                    return {'ok': False}
+                if set(args) - shape['properties'].keys():
+                    return _no('unknown argument; allowed: ' + ', '.join(shape['properties']))
+                if not set(shape['required']) <= args.keys():
+                    return _no('missing argument; needed: ' + ', '.join(shape['required']))
                 for key, value in args.items():
                     definition = shape['properties'][key]
                     typ = definition.get('type')
                     if typ == 'integer' and type(value) is not int or typ == 'string' and not isinstance(value, str) or typ == 'object' and (not isinstance(value, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in value.items())):
-                        return {'ok': False}
+                        return _no(f'{key} has the wrong type')
                 if 'limit' in args and not 1 <= args['limit'] <= 50:
-                    return {'ok': False}
+                    return _no('limit must be from 1 to 50')
                 if action == 'send_session_message' and args.get('kind') not in ('question', 'request', 'notice'):
-                    return {'ok': False}
+                    return _no('kind must be question, request or notice')
                 return spec['handler'](args)
             if action in ('register', 'update'):
 
@@ -883,7 +954,7 @@ class IdentityBroker:
             sock.close()
             raise
 
-    def serve_forever(self, sock, stop_event, *, connection_timeout=2.0, max_connections=32):
+    def serve_forever(self, sock, stop_event, *, connection_timeout=2.0, max_connections=128):
         if connection_timeout <= 0 or max_connections < 1:
             raise ValueError('Invalid server limits')
         slots = threading.BoundedSemaphore(max_connections)

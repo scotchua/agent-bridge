@@ -87,8 +87,9 @@ Then the service tries again about every 15 minutes while a message waits.
 Sessions started from the native installer's version folder, or from the copy
 inside the desktop app, keep registering after an update. On a Mac this holds when
 the app moves its copy within its own folder, because macOS is asked whether
-Anthropic signed it. Otherwise signing up says where that session's Claude is, and
-`status` names it as not working. A wake runs the newest
+Anthropic signed it. On Windows the app keeps its copy in one folder,
+`AppData\Local\Claude-Data`. Otherwise signing up says where that session's Claude
+is, and `status` names it as not working. A wake runs the newest
 installer version once the check passes for it. Only the native installer's
 program can run a wake, so setup replaces any other configured program.
 
@@ -98,6 +99,18 @@ program can run a wake, so setup replaces any other configured program.
   `claude_egress.DEFAULT_CLAUDE_MODEL`.
 - `wakes.claude.egress`: the filter. The default allows that model at
   `api.anthropic.com/v1/messages` only.
+
+## Open and closed chats
+
+A message wakes a closed chat only. Claude's own SendMessage tool reaches an open
+one, so when one Claude chat sends to another that is open, nothing is queued and
+the sender is told to use that tool. Messages from other programs, and all replies,
+wait until the chat closes. If nobody reads a message within 24 hours it is dropped,
+and the sender's inbox lists it for two days.
+
+`register_session` returns the chat's session id, which a sender needs. A chat that
+missed its sign-up when it opened, or was open before messaging was turned on, can
+sign up at any time with that tool. Reopening a chat ends its sign-up.
 
 ## Known limits
 
@@ -115,9 +128,6 @@ program can run a wake, so setup replaces any other configured program.
 
 ## Windows differences
 
-- Only sessions started from the native installer's Claude can sign up. A session
-  started by the desktop app cannot, wherever the app keeps its copy. Signing up
-  is refused and names that program; `status` does not report it.
 - An allowed folder keeps a lasting rule that lets a wake's sandbox read it. The
   folders above it, up to your home, keep one that shows only that they exist.
   `remove-folder` takes back the first, `uninstall` both. A file moved into an
