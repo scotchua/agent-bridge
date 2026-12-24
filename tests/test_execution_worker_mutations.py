@@ -100,7 +100,7 @@ class SelectExecutorMutationTests(unittest.TestCase):
             claude_task_executable=self.root / "claude.py",
             python_executable=self.root / "python",
             claude_config_dir=None,
-            client_derived_routes=frozenset())
+            legacy_client_derived_routes=frozenset())
 
     def test_one_missing_posix_executable_refuses(self):
         cfg = self._config()
@@ -121,7 +121,7 @@ class ConfiguredQueueMutationTests(unittest.TestCase):
         cfg = SimpleNamespace(execution_queue_root=Path("invented-queue"),
                               state_root=Path("invented-state"),
                               capacity_db=Path("invented-capacity.sqlite3"),
-                              client_derived_routes=frozenset(),
+                              legacy_client_derived_routes=frozenset(),
                               execution_jobs_per_provider={"claude": 2, "codex": 3, "gemini": 2})
         with mock.patch.object(worker, "load", return_value=cfg), \
              mock.patch.object(worker, "select_executor", return_value=object()), \

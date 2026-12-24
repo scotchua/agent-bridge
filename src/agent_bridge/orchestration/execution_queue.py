@@ -1674,7 +1674,7 @@ class ExecutionQueue:
         # for model selection and session metadata.
         if not self._resolver_state_root or not (
                 self._stage_router is not None or self._require_stage_binding
-                or os.path.lexists(autoroute.policy_path(self._resolver_state_root))):
+                or not autoroute.absent(autoroute.policy_path(self._resolver_state_root))):
             return None
         try:
             policy = autoroute.load_policy(self._resolver_state_root)
@@ -1698,7 +1698,7 @@ class ExecutionQueue:
     def _recheck_project_access(self, request: Mapping[str, Any]) -> None:
         """Apply the policy again before anything is sent; a job can wait for hours."""
         repo, project = request["repo"], request.get("access_project")
-        if project is not None and "base_commit" in request and not os.path.lexists(repo):
+        if project is not None and "base_commit" in request and autoroute.absent(repo):
             # The job works from its own pinned copy, so a worktree removed
             # since then is fine. Its project must still be allowed.
             repo = project

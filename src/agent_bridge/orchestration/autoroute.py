@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass, field, replace
@@ -378,6 +379,12 @@ class Policy:
                 # limited to the checkouts the operator named.
                 found = replace(inherited, allowed_routes=tuple(
                     route for route in inherited.allowed_routes if route == "local"))
+        elif found.classification in PEER_CLASSIFICATIONS and (main := _main_worktree(real)):
+            # As in ``for_explicit_repo``: a worktree of a client project
+            # holds client work whatever its own entry says.
+            entry = _listed(self.repos, main) or self._folder_entry(Path(main), frozenset({_identity(real)}))
+            if entry is not None and entry.classification == "client_derived":
+                found = replace(found, classification="client_derived")
         return found if found is not None else self.default
 
     def for_explicit_repo(self, repo: str, *, _seen: frozenset[Any] = frozenset()) -> ProjectAccess:
@@ -423,11 +430,13 @@ class Policy:
         A checkout created inside a restricted one must not regain what the
         folder allows and the checkout around it does not.
         """
+        if not self.repo_roots:
+            return None
         for folder in project.parents:
             listed = _listed(self.repo_roots, folder)
             if listed is not None:
                 return listed
-            if os.path.lexists(folder / ".git"):
+            if not absent(folder / ".git"):
                 outer = self.for_explicit_repo(str(folder), _seen=seen)
                 rule = self._folder_entry(folder, seen)
                 if rule is None or outer.rule == "none":
@@ -502,6 +511,30 @@ def _identity(path: str | os.PathLike[str]) -> Any:
     return os.fspath(path)
 
 
+def absent(path: str | os.PathLike[str]) -> bool:
+    """Whether nothing is there. A place that cannot be looked at may hold something."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _is_link(path: str | os.PathLike[str]) -> bool:
+    """Whether ``path`` stands for another folder or file.
+
+    ``islink`` misses a Windows junction. The tag bit is Microsoft's mark for
+    a name that stands for another one, so a cloud-synced folder is not a link.
+    """
+    try:
+        info = os.lstat(path)
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0) & 0x20000000)
+
+
 def _same(one: str | os.PathLike[str], other: str | os.PathLike[str]) -> bool:
     return os.fspath(one) == os.fspath(other) or _identity(one) == _identity(other)
 
@@ -520,11 +553,16 @@ def _stricter(one: RepoPolicy, other: RepoPolicy) -> RepoPolicy:
     def both(name: str) -> tuple[str, ...]:
         return tuple(value for value in getattr(one, name) if value in getattr(other, name))
 
+    globs = both("mechanical_globs")
+    # No patterns means the default ones, so an empty overlap must not say that.
+    agreed = bool(globs) or not (one.mechanical_globs or other.mechanical_globs)
+    same_separator = one.extract_document_separator == other.extract_document_separator
     return replace(
         one, classification=max(one.classification, other.classification, key=_RESTRICTION.index),
-        mechanical_ok=one.mechanical_ok and other.mechanical_ok,
-        **{name: both(name) for name in ("allowed_routes", "mechanical_globs",
-                                         "extract_globs", "classify_globs")})
+        mechanical_ok=one.mechanical_ok and other.mechanical_ok and agreed,
+        mechanical_globs=globs, allowed_routes=both("allowed_routes"), classify_globs=both("classify_globs"),
+        extract_globs=both("extract_globs") if same_separator else (),
+        extract_document_separator=one.extract_document_separator if same_separator else None)
 
 
 def _git_answer(repo: Path, *args: str) -> list[str]:
@@ -543,7 +581,7 @@ def _verified_explicit_checkout(repo: Path, main: Path) -> bool:
     # Git also accepts gitfiles that point to arbitrary repositories. The
     # linked case must already have passed the registration check above.
     try:
-        if marker.is_symlink() or common.is_symlink() or not common.is_dir():
+        if _is_link(marker) or _is_link(common) or not common.is_dir():
             return False
         top, git_common = _git_answer(repo, "rev-parse", "--show-toplevel", "--git-common-dir")
         return _same(top, repo) and _same(repo / git_common, common)
@@ -560,12 +598,12 @@ def _bound_gitfile(repo: Path) -> bool:
     """
     marker = repo / ".git"
     try:
-        if marker.is_symlink() or not marker.is_file():
+        if _is_link(marker) or not marker.is_file():
             return False
         top, git_dir = _git_answer(repo, "rev-parse", "--show-toplevel", "--absolute-git-dir")
         if not _same(top, repo):
             return False
-        if os.path.lexists(os.path.join(git_dir, "gitdir")):
+        if not absent(os.path.join(git_dir, "gitdir")):
             # A worktree of an ordinary checkout belongs to that project, so
             # it must be recognized as one and never judged by itself.
             common = repo / _git_answer(repo, "rev-parse", "--git-common-dir")[0]
@@ -589,7 +627,7 @@ def _main_worktree(repo: str) -> str | None:
     marker = os.path.join(repo, ".git")
     # A symlinked ``.git`` could point at a registered worktree's own file and
     # pass the backlink check below from an unregistered directory.
-    if os.path.islink(marker) or not os.path.isfile(marker):
+    if _is_link(marker) or not os.path.isfile(marker):
         return None
     try:
         with open(marker, encoding="utf-8") as handle:

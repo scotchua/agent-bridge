@@ -1816,6 +1816,66 @@ class ExplicitProjectAccessTests(unittest.TestCase):
                 if state is not None:  # the stand-in executor returns no patch to accept
                     self.assertEqual(self.receipt(job_id)["state"], state)
 
+    def test_worktree_of_a_client_project_is_client_work_for_local_tools_too(self):
+        repo = make_git_repo(self.projects / "main")
+        linked = self.link(repo, self.root / "linked")
+        own = {str(linked): self.entry("internal_nonclient")}
+        for options in ({"repos": {str(repo): self.entry("client_derived"), **own}},
+                        {"repos": own, "repo_roots": [self.folder(classification="client_derived")]}):
+            policy = self.write_policy(**options)
+            for found in (policy.for_repo(str(linked)), policy.for_explicit_repo(str(linked)).entry):
+                self.assertEqual(found.classification, "client_derived")
+        self.assertEqual(self.write_policy(repos=own).for_repo(str(linked)).classification, "internal_nonclient")
+
+    def test_two_entries_that_share_no_file_pattern_do_not_get_the_default_ones(self):
+        def entry(**fields):
+            return autoroute.RepoPolicy("synthetic", ("local",), mechanical_ok=True, **fields)
+        one, other = entry(mechanical_globs=("ci/a.log",)), entry(mechanical_globs=("ci/b.log",))
+        for pair in ((one, other), (one, entry()), (entry(), one)):
+            self.assertFalse(autoroute._stricter(*pair).mechanical_ok)
+        self.assertTrue(autoroute._stricter(one, one).mechanical_ok)
+        self.assertTrue(autoroute._stricter(entry(), entry()).mechanical_ok)
+        split = [entry(extract_globs=("a.txt",), extract_document_separator=mark) for mark in ("---", "===")]
+        self.assertEqual(autoroute._stricter(*split).extract_globs, ())
+
+    def test_a_junction_is_a_link_and_a_cloud_folder_is_not(self):
+        real = os.lstat(self.root)
+        for tag, expected in ((0xA0000003, True), (0xA000000C, True), (0x9000001A, False), (0, False)):
+            info = mock.Mock(st_mode=real.st_mode, st_reparse_tag=tag)
+            with self.subTest(tag=hex(tag)), mock.patch.object(autoroute.os, "lstat", return_value=info):
+                self.assertEqual(autoroute._is_link(self.root), expected)
+
+    @unittest.skipUnless(os.name == "nt", "Windows junctions")
+    def test_a_junction_to_another_projects_data_is_refused(self):
+        outside = make_git_repo(self.root / "outside")
+        forged = self.projects / "forged"
+        forged.mkdir()
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(forged / ".git"), str(outside / ".git")],
+                       check=True, capture_output=True)
+        self.write_policy(repo_roots=[self.folder()])
+        self.check_dispatch(forged, reason="project_not_listed")
+
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", int)() == 0, "POSIX folder permissions")
+    def test_a_place_that_cannot_be_looked_at_is_not_taken_as_empty(self):
+        repo = make_git_repo(self.projects / "main")
+        closed = self.root / "closed"
+        closed.mkdir()
+        linked = self.link(repo, closed / "linked")
+        self.addCleanup(closed.chmod, 0o700)
+        self.write_policy(repo_roots=[self.folder()])
+        job_id, ran = self.queue_job(linked, "execution")
+        self.write_policy(repo_roots=[self.folder()], repos={str(linked): self.entry(routes=())})
+        closed.chmod(0)
+        self.queue.run_once("worker")
+        self.assertEqual(ran, [])
+        self.assertNotEqual(self.receipt(job_id)["state"], "complete")
+        # A policy file that cannot be reached is not a missing policy.
+        folder = self.policy_file.parent
+        self.addCleanup(folder.chmod, 0o700)
+        folder.chmod(0)
+        with self.assertRaises(ExecutionAdmissionError):
+            self.queue_job(repo, "execution")
+
     def test_listed_submodule_and_bare_worktree_are_accepted(self):
         source = make_git_repo(self.root / "source")
         parent = make_git_repo(self.projects / "parent")

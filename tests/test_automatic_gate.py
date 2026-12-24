@@ -2378,6 +2378,12 @@ class LinkedWorktreesInheritLocalRoutingOnly(unittest.TestCase):
         policy = autoroute.Policy(repos={
             str(self.main): autoroute.RepoPolicy("client_derived", ("local",)),
             str(self.linked): own})
+        # Its routes, that is. Work from a client project stays client work.
+        self.assertEqual(policy.for_repo(str(self.linked)),
+                         autoroute.RepoPolicy("client_derived", ("claude", "codex")))
+        policy = autoroute.Policy(repos={
+            str(self.main): autoroute.RepoPolicy("internal_nonclient", ("local",)),
+            str(self.linked): own})
         self.assertIs(policy.for_repo(str(self.linked)), own)
 
     def test_a_forged_git_file_cannot_borrow_a_registered_worktree(self):
