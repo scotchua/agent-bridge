@@ -115,6 +115,9 @@ program can run a wake, so setup replaces any other configured program.
 
 ## Windows differences
 
+- Only sessions started from the native installer's Claude can sign up. A session
+  started by the desktop app cannot, wherever the app keeps its copy. Signing up
+  is refused and names that program; `status` does not report it.
 - An allowed folder keeps a lasting rule that lets a wake's sandbox read it. The
   folders above it, up to your home, keep one that shows only that they exist.
   `remove-folder` takes back the first, `uninstall` both. A file moved into an
