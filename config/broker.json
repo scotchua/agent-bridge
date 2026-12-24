@@ -50,10 +50,14 @@
     },
     "candidates": {
       "claude": {"light": ["haiku"], "standard": ["sonnet"], "top": ["opus"]},
-      "codex": {"light": ["gpt-mini", "gpt-codex-mini"], "standard": ["gpt-codex", "gpt"], "top": ["gpt-pro"]},
+      "codex": {"light": ["gpt-luna", "gpt-mini", "gpt-codex-mini"], "standard": ["gpt-sol", "gpt-codex", "gpt"], "top": ["gpt-astra", "gpt-pro"]},
       "gemini": {"light": ["flash"], "standard": ["pro"], "top": ["pro"]}
     },
     "profile_candidates": {
+      "codex": {
+        "visual.routine": {"standard": ["gpt-terra", "gpt-sol", "gpt-codex", "gpt"], "light": ["gpt-luna", "gpt-mini", "gpt-codex-mini"]},
+        "visual.hard": {"standard": ["gpt-terra", "gpt-sol", "gpt-codex", "gpt"], "light": ["gpt-luna", "gpt-mini", "gpt-codex-mini"]}
+      },
       "gemini": {
         "lookup.routine": {"light": ["helium", "hydrogen"]},
         "lookup.hard": {"light": ["helium", "hydrogen"]},

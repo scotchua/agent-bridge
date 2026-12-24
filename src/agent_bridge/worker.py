@@ -238,7 +238,16 @@ def execute(job_dir: str) -> int:
     rulebook_evidence = None
 
     try:
-        if peer == "codex":
+        # A model picked for this consultation is checked again here, because
+        # the job may have waited. The configured model's retirement and
+        # activation records do not apply to it.
+        chosen = request.get("model_choice")
+        if chosen:
+            from . import consultation_model
+            if not consultation_model.still_allowed(cfg, peer, chosen):
+                raise BrokerError(ErrorCategory.MODEL_ACTIVATION_REFUSED)
+            effective_codex_model = chosen["model"]
+        if peer == "codex" and not chosen:
             from . import model_retirement
             if model_retirement.held(cfg.state_root, configured_model=cfg.peer(peer).get("model"),
                                      effort=cfg.peer_reasoning_effort(peer)):
@@ -280,7 +289,7 @@ def execute(job_dir: str) -> int:
         peer_session_id = conversation.get("peer_session_id")
         if resume and not peer_session_id:
             raise BrokerError(ErrorCategory.PEER_SESSION_ID_MISSING)
-        if peer == "codex":
+        if peer == "codex" and not chosen:
             from . import drift, model_activation
             effective_codex_model, model_source, reason = model_activation.lookup(
                 cfg.state_root, lane="consultation", peer=peer,
@@ -396,7 +405,16 @@ def execute(job_dir: str) -> int:
             if category is ErrorCategory.PEER_MODEL_UNAVAILABLE and outcome.notes.get("model_rejection"):
                 from . import drift
                 rejection = outcome.notes["model_rejection"]
-                if peer == "codex" and (resume or not request.get("job_time_reresolved")):
+                # A model picked for this one consultation says nothing about the
+                # configured one, so its rejection must not retire that setting.
+                if request.get("model_choice"):
+                    from . import model_rejection_memory
+                    model_rejection_memory.record(rejection, cfg.state_root)
+                    # Claude and Gemini can use another model next time, so
+                    # only a Codex conversation has to end here.
+                    if resume and peer == "codex":
+                        category = ErrorCategory.MODEL_RETIRED_START_NEW
+                elif peer == "codex" and (resume or not request.get("job_time_reresolved")):
                     try:
                         state = drift.note_job_time_rejection(cfg, rejection["model"])
                     except (OSError, ValueError, TypeError, RecursionError, TimeoutError):
@@ -659,6 +677,8 @@ def execute(job_dir: str) -> int:
             changes["increment_turns"] = True
             if peer == "codex" and not request["resume"]:
                 changes["start_model"] = effective_codex_model
+            if request.get("model_choice"):
+                changes["model_choice"] = request["model_choice"]
         registry.release_conversation_slot(cfg, conversation_id, job_id, **changes)
         commit_succeeded = True
     except BrokerError as exc:
