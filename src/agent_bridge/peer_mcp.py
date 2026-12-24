@@ -168,9 +168,10 @@ def main(argv=None):
     enabled = isinstance(messaging, dict) and messaging.get('enabled') is True
     forward = None
     if enabled:
-        from .session_messaging.launcher import request
+        from .session_messaging.launcher import SIGN_UP_SECONDS, request
         def forward(name, arguments):
-            return request(messaging.get('socket'), {'action': name, 'arguments': arguments})
+            return request(messaging.get('socket'), {'action': name, 'arguments': arguments},
+                           SIGN_UP_SECONDS if name == 'register_session' else 0.5)
     state_dir = args.state_dir if args.state_dir is not None else Path.home()/'.agent-bridge'/'chat'
     server = PeerServer(args.caller, RoomClient(args.caller, state_dir),
                         session_messaging_enabled=enabled, session_forward=forward)

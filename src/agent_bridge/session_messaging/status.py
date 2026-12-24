@@ -110,13 +110,14 @@ def _folders(host, block):
 
 
 def _app_copies():
-    """The programs the desktop app is running Claude sessions from, on a Mac."""
+    """The programs this account's desktop app is running Claude from, on a Mac."""
     if sys.platform != 'darwin':
         return []
     from .tracker import enumerate_pids
     table = ProcessTable()
-    paths = {table.executable(pid) for pid in enumerate_pids()}
-    return sorted(path for path in paths if path and install_paths.is_app_copy(path))
+    # Only this account's processes can be read in full.
+    found = {pid for pid in enumerate_pids() if install_paths.is_app_copy(table.executable(pid) or '')}
+    return sorted({process.executable for pid in found if (process := table.get(pid)) is not None})
 
 
 def _unknown_apps(host):

@@ -1,6 +1,7 @@
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -301,6 +302,23 @@ class BrokerTests(unittest.TestCase):
         self.assertIn('/provider', sign_up()['error'])
         self.assertIs(sign_up()['ok'], False)
         self.assertEqual(self.broker.dispatch(3, {'action': 'read_session_inbox'}), {'ok': False})
+
+    def test_a_slow_look_is_taken_before_the_lock(self):
+        looks = []
+        def look(path):
+            free = []
+            def try_lock():
+                free.append(self.broker.lock.acquire(timeout=1))
+                if free[0]:
+                    self.broker.lock.release()
+            thread = threading.Thread(target=try_lock)
+            thread.start()
+            thread.join()
+            looks.append((path, free))
+        self.broker.look_first = look
+        for action in ('register_session', 'identity', 'start_hook'):
+            self.broker.dispatch(2, {'action': action, 'session_id': 'one'})
+        self.assertEqual(looks, [('/provider', [True])] * 2)
 
     def test_nested(self):
         self.assertTrue(self.broker.start_hook(2, 'one'))

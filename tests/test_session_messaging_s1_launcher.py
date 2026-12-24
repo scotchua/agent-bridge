@@ -17,7 +17,7 @@ class LauncherTests(unittest.TestCase):
             stdin.seek(0)
             with patch.dict(os.environ, {'HOME': tmp}), patch.object(launcher, 'settings', return_value={'enabled': True, 'socket': tmp + '/socket'}), patch('sys.stdin', stdin), patch.object(launcher, 'request') as request:
                 self.assertEqual(launcher.start_hook(), 0)
-                request.assert_called_once_with(tmp + '/socket', {'action': 'start_hook', 'session_id': 'abc'})
+                request.assert_called_once_with(tmp + '/socket', {'action': 'start_hook', 'session_id': 'abc'}, launcher.SIGN_UP_SECONDS)
 
     def test_hook_fails_silently(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile(mode='w+') as stdin:

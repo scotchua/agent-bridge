@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -888,7 +889,8 @@ class InstallPathTests(HostCase):
         with patch.object(install_paths.sys, 'platform', 'darwin'):
             with patch.object(install_paths, '_signed', return_value=False):
                 self.assertIsNone(accepted(path))
-            with patch.object(install_paths, '_signed', return_value=True) as signed:
+            with patch.object(install_paths, '_signed', return_value=True) as signed, \
+                    patch.object(install_paths, '_known_signed', return_value=False) as known:
                 self.assertEqual(accepted(path), ('desktop', None))
                 self.assertFalse(install_paths.is_installer_layout(str(path), self.home))
                 self.assertIsNone(accepted(self.desktop('a', folder=('elsewhere',))))
@@ -902,6 +904,13 @@ class InstallPathTests(HostCase):
                     process = Process(9, 8, '1', str(path), (str(path), '--args-from-env'), str(self.project))
                     app = Process(8, 1, '1', '/Applications/Claude.app/Contents/Helpers/disclaimer', ('disclaimer',), '/')
                     shell = Process(8, 1, '1', '/bin/zsh', ('zsh',), str(self.project))
+                    signed.reset_mock()
+                    # Under the lock nothing is asked, only remembered.
+                    self.assertIsNone(broker._verified_mode('claude', process, (app,)))
+                    signed.assert_not_called()
+                    broker.look_first(str(path))
+                    signed.assert_called_once()
+                    known.return_value = True
                     self.assertEqual(broker._verified_mode('claude', process, (app,)), 'desktop')
                     self.assertIsNone(broker._verified_mode('claude', process, (shell,)))
                 signed.reset_mock()
@@ -920,11 +929,29 @@ class InstallPathTests(HostCase):
             self.assertTrue(install_paths._signed(path) and install_paths._signed(path))
             self.assertEqual(run.call_count, 1)
             self.assertEqual(run.call_args.args[0][-1], str(Path(path).parents[2]))
+            self.assertTrue(install_paths._known_signed(path))
             Path(path).write_text('changed')
+            self.assertFalse(install_paths._known_signed(path))
             run.return_value = subprocess.CompletedProcess((), 3)
             self.assertFalse(install_paths._signed(path))
             run.side_effect = subprocess.TimeoutExpired('codesign', 4)
             self.assertFalse(install_paths._signed(path))
+
+    def test_sessions_opened_together_share_one_look(self):
+        path = str(self.desktop('a', folder=install_paths.APP_FOLDER))
+        def slow(*args, **options):
+            time.sleep(0.2)
+            return subprocess.CompletedProcess((), 0)
+        with patch.object(install_paths.subprocess, 'run', side_effect=slow) as run:
+            found = []
+            threads = [threading.Thread(target=lambda: found.append(install_paths._signed(path))) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual((found, run.call_count), ([True] * 4, 1))
+        self.assertLess(install_paths.SIGNATURE_SECONDS, launcher.SIGN_UP_SECONDS)
+        self.assertLess(0.5 + launcher.SIGN_UP_SECONDS, 5)  # the hook's own limit
 
     @unittest.skipUnless(sys.platform == 'darwin', 'codesign is part of macOS')
     def test_macos_refuses_programs_anthropic_did_not_sign(self):
