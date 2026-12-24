@@ -381,6 +381,29 @@ class ReviewSendTests(unittest.TestCase):
         (folder.parent / "review-two" / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
         self.assertEqual(run("allow once")[0], 2)
 
+    def test_a_pdf_that_git_reads_as_text_is_left_out(self):
+        # Its position table looks like phone numbers, and its other bytes are not text.
+        table = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\nxref\n0 2\n" + b"0205550123 00000 n\n" * 2
+        self.commit(b"before\n")
+        base = self.commit(table, "sample form.pdf")
+        self.commit(table + b"trailer\n", "sample form.pdf")
+        self.commit(table, "NEW.PDF")
+        head = self.commit(b"after\n")
+        for provider in PROVIDERS:
+            with self.subTest(provider=provider):
+                code, _, receipt, _ = self.invoke(provider, base, head)
+                self.assertEqual(code, 0, receipt)
+                self.assertEqual(sorted(receipt["omitted_binary_paths"]), ["NEW.PDF", "sample form.pdf"])
+                body = self.spawns[-1][1]
+                self.assertNotIn(b"0205550123", body)
+                self.assertIn(b"sample form.pdf", body)
+                self.assertIn(b"contents of changed binary files were omitted", body)
+        # The same text in any other file is still checked.
+        head = self.commit(b"0205550123 00000 n\n")
+        for provider in PROVIDERS:
+            with self.subTest(provider=provider):
+                self.assert_refused(self.invoke(provider, base, head), "0205550123", "phone", "head", 1)
+
     def test_other_classifications_keep_the_full_legacy_payload(self):
         base = self.commit(b"before\n")
         head = self.commit(b"\0sample@example.invalid", "fixture.dat")
