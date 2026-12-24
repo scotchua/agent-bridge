@@ -343,6 +343,7 @@ class BuiltBrokerTests(TemporaryHome):
         self.broker.messages.clock = lambda: now + 4 * 86400
         self.assertNotIn('not_delivered', self.broker.dispatch(21, {'action': 'read_session_inbox'}))
 
+    @patch('agent_bridge.session_messaging.tracker.enumerate_pids', lambda: [])
     def test_a_refused_message_says_why(self):
         self.broker.switches = None  # as if turned on
         self.claude(20, 'sender')
