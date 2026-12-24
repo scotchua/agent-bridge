@@ -99,6 +99,8 @@ class WindowsSetupTests(unittest.TestCase):
         window = apps / 'Claude_19.56994.1.0_arm64__pzs8sxrjxfjjc' / 'app' / 'Claude.exe'
         self.assertTrue(app_window(window))
         self.assertFalse(executable_matches(window, 'claude'))
+        with patch.dict(os.environ, {'ProgramW6432': os.environ['ProgramFiles'], 'ProgramFiles': r'C:\Program Files (x86)'}):
+            self.assertTrue(app_window(window))  # as a 32-bit program sees it
         for path in (good, self.home / 'WindowsApps' / window.parent.parent.name / 'app' / 'Claude.exe',
                      apps / 'Claude_19.56994.1.0_arm64__other' / 'app' / 'Claude.exe', window.parent / 'x' / 'Claude.exe'):
             with self.subTest(path=path):

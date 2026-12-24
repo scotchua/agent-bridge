@@ -37,7 +37,7 @@ def on(host):
         raise Refused('session_messaging.wakes in the local config is not an object')
     host.say('This turns the global switch from off to on, and sets wakes.claude.enabled to true in '
              f'{snapshot.path}:\n'
-             '- the broker starts registering new sessions (restart sessions that are already open);\n'
+             '- the broker starts registering new sessions (one that is already open can sign up with register_session);\n'
              '- the delivery service starts, and owns delivery while the switch is on;\n'
              '- a session can be woken once it signs up for messages, if it works in a folder you allowed; '
              'one that was shut off stays off, and its queued messages are held;\n'

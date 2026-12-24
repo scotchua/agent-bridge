@@ -33,6 +33,9 @@ _REASONS = {
     'unavailable': 'that message is not in this thread for this session, or was dropped after its time limit',
     'message too large': 'that message is too large to show',
 }
+_NO_ANSWER = ('no answer came in time, so the message may or may not have been sent. List its thread with '
+              'read_session_thread before sending it again.')
+_SENDS = ('send_session_message', 'reply_session_message')
 _REGISTER_FIRST = 'this session is not registered; call register_session first (also after reopening a session)'
 
 
@@ -180,13 +183,17 @@ def tools(registry=None, messages=None, resolver=unavailable_resolver, *, forwar
             try:
                 if forward is not None:
                     result = forward(name, args)
-                    return result if isinstance(result, dict) else {'ok': False}
+                    if isinstance(result, dict):
+                        return result
+                    return {'ok': False, 'error': _NO_ANSWER} if name in _SENDS else {'ok': False}
                 record = resolver()
                 if record is None:
                     return {'ok': False, 'error': 'session messaging is not available'}
                 return handler(record, args)
             except ValueError as exc:
                 return {'ok': False, 'error': _REASONS.get(str(exc), 'session messaging request failed')}
+            except TimeoutError:
+                return {'ok': False, 'error': _NO_ANSWER if name in _SENDS else 'session messaging request failed'}
             except Exception:
                 return {'ok': False, 'error': 'session messaging request failed'}
         result[name] = {'description': _DESCRIPTIONS[name] + _UNTRUSTED,

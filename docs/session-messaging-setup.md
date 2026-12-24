@@ -49,8 +49,8 @@ move the checkout or remove that Python, run `setup` again.
 The global switch starts off. While it is on, a session that signed up for
 messages can be woken if its folder is one you allowed, or is inside one. A
 session that was shut off, by you or by a limit, stays off. While the global switch
-is off the broker waits and does not register sessions, so restart sessions
-that were open before you turned it on. While it is on, the delivery service
+is off the broker waits and does not register sessions. A session that was open
+before you turned it on can sign up with `register_session`. While it is on, the delivery service
 owns delivery, and the room cannot start its own delivery. If the room got
 there first, the delivery service waits and takes over when the room lets go.
 Sharing the bridge checkout, or a folder holding credentials, is refused.
@@ -89,7 +89,8 @@ inside the desktop app, keep registering after an update. On a Mac this holds wh
 the app moves its copy within its own folder, because macOS is asked whether
 Anthropic signed it. On Windows the app keeps its copy in one folder,
 `AppData\Local\Claude-Data`. Otherwise signing up says where that session's Claude
-is, and `status` names it as not working. A wake runs the newest
+is, and `status` names it as not working (on Windows only for a copy inside the
+app's data folder). A wake runs the newest
 installer version once the check passes for it. Only the native installer's
 program can run a wake, so setup replaces any other configured program.
 
@@ -104,8 +105,9 @@ program can run a wake, so setup replaces any other configured program.
 
 A message wakes a closed chat only. Claude's own SendMessage tool reaches an open
 one, so when one Claude chat sends to another that is open, nothing is queued and
-the sender is told to use that tool. Messages from other programs, and all replies,
-wait until the chat closes. If nobody reads a message within 24 hours it is dropped,
+the sender is told to use that tool. Messages from other programs wait until the
+chat closes. A reply never wakes a chat: it waits in the inbox, where an open chat
+can read it at any time. If nobody reads a message within 24 hours it is dropped,
 and the sender's inbox lists it for two days.
 
 `register_session` returns the chat's session id, which a sender needs. A chat that
@@ -136,6 +138,8 @@ sign up at any time with that tool. Reopening a chat ends its sign-up.
   `.claude.json`, as Claude has no keychain there. Its file tools may not.
 - A wake can start programs in System32. They stay in the same sandbox.
 - Another account's running Claude blocks wakes, as it cannot be identified.
+- The desktop app must be installed on the system drive. Installed on another
+  drive, its open window blocks wakes.
 - On Windows Server 2025, as GitHub's test machines run it, a sandbox was not told
   where a path really leads. A wake is then refused every file, in allowed folders
   too. Use Windows 11, where this was tested.

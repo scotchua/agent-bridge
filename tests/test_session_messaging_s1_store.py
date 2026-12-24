@@ -346,8 +346,18 @@ class BuiltBrokerTests(TemporaryHome):
         self.broker.messages.clock = lambda: now + 86401
         page = self.broker.dispatch(21, {'action': 'read_session_inbox'})
         self.assertEqual([row['target'] for row in page['not_delivered']], [target.session_id] * 2)
+        self.claude(50, 'third')
+        self.broker.dispatch(51, {'action': 'register_session'})
+        self.assertNotIn('not_delivered', self.broker.dispatch(51, {'action': 'read_session_inbox'}))
         self.broker.messages.clock = lambda: now + 4 * 86400
         self.assertNotIn('not_delivered', self.broker.dispatch(21, {'action': 'read_session_inbox'}))
+
+    def test_a_claude_inside_another_does_not_sign_up_as_it(self):
+        self.claude(10, 'target')
+        self.host[12] = dataclasses.replace(process(12), ppid=11)  # no record of its own
+        self.host[13] = Process(13, 12, '3', '/bin/sh', ('sh',), '/work')
+        self.assertFalse(self.broker.dispatch(13, {'action': 'register_session'})['ok'])
+        self.assertIsNone(self.broker.registry.lookup_session('target'))
 
     def test_a_running_wake_does_not_hide_an_open_chat(self):
         self.broker.switches = None  # as if turned on
@@ -781,6 +791,29 @@ class ResumeAnnouncementTests(TemporaryHome):
         self.assertEqual(self.broker.identity(21).session_id, 'target')
         self.assertIsNone(self.broker.registry.lookup_session('before'))
         self.assertFalse(self.broker.registry.is_opted_in('target'))
+        self.assertEqual(self.broker.registry.announcements(), [])
+
+    def test_a_late_sign_up_keeps_the_note_that_another_session_is_opening(self):
+        sign_up = lambda: self.broker.dispatch(21, {'action': 'register_session'})
+        for order in ('before', 'during'):
+            with self.subTest(order=order):
+                self.broker.look_first = None
+                self.claude(20, 'before')
+                with contextlib.closing(sqlite3.connect(self.broker.registry.path)) as db, db:
+                    db.execute('DELETE FROM sessions WHERE provider_pid=20')  # its start hook was missed
+                    db.execute('DELETE FROM announcements')
+                switch = lambda path=None: self.assertFalse(self.hook(20, 'target'))
+                if order == 'before':
+                    switch()
+                else:
+                    def look(path):
+                        self.broker.look_first = None
+                        switch()
+                    self.broker.look_first = look
+                self.assertEqual(sign_up()['session_id'], 'before')
+                self.assertEqual(self.ownership(), 'open')
+        self.write(20, 'target')
+        self.assertEqual(self.broker.identity(21).session_id, 'target')
         self.assertEqual(self.broker.registry.announcements(), [])
 
     def test_repeated_hook_confirms(self):

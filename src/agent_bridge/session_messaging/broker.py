@@ -854,7 +854,7 @@ class IdentityBroker:
             if any(note.provider_start == process.start for note in self.registry.announcements(process.pid)):
                 return 'the program\'s own record does not confirm this session yet. Try once more.'
             break
-        return 'this session is not known to session messaging. If it was open before messaging was on, start it again.'
+        return 'this session is not known to session messaging. Try once more. If that fails too, start it again.'
 
     def dispatch(self, pid, request):
         if not isinstance(request, dict):

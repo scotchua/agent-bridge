@@ -21,7 +21,9 @@ def app_window(path):
     put a program in this folder."""
     if sys.platform != 'win32':
         return False
-    folder = Path(os.environ.get('ProgramFiles') or r'C:\Program Files') / 'WindowsApps'
+    # A 32-bit program sees another folder under ProgramFiles.
+    programs = os.environ.get('ProgramW6432') or os.environ.get('ProgramFiles') or r'C:\Program Files'
+    folder = Path(programs) / 'WindowsApps'
     above, parts = (tuple(part.lower() for part in Path(p).parts) for p in (folder, path))
     rest = parts[len(above):]
     return (parts[:len(above)] == above and len(rest) == 3 and rest[1:] == ('app', 'claude.exe')
