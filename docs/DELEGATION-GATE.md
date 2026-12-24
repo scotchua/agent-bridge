@@ -1,4 +1,69 @@
-# Delegation-first gate
+# The gate
+
+A hook that runs before an assistant uses a tool. It has two modes, set by
+`gate_mode` in the orchestration configuration:
+
+| `gate_mode` | What it refuses |
+|---|---|
+| `protected_files` (the default) | Only an edit to one of the protected files below. |
+| `routing` | Edits and commands that change a protected file, and also work routed to another client, commands it cannot work out, and whole-file reads owed a local digest. The rest of this document describes this mode. |
+
+To go back to the older behavior, set `"gate_mode": "routing"`. The next tool
+call uses it, with no restart and no reinstall.
+
+## Protected files
+
+The default mode stops the editing tools of Claude Code, the Codex CLI and
+Gemini from changing these. Reading them is always allowed.
+
+* the whole state folder (`state_root`)
+* the orchestration configuration file
+* the capacity database (`capacity_db`), with its `-wal`, `-shm` and `-journal` files
+* in the local queue folder: `localq.sqlite3` and `routing.sqlite3`, with the
+  same three companions each, and `runtime-state.json`
+* `~/.claude/settings.json`
+* Codex's `hooks.json` and `config.toml`
+* `~/.gemini/config/hooks.json`
+* under `~/.agent-bridge`: `onboarding/gate-installation.json` and the recorded Python
+
+Everything else goes ahead. That includes work another client owns, so two
+sessions can now change the same file. To see whether that happened:
+
+```
+./bin/agent-bridge-gate-hook overlaps --config <orchestration.json>
+```
+
+It lists files that two sessions both edited within an hour of each other, over
+the last week. Each is a place to look, not proof that work was lost. It covers
+the editing tools, not files written by a shell command.
+
+**When the check itself breaks** (no Python, an unreadable configuration, or it
+runs out of time), the call goes ahead unless it is an edit that names a
+protected file. On Windows, if Python cannot start, the launcher cannot look
+for a protected file, so the call goes ahead.
+
+**Commands are not checked.** A shell command can change a protected file, and
+nothing else in the bridge stops that. An editing tool says exactly which file
+it will change. A command does not, and there is always another way to write
+one, so a check that read commands missed changes and refused harmless work. To
+protect a file from commands too, lock it in the operating system (on a Mac,
+`sudo chflags schg <file>`). That suits a file that rarely changes, such as the
+orchestration configuration. The databases and the state folder change all day
+and cannot be locked. The check prevents mistakes, not an agent that means to
+get around it.
+
+Google's hook contract runs the tool if a hook crashes or
+times out, so for Gemini a failed check protects nothing. Gemini's hook is
+installed only when asked for:
+
+```
+./bin/agent-bridge-gate-hook install --root . --config <orchestration.json> --clients gemini --apply
+```
+
+The usage-limit override, the release installer and the publishing step are no
+longer refused here. Each still checks for its own approval when it runs.
+
+# Routing mode: the delegation-first gate
 
 The gate makes the routing decision come first. Neither Claude Code nor the
 Codex CLI can edit a repository through its editing tools until a durable

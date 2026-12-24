@@ -629,7 +629,7 @@ class HookProcessTests(GateCase):
     def write_config(self):
         config = self.base / "orchestration.json"
         config.write_text(json.dumps({"state_root": str(self.state),
-                                      "capacity_db": str(self.state / "capacity.sqlite3")}), encoding="utf-8")
+                                      "gate_mode": "routing", "capacity_db": str(self.state / "capacity.sqlite3")}), encoding="utf-8")
         return config
 
     def owned_now(self):
@@ -715,7 +715,8 @@ class HookProcessTests(GateCase):
 
     def test_unusable_arguments_still_produce_a_deny(self):
         completed = subprocess.run(
-            [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "nobody"],
+            [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "nobody",
+             "--state-root", str(self.state)],
             input=b"{}", capture_output=True, timeout=60, env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(completed.returncode, 0)
         out = json.loads(completed.stdout)
@@ -744,7 +745,7 @@ class HookProcessTests(GateCase):
 
     def test_a_config_without_a_capacity_db_denies(self):
         config = self.base / "orchestration.json"
-        config.write_text(json.dumps({"state_root": str(self.state)}), encoding="utf-8")
+        config.write_text(json.dumps({"state_root": str(self.state), "gate_mode": "routing"}), encoding="utf-8")
         completed = subprocess.run(
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "claude",
              "--config", str(config)],
@@ -752,14 +753,14 @@ class HookProcessTests(GateCase):
             capture_output=True, timeout=60, env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(json.loads(completed.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
 
-    def test_a_missing_config_denies(self):
+    def test_a_missing_config_does_not_stop_ordinary_work(self):
         completed = subprocess.run(
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "claude",
              "--config", str(self.base / "absent.json")],
             input=json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(self.repo / "a")}}).encode(),
             capture_output=True, timeout=60, env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(completed.returncode, 0)
-        self.assertEqual(json.loads(completed.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(json.loads(completed.stdout), {})
 
 
 class RoutingDecideToolTests(GateCase):
@@ -826,7 +827,7 @@ class InstallTests(GateCase):
         (self.home / ".codex").mkdir()
         self.config = self.base / "orchestration.json"
         self.config.write_text(json.dumps({"state_root": str(self.state),
-                                           "capacity_db": str(self.state / "capacity.sqlite3")}), encoding="utf-8")
+                                           "gate_mode": "routing", "capacity_db": str(self.state / "capacity.sqlite3")}), encoding="utf-8")
         self.settings = self.home / ".claude" / "settings.json"
         self.hooks = self.home / ".codex" / "hooks.json"
         self.toml = self.home / ".codex" / "config.toml"
@@ -923,7 +924,7 @@ class InstallTests(GateCase):
         self.receipt()
         with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex")}):
             report = gate.report(str(self.home), str(self.state), clock=self.clock)
-        self.assertEqual(report["installed"], {"claude": True, "codex": True})
+        self.assertEqual(report["installed"], {"claude": True, "codex": True, "gemini": False})
         self.assertEqual(report["codex_trust"], "needs_review")
         self.assertEqual(report["receipts"][0]["status"], "valid")
         # A TOML basic string escapes backslashes, which a Windows path holds.
@@ -1160,7 +1161,7 @@ class TheHookPayloadIsUtf8WhateverTheLocaleSays(unittest.TestCase):
         self.db = self.state / "capacity.sqlite3"
         self.config = self.base / "orchestration.json"
         self.config.write_text(json.dumps(
-            {"state_root": str(self.state), "capacity_db": str(self.db)}), encoding="utf-8")
+            {"state_root": str(self.state), "gate_mode": "routing", "capacity_db": str(self.db)}), encoding="utf-8")
         # An e-acute and a CJK character, so the test is not about one codec.
         self.repo = self.base / "caf\u00e9-\u9879\u76ee"
         self.repo.mkdir()
@@ -1226,7 +1227,7 @@ class TheHookPayloadIsUtf8WhateverTheLocaleSays(unittest.TestCase):
         Linux CI runner this project has."""
         import inspect
         source = inspect.getsource(gate._hook_input)
-        self.assertIn('decode("utf-8")', source)
+        self.assertIn('decode("utf-8", errors)', source)
         self.assertIn("sys.stdin", source)
         self.assertNotIn("sys.stdin.read()", inspect.getsource(gate.main))
 
@@ -1274,6 +1275,9 @@ class TheHookPayloadIsUtf8WhateverTheLocaleSays(unittest.TestCase):
 class TheLauncherNeverFailsOpen(unittest.TestCase):
     """A hook that produces no decision is read as a non-blocking error.
 
+    These run with ``"gate_mode": "routing"``, where a launch failure is always
+    a deny. tests/test_protected_files.py covers the default mode.
+
     The gate always exits 0 and carries its decision in the JSON, but that
     contract only starts once the interpreter is running. Both launchers used
     to exit with the interpreter's status and nothing on stdout when it could
@@ -1286,6 +1290,12 @@ class TheLauncherNeverFailsOpen(unittest.TestCase):
     def launcher(self) -> Path:
         return ROOT / "bin" / ("agent-bridge-gate-hook"
                                + (".cmd" if os.name == "nt" else ""))
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.routing = Path(folder.name) / "routing.json"
+        self.routing.write_text('{"gate_mode": "routing"}', encoding="utf-8")
 
     def run_launcher(self, *args, python: str | None = None):
         environment = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}
@@ -1308,7 +1318,7 @@ class TheLauncherNeverFailsOpen(unittest.TestCase):
                 "kill -TERM $$\n",
                 encoding="utf-8")
             fake.chmod(0o700)
-            completed = self.run_launcher("--client", "claude", python=str(fake))
+            completed = self.run_launcher("--client", "claude", "--config", str(self.routing), python=str(fake))
 
         self.assertEqual(completed.returncode, 0, completed.stderr)
         lines = [line for line in completed.stdout.splitlines() if line]
@@ -1328,7 +1338,7 @@ class TheLauncherNeverFailsOpen(unittest.TestCase):
                 "printf '%s\\n' '{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"allow\"}}'\n",
                 encoding="utf-8")
             fake.chmod(0o700)
-            completed = self.run_launcher("--client", "claude", python=str(fake))
+            completed = self.run_launcher("--client", "claude", "--config", str(self.routing), python=str(fake))
 
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(completed.stdout.splitlines(), [
@@ -1344,7 +1354,7 @@ class TheLauncherNeverFailsOpen(unittest.TestCase):
                 "printf '%s\\n%s\\n' '{}' '{}'\n",
                 encoding="utf-8")
             fake.chmod(0o700)
-            completed = self.run_launcher("--client", "claude", python=str(fake))
+            completed = self.run_launcher("--client", "claude", "--config", str(self.routing), python=str(fake))
 
         self.assertEqual(completed.returncode, 0, completed.stderr)
         payload = json.loads(completed.stdout)
@@ -1352,8 +1362,7 @@ class TheLauncherNeverFailsOpen(unittest.TestCase):
         self.assertNotIn("{}", completed.stdout)
 
     def test_an_interpreter_that_cannot_start_is_a_deny(self):
-        completed = self.run_launcher("--client", "claude", "--state-root",
-                                      "/nonexistent-state-root",
+        completed = self.run_launcher("--client", "claude", "--config", str(self.routing),
                                       python="definitely-not-an-interpreter")
         self.assertEqual(completed.returncode, 0,
                          f"a launch failure must still exit 0: {completed.stderr[-500:]}")
@@ -1395,8 +1404,9 @@ class TheLauncherNeverFailsOpen(unittest.TestCase):
             self.skipTest("run_launcher's own double cmd.exe requoting for a "
                           "value containing an embedded space is untested here; "
                           "see this test's docstring")
-        completed = self.run_launcher("--client", "claude", "--config",
-                                      "some --event PostToolUse path.json",
+        spoof = self.routing.with_name("some --event PostToolUse path.json")
+        spoof.write_text(self.routing.read_text(encoding="utf-8"), encoding="utf-8")
+        completed = self.run_launcher("--client", "claude", "--config", str(spoof),
                                       python="definitely-not-an-interpreter")
         self.assertEqual(completed.returncode, 0, completed.stderr[-500:])
         payload = json.loads(completed.stdout)
@@ -2724,7 +2734,7 @@ class PostToolUseHookModeTests(GateCase):
     def write_config(self):
         config = self.base / "orchestration.json"
         config.write_text(json.dumps({"state_root": str(self.state),
-                                      "capacity_db": str(self.state / "capacity.sqlite3")}), encoding="utf-8")
+                                      "gate_mode": "routing", "capacity_db": str(self.state / "capacity.sqlite3")}), encoding="utf-8")
         return config
 
     def run_post(self, payload):
@@ -2812,7 +2822,7 @@ class PostToolUseInstallTests(unittest.TestCase):
         (self.home / ".codex").mkdir()
         self.config = self.base / "orchestration.json"
         self.config.write_text(json.dumps({"state_root": str(self.base / "state"),
-                                           "capacity_db": str(self.base / "state" / "capacity.sqlite3")}),
+                                           "gate_mode": "routing", "capacity_db": str(self.base / "state" / "capacity.sqlite3")}),
                                encoding="utf-8")
         self.settings = self.home / ".claude" / "settings.json"
         self.receipt_path = self.home / ".agent-bridge" / "onboarding" / "gate-installation.json"
