@@ -310,6 +310,15 @@ class TheHook(Case):
         self.assertIn("\\u00e9", damaged.read_text(encoding="utf-8"))
         self.assertEqual(gate._paths_in_broken_config(str(damaged)), [folder])
 
+    def test_a_damaged_setup_with_single_backslashes(self):
+        damaged = self.base / "damaged.json"
+        for folder in (r"C:\Users\me\state", r"C:\temp\new", r"/tmp/a\u0000b"):
+            for written in {folder, folder.replace("\\", "\\\\")}:
+                with self.subTest(written=written):
+                    damaged.write_text(f'{{"state_root": "{written}", oops', encoding="utf-8")
+                    self.assertEqual(gate._paths_in_broken_config(str(damaged)), [folder])
+                    self.assertIn(folder, gate._paths_without_config(str(self.base), str(damaged)))
+
     @unittest.skipIf(os.name == "nt", "links need rights on Windows")
     def test_a_damaged_setup_named_through_a_link(self):
         link = self.base / "link"

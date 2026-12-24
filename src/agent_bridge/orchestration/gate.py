@@ -4524,9 +4524,13 @@ def _paths_in_broken_config(config_path: str | None) -> list[str]:
     paths = []
     for field, value in found:
         try:
-            path = os.path.expanduser(json.loads(f'"{value}"', strict=False))
+            path = json.loads(f'"{value}"', strict=False)
         except ValueError:
-            continue
+            path = ""
+        if not path or any(ord(character) < 32 for character in path):
+            # A Windows path typed with single backslashes: C:\temp is not a tab.
+            path = value.replace("\\\\", "\\").replace("\\/", "/")
+        path = os.path.expanduser(path)
         if path:
             paths += [path, *(path + suffix for suffix in _SQLITE_SIDECARS if field == "capacity_db")]
     return paths
