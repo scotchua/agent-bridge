@@ -12,7 +12,8 @@ _IS_OPEN = ('nothing was sent: that chat is open, and messaging only wakes close
             'Use the SendMessage tool instead (ListAgents finds the chat by name).')
 _WAITS = {
     'open': 'That session is open. The message waits until it closes, and is dropped after 24 hours.',
-    'closed': 'That session is closed and will be woken to read the message. Any reply arrives in read_session_inbox.',
+    'closed': 'That session is closed. It is woken to read the message if wakes are on and its folder is allowed; '
+              'otherwise the message is dropped after 24 hours. Any reply arrives in read_session_inbox.',
     'unknown': 'It could not be told whether that session is open. If it is, the message waits until it closes, '
                'and is dropped after 24 hours.',
 }

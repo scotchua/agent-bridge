@@ -422,6 +422,11 @@ class IdentityBroker:
         from .registry import SessionRecord
         with self.lock:
             index, process = 1, chain[1]
+            # The look took time. What is judged and stored is what runs now.
+            now = list(self._chain(process.pid))
+            if not now or now[0] != process:
+                return self._refuse('invalid', session_id)
+            chain = [chain[0], *now]
             provider = self.providers[name]
             current = self._session_of(provider, process)
             # /resume keeps the process, and its record still names the old
@@ -821,7 +826,15 @@ class IdentityBroker:
         from .tracker import enumerate_pids
         target = self.registry.lookup_session(target_session)
         try:
-            return 'unknown' if target is None else self.session_ownership(target, enumerate_pids)
+            if target is None:
+                return 'unknown'
+            # Its own process first: another one that cannot be judged, such as
+            # a running wake, must not hide that it is open.
+            process = self.processes.get(target.provider_pid)
+            if (process is not None and process.start == target.provider_start
+                    and self._session_of(self.providers[target.provider], process) == target_session):
+                return 'open'
+            return self.session_ownership(target, enumerate_pids)
         except Exception:
             return 'unknown'
 

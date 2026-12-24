@@ -310,6 +310,12 @@ class BuiltBrokerTests(TemporaryHome):
         self.claude(10, 'target')
         self.broker.look_first = lambda path: self.host.update({10: dataclasses.replace(process(10), start='9.000000')})
         self.assertFalse(self.hook(10, 'target'))
+        for change in ({'executable': '/other/claude'}, {'cwd': '/elsewhere'}, {'argv': ('claude', '-p')}):
+            with self.subTest(change=change):
+                self.claude(10, 'target')
+                self.broker.look_first = lambda path: self.host.update({10: dataclasses.replace(process(10), **change)})
+                self.assertFalse(self.hook(10, 'target'))
+                self.assertIsNone(self.broker.registry.lookup_session('target'))
 
     def test_a_resume_is_announced_before_the_slow_look(self):
         seen = []
@@ -343,14 +349,29 @@ class BuiltBrokerTests(TemporaryHome):
         self.broker.messages.clock = lambda: now + 4 * 86400
         self.assertNotIn('not_delivered', self.broker.dispatch(21, {'action': 'read_session_inbox'}))
 
+    def test_a_running_wake_does_not_hide_an_open_chat(self):
+        self.broker.switches = None  # as if turned on
+        for pid, name in ((20, 'sender'), (30, 'target')):
+            self.claude(pid, name)
+            self.assertTrue(self.broker.dispatch(pid + 1, {'action': 'register_session'})['ok'])
+        self.host[40] = dataclasses.replace(process(40), argv=('claude', '-p'))  # a wake has no record
+        with patch('agent_bridge.session_messaging.tracker.enumerate_pids', lambda: sorted(self.host, reverse=True)):
+            answer = self.broker.dispatch(21, {'action': 'send_session_message', 'arguments': {
+                'target': 'target', 'body': 'hello', 'classification': 'synthetic', 'thread': 'x', 'kind': 'question'}})
+        self.assertIn('SendMessage', answer.get('error', ''))
+        self.assertEqual(self.broker.messages.pending_wakes(), [])
+
     @patch('agent_bridge.session_messaging.tracker.enumerate_pids', lambda: [])
     def test_a_refused_message_says_why(self):
+        self.register_closed_target()
+        with contextlib.closing(sqlite3.connect(self.broker.registry.path)) as db, db:
+            db.execute("UPDATE sessions SET opted_in=1 WHERE session_id='target'")
         self.broker.switches = None  # as if turned on
         self.claude(20, 'sender')
         self.broker.dispatch(21, {'action': 'register_session'})
         base = {'target': 'nobody', 'body': 'hello', 'classification': 'synthetic', 'thread': 'x', 'kind': 'question'}
         for change, reason in (({}, 'not signed up'), ({'kind': 'chat'}, 'kind must be'), ({'extra': '1'}, 'unknown argument'),
-                               ({'target': 'sender', 'thread': 'a b'}, 'thread takes only'), ({'body': 5}, 'body has the wrong type')):
+                               ({'target': 'target', 'thread': 'a b'}, 'thread takes only'), ({'body': 5}, 'body has the wrong type')):
             with self.subTest(change=change):
                 answer = self.broker.dispatch(21, {'action': 'send_session_message', 'arguments': {**base, **change}})
                 self.assertIn(reason, answer['error'])
