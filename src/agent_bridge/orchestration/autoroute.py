@@ -8,7 +8,7 @@ for its own route and gets it.
 
 This module is the policy. It takes what the host can observe and what the
 operator has configured, and returns one route plus one reason code. It is
-pure: no database, no filesystem writes, no subprocess, no clock of its own.
+read-only: no database, no filesystem writes, no clock of its own.
 Everything it needs is passed in, so the same inputs always give the same
 decision and a receipt can be re-derived from the inputs recorded beside it.
 
@@ -34,8 +34,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import stat
+import subprocess
 from dataclasses import dataclass, field, replace
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Mapping
 
 from .. import operator_settings
@@ -245,6 +248,34 @@ def _parse_local_first(document: object) -> LocalFirstConfig:
     return LocalFirstConfig(**kwargs)
 
 
+PROJECT_ACCESS_HINTS = {
+    "project_not_listed": "Verify the Git checkout and add its repository or parent folder to the routing policy.",
+    "route_not_allowed_for_project": "Add the requested route to this project's matching policy entry if appropriate.",
+    "classification_not_allowed_for_route": "Check this project's classification and the route's classification settings and opt-in. A linked worktree counts as client work until the project it was made from is listed too.",
+}
+
+
+@dataclass(frozen=True)
+class ProjectAccess:
+    entry: RepoPolicy = RepoPolicy()
+    rule: str = "none"
+    #: The main checkout the decision was made for.
+    project: str | None = None
+
+    def refusal(self, route: str, classifications: frozenset[str], *,
+                submitted_classification: str | None = None) -> dict[str, str]:
+        if self.rule == "none":
+            reason = "project_not_listed"
+        elif route not in self.entry.allowed_routes:
+            reason = "route_not_allowed_for_project"
+        elif (self.entry.classification not in classifications
+              or submitted_classification not in (None, self.entry.classification)):
+            reason = "classification_not_allowed_for_route"
+        else:
+            return {}
+        return {"reason": reason, "hint": PROJECT_ACCESS_HINTS[reason]}
+
+
 @dataclass(frozen=True)
 class Policy:
     """The operator's complete routing policy. Never agent-supplied.
@@ -329,16 +360,17 @@ class Policy:
     attended_apps: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: {
         "claude": ("/Applications/Claude.app",),
         "codex": ("/Applications/ChatGPT.app",)})
+    repo_roots: Mapping[Path, RepoPolicy] = field(default_factory=dict)
 
     def for_repo(self, repo: str) -> RepoPolicy:
         """The entry for ``repo``, matched on the real path, else the default."""
-        real = os.path.realpath(repo)
-        found = self.repos.get(real)
+        real = disk_path(repo)
+        found = _listed(self.repos, real)
         if found is None:
             found = self.repos.get(repo)
         if found is None:
             main = _main_worktree(real)
-            inherited = self.repos.get(main) if main else None
+            inherited = _listed(self.repos, main) if main else None
             if inherited is not None:
                 # A linked worktree (a landing or review checkout) inherits its
                 # main repository's classification and local routing, but not
@@ -346,7 +378,278 @@ class Policy:
                 # limited to the checkouts the operator named.
                 found = replace(inherited, allowed_routes=tuple(
                     route for route in inherited.allowed_routes if route == "local"))
+        else:
+            found = self._checked_label(found, Path(real))
         return found if found is not None else self.default
+
+    def for_explicit_repo(self, repo: str, *, _seen: frozenset[Any] = frozenset()) -> ProjectAccess:
+        """Resolve access for a named Git checkout.
+
+        ``_seen`` holds the checkouts already being resolved. Linked worktrees
+        can sit inside each other's main checkouts, and a loop grants nothing.
+        """
+        try:
+            real = Path(disk_path(repo))
+            main = _main_worktree(str(real))
+        except (OSError, ValueError):
+            return ProjectAccess()
+
+        identity = _identity(real)
+        if identity in _seen:
+            return ProjectAccess()
+        seen = _seen | {identity}
+        project = Path(main) if main else real
+        exact = _listed(self.repos, str(real))
+        if not (_verified_explicit_checkout(real, project)
+                or (exact is not None and main is None and _bound_gitfile(real))):
+            return ProjectAccess()
+        project_entry = _listed(self.repos, str(project))
+        if exact is not None:
+            return ProjectAccess(self._checked_label(exact, real), "exact_entry", str(project))
+        if main is not None and not _verified_explicit_checkout(project, project):
+            return ProjectAccess()
+        if project_entry is not None:
+            return ProjectAccess(project_entry, "main_checkout", str(project))
+        folder_entry = self._folder_entry(project, seen)
+        if folder_entry is not None:
+            return ProjectAccess(folder_entry, "folder_rule", str(project))
+        return ProjectAccess()
+
+    def _checked_label(self, entry: RepoPolicy, repo: Path) -> RepoPolicy:
+        """``entry`` as it counts for ``repo``, a checkout that has its own entry.
+
+        A checkout that keeps its data in another project holds that project's
+        work. Its own entry can say that this is not client work only when the
+        other project's entry says so too. Nothing else is searched: with no
+        such entry, or no way to tell whose data it is, it is client work.
+        """
+        if entry.classification not in PEER_CLASSIFICATIONS:
+            return entry
+        owner = _data_owner(repo)
+        if owner == repo:
+            return entry
+        listed = _listed(self.repos, str(owner)) if owner is not None else None
+        if listed is None or listed.classification not in PEER_CLASSIFICATIONS:
+            return replace(entry, classification="client_derived")
+        return replace(entry, classification=max(
+            entry.classification, listed.classification, key=_RESTRICTION.index))
+
+    def _folder_entry(self, project: Path, seen: frozenset[Any]) -> RepoPolicy | None:
+        """The nearest folder rule, limited by any checkout between it and ``project``.
+
+        A checkout created inside a restricted one must not regain what the
+        folder allows and the checkout around it does not.
+        """
+        if not self.repo_roots:
+            return None
+        for folder in project.parents:
+            listed = _listed(self.repo_roots, folder)
+            if listed is not None:
+                return listed
+            if not absent(folder / ".git"):
+                outer = self.for_explicit_repo(str(folder), _seen=seen)
+                rule = self._folder_entry(folder, seen)
+                if rule is None or outer.rule == "none":
+                    return None
+                return replace(
+                    rule,
+                    classification=max(rule.classification, outer.entry.classification,
+                                       key=_RESTRICTION.index),
+                    allowed_routes=tuple(route for route in rule.allowed_routes
+                                         if route in outer.entry.allowed_routes))
+        return None
+
+    def explicit_route_classifications(self, route: str,
+                                       client_derived_routes: frozenset[str]) -> frozenset[str]:
+        # Legacy opt-ins in the policy and execution config must agree.
+        enabled = "execution" in client_derived_routes
+        if enabled != ("execution" in self.client_derived_routes):
+            raise PolicyError("client_derived_routes_mismatch")
+        if route == "aider":
+            return AIDER_CLASSIFICATIONS
+        allowed = _peer_classifications(self, route, client_peer_enabled=enabled)
+        if not enabled:
+            allowed = allowed - {"client_derived"}
+        return allowed
+
+
+#: Least to most restrictive.
+_RESTRICTION = ("synthetic", "public", "internal_nonclient", "client_derived", "unclassified")
+
+
+def disk_path(path: str | os.PathLike[str]) -> str:
+    """``realpath``, in the letter case the disk itself uses.
+
+    A Mac opens ``Clients`` and ``clients`` as one folder and ``realpath``
+    keeps whichever the caller typed, so two spellings would miss each other's
+    entries. Windows already answers with the name on disk.
+    """
+    resolved = os.path.realpath(path)
+    try:
+        from fcntl import F_GETPATH, fcntl          # only a Mac has F_GETPATH
+    except ImportError:
+        return resolved
+    try:
+        handle = os.open(resolved, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return resolved
+    try:
+        name = fcntl(handle, F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
+        return os.fsdecode(name) or resolved
+    except OSError:
+        return resolved
+    finally:
+        os.close(handle)
+
+
+def _identity(path: str | os.PathLike[str]) -> Any:
+    """What the disk says ``path`` is, however it was spelled.
+
+    ``disk_path`` cannot correct every spelling: a folder may refuse to be
+    opened, and some Linux disks ignore letter case too. The device and file
+    number are the same for every spelling, and reading them needs no
+    permission on the folder itself.
+    """
+    try:
+        info = os.stat(path)
+        if info.st_ino:
+            return info.st_dev, info.st_ino
+    except PermissionError:
+        # Nothing can be learned about it, so let any spelling match.
+        return os.path.normcase(os.fspath(path)).casefold()
+    except (OSError, ValueError):
+        pass
+    return os.fspath(path)
+
+
+def absent(path: str | os.PathLike[str]) -> bool:
+    """Whether nothing is there. A place that cannot be looked at may hold something."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _is_link(path: str | os.PathLike[str]) -> bool:
+    """Whether ``path`` stands for another folder or file.
+
+    ``islink`` misses a Windows junction. The tag bit is Microsoft's mark for
+    a name that stands for another one, so a cloud-synced folder is not a link.
+    """
+    try:
+        info = os.lstat(path)
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0) & 0x20000000)
+
+
+def _same(one: str | os.PathLike[str], other: str | os.PathLike[str]) -> bool:
+    return os.fspath(one) == os.fspath(other) or _identity(one) == _identity(other)
+
+
+def _listed(entries: Mapping[Any, RepoPolicy], path: Any) -> RepoPolicy | None:
+    """The entry for the folder ``path`` is, whichever way either was spelled."""
+    found = entries.get(path)
+    if found is None and entries:
+        wanted = _identity(path)
+        found = next((entry for key, entry in entries.items() if _identity(key) == wanted), None)
+    return found
+
+
+def _stricter(one: RepoPolicy, other: RepoPolicy) -> RepoPolicy:
+    """What both of two entries for the same folder allow."""
+    def both(name: str) -> tuple[str, ...]:
+        return tuple(value for value in getattr(one, name) if value in getattr(other, name))
+
+    globs = both("mechanical_globs")
+    # No patterns means the default ones, so an empty overlap must not say that.
+    agreed = bool(globs) or not (one.mechanical_globs or other.mechanical_globs)
+    same_separator = one.extract_document_separator == other.extract_document_separator
+    return replace(
+        one, classification=max(one.classification, other.classification, key=_RESTRICTION.index),
+        mechanical_ok=one.mechanical_ok and other.mechanical_ok and agreed,
+        mechanical_globs=globs, allowed_routes=both("allowed_routes"), classify_globs=both("classify_globs"),
+        extract_globs=both("extract_globs") if same_separator else (),
+        extract_document_separator=one.extract_document_separator if same_separator else None)
+
+
+def _git_answer(repo: Path, *args: str) -> list[str]:
+    from ..execution import hostenv
+
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    git = hostenv.resolve_git(env).resolve(strict=True)
+    return os.fsdecode(subprocess.run(
+        [str(git), "--no-optional-locks", *args], cwd=repo, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, check=True, timeout=10, shell=False).stdout).splitlines()
+
+
+def _verified_explicit_checkout(repo: Path, main: Path) -> bool:
+    marker = repo / ".git"
+    common = main / ".git"
+    # Git also accepts gitfiles that point to arbitrary repositories. The
+    # linked case must already have passed the registration check above.
+    try:
+        if _is_link(marker) or _is_link(common) or not common.is_dir():
+            return False
+        top, git_common = _git_answer(repo, "rev-parse", "--show-toplevel", "--git-common-dir")
+        return _same(top, repo) and _same(repo / git_common, common)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def _data_owner(repo: Path) -> Path | None:
+    """The project whose data ``repo`` shows: itself, another one, or None if unknown.
+
+    An ordinary checkout and a submodule are their own project. A linked
+    worktree belongs to its main checkout or to its bare repository.
+    """
+    marker = repo / ".git"
+    if absent(marker):
+        return repo
+    if not _is_link(marker) and os.path.isdir(marker):
+        # Git reads the data of the project that a ``commondir`` file names.
+        return repo if absent(marker / "commondir") else None
+    main = _main_worktree(str(repo))
+    if main is not None:
+        return Path(main)
+    if not _bound_gitfile(repo):
+        return None
+    try:
+        common = repo / _git_answer(repo, "rev-parse", "--git-common-dir")[0]
+        if _git_answer(common, "rev-parse", "--is-bare-repository") == ["true"]:
+            return Path(disk_path(str(common)))
+    except (OSError, RuntimeError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+    return repo
+
+
+def _bound_gitfile(repo: Path) -> bool:
+    """Whether ``repo`` is a submodule or a bare repository's worktree.
+
+    Both keep their data elsewhere, and that data names the checkout it
+    belongs to. A gitfile whose target does not name ``repo`` proves nothing,
+    so a ``--separate-git-dir`` checkout is refused with the forged ones.
+    """
+    marker = repo / ".git"
+    try:
+        if _is_link(marker) or not marker.is_file():
+            return False
+        top, git_dir = _git_answer(repo, "rev-parse", "--show-toplevel", "--absolute-git-dir")
+        if not _same(top, repo):
+            return False
+        if not absent(os.path.join(git_dir, "gitdir")):
+            # A worktree of an ordinary checkout belongs to that project, so
+            # it must be recognized as one and never judged by itself.
+            common = repo / _git_answer(repo, "rev-parse", "--git-common-dir")[0]
+            return (_git_answer(common, "rev-parse", "--is-bare-repository") == ["true"]
+                    and _registered_worktree(git_dir, str(repo)))
+        # Git took the folder above from this setting, not from where it ran.
+        return len(_git_answer(repo, "config", "--local", "--get", "core.worktree")) == 1
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def _main_worktree(repo: str) -> str | None:
@@ -361,7 +664,7 @@ def _main_worktree(repo: str) -> str | None:
     marker = os.path.join(repo, ".git")
     # A symlinked ``.git`` could point at a registered worktree's own file and
     # pass the backlink check below from an unregistered directory.
-    if os.path.islink(marker) or not os.path.isfile(marker):
+    if _is_link(marker) or not os.path.isfile(marker):
         return None
     try:
         with open(marker, encoding="utf-8") as handle:
@@ -376,9 +679,16 @@ def _main_worktree(repo: str) -> str | None:
     gitdir = os.path.realpath(gitdir)
     worktrees = os.path.dirname(gitdir)
     dot_git = os.path.dirname(worktrees)
-    if os.path.basename(worktrees) != "worktrees" or os.path.basename(dot_git) != ".git" \
-            or not os.path.isdir(gitdir):
+    # Compared on disk, not by name: a disk that ignores letter case also
+    # accepts ``.GIT/WORKTREES``.
+    if not (os.path.isdir(gitdir) and _same(worktrees, os.path.join(dot_git, "worktrees"))
+            and _same(dot_git, os.path.join(os.path.dirname(dot_git), ".git"))):
         return None
+    return disk_path(os.path.dirname(dot_git)) if _registered_worktree(gitdir, repo) else None
+
+
+def _registered_worktree(gitdir: str, repo: str) -> bool:
+    """Whether the administrative directory ``gitdir`` was made for ``repo``."""
     # The main checkout must have registered this worktree: its
     # administrative directory's ``gitdir`` file points back at this very
     # ``.git`` file. A forged ``.git`` file borrowing another worktree's
@@ -387,7 +697,7 @@ def _main_worktree(repo: str) -> str | None:
         with open(os.path.join(gitdir, "gitdir"), encoding="utf-8") as handle:
             backlink = handle.read(4096).strip()
     except (OSError, UnicodeDecodeError):
-        return None
+        return False
     # It must name a file called .git directly inside ``repo``. A relative
     # backlink (``git worktree add --relative-paths``) is relative to the
     # administrative directory, never to this process's working directory.
@@ -395,10 +705,9 @@ def _main_worktree(repo: str) -> str | None:
     # still matches while the .git file itself is never followed.
     if backlink and not os.path.isabs(backlink):
         backlink = os.path.join(gitdir, backlink)
-    if not backlink or os.path.basename(os.path.normpath(backlink)) != ".git" \
-            or os.path.realpath(os.path.dirname(os.path.normpath(backlink))) != os.path.realpath(repo):
-        return None
-    return os.path.dirname(dot_git)
+    backlink = os.path.normpath(backlink) if backlink else ""
+    return (os.path.basename(backlink) == ".git"
+            and _same(os.path.dirname(backlink), repo))
 
 
 @dataclass(frozen=True)
@@ -816,6 +1125,7 @@ def parse_policy(document: object) -> Policy:
     if not isinstance(raw_repos, dict):
         raise PolicyError("routing policy repos must be an object")
     repos: dict[str, RepoPolicy] = {}
+    spelled: dict[Any, str] = {}
     for repo, entry in raw_repos.items():
         if not isinstance(repo, str) or not os.path.isabs(repo):
             raise PolicyError(f"routing policy repo key {repo!r} must be an absolute path")
@@ -845,7 +1155,11 @@ def parse_policy(document: object) -> Policy:
         if separator is not None and (not isinstance(separator, str) or not separator
                                       or "\n" in separator or "\r" in separator):
             raise PolicyError(f"extract_document_separator for {repo!r} must be one non-empty line")
-        repos[os.path.realpath(repo)] = RepoPolicy(
+        key = disk_path(repo)
+        # Two spellings of one folder: only what both allow, so the order in
+        # the file cannot undo a restriction.
+        key = spelled.setdefault(_identity(key), key)
+        listed = RepoPolicy(
             classification=entry.get("classification", "unclassified"),
             allowed_routes=tuple(dict.fromkeys(routes)),
             mechanical_ok=mechanical,
@@ -853,6 +1167,8 @@ def parse_policy(document: object) -> Policy:
             extract_globs=tuple(dict.fromkeys(extract_globs)),
             classify_globs=tuple(dict.fromkeys(classify_globs)),
             extract_document_separator=separator)
+        repos[key] = _stricter(repos[key], listed) if key in repos else listed
+    repo_roots = _parse_repo_roots(document.get("repo_roots", []))
     ceiling = document.get("max_local_load_ratio", DEFAULT_MAX_LOCAL_LOAD)
     if isinstance(ceiling, bool) or not isinstance(ceiling, (int, float)) or not 0 < ceiling <= 64:
         raise PolicyError("max_local_load_ratio must be a number above 0 and at most 64")
@@ -898,7 +1214,7 @@ def parse_policy(document: object) -> Policy:
     # comment: the scaffold the installer writes uses ``_comment`` and
     # ``_example`` to show the shape, and JSON has nowhere else to put them.
     unknown_top = {key for key in document
-                   if not key.startswith("_")} - {"version", "repos",
+                   if not key.startswith("_")} - {"version", "repos", "repo_roots",
                                                   "max_local_load_ratio", "prefer",
                                                   "declared_available", "local_first",
                                                   "route_classifications",
@@ -928,7 +1244,7 @@ def parse_policy(document: object) -> Policy:
             raise PolicyError(f"attended_apps.{client} must be a list of at most 16 absolute app bundle paths")
         apps[client] = tuple(dict.fromkeys(values))
     local_first = _parse_local_first(document.get("local_first", {}))
-    return Policy(repos=repos, local_classifications=LOCAL_CLASSIFICATIONS,
+    return Policy(repos=repos, repo_roots=repo_roots, local_classifications=LOCAL_CLASSIFICATIONS,
                   peer_classifications=peer_classes,
                   client_derived_routes=frozenset(client_routes),
                   route_classifications=route_classifications,
@@ -937,6 +1253,33 @@ def parse_policy(document: object) -> Policy:
                   local_first=local_first, attended_apps=apps,
                   reserved_models=tuple(dict.fromkeys(
                       m.strip().casefold() for m in reserved)))
+
+
+def _parse_repo_roots(raw: object) -> dict[Path, RepoPolicy]:
+    if not isinstance(raw, list):
+        raise PolicyError("repo_roots must be a list")
+    roots: dict[Path, RepoPolicy] = {}
+    for rule in raw:
+        if not isinstance(rule, dict) or set(rule) != {"path", "classification", "allowed_routes"}:
+            raise PolicyError("each repo_roots rule requires path, classification and allowed_routes")
+        path = rule["path"]
+        if not isinstance(path, str) or "\0" in path:
+            raise PolicyError("repo_roots path must be an absolute path")
+        expanded = Path(os.path.expanduser(path))
+        if not expanded.is_absolute():
+            raise PolicyError("repo_roots path must be an absolute path")
+        folder = Path(disk_path(expanded))
+        if folder == folder.parent or _same(folder, os.path.expanduser("~")):
+            raise PolicyError("repo_roots cannot include a filesystem root or the home folder")
+        if _listed(roots, folder) is not None:
+            raise PolicyError("repo_roots contains a duplicate folder")
+        classification, routes = rule["classification"], rule["allowed_routes"]
+        if not isinstance(classification, str) or classification not in CLASSIFICATIONS:
+            raise PolicyError("repo_roots classification must be a known classification")
+        if not isinstance(routes, list) or any(not isinstance(r, str) or r not in ROUTES for r in routes):
+            raise PolicyError("repo_roots allowed_routes must be a list of known routes")
+        roots[folder] = RepoPolicy(classification, tuple(dict.fromkeys(routes)))
+    return roots
 
 
 def reserved_model_match(model: object, reserved: tuple[str, ...]) -> str | None:

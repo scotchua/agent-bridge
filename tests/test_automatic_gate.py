@@ -2378,7 +2378,16 @@ class LinkedWorktreesInheritLocalRoutingOnly(unittest.TestCase):
         policy = autoroute.Policy(repos={
             str(self.main): autoroute.RepoPolicy("client_derived", ("local",)),
             str(self.linked): own})
-        self.assertIs(policy.for_repo(str(self.linked)), own)
+        # Its routes, that is. Work from a client project stays client work.
+        self.assertEqual(policy.for_repo(str(self.linked)),
+                         autoroute.RepoPolicy("client_derived", ("claude", "codex")))
+        # And it is never less private than the project it was made from.
+        for label in ("internal_nonclient", "public"):
+            policy = autoroute.Policy(repos={
+                str(self.main): autoroute.RepoPolicy(label, ("local",)),
+                str(self.linked): own})
+            self.assertEqual(policy.for_repo(str(self.linked)),
+                             autoroute.RepoPolicy(label, ("claude", "codex")))
 
     def test_a_forged_git_file_cannot_borrow_a_registered_worktree(self):
         forged = Path(self.temp.name) / "forged"
@@ -2387,6 +2396,9 @@ class LinkedWorktreesInheritLocalRoutingOnly(unittest.TestCase):
         (forged / ".git").write_text(admin + "\n", encoding="utf-8")
         policy = self.policy(autoroute.RepoPolicy("client_derived", ("local",), mechanical_ok=True))
         self.assertIs(policy.for_repo(str(forged)), policy.default)
+        self.assertIsNone(autoroute._main_worktree(str(forged)))
+        self.assertEqual(autoroute.Policy(repo_roots={self.main.parent: policy.repos[str(self.main)]})
+                         .for_explicit_repo(str(forged)).rule, "none")
 
     def test_a_relative_path_worktree_also_inherits(self):
         import subprocess
@@ -2398,13 +2410,22 @@ class LinkedWorktreesInheritLocalRoutingOnly(unittest.TestCase):
             self.skipTest("this git has no --relative-paths")
         entry = autoroute.RepoPolicy("client_derived", ("claude", "local"), mechanical_ok=True)
         self.assertEqual(self.policy(entry).for_repo(str(relative)).allowed_routes, ("local",))
+        self.assertEqual(self.policy(entry).for_explicit_repo(str(relative)).entry, entry)
 
     def test_a_symlinked_git_file_cannot_borrow_a_registered_worktree(self):
         forged = Path(self.temp.name) / "symlinked"
         forged.mkdir()
-        (forged / ".git").symlink_to(self.linked / ".git")
+        try:
+            (forged / ".git").symlink_to(self.linked / ".git")
+        except OSError:
+            if os.name == "nt":
+                self.skipTest("file symlinks unavailable")
+            raise
         policy = self.policy(autoroute.RepoPolicy("client_derived", ("local",), mechanical_ok=True))
         self.assertIs(policy.for_repo(str(forged)), policy.default)
+        self.assertIsNone(autoroute._main_worktree(str(forged)))
+        self.assertEqual(autoroute.Policy(repo_roots={self.main.parent: policy.repos[str(self.main)]})
+                         .for_explicit_repo(str(forged)).rule, "none")
 
     def test_a_git_file_naming_an_unregistered_worktree_is_refused(self):
         forged = Path(self.temp.name) / "unregistered"
@@ -2413,6 +2434,9 @@ class LinkedWorktreesInheritLocalRoutingOnly(unittest.TestCase):
                                      encoding="utf-8")
         policy = self.policy(autoroute.RepoPolicy("client_derived", ("local",), mechanical_ok=True))
         self.assertIs(policy.for_repo(str(forged)), policy.default)
+        self.assertIsNone(autoroute._main_worktree(str(forged)))
+        self.assertEqual(autoroute.Policy(repo_roots={self.main.parent: policy.repos[str(self.main)]})
+                         .for_explicit_repo(str(forged)).rule, "none")
 
     def test_a_malformed_git_file_falls_back_to_the_default(self):
         fake = Path(self.temp.name) / "fake"

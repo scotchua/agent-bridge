@@ -31,6 +31,13 @@ def active_in(directory):
 
 
 class OnboardingTests(unittest.TestCase):
+    def test_routing_policy_scaffold_offers_gemini(self):
+        scaffold = json.loads(onboard._routing_policy_scaffold())
+        example = next(iter(scaffold["_example"].values()))
+        self.assertEqual(example["allowed_routes"], ["claude", "codex", "gemini"])
+        self.assertIn("allowed_routes: claude, codex, gemini", " ".join(scaffold["_comment"]))
+        self.assertEqual(scaffold["repos"], {})
+
     def test_shared_instructions_state_the_digest_rule_before_the_local_worker(self):
         """A rule to follow, not a claim that a hook enforces it: by default none does."""
         text = onboard._shared_instructions(answers())

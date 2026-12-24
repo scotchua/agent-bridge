@@ -244,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
             model_reserved=autoroute.model_reserved_for(str(cfg.state_root)),
             state_root=str(cfg.state_root),
             model_catalog=drift.admission_model_catalog(),
-            client_derived_routes=cfg.client_derived_routes,
+            client_derived_routes=cfg.legacy_client_derived_routes,
             stage_router=router, jobs_per_provider=cfg.execution_jobs_per_provider)
     # The same protected list the delegation-first hook computes, so
     # work_digest_file refuses a target the hook would also refuse to write:

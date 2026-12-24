@@ -366,7 +366,8 @@ class Workflow(unittest.TestCase):
             claude=ROOT / "src/agent_bridge/execution/claude_task.py",
             python=Path(os.path.realpath(sys.executable)),
             claude_config_dir=self.lane_claude_store)),
-            recover_interrupted=False, model_reserved=reserve_nothing)
+            recover_interrupted=False, model_reserved=reserve_nothing,
+            state_root=str(self.state))
 
     def drain_execution(self, expected=1):
         """Run the worker's own loop body against the real harnesses.

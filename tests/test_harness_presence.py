@@ -12,6 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import operator_isolation  # noqa: E402,F401
+from git_fixture import make_git_repo
 
 from agent_bridge.capacity_router import (
     BROKER_PROBE_SOURCE, HARNESS_PROBE_FRESHNESS_SECONDS, PRESENCE_SOURCE,
@@ -273,8 +274,7 @@ class HarnessPresenceTests(unittest.TestCase):
                                     status=mock.Mock(), result=mock.Mock())
         state = self.root / "state"
         state.mkdir()
-        repo = str(self.root / "repo")
-        Path(repo).mkdir()
+        repo = str(make_git_repo(self.root / "repo"))
         policy_path = Path(autoroute.policy_path(str(state)))
         policy_path.parent.mkdir()
         policy_path.write_text(json.dumps({

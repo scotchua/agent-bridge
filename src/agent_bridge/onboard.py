@@ -1258,15 +1258,15 @@ def _routing_policy_scaffold() -> bytes:
             "The operator's routing policy. The gate reads it; no assistant "
             "can change it through a covered tool.",
             "A repository with no entry here is RETAINED by whichever "
-            "assistant is working, and never dispatched. Add an entry to make "
-            "a repository eligible.",
+            "assistant is working for automatic hand-offs. For explicit dispatch, "
+            "you can also classify projects under a folder with repo_roots.",
             "classification: synthetic | public | internal_nonclient | client_derived. "
             "client_derived is retained unless the operator settings file "
             "(operator-settings.json in the state home) lists execution under "
             "client_derived_routes.",
-            "allowed_routes: any of claude, codex, local. There is no paid "
-            "API route and none can be added here.",
-            "prefer: empty means no preference, so when both providers are "
+            "allowed_routes: claude, codex, gemini or local. The aider paid "
+            "route is available for explicit non-client implementation only.",
+            "prefer: empty means no preference, so when peer providers are "
             "eligible the work goes to the peer. Name a route here to keep "
             "work with it instead.",
             "declared_available: the routes installed on this machine. This "
@@ -1288,7 +1288,7 @@ def _routing_policy_scaffold() -> bytes:
         "_example": {
             "/absolute/path/to/a/repository": {
                 "classification": "internal_nonclient",
-                "allowed_routes": ["claude", "codex"],
+                "allowed_routes": ["claude", "codex", "gemini"],
                 "mechanical_ok": False,
                 "mechanical_globs": ["**/*.log", "test-output/**"],
             }

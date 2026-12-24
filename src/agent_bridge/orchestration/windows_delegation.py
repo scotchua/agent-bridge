@@ -431,6 +431,8 @@ def _pack_directory(archive: tarfile.TarFile, boundary: _PackRoot,
     except OSError as exc:
         raise DelegationRefused("workspace_unreadable", type(exc).__name__) from exc
     for entry in entries:
+        if entry.name == ".git":
+            continue  # a file in a linked worktree, naming a folder on this computer
         try:
             info = entry.stat(follow_symlinks=False)
         except OSError:

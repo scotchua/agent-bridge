@@ -422,12 +422,12 @@ class ReaderAgreementTests(StateCase):
             document["client_derived_routes"] = policy_legacy
         policy = autoroute.parse_policy(document)
         queue = ExecutionQueue(self.root / "queue", None, model_reserved=reserve_nothing,
-                               client_derived_routes=orchestration.client_derived_routes)
+                               client_derived_routes=orchestration.legacy_client_derived_routes)
         found = {
             "broker_config": cfg.client_derived_routes,
             "orchestration_config": orchestration.client_derived_routes,
             "routing_policy": policy.client_derived_routes,
-            "execution_queue": queue.client_derived_routes,
+            "execution_queue": operator_settings.client_derived_routes(legacy=[queue.client_derived_routes]),
         }
         # Derived behavior, not just the stored set.
         found["peer_classifications"] = frozenset(
@@ -464,6 +464,20 @@ class ReaderAgreementTests(StateCase):
             self.assertEqual(found[name], frozenset({"peer", "execution"}), name)
         self.assertIn("client_derived",
                       orchestration_mcp._execution_route_classifications(policy, queue))
+
+    def test_a_file_removed_after_startup_leaves_nothing_behind(self):
+        for policy_legacy in (None, ["execution"]):
+            path = self.write({"version": 1, "client_derived_routes": ["execution"]})
+            _, _, queue = self.readers(policy_legacy=policy_legacy)
+            Path(path or operator_settings.settings_path()).unlink()
+            _, policy, _ = self.readers(policy_legacy=policy_legacy)
+            with self.subTest(policy_legacy=policy_legacy):
+                if policy_legacy:
+                    with self.assertRaisesRegex(Exception, "client_derived_routes_mismatch"):
+                        orchestration_mcp._execution_route_classifications(policy, queue)
+                else:
+                    self.assertNotIn("client_derived",
+                                     orchestration_mcp._execution_route_classifications(policy, queue))
 
     def test_lone_legacy_execution_opt_in_still_refuses_loudly(self):
         # The mismatch guard is kept for the legacy fallback only.

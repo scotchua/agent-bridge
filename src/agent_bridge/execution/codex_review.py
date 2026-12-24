@@ -110,8 +110,9 @@ def _review_command(codex_bin: Path, model: str | None, effort: str | None,
 
 
 def _text_diff(repo: Path, review: Mapping[str, Any], env: dict[str, str]) -> tuple[bytes, list[str]]:
-    """Use Git's own binary classification, including renames and copies."""
-    diff_args = ("-c", "core.quotePath=true", "-c", "diff.suppressBlankEmpty=false",
+    """Use Git's own binary classification, including renames and copies. A PDF is always binary."""
+    diff_args = ("-c", f"core.attributesFile={Path(__file__).with_name('review_attributes')}",
+                 "-c", "core.quotePath=true", "-c", "diff.suppressBlankEmpty=false",
                  "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short",
                  "--src-prefix=a/", "--dst-prefix=b/", "--line-prefix=",
                  "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ")

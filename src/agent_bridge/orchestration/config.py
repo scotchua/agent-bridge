@@ -68,6 +68,9 @@ class OrchestrationConfig:
     client_data_health_timeout_seconds: float = 30.0
     client_data_health_record: Path | None = None
     client_derived_routes: frozenset[str] = frozenset()
+    #: What this file itself says. A process that runs for days passes this on
+    #: and reads the operator's own settings file each time it matters.
+    legacy_client_derived_routes: frozenset[str] = frozenset()
     # Explicit operator activation for the certified pilot.  The installed
     # backend remains summarize-only unless this list names a pilot task.
     gemma_pilot_tasks: tuple[str, ...] = ()
@@ -356,6 +359,7 @@ def load(path: str | Path) -> OrchestrationConfig:
         python_executable=execution_paths[3],
         claude_config_dir=claude_config_dir,
         client_derived_routes=operator_settings.client_derived_routes(legacy=[client_routes]),
+        legacy_client_derived_routes=frozenset(client_routes),
         worktree_prune_roots=prune_roots,
         gate_mode=gate_mode,
         **windows_paths,

@@ -96,6 +96,12 @@ class BaselineTests(PackingTestCase):
         members = self._members()
         self.assertEqual(members["inside.txt"], b"in-repo content")
 
+    def test_a_linked_worktrees_git_file_is_not_packed(self):
+        (self.repo / "nested").mkdir()
+        for folder in (self.repo, self.repo / "nested"):
+            (folder / ".git").write_text("gitdir: ../elsewhere\n", encoding="utf-8")
+        self.assertEqual(set(self._members()), {"inside.txt"})
+
     def test_the_archive_is_deterministic(self):
         first, _ = wd.pack_workspace(self.repo)
         second, _ = wd.pack_workspace(self.repo)

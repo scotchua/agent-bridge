@@ -47,7 +47,7 @@ from agent_bridge.bounded_capture import capture_process
 from ..execution import claude_config, gemini_sessions, slot_home, verify_policy
 from . import autoroute
 from ..execution import job_source
-from .. import runner, store
+from .. import operator_settings, runner, store
 from .. import claude_token, config as bridge_config, send_binding, model_resolver, model_rejection_memory
 from ..rulebook import attach as rulebook_attach
 from ..capacity_router import MAX_QUEUED_JOB_AGE_SECONDS, RoutingError, StageRouter
@@ -66,7 +66,8 @@ PROVIDERS_FOR_CALLER = {
 }
 EXECUTION_PROVIDERS = ("claude", "codex", "gemini", "aider")
 BRIEF_SNAPSHOT = "brief.snapshot"
-WAIT_AT_LAUNCH = frozenset({"execution_stage_ledger_unavailable", "active_session_conflict"})
+WAIT_AT_LAUNCH = frozenset({"execution_stage_ledger_unavailable", "active_session_conflict",
+                            "project_policy_unavailable"})
 LAUNCH_RETRY_SECONDS = 60
 # The stage ledger is shared, so a short outage is retried soon and in order.
 # After this many tries the job steps aside like any other that cannot launch.
@@ -108,10 +109,12 @@ class ExecutionAdmissionError(ValueError):
     """A dispatch request does not satisfy the execution-lane contract."""
 
     def __init__(self, reason: str, *, suggested_model: str | None = None,
-                 details: dict[str, Any] | None = None):
+                 details: dict[str, Any] | None = None,
+                 project_refusal: dict[str, str] | None = None):
         super().__init__(reason)
         self.suggested_model = suggested_model
         self.details = details
+        self.project_refusal = project_refusal
 
 
 def _work_profile(kind: str, value: object = _OMITTED) -> dict[str, str]:
@@ -642,7 +645,8 @@ class SubprocessHarnessExecutor:
         if provider == "gemini":
             for domain in self.harnesses.gemini_allowed_account_domains:
                 argv += ["--allowed-account-domain", domain]
-        if ("execution" in self.client_derived_routes and provider != "aider"
+        if ("execution" in operator_settings.client_derived_routes(legacy=[self.client_derived_routes])
+                and provider != "aider"
                 and (not is_review or request["classification"] == CLIENT_DERIVED)):
             argv += ["--client-derived-routes", "execution"]
         if request.get("exception_id") is not None and not is_review:
@@ -1667,6 +1671,50 @@ class ExecutionQueue:
         except Exception as exc:
             raise ExecutionAdmissionError("execution_stage_ledger_unavailable") from exc
 
+    def _project_access(self, provider: str, repo: str, classification: str) -> str | None:
+        """Refuse a project the policy does not allow, else name its main checkout."""
+        # Configured dispatchers must see the deny-by-default policy even
+        # when the file is missing. Standalone queues also use state_root
+        # for model selection and session metadata.
+        if not self._resolver_state_root or not (
+                self._stage_router is not None or self._require_stage_binding
+                or not autoroute.absent(autoroute.policy_path(self._resolver_state_root))):
+            return None
+        try:
+            policy = autoroute.load_policy(self._resolver_state_root)
+        except (OSError, ValueError) as exc:
+            raise ExecutionAdmissionError("classification_not_eligible") from exc
+        # Read now, like the policy above. A value kept from startup would
+        # disagree with it after every change until the next restart.
+        setting = operator_settings.resolve(legacy=[self.client_derived_routes])
+        if setting.fail_closed and classification == CLIENT_DERIVED:
+            raise ExecutionAdmissionError("project_policy_unavailable")
+        access = policy.for_explicit_repo(repo)
+        try:
+            allowed = policy.explicit_route_classifications(provider, setting.routes)
+        except autoroute.PolicyError as exc:
+            raise ExecutionAdmissionError(str(exc)) from exc
+        refusal = access.refusal(provider, allowed, submitted_classification=classification)
+        if refusal:
+            raise ExecutionAdmissionError("classification_not_eligible", project_refusal=refusal)
+        return access.project
+
+    def _recheck_project_access(self, request: Mapping[str, Any]) -> None:
+        """Apply the policy again before anything is sent; a job can wait for hours."""
+        repo, project = request["repo"], request.get("access_project")
+        if project is not None and "base_commit" in request and autoroute.absent(repo):
+            # The job works from its own pinned copy, so a worktree removed
+            # since then is fine. Its project must still be allowed.
+            repo = project
+        try:
+            current = self._project_access(request["provider"], repo, request["classification"])
+        except ExecutionAdmissionError as exc:
+            # Settings that cannot be read, or are half changed, decide nothing.
+            raise ExecutionAdmissionError(
+                "project_access_changed" if exc.project_refusal else "project_policy_unavailable") from exc
+        if project is not None and current != project:
+            raise ExecutionAdmissionError("project_access_changed")
+
     def _publish_job(self, directory: Path, request: dict, receipt: dict) -> None:
         try:
             admission = (self._stage_router.execution_admission(
@@ -1717,31 +1765,23 @@ class ExecutionQueue:
                 raise ExecutionAdmissionError("review_request_invalid")
             if author_provider == provider:
                 raise ExecutionAdmissionError("review_direction_invalid")
+        repo_path, brief_path = Path(repo), Path(brief)
+        if not repo_path.is_absolute() or not brief_path.is_absolute():
+            raise ExecutionAdmissionError("repo_and_brief_must_be_absolute")
+        # Bind the request to the resolved checkout so a later change to a
+        # caller's symlink cannot redirect the worker to a different checkout.
+        repo_path = Path(autoroute.disk_path(repo_path))
+        access_project = self._project_access(provider, str(repo_path), classification)
+        if not repo_path.is_dir() or not (repo_path / ".git").exists():
+            raise ExecutionAdmissionError("repo_invalid")
         if (classification not in ALLOWED_CLASSIFICATIONS
                 and not (classification == CLIENT_DERIVED
-                         and "execution" in self.client_derived_routes)):
+                         and "execution" in operator_settings.client_derived_routes(
+                             legacy=[self.client_derived_routes]))):
             raise ExecutionAdmissionError("classification_not_eligible")
         if (kind == "review" and classification == CLIENT_DERIVED
                 and client_derived_admitted is not True):
             raise ExecutionAdmissionError("client_derived_dispatch_not_admitted")
-        repo_path, brief_path = Path(repo), Path(brief)
-        if not repo_path.is_absolute() or not brief_path.is_absolute():
-            raise ExecutionAdmissionError("repo_and_brief_must_be_absolute")
-        if not repo_path.is_dir() or not (repo_path / ".git").exists():
-            raise ExecutionAdmissionError("repo_invalid")
-        # Resolved once, now, to the concrete directory: the value stored
-        # below is what run_once() eventually hands the harness subprocess as
-        # its cwd, on its own separate schedule well after this call returns.
-        # An adversarial review found that leaving repo unresolved let a
-        # caller point it through a symlink, get admitted (and classified)
-        # against the approved target, then repoint the symlink before the
-        # worker actually ran -- the classification check the caller went
-        # through (autoroute.Policy.for_repo, upstream in mcp.py) already
-        # resolves through realpath for this exact reason; resolving here too
-        # means both decisions name the same concrete directory, one an
-        # after-the-fact symlink swap cannot redirect. The brief is copied
-        # from the bytes read here and hashed for the launch-time check.
-        repo_path = Path(os.path.realpath(repo_path))
         if not brief_path.is_file() or brief_path.is_symlink():
             raise ExecutionAdmissionError("brief_invalid")
         brief_bytes = brief_path.read_bytes()
@@ -1783,16 +1823,6 @@ class ExecutionQueue:
         effort = self._clean_text(effort, "effort")
         profile = _work_profile(kind, work_profile)
         profile_key = f"{profile['kind']}.{profile['difficulty']}"
-        if provider == "gemini":
-            if self._resolver_state_root and (
-                    self._require_stage_binding
-                    or (Path(self._resolver_state_root) / "routing" / "routing-policy.json").is_file()):
-                try:
-                    policy = autoroute.load_policy(self._resolver_state_root)
-                except (OSError, ValueError, autoroute.PolicyError) as exc:
-                    raise ExecutionAdmissionError("classification_not_eligible") from exc
-                if provider not in policy.for_repo(str(repo_path)).allowed_routes:
-                    raise ExecutionAdmissionError("classification_not_eligible")
         requested_effort = effort
         replay = None
         if idempotency_key and model == "auto":
@@ -1955,7 +1985,7 @@ class ExecutionQueue:
             if rec_repo_real != str(repo_path.resolve()) or rec_cls != classification:
                 raise ExecutionAdmissionError("resume_session_mismatch")
         # Keep the checked facts separate from the caller's idempotency identity.
-        resume_metadata = {}
+        resume_metadata = {} if access_project is None else {"access_project": access_project}
         if resume_session_id is not None:
             origin = parent_receipt if inherited_from_parent else recorded
             resume_slot = origin.get("provider_slot", 1)
@@ -2092,6 +2122,8 @@ class ExecutionQueue:
                 # must not be attached to a job pinned at another.
                 if policy_commit is not None and manifest["commit"] != policy_commit:
                     raise ExecutionAdmissionError("base_moved_during_admission")
+                if self._project_access(provider, str(repo_path), classification) != access_project:
+                    raise ExecutionAdmissionError("project_access_changed")
                 store.atomic_write_bytes(str(directory / BRIEF_SNAPSHOT), brief_bytes)
                 request = {"schema": 1, "job_id": job_id, **identity, **resume_metadata,
                            "brief_snapshot": BRIEF_SNAPSHOT,
@@ -2231,7 +2263,8 @@ class ExecutionQueue:
                 worker = self.worker_state()
                 if worker == "draining":
                     reason = "draining"
-                elif receipt.get("waiting_on_dependency") or receipt.get("launch_wait_reason") == "execution_stage_ledger_unavailable":
+                elif receipt.get("waiting_on_dependency") or receipt.get("launch_wait_reason") in {
+                        "execution_stage_ledger_unavailable", "project_policy_unavailable"}:
                     reason = "dependency_hold"
                 elif receipt.get("launch_wait_reason") == "active_session_conflict":
                     reason = "active_session_conflict"
@@ -2662,6 +2695,7 @@ class ExecutionQueue:
         attempt = receipt.get("resume_count", 0)
 
         def before_spawn() -> None:
+            self._recheck_project_access(request)
             self._require_live_stage_binding(request, launch=True)
             _append_step(selected, "stage_rechecked", "commit", self.clock(), attempt)
 
@@ -2781,6 +2815,9 @@ class ExecutionQueue:
                 raise
             _clear_scratch(selected)
             reason = str(exc)
+            if reason == "reservation_policy_check_failed":
+                # The same unreadable policy file, met by an earlier check.
+                reason = "project_policy_unavailable"
             if (not claim.launch_started and isinstance(exc, ExecutionAdmissionError)
                     and reason in WAIT_AT_LAUNCH and not any(
                         step.get("step") == STEP_PROVIDER_SPAWNED and step.get("phase") == "begin"
