@@ -89,7 +89,8 @@ class LifecycleTests(unittest.TestCase):
         self.p.find = find
         # Without a stored run, as after an upgrade, nothing tells of a restart.
         for runs, released in ((('one', 'one'), False), (('one', 'two'), True), (('one', 'two', 'two'), True),
-                               (('one', 'two', 'three'), True), ((None, 'one'), False), ((None, None), False)):
+                               (('one', 'two', 'three'), True), ((None, 'one'), False), ((None, None), False),
+                               (('one', None, 'two'), False)):
             with self.subTest(runs=runs):
                 used = []
                 def again(run):
@@ -108,6 +109,22 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(self.l.active_wakes('s'), [] if released else ['w'])
                 self.assertEqual(used, [])  # it never got the message
                 self.assertEqual(self.l.acquire('s', 'next'), released)
+
+    def test_a_wake_of_an_unnamed_run_is_not_an_earlier_runs(self):
+        """The run could not be told once, after an earlier one was stored."""
+        self.p.survives = True
+        for run in ('one', None, 'two'):
+            self.l.close()
+            self.l = Lifecycle(self.path/'unnamed', self.audit, self.p, self.b, run=run)
+            self.addCleanup(self.l.close)
+            if run is None:
+                self.assertTrue(self.l.acquire('s', 'w'))
+                self.l.running('w')
+                self.assertTrue(self.l.launching('w', 'claude', True))
+                self.l.spawning('w')
+                self.l.launched('w')
+        self.assertEqual(self.l.active_wakes('s'), ['w'])
+        self.assertFalse(self.l.acquire('s', 'next'))
 
     def test_what_has_the_numbers_after_a_restart_is_not_the_wake(self):
         self.p.survives = True

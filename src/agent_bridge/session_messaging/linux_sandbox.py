@@ -98,10 +98,11 @@ def problem(run=subprocess.run):
 
 
 def _namespace(pid):
-    """The number of the process-number space a process is in, or None."""
+    """The number of the process-number space a process is in, or None where
+    it is gone or another account's. Any other failure tells nothing."""
     try:
         return int(os.readlink(f'/proc/{pid}/ns/pid').removeprefix('pid:[').removesuffix(']'))
-    except (OSError, ValueError):
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
         return None
 
 
@@ -114,12 +115,14 @@ def _boot():
 
 
 def _start(pid):
+    """When a process started, or None once it has ended. Any other failure,
+    as when no more files can be opened, does not mean that it has."""
     try:
         fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
         # An ended process keeps its number until it is collected. One whose
         # main thread alone has ended also reads Z, and still runs.
         return None if fields[0] == 'X' or (fields[0] == 'Z' and fields[17] == '1') else fields[19]
-    except (OSError, IndexError):
+    except (FileNotFoundError, ProcessLookupError):
         return None
 
 

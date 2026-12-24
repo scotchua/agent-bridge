@@ -699,6 +699,21 @@ class WatchTests(CheckCase):
         self.assertFalse(self.holds())
         self.assertEqual(len(self.calls), 3)
 
+    def test_a_retry_that_cannot_run_waits_too(self):
+        class Silent(Good):
+            def wake(lab, scenario):
+                return {**super().wake(scenario), 'requests': []}
+        now = [time.time()]
+        self.watch.clock = lambda: now[0]
+        self.lab = Silent
+        self.assertTrue(self.holds())
+        tries = []
+        self.watch.run = lambda cfg, **options: tries.append(1) or 1 / 0
+        for later, count in ((1000, 1), (1, 1), (1, 1), (600, 1), (400, 2)):
+            now[0] += later
+            self.assertTrue(self.holds())
+            self.assertEqual(len(tries), count)
+
     def test_a_check_that_raises_is_not_retried(self):
         self.watch.run = lambda cfg, **options: self.calls.append(1) or 1 / 0
         for _ in range(3):

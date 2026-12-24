@@ -71,6 +71,9 @@ class Registry:
             # Kept here so the listener and the delivery worker both see it.
             db.execute('CREATE TABLE IF NOT EXISTS announcements (provider_pid INTEGER PRIMARY KEY, provider TEXT, session_id TEXT, hook_pid INTEGER, provider_start TEXT, announced REAL)')
             db.execute('CREATE TABLE IF NOT EXISTS registry_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            if run is None:
+                # Rows of this unnamed run must not count as an earlier one's.
+                db.execute("DELETE FROM registry_meta WHERE key='run'")
         if run is not None:
             self._begin_run(run)
 

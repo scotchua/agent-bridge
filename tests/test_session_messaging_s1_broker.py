@@ -127,6 +127,17 @@ class BrokerTests(unittest.TestCase):
         self.assertIsNotNone(updated.lookup_caller(1))
         self.assertEqual(len(updated.announcements()), 1)
 
+    def test_a_row_of_an_unnamed_run_is_not_an_earlier_runs(self):
+        open_registry = lambda run: Registry(self.registry.path, self.audit, process_info=self.registry.process_info,
+                                             providers=self.registry.providers, run=run)
+        open_registry('first')
+        open_registry(None)
+        self.assertTrue(self.broker.start_hook(2, 'one'))
+        self.registry.announce(Announcement('third', 'two', 1, 2, 'a', 5.0))
+        later = open_registry('second')
+        self.assertIsNotNone(later.lookup_caller(1))
+        self.assertEqual(len(later.announcements()), 1)
+
     def test_after_a_restart_no_row_is_a_live_process(self):
         path, info = self.registry.path, self.registry.process_info
         open_registry = lambda run: Registry(path, self.audit, process_info=info, providers=self.registry.providers, run=run)

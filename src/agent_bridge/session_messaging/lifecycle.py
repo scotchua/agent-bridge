@@ -223,6 +223,9 @@ class Lifecycle:
                 if last is not None:
                     db.execute(f'INSERT OR IGNORE INTO earlier_run_wakes {active}')
                 db.execute("INSERT OR REPLACE INTO lifecycle_meta VALUES ('run', ?)", (run,))
+            elif run is None:
+                # Wakes of this unnamed run must not count as an earlier one's.
+                db.execute("DELETE FROM lifecycle_meta WHERE key='run'")
             self._before = frozenset(row[0] for row in db.execute('SELECT wake FROM earlier_run_wakes'))
         self.recover()
 

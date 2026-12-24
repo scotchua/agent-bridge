@@ -310,11 +310,13 @@ class WakeProcessTree:
 
     def _over(self, pid, wake):
         """Whether what has an unreadable number cannot be a running process of
-        this wake: it has exited and runs nothing, or the system says it is
-        outside the wake's sandbox, which no process of the wake can leave."""
+        this wake: it has exited and runs nothing, or the system lists all of
+        the wake's processes and it is not one. Only a Windows job lists the
+        process we started too; on Linux that one is outside the sandbox."""
         try:
             return (self.table.is_zombie(pid) is True
-                    or (self._contained(wake) and self.marker_source.matches(pid, self.markers[wake]) is False))
+                    or (self.marker_source.kernel and self._contained(wake)
+                        and self.marker_source.matches(pid, self.markers[wake]) is False))
         except Exception:
             return False
 

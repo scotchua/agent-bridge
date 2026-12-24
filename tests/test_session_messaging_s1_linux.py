@@ -394,8 +394,25 @@ class EarlierRunTests(unittest.TestCase):
             self.assertEqual(pids(), [70, 71])
             contained[0] = True
             self.assertEqual(pids(), [])
+            source.kernel = False  # Linux: what we started is outside its own sandbox
+            self.assertEqual(pids(), [70, 71])
+            self.assertFalse(tree.confirm_none_survive('w'))
+            source.kernel = True
             for answer[0] in (None, True):
                 self.assertEqual(pids(), [70, 71])
+
+    def test_running_out_of_files_does_not_mean_a_sandbox_ended(self):
+        name = json.dumps([72, '501', 9, 'this run'])
+        with patch.object(linux_sandbox, '_boot', lambda: 'this run'), \
+                patch.object(linux_sandbox.os, 'readlink', lambda path: 'pid:[9]'):
+            for number, gone in ((errno.EMFILE, False), (errno.ENFILE, False), (errno.ENOENT, True), (errno.ESRCH, True)):
+                with self.subTest(number=number), patch.object(linux_sandbox.Path, 'read_text',
+                                                               side_effect=OSError(number, 'no')):
+                    if gone:
+                        self.assertFalse(linux_sandbox.contains(name, 73))
+                    else:
+                        with self.assertRaises(OSError):
+                            linux_sandbox.contains(name, 73)
 
     def test_a_number_that_is_now_another_programs_thread_is_nothing_to_stop(self):
         name = json.dumps([72, '501', 9, 'this run'])

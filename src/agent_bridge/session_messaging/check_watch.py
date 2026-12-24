@@ -21,6 +21,7 @@ class Watch:
         self.say, self.home, self.clock = say, home, clock
         self.run = run
         self.thread = None
+        self.last = None  # when a check was last started here
         # Each attempt made, and the stored result it left. The same attempt is
         # made again only once something else has stored another result.
         self.tried = {}
@@ -59,8 +60,10 @@ class Watch:
         again = False
         if same and not result['passed']:
             at = result.get('checked_at')
+            # A check that could not run stores nothing, so both times count.
             again = (result.get('sign_in') is True and type(at) is int
-                     and not 0 <= self.clock() - at < SIGN_IN_RETRY)
+                     and not any(0 <= self.clock() - then < SIGN_IN_RETRY
+                                 for then in (at, self.last) if then is not None))
             if not again:
                 return True
         # A folder that is missing cannot be covered, and may appear later.
@@ -75,6 +78,7 @@ class Watch:
         return True
 
     def _start(self, cfg, folder, root, attempt):
+        self.last = self.clock()
         run = self.run
         if run is None:
             from .safety_check import run
