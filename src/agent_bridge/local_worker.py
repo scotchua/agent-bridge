@@ -331,14 +331,16 @@ class LocalWorkerServer:
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
     def _stop_request(self) -> None:
-        """End the request in progress. Ollama stops working when its caller hangs up."""
-        with self._lock:
-            self._stopped = True
-            if self._socket is not None:
-                try:
-                    self._socket.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass  # it had already ended
+        """End the request in progress. Ollama stops working when its caller hangs up.
+
+        The caller holds ``_lock``, so the request cannot change to the next one first.
+        """
+        self._stopped = True
+        if self._socket is not None:
+            try:
+                self._socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # it had already ended
 
     def serve(self, stdin: Any = None, stdout: Any = None) -> int:
         """Answer messages until the input ends.
@@ -350,9 +352,9 @@ class LocalWorkerServer:
         stdout = stdout or sys.stdout
         calls: queue.Queue[Any] = queue.Queue()
         writing, caller_gone = threading.Lock(), threading.Event()
-        waiting: set[str] = set()    # calls not yet answered, by JSON id
-        cancelled: set[str] = set()  # those the caller has given up on
-        running: list[str] = []      # the one in progress, if any
+        # One record per call, not per id: a caller may use an id again.
+        unanswered: list[dict[str, Any]] = []
+        running: list[dict[str, Any]] = []  # the one in progress, if any
 
         def write(response: dict[str, Any]) -> None:
             with writing:
@@ -363,22 +365,25 @@ class LocalWorkerServer:
                     stdout.flush()
                 except OSError:
                     caller_gone.set()
+                    with self._lock:
+                        self._stop_request()  # nobody is left to answer
                     try:  # so the interpreter's own flush at exit stays quiet
-                        os.dup2(os.open(os.devnull, os.O_WRONLY), stdout.fileno())
+                        with open(os.devnull, "wb") as nowhere:
+                            os.dup2(nowhere.fileno(), stdout.fileno())
                     except (OSError, ValueError, AttributeError):
                         pass
 
         def run_calls() -> None:
             while True:
-                message = calls.get()
-                if message is None:
+                call = calls.get()
+                if call is None:
                     return
-                key = json.dumps(message["id"])
+                message = call["message"]
                 with self._lock:
-                    skip = key in cancelled or caller_gone.is_set()
+                    skip = call["cancelled"] or caller_gone.is_set()
                     self._stopped = False
                     if not skip:
-                        running.append(key)
+                        running.append(call)
                 response = None
                 if not skip:
                     try:
@@ -387,22 +392,20 @@ class LocalWorkerServer:
                         response = self._error(message["id"], -32603, "internal error")
                 with self._lock:
                     running.clear()
-                    waiting.discard(key)
-                    if key in cancelled:
-                        cancelled.discard(key)
+                    unanswered[:] = [other for other in unanswered if other is not call]
+                    if call["cancelled"]:
                         response = None
                 if response is not None:
                     write(response)
 
         def cancel(params: Any) -> None:
-            key = json.dumps(params.get("requestId") if isinstance(params, dict) else None)
+            wanted = json.dumps(params.get("requestId") if isinstance(params, dict) else None)
             with self._lock:
-                if key not in waiting:
-                    return
-                cancelled.add(key)
-                in_progress = key in running
-            if in_progress:
-                self._stop_request()
+                for call in unanswered:
+                    if json.dumps(call["message"]["id"]) == wanted:
+                        call["cancelled"] = True
+                        if any(call is other for other in running):
+                            self._stop_request()
 
         caller = threading.Thread(target=run_calls, daemon=True)
         caller.start()
@@ -425,9 +428,10 @@ class LocalWorkerServer:
                     cancel(message.get("params"))
                     continue
                 if method == "tools/call" and message.get("id") is not None:
+                    call = {"message": message, "cancelled": False}
                     with self._lock:
-                        waiting.add(json.dumps(message["id"]))
-                    calls.put(message)
+                        unanswered.append(call)
+                    calls.put(call)
                     continue
                 response = self.handle(message)
             if response is not None:

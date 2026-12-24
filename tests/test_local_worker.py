@@ -157,7 +157,8 @@ class LocalWorkerTests(unittest.TestCase):
                 "task": "summary", "text": "synthetic", "instructions": "One line.",
                 "source_classification": "synthetic", "purpose": "test", "caller": "claude"}}}) + "\n"
 
-    def test_a_cancelled_request_stops_and_the_next_one_works(self):
+    def serving(self, server):
+        """Run ``serve`` on a thread. Returns its input lines, its answers and the thread."""
         lines, answers = queue.Queue(), queue.Queue()
 
         class Input:
@@ -170,21 +171,30 @@ class LocalWorkerTests(unittest.TestCase):
 
             def flush(self):
                 pass
-        server = LocalWorkerServer(self.endpoint, "chosen")
-        serving = threading.Thread(target=server.serve, args=(Input(), Output()), daemon=True)
-        serving.start()
+        thread = threading.Thread(target=server.serve, args=(Input(), Output()), daemon=True)
+        thread.start()
+        return lines, answers, thread
+
+    def wait_until_asked(self, times):
+        until = time.monotonic() + 10
+        while len(_Ollama.asked) < times and time.monotonic() < until:
+            time.sleep(0.01)
+        self.assertEqual(len(_Ollama.asked), times)
+
+    def cancelled(self, number):
+        return json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                           "params": {"requestId": number}}) + "\n"
+
+    def test_a_cancelled_request_stops_and_the_next_one_works(self):
+        lines, answers, serving = self.serving(LocalWorkerServer(self.endpoint, "chosen"))
         _Ollama.delay = 60
         lines.put(self.request(1))
         lines.put(self.request(2))
-        until = time.monotonic() + 10
-        while not _Ollama.asked and time.monotonic() < until:
-            time.sleep(0.01)
-        self.assertEqual(len(_Ollama.asked), 1)
+        self.wait_until_asked(1)
         lines.put('{"jsonrpc":"2.0","id":3,"method":"ping"}\n')
         self.assertEqual(answers.get(timeout=10)["id"], 3)  # answered while the model works
         for number in (2, 1):  # one still waiting, then the one in progress
-            lines.put(json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
-                                  "params": {"requestId": number}}) + "\n")
+            lines.put(self.cancelled(number))
         _Ollama.delay = 0.0
         lines.put(self.request(4))
         answer = answers.get(timeout=10)
@@ -194,6 +204,78 @@ class LocalWorkerTests(unittest.TestCase):
         serving.join(10)
         self.assertFalse(serving.is_alive())
         self.assertTrue(answers.empty())
+
+    def test_a_cancel_covers_every_unanswered_call_with_its_id(self):
+        lines, answers, serving = self.serving(LocalWorkerServer(self.endpoint, "chosen"))
+        _Ollama.delay = 60
+        for number in (1, 2, 2):
+            lines.put(self.request(number))
+        self.wait_until_asked(1)
+        lines.put(self.cancelled(2))
+        lines.put(self.request(2))  # the id used again, after the cancel
+        lines.put('{"jsonrpc":"2.0","id":3,"method":"ping"}\n')
+        self.assertEqual(answers.get(timeout=10)["id"], 3)
+        _Ollama.release.set()
+        self.assertEqual([answers.get(timeout=10)["id"] for _ in range(2)], [1, 2])
+        lines.put("")
+        serving.join(10)
+        self.assertEqual((len(_Ollama.asked), answers.empty()), (2, True))
+
+    def test_a_late_cancel_does_not_stop_the_next_call(self):
+        server = LocalWorkerServer(self.endpoint, "chosen")
+        case = self
+
+        class Lock:
+            """Lets the next call start as soon as the cancel lets go of the lock."""
+            inner, watched = threading.Lock(), None
+
+            def __enter__(self):
+                self.inner.acquire()
+
+            def __exit__(self, *_):
+                self.inner.release()
+                if threading.current_thread() is self.watched:
+                    self.watched = None
+                    first, _Ollama.release = _Ollama.release, threading.Event()
+                    first.set()
+                    case.wait_until_asked(2)
+        server._lock = lock = Lock()
+        lines, answers, serving = self.serving(server)
+        _Ollama.delay = 60
+        lines.put(self.request(1))
+        lines.put(self.request(2))
+        lines.put('{"jsonrpc":"2.0","id":3,"method":"ping"}\n')
+        self.assertEqual(answers.get(timeout=10)["id"], 3)  # both calls are in
+        self.wait_until_asked(1)
+        lock.watched = serving
+        lines.put(self.cancelled(1))
+        lines.put('{"jsonrpc":"2.0","id":4,"method":"ping"}\n')
+        self.assertEqual(answers.get(timeout=15)["id"], 4)
+        _Ollama.release.set()
+        answer = answers.get(timeout=10)
+        self.assertEqual((answer["id"], answer["result"]["isError"]), (2, False))
+        lines.put("")
+        serving.join(10)
+
+    def test_a_caller_that_leaves_during_a_call_ends_it(self):
+        lines = queue.Queue()
+
+        class Input:
+            def readline(self, limit):
+                return lines.get(timeout=30)
+
+        class Closed(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError
+        serving = threading.Thread(target=LocalWorkerServer(self.endpoint, "chosen").serve,
+                                   args=(Input(), Closed()), daemon=True)
+        serving.start()
+        _Ollama.delay = 60
+        lines.put(self.request(1))
+        self.wait_until_asked(1)
+        lines.put('{"jsonrpc":"2.0","id":2,"method":"ping"}\n')
+        serving.join(10)
+        self.assertFalse(serving.is_alive())
 
     def test_a_caller_that_left_ends_the_worker_quietly(self):
         class Closed(io.StringIO):
