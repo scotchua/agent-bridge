@@ -662,11 +662,17 @@ class LocalQueue:
         return task_type in quality.disabled_types(self.state_root, self.backend_id)
 
     def hold_quality(self) -> None:
-        """Keep queued jobs durable and unclaimed while below the quality bar."""
+        """Keep queued jobs durable and unclaimed while below the quality bar.
+
+        A job waiting on a dependency keeps that mark. Replacing it would let
+        the job run as soon as its type is allowed again, check or no check.
+        """
         disabled = quality.disabled_types(self.state_root, self.backend_id)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             for row in db.execute("SELECT job_id,task_type,error FROM jobs WHERE status='queued'").fetchall():
+                if str(row["error"] or "").startswith("waiting_on_dependency:"):
+                    continue
                 if row["task_type"] in disabled:
                     db.execute("UPDATE jobs SET error=?,updated_at=? WHERE job_id=?",
                                ("quality_disabled:" + row["task_type"], self.clock(), row["job_id"]))

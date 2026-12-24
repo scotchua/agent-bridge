@@ -1481,6 +1481,31 @@ class LocalBackendFailureLoop(unittest.TestCase):
         self.assertEqual(service.queue.status(client)["error"], "waiting_on_dependency:gemma_model")
         self.assertEqual(self.sent, [])
 
+    def test_a_quality_stop_never_replaces_the_wait_for_a_model_check(self):
+        self.current["ollama"]["configured_digest"] = "new"
+        service = self.gated_service()
+        client = self.submit(service, "client_derived")
+        with mock.patch("agent_bridge.localq.quality.disabled_types", return_value={"summarize"}):
+            self.run_loop(service)
+        self.assertEqual(service.queue.status(client)["error"], "waiting_on_dependency:gemma_model")
+        # The type is allowed again. A runner that checks nothing still cannot take the job.
+        self.assertIsNone(service.once()["last_result"])
+        self.assertEqual(service.queue.status(client)["error"], "waiting_on_dependency:gemma_model")
+        # Once the model passes, a type that is still stopped holds the job in its own name.
+        self.baseline["ollama"]["configured_digest"] = "new"
+        with mock.patch("agent_bridge.localq.quality.disabled_types", return_value={"summarize"}):
+            self.run_loop(service)
+        self.assertEqual(service.queue.status(client)["error"], "quality_disabled:summarize")
+        self.assertEqual(self.sent, [])
+        self.run_loop(service)
+        self.assertEqual(service.queue.result(client)["status"], "complete")
+
+    def test_an_empty_hold_is_no_hold(self):
+        service = self.gated_service()
+        job_id = self.submit(service)
+        self.assertIsNone(service.once("")["queue"]["dependency_hold"])
+        self.assertEqual(service.queue.result(job_id)["status"], "complete")
+
     def test_the_heartbeat_names_the_hold_only_while_it_lasts(self):
         service = self.gated_service()
         hold = lambda: json.loads(Path(service.state_path).read_text())["queue"]["dependency_hold"]

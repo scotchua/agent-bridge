@@ -127,6 +127,7 @@ class Service:
         them all. The heartbeat names the hold, so nobody is told to wait for a
         local job that cannot run.
         """
+        hold = hold or None
         client_only = hold in CLIENT_ONLY_DEPENDENCIES
         result = None
         if hold is None or client_only:
