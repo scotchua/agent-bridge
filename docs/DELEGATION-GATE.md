@@ -318,9 +318,10 @@ a `classification` and an `allowed_routes` list.
 Rules cover Git checkouts strictly inside the folder at any depth. The
 nearest matching ancestor wins. A checkout nested inside another one below
 that folder gets only what both the rule and the checkout around it allow.
-Give the nested checkout its own entry to change that. Paths are resolved
-before matching, and a linked worktree uses the location of its main
-checkout. An exact entry can
+Give the nested checkout its own entry to change that. A folder matches
+however its path is spelled, letter case and links included. Two `repos`
+entries for the same folder allow only what both do. A linked worktree uses the
+location of its main checkout. An exact entry can
 reserve a project for local work or leave its route list empty. A main
 checkout's `client_derived` classification also applies to its worktrees
 when an exact worktree entry specifies a less restrictive classification.

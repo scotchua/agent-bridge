@@ -47,7 +47,7 @@ from agent_bridge.bounded_capture import capture_process
 from ..execution import claude_config, gemini_sessions, slot_home, verify_policy
 from . import autoroute
 from ..execution import job_source
-from .. import runner, store
+from .. import operator_settings, runner, store
 from .. import claude_token, config as bridge_config, send_binding, model_resolver, model_rejection_memory
 from ..rulebook import attach as rulebook_attach
 from ..capacity_router import MAX_QUEUED_JOB_AGE_SECONDS, RoutingError, StageRouter
@@ -645,7 +645,8 @@ class SubprocessHarnessExecutor:
         if provider == "gemini":
             for domain in self.harnesses.gemini_allowed_account_domains:
                 argv += ["--allowed-account-domain", domain]
-        if ("execution" in self.client_derived_routes and provider != "aider"
+        if ("execution" in operator_settings.client_derived_routes(legacy=[self.client_derived_routes])
+                and provider != "aider"
                 and (not is_review or request["classification"] == CLIENT_DERIVED)):
             argv += ["--client-derived-routes", "execution"]
         if request.get("exception_id") is not None and not is_review:
@@ -1679,9 +1680,14 @@ class ExecutionQueue:
             policy = autoroute.load_policy(self._resolver_state_root)
         except (OSError, ValueError) as exc:
             raise ExecutionAdmissionError("classification_not_eligible") from exc
+        # Read now, like the policy above. A value kept from startup would
+        # disagree with it after every change until the next restart.
+        setting = operator_settings.resolve(legacy=[self.client_derived_routes])
+        if setting.fail_closed and classification == CLIENT_DERIVED:
+            raise ExecutionAdmissionError("project_policy_unavailable")
         access = policy.for_explicit_repo(repo)
         try:
-            allowed = policy.explicit_route_classifications(provider, self.client_derived_routes)
+            allowed = policy.explicit_route_classifications(provider, setting.routes)
         except autoroute.PolicyError as exc:
             raise ExecutionAdmissionError(str(exc)) from exc
         refusal = access.refusal(provider, allowed, submitted_classification=classification)
@@ -1766,7 +1772,8 @@ class ExecutionQueue:
             raise ExecutionAdmissionError("repo_invalid")
         if (classification not in ALLOWED_CLASSIFICATIONS
                 and not (classification == CLIENT_DERIVED
-                         and "execution" in self.client_derived_routes)):
+                         and "execution" in operator_settings.client_derived_routes(
+                             legacy=[self.client_derived_routes]))):
             raise ExecutionAdmissionError("classification_not_eligible")
         if (kind == "review" and classification == CLIENT_DERIVED
                 and client_derived_admitted is not True):

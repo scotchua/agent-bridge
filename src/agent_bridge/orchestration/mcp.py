@@ -28,7 +28,7 @@ from ..localq.spool import (ALLOWED_CLASSIFICATIONS, FEEDBACK_REASONS, MECHANICA
 from . import autodecide, autoroute, gate, localfirst
 from .execution_queue import ExecutionAdmissionError, ExecutionQueue
 from ..execution import codex_review, gemini_sessions
-from .. import config, revision
+from .. import config, operator_settings, revision
 
 
 def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -96,7 +96,8 @@ def _trailer_author(repo: str, base: str, head: str) -> str | None:
 def _execution_route_classifications(policy: autoroute.Policy, execution: ExecutionQueue,
                                      route: str | None = None) -> frozenset[str]:
     try:
-        return policy.explicit_route_classifications(route or "", execution.client_derived_routes)
+        return policy.explicit_route_classifications(
+            route or "", operator_settings.client_derived_routes(legacy=[execution.client_derived_routes]))
     except autoroute.PolicyError as exc:
         raise RoutingError(str(exc)) from exc
 
@@ -868,9 +869,10 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     # against around the identical load call.
                     return {"ok": False, "error":
                             f"execution_dispatch_refused:policy_unreadable:{type(exc).__name__}"}
-                if not Path(args["repo"]).is_absolute():
+                named_repo = args.get("repo")
+                if not isinstance(named_repo, str) or not Path(named_repo).is_absolute():
                     return {"ok": False, "error": "repo_and_brief_must_be_absolute"}
-                args = {**args, "repo": autoroute.disk_path(args["repo"])}
+                args = {**args, "repo": autoroute.disk_path(named_repo)}
                 access = policy.for_explicit_repo(args["repo"])
                 refusal = access.refusal(provider, _execution_route_classifications(policy, execution, provider))
                 if refusal:
@@ -931,8 +933,10 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     # stage that was actually refused, and the audit's
                     # "routed but never dispatched" column would record the
                     # unhonoured routing as met.
+                    # Looked up by the caller's own spelling, which is what the
+                    # gate saw when it wrote the intent.
                     autodecide.clear_intent(
-                        state_root, args["repo"], clock=router.clock,
+                        state_root, named_repo, clock=router.clock,
                         binding={"route": current["owner_route"],
                                  "item_id": current["item_id"],
                                  "stage": current["stage"],
@@ -1047,9 +1051,10 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     policy = autoroute.load_policy(state_root)
                 except (OSError, ValueError) as exc:
                     return {"ok": False, "error": f"review_dispatch_refused:policy_unreadable:{type(exc).__name__}"}
-                if not Path(args["repo"]).is_absolute():
+                named_repo = args.get("repo")
+                if not isinstance(named_repo, str) or not Path(named_repo).is_absolute():
                     return {"ok": False, "error": "repo_and_brief_must_be_absolute"}
-                args = {**args, "repo": autoroute.disk_path(args["repo"])}
+                args = {**args, "repo": autoroute.disk_path(named_repo)}
                 access = policy.for_explicit_repo(args["repo"])
                 refusal = access.refusal(provider, _execution_route_classifications(policy, execution, provider))
                 if refusal:
