@@ -1,9 +1,10 @@
 """Persistent, shared wake reservations. Construct with trusted operator settings."""
 import hashlib
-import sqlite3
 import time
 from pathlib import Path
 from types import MappingProxyType
+
+from . import database
 
 
 class Caps:
@@ -19,7 +20,7 @@ class Caps:
             raise ValueError('Invalid cap')
         self._limits = MappingProxyType(limits)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS reservations (thread TEXT NOT NULL, session TEXT NOT NULL, created REAL NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS continuations (thread TEXT NOT NULL, created REAL NOT NULL)')
 
@@ -28,13 +29,13 @@ class Caps:
         return self._limits
 
     def blocked_threads(self):
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             return [row[0] for row in db.execute('SELECT thread FROM reservations GROUP BY thread HAVING COUNT(*) >= ? * (1 + (SELECT COUNT(*) FROM continuations WHERE continuations.thread = reservations.thread))', (self._limits['thread'],))]
 
     def continue_thread(self, thread):
         if not isinstance(thread, str) or not thread:
             raise ValueError('Thread required')
-        with sqlite3.connect(self.path, timeout=30) as db:
+        with database.connect(self.path, timeout=30) as db:
             db.execute('ATTACH DATABASE ? AS audit_db', (str(self.audit.path),))
             db.execute('BEGIN IMMEDIATE')
             count = db.execute('SELECT COUNT(*) FROM reservations WHERE thread=?', (thread,)).fetchone()[0]
@@ -49,7 +50,7 @@ class Caps:
         if not isinstance(thread, str) or not thread or not isinstance(session, str) or not session:
             raise ValueError('Thread and session required')
         now = self.clock()
-        with sqlite3.connect(self.path, timeout=30) as db:
+        with database.connect(self.path, timeout=30) as db:
             db.execute('BEGIN IMMEDIATE')
             counts = (
                 db.execute('SELECT COUNT(*) FROM reservations WHERE thread=?', (thread,)).fetchone()[0] - self._limits['thread'] * db.execute('SELECT COUNT(*) FROM continuations WHERE thread=?', (thread,)).fetchone()[0],
@@ -66,6 +67,6 @@ class Caps:
 
     def release(self, thread, session):
         """Give back the latest reservation of a wake that never started."""
-        with sqlite3.connect(self.path, timeout=30) as db:
+        with database.connect(self.path, timeout=30) as db:
             db.execute('DELETE FROM reservations WHERE rowid = (SELECT MAX(rowid) FROM reservations '
                        'WHERE thread=? AND session=?)', (thread, session))

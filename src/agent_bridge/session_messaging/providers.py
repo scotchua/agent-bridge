@@ -1,8 +1,30 @@
 """Default provider configuration; launch paths remain unverified until measured."""
 from pathlib import Path
-from .broker import Provider
+import re
+import sys
+from .broker import Provider, ProcessTable
+from . import session_store
+from .session_store import claude_session
 
 SHELLS = frozenset(('sh', 'bash', 'zsh', 'fish', 'dash', 'ksh'))
+WINDOWS_SHELLS = frozenset(('cmd.exe', 'powershell.exe', 'pwsh.exe', 'bash.exe'))
+_VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
+
+
+def executable_matches(path, executable):
+    """Whether a process's resolved executable path is the configured program.
+
+    The kernel reports the resolved file, not the link. Claude's native
+    installer links ``claude`` to ``.../claude/versions/<x.y.z>``, so that
+    layout counts as ``claude`` too."""
+    parts = Path(path).parts
+    if sys.platform == 'win32':  # names there ignore case
+        parts = tuple(part.lower() for part in parts)
+        parts = (*parts[:-1], *(part.removesuffix('.exe') for part in parts[-1:]))
+    if not parts:
+        return False
+    return parts[-1] == executable or (executable == 'claude' and parts[-3:-1] == ('claude', 'versions')
+                                       and _VERSION.fullmatch(parts[-1]) is not None)
 
 
 def _classify(process, ancestors, *, provider, headless, resume, is_provider):
@@ -16,8 +38,10 @@ def _classify(process, ancestors, *, provider, headless, resume, is_provider):
         modes.add('resume')
     if any(is_provider(p) for p in ancestors):
         modes.add('nested')
-    if not modes and ancestors and Path(ancestors[0].executable).name in SHELLS:
-        modes.add('tui')
+    if not modes and ancestors:
+        parent = Path(ancestors[0].executable).name
+        if parent in SHELLS or (sys.platform == 'win32' and parent.lower() in WINDOWS_SHELLS):
+            modes.add('tui')
     return modes
 
 
@@ -46,7 +70,7 @@ def non_interactive(name, process):
 
 
 def default_providers(stores):
-    return {name: Provider(lambda path, name=name: Path(path).name == name, stores[name], classifier)
+    return {name: Provider(lambda path, name=name: executable_matches(path, name), stores[name], classifier)
             for name, classifier in (('claude', claude_modes), ('codex', codex_modes))}
 
 
@@ -59,7 +83,21 @@ PROVIDER_CONFIG = {
 }
 
 
-def configured_providers(table, stores):
+def claude_store(processes):
+    """The built-in Claude check: the record's provider process is still the
+    same process, and Claude Code's own record binds it to this session."""
+    def store(session_id, record):
+        if not isinstance(session_id, str) or not session_id or record is None:
+            return False
+        process = processes.get(record.provider_pid)
+        return (process is not None and process.pid == record.provider_pid
+                and process.start == record.provider_start
+                and claude_session(process) == session_id)
+    return store
+
+
+def configured_providers(table, stores, processes=None):
+    processes = processes or ProcessTable()
     result = {}
     ceilings = {}
     routes = {}
@@ -85,8 +123,15 @@ def configured_providers(table, stores):
             classify = {'claude': claude_modes, 'codex': codex_modes}[kind]
         else:
             raise ValueError('Invalid classifier')
-        result[name] = Provider(lambda path, executable=executable: Path(path).name == executable,
-                                stores.get(name, lambda sid, record: False), classify)
+        session_of = None
+        if name in stores:
+            store = stores[name]
+        elif name == 'claude':
+            store, session_of = claude_store(processes), claude_session
+        else:
+            store = lambda sid, record: False
+        result[name] = Provider(lambda path, executable=executable: executable_matches(path, executable),
+                                store, classify, session_of, lambda: session_store._supported())
         ceilings[name] = (default, set(allowed))
         routes[name] = route
     return result, ceilings, routes
