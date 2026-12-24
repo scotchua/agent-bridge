@@ -715,7 +715,8 @@ class HookProcessTests(GateCase):
 
     def test_unusable_arguments_still_produce_a_deny(self):
         completed = subprocess.run(
-            [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "nobody"],
+            [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "nobody",
+             "--state-root", str(self.state)],
             input=b"{}", capture_output=True, timeout=60, env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(completed.returncode, 0)
         out = json.loads(completed.stdout)

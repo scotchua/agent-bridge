@@ -101,7 +101,7 @@ SHELL_TOOLS = {
     "gemini": frozenset({"run_shell_command", "run_command"}),
 }
 PATH_FIELDS = ("file_path", "notebook_path", "path", "Path", "TargetFile", "AbsolutePath",
-               "filePath")
+               "filePath", "FilePath", "target_path")
 #: Tools whose call reads a named file whole. Claude Code's ``Read`` is
 #: deterministic: the read gate judges every call, the same way ``EDIT_TOOLS``
 #: is judged, rather than reading command text. Codex has no equivalent tool;
@@ -116,7 +116,7 @@ READ_TOOLS = {
 MATCHERS = {
     "claude": "Edit|Write|MultiEdit|NotebookEdit|Bash|Read",
     "codex": "apply_patch|Bash|local_shell|shell|shell_command|exec_command",
-    "gemini": "write_file|write_to_file|edit_file|replace|replace_file_content|multi_replace_file_content|run_shell_command|run_command",
+    "gemini": "write_file|write_to_file|edit_file|replace|replace_file_content|multi_replace_file_content|run_shell_command|run_command|read_file|view_file",
 }
 #: The matcher each client's *PostToolUse* hook entry carries (Phase 5,
 #: design section 2.9). Claude only: Phase 0 (docs/verified-cli-behaviour.md)
@@ -133,7 +133,9 @@ POST_MATCHERS = {
     "claude": "Bash",
 }
 
-_PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$", re.M)
+#: Codex accepts these lines with space in front of them.
+_PATCH_FILE = re.compile(
+    r"^[^\S\n]*\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^[^\S\n]*\*\*\* Move to: (.+?)\s*$", re.M)
 
 #: Command shapes that write to the working tree or repository. A heuristic,
 #: matched against the command text; see the module docstring.
@@ -2527,15 +2529,20 @@ def _command_text(tool_input: Any) -> str:
 
 
 def _edit_paths(client: str, tool_input: Any, cwd: str) -> list[str]:
+    paths = _named_paths(client, tool_input) or [cwd]
+    return [path if os.path.isabs(path) else os.path.join(cwd, path) for path in paths]
+
+
+def _named_paths(client: str, tool_input: Any) -> list[str]:
+    """The paths an edit names, as written. Empty when it names none this knows how to read."""
     paths: list[str] = []
     if isinstance(tool_input, dict):
         for key in PATH_FIELDS:
             value = tool_input.get(key)
             if isinstance(value, str) and value:
                 paths.append(value)
-        edits = tool_input.get("edits")
-        if isinstance(edits, list):
-            for edit in edits:
+        for edits in (tool_input.get("edits"), tool_input.get("Edits")):
+            for edit in edits if isinstance(edits, list) else ():
                 if isinstance(edit, dict):
                     for key in PATH_FIELDS:
                         value = edit.get(key)
@@ -2547,9 +2554,7 @@ def _edit_paths(client: str, tool_input: Any, cwd: str) -> list[str]:
                     paths.extend(patch_paths(value))
     elif isinstance(tool_input, str) and "*** Begin Patch" in tool_input:
         paths.extend(patch_paths(tool_input))
-    if not paths:
-        paths.append(cwd)
-    return [path if os.path.isabs(path) else os.path.join(cwd, path) for path in paths]
+    return paths
 
 
 def infer_task_type(paths: list[str]) -> str:
@@ -4491,6 +4496,9 @@ def judge_protected_files(client: str, tool_name: str, tool_input: Any, cwd: str
 
     if client not in CLIENTS or tool_name not in EDIT_TOOLS[client]:
         return Decision("allow", "not_gated", "not an editing tool", logged=False)
+    if not _named_paths(client, tool_input):
+        return unjudged_decision(json.dumps({"tool_name": tool_name, "tool_input": tool_input}, ensure_ascii=False),
+                                 protected, "edit_target_unknown")
     paths = [path.replace("\0", "") for path in _edit_paths(client, tool_input, cwd)]
     hits = protected_files.edit_hits(
         [*paths, *(protected_files.as_written(path, cwd) for path in paths)], protected)
@@ -4512,8 +4520,16 @@ def _paths_in_broken_config(config_path: str | None) -> list[str]:
             text = handle.read(1_000_000)
     except OSError:
         return []
-    found = re.findall(r'"(?:state_root|capacity_db|local_queue_root)"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
-    return [os.path.expanduser(value.replace("\\\\", "\\").replace("\\/", "/")) for value in found if value]
+    found = re.findall(r'"(state_root|capacity_db|local_queue_root)"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
+    paths = []
+    for field, value in found:
+        try:
+            path = os.path.expanduser(json.loads(f'"{value}"', strict=False))
+        except ValueError:
+            continue
+        if path:
+            paths += [path, *(path + suffix for suffix in _SQLITE_SIDECARS if field == "capacity_db")]
+    return paths
 
 
 def unjudged_decision(raw: str, protected: tuple[str, ...], code: str) -> Decision:
@@ -4550,6 +4566,8 @@ def overlapping_writes(state_root: str, *, since_hours: float = 168.0, within_mi
             try:
                 row = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(row, dict):
                 continue
             at, session = row.get("at"), row.get("session")
             if (not isinstance(at, (int, float)) or at < since or not session
@@ -4618,13 +4636,16 @@ def inline_output_update(client: str, payload: dict[str, Any], decision: Decisio
 
         cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
         repo = repo_key(cwd)
-        if repo is None or not output_router.is_routable_command(command, cwd=cwd):
+        if repo is None:
             return None
+        # The settings first: reading a very long command takes seconds.
         policy = autoroute.load_policy(state_root)
+        if not policy.local_first.inline_output_router:
+            return None
         repo_policy = policy.for_repo(repo)
-        if (not policy.local_first.inline_output_router or not repo_policy.mechanical_ok
-                or "local" not in repo_policy.allowed_routes
-                or repo_policy.classification not in autoroute.LOCAL_CLASSIFICATIONS):
+        if (not repo_policy.mechanical_ok or "local" not in repo_policy.allowed_routes
+                or repo_policy.classification not in autoroute.LOCAL_CLASSIFICATIONS
+                or not output_router.is_routable_command(command, cwd=cwd)):
             return None
         if "summarize" in quality_disabled_tasks_from_config(config_path):
             return None
@@ -4958,10 +4979,14 @@ def gate_mode_from_config(config_path: str | None) -> str:
 
 
 def _paths_without_config(home: str, config_path: str | None) -> tuple[str, ...]:
-    """What to guard when the configuration cannot be used."""
-    return tuple({*map(os.path.realpath, [
-        *install_paths(home).values(), python_runtime.record_path(home),
-        *([config_path] if config_path else []), *_paths_in_broken_config(config_path)])})
+    """What to guard when the configuration cannot be used.
+
+    Each path is listed as written and with its links followed, because a call
+    that cannot be judged is only searched for the text.
+    """
+    paths = [*install_paths(home).values(), python_runtime.record_path(home),
+             *([config_path] if config_path else []), *_paths_in_broken_config(config_path)]
+    return tuple({*paths, *map(os.path.realpath, paths)})
 
 
 def _hook_input(errors: str = "strict") -> str:
@@ -5023,7 +5048,7 @@ def run_hook(client: str, state_root: str, payload: dict[str, Any], *,
         and not isinstance(tool_input, dict))
     if mode == "protected_files":
         if not isinstance(tool_name, str) or gemini_input_missing:
-            decision = unjudged_decision(json.dumps(payload), protected, "hook_input_invalid")
+            decision = unjudged_decision(json.dumps(payload, ensure_ascii=False), protected, "hook_input_invalid")
             tool_name = tool_name if isinstance(tool_name, str) else "unknown"
         else:
             decision = judge_protected_files(client, tool_name, tool_input, cwd, protected)
@@ -5422,8 +5447,9 @@ NOT_COVERED = [
     "a person editing files in a terminal or editor",
     "Claude Code started with --safe-mode or with disableAllHooks set",
     "Codex started with --dangerously-bypass-hook-trust, or a hook not yet trusted in /hooks",
-    "shell commands that write in a way the text heuristic does not recognise, including one that "
-    "reaches the gate's own state or the hook files without naming their paths",
+    "shell commands: they are not checked, so a command can change a protected file. Only with "
+    "\"gate_mode\": \"routing\" are they checked, by a text heuristic that misses some writes, including "
+    "one that reaches the gate's own state or the hook files without naming their paths",
     "installation on Windows: the gate's own .cmd launcher is written and has never been run. "
     "The gate's logic is exercised on Windows by CI; this launcher is not, and neither is the "
     "hook being invoked by Claude Code or Codex rather than as a subprocess",
@@ -5539,7 +5565,7 @@ def _automatic_routing_state(paths: dict[str, str]) -> dict[str, Any]:
     return state
 
 
-def _policy_state(state_root: str) -> dict[str, Any]:
+def _policy_state(state_root: str, mode: str = "routing") -> dict[str, Any]:
     """The operator's routing policy, summarised. Never its repository names."""
     from .autoroute import load_policy, policy_path
 
@@ -5552,7 +5578,8 @@ def _policy_state(state_root: str) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001  a report never crashes
         return {"path": path, "present": True, "readable": False,
                 "error": type(exc).__name__,
-                "consequence": "the gate denies every gated call until it can be read"}
+                "consequence": "the gate denies every gated call until it can be read" if mode == "routing"
+                else "no job is sent to another assistant until it can be read; edits and commands go on"}
     return {"path": path, "present": True, "readable": True,
             "classified_repositories": len(policy.repos),
             "default_allows_dispatch": bool(policy.default.allowed_routes)}
@@ -5595,15 +5622,20 @@ def report(home: str, state_root: str, *, events: int = 20, clock: Any = time.ti
         installed[client] = present
         installed_post[client] = post_present
     try:
-        installed["gemini"] = GEMINI_HOOK_GROUP in store.read_json(paths["gemini_hooks"])
-    except (OSError, ValueError, TypeError):
+        group = store.read_json(paths["gemini_hooks"]).get(GEMINI_HOOK_GROUP) or {}
+        installed["gemini"] = bool(group.get("PreToolUse")) and group.get("enabled") is not False
+    except (OSError, ValueError, AttributeError):
         installed["gemini"] = False
+    mode = gate_mode_from_config(config_path) if config_path else "routing"
+    routing = _automatic_routing_state(paths)
+    if mode != "routing":
+        routing = {client: "off" if state == "on" else state for client, state in routing.items()}
     return {
         "state_root": state_root,
-        "gate_mode": gate_mode_from_config(config_path),
+        "gate_mode": mode,
         "installed": installed,
-        "automatic_routing": _automatic_routing_state(paths),
-        "routing_policy": _policy_state(state_root),
+        "automatic_routing": routing,
+        "routing_policy": _policy_state(state_root, mode),
         "codex_trust": codex_trust_state(paths["codex_toml"], paths["codex_hooks"]),
         "receipts": receipts,
         "recent_events": recent,
@@ -5677,22 +5709,25 @@ def main(argv: list[str] | None = None) -> int:
             raise
         # Hook mode with unusable arguments: the host must still read a
         # decision -- but argparse itself failed, so there is no parsed
-        # args.event to consult. A PostToolUse call is found the same
-        # positional way the launcher scripts check for it (never a
-        # substring search over the joined words, which a --config path
-        # could spuriously contain): PostToolUse never denies (an
-        # adversarial review found this branch printing a PreToolUse-shaped
-        # deny regardless of --event, which this fixes).
-        if any(a == "--event" and b == "PostToolUse" for a, b in zip(words, words[1:])):
+        # args.event to consult. Each option is read from the words
+        # themselves (never a substring search over the joined words, which
+        # a --config path could spuriously contain). PostToolUse never denies
+        # (an adversarial review found this branch printing a
+        # PreToolUse-shaped deny regardless of --event, which this fixes).
+        given = {}
+        for word, following in zip(words, [*words[1:], ""]):
+            name, equals, value = word.partition("=")
+            given[name] = value if equals else following
+        if given.get("--event") == "PostToolUse":
             sys.stdout.write(json.dumps({}) + "\n")
             return 0
-        given = dict(zip(words, words[1:]))
         decision = Decision(
             "deny", "gate_error", "delegation-first gate: the hook was started with arguments it "
             "cannot use; nothing is implemented until the installation is repaired")
-        if given.get("--config") and gate_mode_from_config(given["--config"]) == "protected_files":
+        config = given.get("--config")
+        if (config or not given.get("--state-root")) and gate_mode_from_config(config) == "protected_files":
             decision = unjudged_decision(_hook_input(errors="replace"), _paths_without_config(
-                os.path.expanduser("~"), given["--config"]), "gate_error")
+                os.path.expanduser("~"), config), "gate_error")
         sys.stdout.write(json.dumps(client_hook_output(given.get("--client", "unknown"), decision, None),
                                     sort_keys=True) + "\n")
         return 0

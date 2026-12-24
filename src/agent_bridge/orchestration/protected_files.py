@@ -10,18 +10,27 @@ from __future__ import annotations
 import os
 import re
 import sys
+import unicodedata
 
 from . import gate
 
 #: A call to a tool that runs a command or reads, as it looks in the hook's input.
 _NOT_AN_EDIT = re.compile(r'"(?:tool_name|name)"\s*:\s*"(?:' + "|".join(sorted(
     name for tools in (gate.SHELL_TOOLS, gate.READ_TOOLS) for names in tools.values() for name in names)) + r')"')
+#: What a tool may drop from either end of a path. JavaScript also drops the byte-order mark.
+_STRAY = re.compile(r"^[\s\ufeff]+|[\s\ufeff]+$")
 
 
 def one_spelling(text: str) -> str:
-    """Windows accepts either separator, and it and macOS any letter case. Make them one."""
+    """One form for every spelling the system takes as the same path.
+
+    Windows accepts either separator, and it and macOS any letter case. macOS
+    also accepts an accented letter as one character or as two.
+    """
     if os.name == "nt":
         text = text.replace("\\\\", "/").replace("\\", "/")
+    if sys.platform == "darwin":
+        text = unicodedata.normalize("NFD", text)
     return text.casefold() if os.name == "nt" or sys.platform == "darwin" else text
 
 
@@ -39,7 +48,7 @@ def as_written(path: str, cwd: str) -> str:
     """An edit tool's path as the tool may read it: ``~`` or a stray space first."""
     base = cwd.rstrip("/\\")
     inside = path.startswith(base) and path[len(base):len(base) + 1] in ("/", "\\")
-    tail = path[len(base):].lstrip("/\\").strip() if inside else path.strip()
+    tail = _STRAY.sub("", path[len(base):].lstrip("/\\") if inside else path)
     return os.path.join(cwd, os.path.expanduser(tail))
 
 

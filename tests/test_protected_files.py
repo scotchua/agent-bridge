@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge.orchestration import config as orchestration_config  # noqa: E402
-from agent_bridge.orchestration import gate, protected_files  # noqa: E402
+from agent_bridge.orchestration import autoroute, gate, protected_files  # noqa: E402
 
 CORPUS = ROOT / "tests" / "fixtures" / "gate_corpus.jsonl"
 EDIT = {"claude": ("Edit", "file_path"), "codex": ("apply_patch", None), "gemini": ("edit_file", "Path")}
@@ -94,6 +94,7 @@ class Edits(Case):
 
     def test_a_patch_is_judged_by_every_file_it_touches(self):
         for line in (f"*** Add File: {self.settings}", f"*** Delete File: {self.settings}",
+                     f"  *** Update File: {self.settings}", f"*** Update File: a.txt\n\t*** Move to: {self.settings}",
                      f"*** Update File: a.txt\n*** Move to: {self.settings}"):
             patch = f"*** Begin Patch\n*** Update File: b.txt\n@@\n-a\n+b\n{line}\n*** End Patch"
             with self.subTest(line=line):
@@ -101,7 +102,8 @@ class Edits(Case):
 
     def test_other_ways_to_spell_a_protected_path(self):
         for path in ("~/.claude/settings.json", f" {self.settings}", "../home/.claude/settings.json",
-                     f"{self.home}/x/../.claude/settings.json"):
+                     f"{self.home}/x/../.claude/settings.json", f"\ufeff{self.settings}", f"{self.settings}\ufeff",
+                     "\ufeff ~/.claude/settings.json"):
             for client in ("claude", "gemini"):
                 with self.subTest(path=path, client=client):
                     self.assertEqual(self.edit(path, client).code, "gate_state_protected")
@@ -126,6 +128,24 @@ class Edits(Case):
                 spelled = str(self.settings).replace(".claude", ".Claude")
                 hits = protected_files.edit_hits([spelled], (str(self.settings),))
                 self.assertEqual(not hits, allowed)
+
+    def test_an_accented_letter_in_either_form_on_a_mac(self):
+        one, two = "/Users/Ren\u00c9/state", "/Users/Rene\u0301/state/x"
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform=platform), mock.patch.object(protected_files.sys, "platform", platform), \
+                    mock.patch.object(protected_files.os, "name", "posix"):
+                self.assertEqual(bool(protected_files.edit_hits([two], (one,))), platform == "darwin")
+
+    def test_an_edit_whose_target_is_not_understood_is_searched_for_the_file(self):
+        for client, tool in (("claude", "Write"), ("codex", "apply_patch"), ("gemini", "edit_file")):
+            for value in ({"where": str(self.settings)}, {"Edits": [{"where": str(self.settings)}]}):
+                with self.subTest(client=client, value=value):
+                    self.assertFalse(self.judge(client, tool, value).allowed)
+            self.assertTrue(self.judge(client, tool, {"where": str(self.repo / "a.py")}).allowed)
+        self.assertFalse(self.judge("claude", "Write", json.dumps({"file_path": str(self.settings)})).allowed)
+        self.assertTrue(self.judge("claude", "Write", None).allowed)
+        self.assertEqual(self.judge("gemini", "edit_file", {"Edits": [{"Path": str(self.settings)}]}).code,
+                         "gate_state_protected")
 
     def test_every_other_file_can_be_edited(self):
         for path in (self.repo / "a.py", self.home / ".claude" / "CLAUDE.md", self.home / ".claude" / "settings.json.bak",
@@ -246,7 +266,8 @@ class TheHook(Case):
             "claude", json.dumps(guarded).encode()[:-1] + b', "x": "\xff"}')))
         damaged = self.base / "damaged.json"
         damaged.write_text(self.config.read_text(encoding="utf-8")[:-1] + ", oops", encoding="utf-8")
-        for path in (self.state / "a", self.home / ".agent-bridge" / "launcher-python"):
+        for path in (self.state / "a", self.home / ".agent-bridge" / "launcher-python",
+                     self.base / "capacity.sqlite3-wal"):
             with self.subTest(path=path.name):
                 self.assertTrue(self.refused(self.run_module(
                     "claude", self.payload("claude", "Write", {"file_path": str(path)}), damaged)))
@@ -259,6 +280,67 @@ class TheHook(Case):
                     self.assertEqual(self.refused(answer), expected)
                     if expected:
                         self.assertEqual("decision" in answer, client == "gemini")
+
+    def test_unusable_arguments_in_any_form(self):
+        def run(words, call):
+            done = subprocess.run([sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", *words],
+                                  input=json.dumps(call), text=True, capture_output=True, timeout=60,
+                                  env=self.env, cwd=self.repo)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+
+        command = self.payload("claude", "Bash", {"command": "ls"})
+        guarded = self.payload("claude", *edit_call("claude", self.settings))
+        config = str(self.config)
+        for words in (["--client", "claude", "--config"], ["--client", "claude", "--bad"],
+                      ["--client=claude", f"--config={config}", "--bad"]):
+            with self.subTest(words=words):
+                self.assertFalse(self.refused(run(words, command)))
+                self.assertTrue(self.refused(run(words, guarded)))
+        self.assertEqual(run(["--client=claude", "--event=PostToolUse", "--bad"], guarded), {})
+        # A state folder without a configuration is the older gate.
+        self.assertTrue(self.refused(run(["--client", "claude", "--state-root", str(self.state), "--bad"], command)))
+        self.write_config(gate_mode="routing")
+        self.assertTrue(self.refused(run([f"--config={config}", "--bad"], command)))
+
+    def test_a_damaged_setup_with_an_accented_name(self):
+        folder = str(self.base / "Ren\u00e9")
+        damaged = self.base / "damaged.json"
+        damaged.write_text(json.dumps({"state_root": folder})[:-1] + ", oops", encoding="utf-8")
+        self.assertIn("\\u00e9", damaged.read_text(encoding="utf-8"))
+        self.assertEqual(gate._paths_in_broken_config(str(damaged)), [folder])
+
+    @unittest.skipIf(os.name == "nt", "links need rights on Windows")
+    def test_a_damaged_setup_named_through_a_link(self):
+        link = self.base / "link"
+        link.symlink_to(self.base)
+        damaged = self.base / "damaged.json"
+        damaged.write_text(f'{{"state_root": "{link}/state", oops', encoding="utf-8")
+        for path in (link / "state/a", self.state / "a", link / "damaged.json"):
+            with self.subTest(path=str(path)):
+                self.assertTrue(self.refused(self.run_module(
+                    "claude", self.payload("claude", "Write", {"file_path": str(path)}), link / "damaged.json")))
+
+    def test_a_very_long_command_is_not_read(self):
+        with mock.patch("agent_bridge.orchestration.output_router.is_routable_command") as read:
+            answer = gate.inline_output_update(
+                "claude", self.payload("claude", "Bash", {"command": "x" * 5_000_000}),
+                gate.Decision("allow", "not_gated", ""), state_root=str(self.state), config_path=str(self.config))
+        self.assertIsNone(answer)
+        read.assert_not_called()
+
+    def test_the_report_describes_the_mode_in_use(self):
+        gate.install(str(self.home), str(ROOT), str(self.config), ("claude",), apply=True)
+        policy = Path(autoroute.policy_path(str(self.state)))
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text("{", encoding="utf-8")
+        for mode, routing in (("protected_files", "off"), ("routing", "on")):
+            self.write_config(gate_mode=mode)
+            report = gate.report(str(self.home), str(self.state), config_path=str(self.config))
+            with self.subTest(mode=mode):
+                self.assertEqual(report["automatic_routing"]["claude"], routing)
+                self.assertEqual("denies every gated call" in report["routing_policy"]["consequence"], mode == "routing")
+        self.assertIn("shell commands: they are not checked", " ".join(gate.NOT_COVERED))
 
     def test_nothing_is_recorded_for_a_router_that_was_never_set_up(self):
         self.run_module("claude", self.payload("claude", "Bash", {"command": "ls"}))
@@ -302,6 +384,24 @@ class TheHook(Case):
                         if expected:
                             self.assertEqual("decision" in answer, client == "gemini")
 
+    @unittest.skipIf(os.name == "nt", "the POSIX launcher")
+    def test_the_launcher_without_python_refuses_only_the_listed_files(self):
+        codex = self.base / "codex-home"
+        kept = self.home / ".agent-bridge"
+        for path, expected in ((self.repo / "a", False), (kept / "onboarding/shared-instructions.md", False),
+                               (kept / "onboarding/gate-installation.json", True), (kept / "launcher-python", True),
+                               (codex / "hooks.json", True), (codex / "config.toml", True), (codex / "AGENTS.md", False)):
+            call = {**self.payload("claude", *edit_call("claude", path)),
+                    "transcript_path": str(kept / "claude-config/projects/p/s.jsonl")}
+            for words in (["--client", "claude", "--config", str(self.config)],
+                          ["--client=claude", f"--config={self.config}"]):
+                with self.subTest(path=str(path), words=words):
+                    done = subprocess.run(
+                        [str(ROOT / "bin" / gate.HOOK_NAME), *words], input=json.dumps(call), text=True,
+                        capture_output=True, timeout=60,
+                        env={**self.env, "AGENT_BRIDGE_PYTHON": "definitely-not-an-interpreter", "CODEX_HOME": str(codex)})
+                    self.assertEqual(self.refused(json.loads(done.stdout)), expected, done.stdout)
+
     def test_the_launcher_knows_every_tool_that_is_not_an_edit(self):
         text = (ROOT / "bin" / gate.HOOK_NAME).read_text(encoding="utf-8")
         for tools in (gate.SHELL_TOOLS, gate.READ_TOOLS):
@@ -326,6 +426,9 @@ class Overlaps(Case):
         self.assertEqual([(entry["path"], entry["sessions"], entry["clients"]) for entry in found],
                          [(str(shared), ["one", "two"], ["claude", "gemini"])])
         self.assertEqual(gate.overlapping_writes(str(self.state), since_hours=1, clock=lambda: 90000), [])
+        with open(Path(gate.receipt_dir(str(self.state))) / gate.EVENT_LEDGER, "a", encoding="utf-8") as ledger:
+            ledger.write('["paths"]\n')
+        self.assertEqual(gate.overlapping_writes(str(self.state), clock=lambda: 10000), found)
 
 
 class GeminiInstall(Case):
@@ -337,7 +440,9 @@ class GeminiInstall(Case):
         loaded = json.loads(hooks.read_text(encoding="utf-8"))
         self.assertEqual(loaded["mine"], {"Stop": []})
         entry = loaded[gate.GEMINI_HOOK_GROUP]["PreToolUse"][0]
-        self.assertIn("run_command", entry["matcher"])
+        for tools in (gate.EDIT_TOOLS, gate.SHELL_TOOLS, gate.READ_TOOLS):
+            self.assertLessEqual(tools["gemini"], set(entry["matcher"].split("|")))
+        self.assertTrue(gate.report(str(self.home), str(self.state))["installed"]["gemini"])
         self.assertIn("--client gemini", entry["hooks"][0]["command"])
         again = gate.install(str(self.home), str(ROOT), str(self.config), ("gemini",), apply=False)
         self.assertEqual(again["planned_files"], [])
@@ -350,6 +455,9 @@ class GeminiInstall(Case):
         hooks.write_text(json.dumps({gate.GEMINI_HOOK_GROUP: {"enabled": False}}), encoding="utf-8")
         with self.assertRaises(ValueError):
             gate.install(str(self.home), str(ROOT), str(self.config), ("gemini",), apply=True)
+        for text in (hooks.read_text(encoding="utf-8"), json.dumps([gate.GEMINI_HOOK_GROUP])):
+            hooks.write_text(text, encoding="utf-8")
+            self.assertFalse(gate.report(str(self.home), str(self.state))["installed"]["gemini"])
 
 
 if __name__ == "__main__":

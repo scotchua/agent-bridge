@@ -52,6 +52,12 @@ for word in "$@"; do
     --config) config=$word ;;
     --state-root) state_root=$word ;;
   esac
+  case "$word" in
+    --event=PostToolUse) post_event=true ;;
+    --client=*) client=${word#*=} ;;
+    --config=*) config=${word#*=} ;;
+    --state-root=*) state_root=${word#*=} ;;
+  esac
   previous=$word
 done
 
@@ -75,8 +81,12 @@ names_protected() {
   fi
   case "$payload" in
     *.claude/settings.json*|*.codex/hooks.json*|*.codex/config.toml*) return 0 ;;
-    *.gemini/config/hooks.json*|*.agent-bridge*) return 0 ;;
+    *.gemini/config/hooks.json*|*.agent-bridge/onboarding/gate-installation.json*|*.agent-bridge/launcher-python*) return 0 ;;
   esac
+  if [ -n "${CODEX_HOME:-}" ]; then
+    payload_names "${CODEX_HOME%/}/hooks.json" && return 0
+    payload_names "${CODEX_HOME%/}/config.toml" && return 0
+  fi
   if [ -n "$config" ]; then
     payload_names "$config" && return 0
     for field in state_root capacity_db local_queue_root; do
