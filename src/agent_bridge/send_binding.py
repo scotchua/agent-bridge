@@ -40,6 +40,13 @@ It must be trusted the same way as the operator settings file, must name this
 exact body hash and destination, must cover every class found, and is spent
 on first use. Nothing in this module writes one.
 
+A code review draws a new random delimiter on every run, so its bytes never
+repeat. Its exception names ``review_digest`` instead: the same hash for the
+same brief, commits and reviewer, and a different one for any other change.
+``agent-bridge-admin approve-review`` writes it, the review lane finds it by
+that hash, and ``release`` spends it, so a run that stops before sending does
+not use it up.
+
 Detection cannot prove a payload is clean. It errs toward finding too much:
 a nine-digit run counts as a possible SSN. Other classifications (public,
 synthetic, internal) are outside this gate and pass unchanged; their own
@@ -102,6 +109,7 @@ class SendRefused(Exception):
         self.reason = reason
         self.classes = classes
         self.locations: list[dict] = []
+        self.review_sha256: str | None = None
 
 
 # ------------------------------------------------------------------ detection
@@ -336,9 +344,7 @@ _REPORTED_SIDE = {"context": "head", "note": "diff"}
 _LINE_TAILS = {"base": ("base", "both"), "head": ("head", "both"), "context": ("base", "head", "both")}
 
 
-def _review_identifiers(
-    data: bytes, provider: str, *, on_match: Callable[[str, str, str, int, int], None] | None = None,
-) -> tuple[tuple[str, ...], list[dict]]:
+def _review_text(data: bytes, provider: str) -> str:
     text = data.decode("utf-8", "replace")
     if provider == "gemini":
         turn = json.loads(text)
@@ -347,6 +353,26 @@ def _review_identifiers(
         if not isinstance(prompt, str) or data != (json.dumps(expected) + "\n").encode("utf-8"):
             raise ValueError("invalid review turn")
         text = prompt
+    return text
+
+
+def review_digest(data: bytes, provider: str) -> str:
+    """A hash of everything this review sends except its random delimiter.
+
+    The bytes between delimiters are hashed one piece at a time, so moving,
+    adding or removing a delimiter changes the result too.
+    """
+    end = _DIFF_END.search(_review_text(data, provider))
+    if end is None:
+        raise ValueError("review delimiter missing")
+    pieces = b"".join(hashlib.sha256(piece).digest() for piece in data.split(end[1].encode("ascii")))
+    return hashlib.sha256(b"review\0" + provider.encode("ascii") + b"\0" + pieces).hexdigest()
+
+
+def _review_identifiers(
+    data: bytes, provider: str, *, on_match: Callable[[str, str, str, int, int], None] | None = None,
+) -> tuple[tuple[str, ...], list[dict]]:
+    text = _review_text(data, provider)
     classes = set()
     lines, origins, starts, before = [], [], [], []
     # The end of each running text so far in this hunk. In the diff itself, lines
@@ -658,6 +684,34 @@ def _load_exception(exception_id: str, *, body_sha256: str, route: str, provider
     return document
 
 
+_REVIEW_EXCEPTION = re.compile(r"review-[0-9a-f]{40}-[0-9a-f]{12}")
+
+
+def new_review_exception_id(review_sha256: str) -> str:
+    return f"review-{review_sha256[:40]}-{secrets.token_hex(6)}"
+
+
+def _find_review_exception(review_sha256: str, *, route: str, provider: str,
+                           classes: tuple[str, ...], now: float, home, environ):
+    """The first unspent exception for exactly this review, or None."""
+    folder = os.path.join(operator_settings.state_home(home, environ), EXCEPTIONS_DIR)
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return None
+    for name in names:
+        exception_id, extension = os.path.splitext(name)
+        if (extension != ".json" or not _REVIEW_EXCEPTION.fullmatch(exception_id)
+                or not exception_id.startswith(f"review-{review_sha256[:40]}-")
+                or os.path.lexists(os.path.join(folder, "spent", exception_id))):
+            continue
+        with contextlib.suppress(SendRefused):
+            return exception_id, _load_exception(
+                exception_id, body_sha256=review_sha256, route=route, provider=provider,
+                classes=classes, now=now, home=home, environ=environ)
+    return None
+
+
 def _spend_exception(exception_id: str, classes: tuple[str, ...], home, environ) -> None:
     """Spend an exception for good: a marker file that survives this process."""
     folder = os.path.join(operator_settings.state_home(home, environ), EXCEPTIONS_DIR, "spent")
@@ -711,11 +765,21 @@ def bind(body: str | bytes, *, route: str, provider: str, classification: str,
         else:
             classes = identifier_classes(data.decode("utf-8", errors="replace"))
         exception = None
-        if classes:
-            if exception_id is None:
+        spend_now = True
+        if classes and content == "review" and exception_id is None:
+            review_sha256 = review_digest(data, provider)
+            found = _find_review_exception(review_sha256, route=route, provider=provider,
+                                           classes=classes, now=now, home=home, environ=environ)
+            if found is None:
                 refusal = SendRefused(REFUSED_IDENTIFIERS, classes)
                 refusal.locations = locations
+                refusal.review_sha256 = review_sha256
                 raise refusal
+            exception_id, exception = found
+            spend_now = False  # release() spends it, at the send itself.
+        elif classes:
+            if exception_id is None:
+                raise SendRefused(REFUSED_IDENTIFIERS, classes)
             exception = _load_exception(exception_id, body_sha256=body_sha256, route=route,
                                         provider=provider, classes=classes, now=now,
                                         home=home, environ=environ)
@@ -736,7 +800,7 @@ def bind(body: str | bytes, *, route: str, provider: str, classification: str,
             "expires_at": (min(now + ttl_seconds, exception["expires_at"]) if exception
                            else now + ttl_seconds),
         }
-        if exception is not None:
+        if exception is not None and spend_now:
             # D3: one payload only. Spend the exception before anything is sent,
             # durably, so a restart or another process cannot spend it again.
             _spend_exception(exception_id, classes, home, environ)
@@ -786,6 +850,8 @@ def release(binding: Binding | None, body: str | bytes, *, route: str, provider:
         if fail_closed or route not in routes or revision != binding.policy_revision:
             raise SendRefused(REFUSED_POLICY)
         _spend("record:" + binding.record_id, REFUSED_REPLAY)
+        if binding.exception_id is not None and _REVIEW_EXCEPTION.fullmatch(binding.exception_id):
+            _spend_exception(binding.exception_id, binding.identifier_classes, home, environ)
     except SendRefused as exc:
         _log(log_path, "release_refused", {**base, "reason": exc.reason,
                                             "record_id": getattr(binding, "record_id", None)})

@@ -754,6 +754,12 @@ Run these as `./bin/agent-bridge-admin <command>`. On Windows use
   archives finished stage history. A dry run until you add `--apply`. It reads
   the orchestration config, so it applies only where automatic delegation is
   set up.
+- `approve-review JOB_ID`: allows one client-derived code review that was
+  blocked because something in it looks like a real identifier, such as an
+  invented Social Security number in a test. It lists the file and line of each
+  match, never the value, and asks you to type `allow once`. Then have the same
+  review sent again unchanged. The approval covers that exact brief, commit
+  range and reviewer, works for one send and expires after 7 days.
 - `claude-token`: shows or maintains the non-secret Claude token date record
   (`status`, `mark-set`, `clear-date`). See
   [docs/bridge-health.md](docs/bridge-health.md).

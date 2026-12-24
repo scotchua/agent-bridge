@@ -242,6 +242,8 @@ jobs:
           python3 -m unittest discover -s tests -p "test_gemini_execution.py"
           python3 -m unittest discover -s tests -p "test_gemini_step_records.py"
           python3 -m unittest discover -s tests -p "test_execution_queue_mutations.py"
+          python3 -m unittest discover -s tests -p "test_send_binding.py"
+          python3 -m unittest discover -s tests -p "test_review_send_binding.py"
 
       # The whole workflow, through the installed hook, the MCP server as a
       # subprocess, the real queue and both real harnesses, with stand-in
