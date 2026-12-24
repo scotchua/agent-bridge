@@ -1,14 +1,16 @@
 #!/bin/sh
-# PreToolUse hook for Claude Code and the Codex CLI: allow an implementation
-# write only while a routing receipt says this client's route owns the stage.
-# Also `install`, `report` and `audit` subcommands. See docs/DELEGATION-GATE.md.
+# PreToolUse hook for Claude Code, the Codex CLI and Gemini: refuse a write to a
+# protected file. With "gate_mode": "routing" in the configuration it also
+# refuses work a routing receipt gives to another client.
+# Also `install`, `report`, `audit` and `overlaps` subcommands.
+# See docs/DELEGATION-GATE.md.
 #
-# Hook mode must never fail open. The gate itself always exits 0 and carries
-# its decision in the JSON on stdout, but that contract only starts once the
-# interpreter is running. If the interpreter cannot start at all, this script
-# used to exit non-zero with nothing on stdout, and a host reads a hook that
-# failed to produce a decision as a non-blocking error and runs the tool
-# anyway. So a launch failure is turned into a deny here.
+# The gate itself always exits 0 and carries its decision in the JSON on
+# stdout, but that contract only starts once the interpreter is running. A host
+# reads a hook that produced no decision as a non-blocking error and runs the
+# tool. So a launch failure is decided here: in routing mode it is always a
+# deny; otherwise it is a deny only when the call names a protected file, so a
+# broken installation does not stop everyone's work.
 set -u
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO=$(dirname -- "$HERE")
@@ -26,7 +28,7 @@ export PYTHONUTF8=1
 # The subcommands are operator tools, not hook mode: their exit status is
 # meaningful and must be passed through rather than turned into a decision.
 case "${1:-}" in
-  install|report|audit|-h|--help)
+  install|report|audit|overlaps|-h|--help)
     if [ "$python_available" = false ]; then
       printf '%s\n' "$AGENT_BRIDGE_PYTHON_FAILURE" >&2
       exit 2
@@ -39,22 +41,72 @@ esac
 # permission decision.  Determine that mode from argv before starting the
 # child, including when the child later returns malformed output.
 post_event=false
+client=""
+config=""
+state_root=""
 previous=""
 for word in "$@"; do
-  if [ "$previous" = "--event" ] && [ "$word" = "PostToolUse" ]; then
-    post_event=true
-    break
-  fi
+  case "$previous" in
+    --event) if [ "$word" = "PostToolUse" ]; then post_event=true; fi ;;
+    --client) client=$word ;;
+    --config) config=$word ;;
+    --state-root) state_root=$word ;;
+  esac
   previous=$word
 done
 
-if [ "$python_available" = false ]; then
+# Kept in memory, never on disk: it can hold the text of an edit.
+payload=$(cat)
+
+# Whether the call names a protected file. Used only when the check cannot run.
+names_protected() {
+  case "$payload" in
+    *.claude/settings.json*|*.codex/hooks.json*|*.codex/config.toml*) return 0 ;;
+    *.gemini/config/hooks.json*|*.agent-bridge/*) return 0 ;;
+  esac
+  if [ -n "$config" ]; then
+    case "$payload" in *"$config"*) return 0 ;; esac
+    for field in state_root capacity_db local_queue_root; do
+      value=$(sed -n "s/.*\"$field\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$config" 2>/dev/null | head -n 1)
+      if [ -n "$value" ]; then
+        case "$payload" in *"$value"*) return 0 ;; esac
+      fi
+    done
+  fi
+  return 1
+}
+
+# The same rule the gate uses: a state folder named without a configuration is
+# the older form of the command, which is always routing mode.
+routing_mode() {
+  if [ -z "$config" ]; then
+    [ -n "$state_root" ]
+  else
+    grep -q '"gate_mode"[[:space:]]*:[[:space:]]*"routing"' "$config" 2>/dev/null
+  fi
+}
+
+# Print the decision for a check that could not run, and finish.
+launcher_failed() {
   if [ "$post_event" = true ]; then
     printf '%s\n' "{}"
     exit 0
   fi
-  printf '%s\n' "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"delegation-first gate: ${AGENT_BRIDGE_PYTHON_FAILURE}; nothing is implemented until the installation is repaired [gate_launcher_failed]\"}}"
+  if ! routing_mode && ! names_protected; then
+    printf '%s\n' "{}"
+    exit 0
+  fi
+  reason="delegation-first gate: $1; the installation needs repair [gate_launcher_failed]"
+  if [ "$client" = gemini ]; then
+    printf '%s\n' "{\"decision\": \"deny\", \"reason\": \"$reason\"}"
+  else
+    printf '%s\n' "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"$reason\"}}"
+  fi
   exit 0
+}
+
+if [ "$python_available" = false ]; then
+  launcher_failed "$AGENT_BRIDGE_PYTHON_FAILURE"
 fi
 
 # Do not let a child that has printed a decision make that decision visible
@@ -63,19 +115,17 @@ fi
 # fallback below.  The file also lets us reject a malformed or multi-document
 # reply without exposing its raw contents.
 umask 077
-output=$(mktemp "${TMPDIR:-/tmp}/agent-bridge-gate-hook.XXXXXX" 2>/dev/null) || {
-  printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "delegation-first gate: the launcher could not prepare its decision channel; nothing is implemented until the installation is repaired [gate_launcher_failed]"}}'
-  exit 0
-}
+output=$(mktemp "${TMPDIR:-/tmp}/agent-bridge-gate-hook.XXXXXX" 2>/dev/null) || launcher_failed "the launcher could not prepare its decision channel"
 trap 'rm -f "$output"' EXIT HUP INT TERM
-"$PY" -P -m agent_bridge.orchestration.gate "$@" >"$output" 2>/dev/null
+printf '%s' "$payload" | "$PY" -P -m agent_bridge.orchestration.gate "$@" >"$output" 2>/dev/null
 status=$?
 
 if [ "$status" -eq 0 ]; then
-  # A normal PreToolUse reply is either {} (an unlogged allow) or one
-  # hookSpecificOutput decision.  json.load consumes the whole stream, so a
-  # second decision is rejected too.  This validator deliberately emits
-  # nothing: only the verified child reply is ever forwarded.
+  # A normal PreToolUse reply is {} (an unlogged allow), one
+  # hookSpecificOutput decision, or for Gemini one bare decision.  json.load
+  # consumes the whole stream, so a second decision is rejected too.  This
+  # validator deliberately emits nothing: only the verified child reply is
+  # ever forwarded.
   if "$PY" -P -c '
 import json
 import sys
@@ -84,23 +134,18 @@ value = json.load(sys.stdin)
 decision = value.get("hookSpecificOutput") if isinstance(value, dict) else None
 valid = (
     isinstance(value, dict)
-    and (not value or (
+    and (not value or (sys.argv[1] == "gemini" and value.get("decision") in ("allow", "deny")) or (
         isinstance(decision, dict)
         and decision.get("hookEventName") == "PreToolUse"
         and decision.get("permissionDecision") in ("allow", "deny")
     ))
 )
 raise SystemExit(0 if valid else 1)
-' <"$output" >/dev/null 2>&1; then
+' "$client" <"$output" >/dev/null 2>&1; then
     cat "$output"
     exit 0
   fi
-  if [ "$post_event" = true ]; then
-    printf '%s\n' "{}"
-    exit 0
-  fi
-  printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "delegation-first gate: the hook returned no valid decision; nothing is implemented until the installation is repaired [gate_launcher_failed]"}}'
-  exit 0
+  launcher_failed "the hook returned no valid decision"
 fi
 
 # POSIX shells conventionally report a signal as 128 plus its number.  Keep
@@ -112,9 +157,4 @@ if [ "$status" -gt 128 ] && [ "$status" -le 255 ]; then
 else
   failure="child exit ${status}"
 fi
-if [ "$post_event" = true ]; then
-  printf '%s\n' "{}"
-  exit 0
-fi
-printf '%s\n' "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"delegation-first gate: the hook failed (${failure}); nothing is implemented until the installation is repaired [gate_launcher_failed]\"}}"
-exit 0
+launcher_failed "the hook failed (${failure})"

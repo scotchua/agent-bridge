@@ -98,7 +98,7 @@ SHELL_TOOLS = {
     # Codex names its shell tool "Bash" in hook input (its hooks documentation);
     # the internal names are kept so an older or differently built host still matches.
     "codex": frozenset({"Bash", "local_shell", "shell", "shell_command", "exec_command"}),
-    "gemini": frozenset({"run_shell_command"}),
+    "gemini": frozenset({"run_shell_command", "run_command"}),
 }
 PATH_FIELDS = ("file_path", "notebook_path", "path", "Path", "TargetFile", "AbsolutePath",
                "filePath")
@@ -116,7 +116,7 @@ READ_TOOLS = {
 MATCHERS = {
     "claude": "Edit|Write|MultiEdit|NotebookEdit|Bash|Read",
     "codex": "apply_patch|Bash|local_shell|shell|shell_command|exec_command",
-    "gemini": "write_file|write_to_file|edit_file|replace|replace_file_content|multi_replace_file_content|run_shell_command|read_file|view_file",
+    "gemini": "write_file|write_to_file|edit_file|replace|replace_file_content|multi_replace_file_content|run_shell_command|run_command",
 }
 #: The matcher each client's *PostToolUse* hook entry carries (Phase 5,
 #: design section 2.9). Claude only: Phase 0 (docs/verified-cli-behaviour.md)
@@ -1241,23 +1241,35 @@ def _watchdog_seconds() -> float:
     return min(requested, HOOK_WATCHDOG_SECONDS)
 
 
-def _arm_watchdog(out: _SingleDecision, event_context: Any = None) -> threading.Timer:
+def _arm_watchdog(out: _SingleDecision, event_context: Any = None,
+                  unjudged: Any = None) -> threading.Timer:
     decision = Decision(
         "deny", "gate_timeout",
         "delegation-first gate: the routing judgment did not finish in time; it is denied "
         "rather than left to the host's timeout, which would run the tool (retry the call)")
     deny = json.dumps(hook_output(decision), sort_keys=True) + "\n"
 
+    def outcome() -> tuple[Decision, str]:
+        found = unjudged() if unjudged is not None else None
+        if found is None:
+            return decision, deny
+        client, fallback = found
+        return fallback, json.dumps(client_hook_output(client, fallback), sort_keys=True) + "\n"
+
     def log_timeout() -> None:
         try:
             state_root, client, tool_name = event_context()
             if state_root:
-                record_event(state_root, client, tool_name, decision)
+                record_event(state_root, client, tool_name, result)
         except Exception:  # noqa: BLE001  the timeout deny stands without a ledger
             pass
 
+    result = decision
+
     def fire() -> None:
-        if out.emit(deny):
+        nonlocal result
+        result, text = outcome()
+        if out.emit(text):
             try:
                 writer = threading.Thread(target=log_timeout, daemon=True)
                 writer.start()
@@ -2506,7 +2518,7 @@ def shell_writes(command: str) -> bool:
 
 def _command_text(tool_input: Any) -> str:
     if isinstance(tool_input, dict):
-        value = tool_input.get("command", tool_input.get("cmd", tool_input.get("Command")))
+        value = tool_input.get("command", tool_input.get("cmd", tool_input.get("Command", tool_input.get("CommandLine"))))
     else:
         value = tool_input
     if isinstance(value, list):
@@ -4458,6 +4470,98 @@ def judge(client: str, tool_name: str, tool_input: Any, cwd: str, *,
     return write_decision
 
 
+def judge_protected_files(client: str, tool_name: str, tool_input: Any, cwd: str,
+                          protected: tuple[str, ...]) -> Decision:
+    """The ``protected_files`` mode: refuse a write to a protected file, allow the rest.
+
+    No routing, receipts, ownership or read digests. An allowed write is still
+    logged, so :func:`overlapping_writes` can show work two sessions touched.
+    """
+    from . import protected_files
+
+    if client not in CLIENTS:
+        return Decision("allow", "not_gated", "unknown client", logged=False)
+    if tool_name in EDIT_TOOLS[client]:
+        paths = _edit_paths(client, tool_input, cwd)
+        hits = protected_files.edit_hits(paths, protected)
+        extra = {"paths": sorted({os.path.realpath(path) for path in paths})[:50]}
+    elif tool_name in SHELL_TOOLS[client]:
+        command = _command_text(tool_input)
+        hits = protected_files.shell_hits(command, cwd, protected)
+        if not hits and not shell_writes(command):
+            return Decision("allow", "shell_read_only_heuristic",
+                            "command does not look like it writes (heuristic)", logged=False)
+        paths, extra = [cwd], {}
+    else:
+        return Decision("allow", "not_gated", "tool is not an implementation write", logged=False)
+    if hits:
+        return Decision("deny", "gate_state_protected",
+                        "agent-bridge: this would change a protected settings or records file. "
+                        "Leave it alone, or ask the person to make the change themselves"
+                        + _explain_protected(hits),
+                        tuple(sorted({root for _, root in hits})))
+    repos = tuple(sorted({repo for repo in map(repo_key, paths) if repo}))
+    return Decision("allow", "protected_files_clear", "no protected file is written", repos, extra=extra)
+
+
+def names_protected_file(raw: str, protected: tuple[str, ...]) -> bool:
+    """Whether a call that could not be judged names a protected file at all."""
+    home = os.path.expanduser("~")
+    text = raw.replace("\\/", "/").replace("$HOME", home).replace("~/", home + "/")
+    return any(root in text or json.dumps(root)[1:-1] in text for root in protected)
+
+
+def unjudged_decision(raw: str, protected: tuple[str, ...], code: str) -> Decision:
+    """What ``protected_files`` mode does when the check itself could not run.
+
+    A broken check must not stop all work, so the call goes ahead unless it
+    names a protected file.
+    """
+    if names_protected_file(raw, protected):
+        return Decision("deny", code, "agent-bridge: this call names a protected settings or records "
+                        "file and could not be checked. Try again, or ask the person to do it")
+    return Decision("allow", code, "the call could not be checked and names no protected file")
+
+
+def overlapping_writes(state_root: str, *, since_hours: float = 168.0, within_minutes: float = 60.0,
+                       clock: Any = time.time) -> list[dict[str, Any]]:
+    """Files two sessions both edited within ``within_minutes`` of each other.
+
+    Read from the event ledger. Each is a place to look, not proof that work
+    was lost. Edit tools only: a shell command's event names its repository,
+    not the files it wrote.
+    """
+    path = os.path.join(receipt_dir(state_root), EVENT_LEDGER)
+    since = float(clock()) - since_hours * 3600
+    last: dict[str, dict[str, tuple[float, str]]] = {}
+    found: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if '"paths"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            at, session = row.get("at"), row.get("session")
+            if (not isinstance(at, (int, float)) or at < since or not session
+                    or row.get("permission") != "allow"):
+                continue
+            for name in row.get("paths") or ():
+                seen = last.setdefault(name, {})
+                for other, (when, client) in seen.items():
+                    if other != session and 0 <= at - when <= within_minutes * 60:
+                        entry = found.setdefault((name, tuple(sorted((other, session)))), {
+                            "path": name, "sessions": sorted((other, session)),
+                            "clients": sorted({client, str(row.get("client"))}), "times": 0})
+                        entry["times"] += 1
+                        entry["last_at"] = at
+                seen[session] = (at, str(row.get("client")))
+    return sorted(found.values(), key=lambda entry: -entry["last_at"])
+
+
 def hook_output(decision: Decision, updated_input: dict[str, Any] | None = None) -> dict[str, Any]:
     """The PreToolUse wire shape both hosts read (``hookSpecificOutput``)."""
     if decision.allowed:
@@ -4836,6 +4940,17 @@ def gemma_pilot_tasks_from_config(config_path: str) -> frozenset[str]:
     return frozenset(tasks)
 
 
+def gate_mode_from_config(config_path: str | None) -> str:
+    """``routing`` only when the configuration says so in full. Anything else,
+    an unreadable file included, is the mode that refuses less."""
+    try:
+        loaded = store.read_json(config_path) if config_path else {}
+    except (OSError, ValueError):
+        loaded = {}
+    mode = loaded.get("gate_mode") if isinstance(loaded, dict) else None
+    return "routing" if mode == "routing" else "protected_files"
+
+
 def _hook_input() -> str:
     r"""The PreToolUse payload, decoded as UTF-8 whatever the locale says.
 
@@ -4876,7 +4991,7 @@ def run_hook(client: str, state_root: str, payload: dict[str, Any], *,
              protected: tuple[str, ...] = (),
              local_queue_root: str = "", worker_executable: str = "",
              decide: Any = None, allowed_pilot_tasks: frozenset[str] = frozenset(),
-             config_path: str | None = None) -> Decision:
+             config_path: str | None = None, mode: str = "routing") -> Decision:
     tool_name = payload.get("tool_name")
     tool_input = payload.get("tool_input")
     if client == "gemini":
@@ -4893,6 +5008,21 @@ def run_hook(client: str, state_root: str, payload: dict[str, Any], *,
         client == "gemini" and isinstance(tool_name, str)
         and tool_name in (EDIT_TOOLS["gemini"] | SHELL_TOOLS["gemini"] | READ_TOOLS["gemini"])
         and not isinstance(tool_input, dict))
+    if mode == "protected_files":
+        if not isinstance(tool_name, str) or gemini_input_missing:
+            decision = unjudged_decision(json.dumps(payload), protected, "hook_input_invalid")
+            tool_name = tool_name if isinstance(tool_name, str) else "unknown"
+        else:
+            decision = judge_protected_files(client, tool_name, tool_input, cwd, protected)
+        session = payload.get("session_id") or payload.get("conversationId")
+        if decision.logged:
+            decision = replace(decision, extra={**decision.extra, "mode": mode,
+                                                "session": session if isinstance(session, str) else None})
+            try:
+                record_event(state_root, client, tool_name, decision, clock)
+            except OSError:
+                pass                    # a full disk must not stop anyone's work
+        return decision
     if not isinstance(tool_name, str):
         tool_name = "unknown"
         decision = Decision("deny", "hook_input_invalid", "delegation-first gate: hook input has no tool_name")
@@ -5043,6 +5173,31 @@ def hooks_file_update(path: str, entry: dict[str, Any], previous: dict[str, Any]
     return (json.dumps(updated, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+GEMINI_HOOK_GROUP = "agent-bridge-protected-files"
+
+
+def gemini_hooks_update(path: str, entry: dict[str, Any], previous: dict[str, Any] | None,
+                        *, remove: bool = False) -> bytes | None:
+    """The bytes Gemini's user-wide ``hooks.json`` should hold, or None if unchanged.
+
+    That file maps a hook name to its events, so ours is one named group and
+    every other group is left as it is.
+    """
+    loaded = store.read_json(path) if os.path.exists(path) else {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{path} must be a JSON object")
+    current = loaded.get(GEMINI_HOOK_GROUP)
+    wanted = {"PreToolUse": [entry]}
+    if current == (None if remove else wanted):
+        return None
+    if current is not None and current not in (wanted, {"PreToolUse": [previous]}):
+        raise ValueError(f"{path} {GEMINI_HOOK_GROUP} entry was edited; preserve it for review")
+    updated = {name: value for name, value in loaded.items() if name != GEMINI_HOOK_GROUP}
+    if not remove:
+        updated[GEMINI_HOOK_GROUP] = wanted
+    return (json.dumps(updated, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 HOOKS_FLAG_NAME = "hooks-enabled"
 
 
@@ -5109,6 +5264,7 @@ def install_paths(home: str) -> dict[str, str]:
     return {"claude_settings": os.path.join(home, ".claude", "settings.json"),
             "codex_hooks": os.path.join(codex_home, "hooks.json"),
             "codex_toml": onboarding["codex_toml"],
+            "gemini_hooks": os.path.join(home, ".gemini", "config", "hooks.json"),
             "receipt": os.path.join(home, ".agent-bridge", "onboarding", "gate-installation.json")}
 
 
@@ -5140,6 +5296,11 @@ def plan_install(home: str, root: str, config_path: str, clients: tuple[str, ...
         if client not in CLIENTS:
             raise ValueError("client_invalid")
         entry = hook_entry(root, client, config_path)
+        if client == "gemini":
+            content = gemini_hooks_update(paths["gemini_hooks"], entry, previous.get(client), remove=remove)
+            if content is not None:
+                updates[paths["gemini_hooks"]] = content
+            continue
         target = paths["claude_settings"] if client == "claude" else paths["codex_hooks"]
         content = hooks_file_update(target, entry, previous.get(client), remove=remove)
         touches_post = (remove and client in post_previous) or (not remove and client in post_clients)
@@ -5224,7 +5385,8 @@ def install(home: str, root: str, config_path: str, clients: tuple[str, ...], *,
         # Claude Code/Codex own and already had inherited access (e.g. SYSTEM,
         # Administrators on Windows) to; only the gate's own receipt is this
         # project's file, which keeps the owner-only lockdown.
-        host_owned = frozenset({paths["claude_settings"], paths["codex_hooks"], paths["codex_toml"]})
+        host_owned = frozenset({paths["claude_settings"], paths["codex_hooks"], paths["codex_toml"],
+                                paths["gemini_hooks"]})
         report["backups"] = _commit_updates(updates, originals, shared_paths=host_owned)
         if remove and os.path.exists(paths["receipt"]) and not _entries_remaining(originals[paths["receipt"]], clients):
             os.unlink(paths["receipt"])
@@ -5242,6 +5404,7 @@ def install(home: str, root: str, config_path: str, clients: tuple[str, ...], *,
 
 
 NOT_COVERED = [
+    "Gemini when its hook crashes or runs out of time: Google's hook contract then runs the tool",
     "Claude Desktop chats, the Codex desktop app and Codex on the web: no hook surface exists there",
     "a person editing files in a terminal or editor",
     "Claude Code started with --safe-mode or with disableAllHooks set",
@@ -5382,7 +5545,8 @@ def _policy_state(state_root: str) -> dict[str, Any]:
             "default_allows_dispatch": bool(policy.default.allowed_routes)}
 
 
-def report(home: str, state_root: str, *, events: int = 20, clock: Any = time.time) -> dict[str, Any]:
+def report(home: str, state_root: str, *, events: int = 20, clock: Any = time.time,
+           config_path: str | None = None) -> dict[str, Any]:
     paths = install_paths(home)
     now = float(clock())
     receipts = []
@@ -5417,8 +5581,13 @@ def report(home: str, state_root: str, *, events: int = 20, clock: Any = time.ti
                 post_present = False
         installed[client] = present
         installed_post[client] = post_present
+    try:
+        installed["gemini"] = GEMINI_HOOK_GROUP in store.read_json(paths["gemini_hooks"])
+    except (OSError, ValueError, TypeError):
+        installed["gemini"] = False
     return {
         "state_root": state_root,
+        "gate_mode": gate_mode_from_config(config_path),
         "installed": installed,
         "automatic_routing": _automatic_routing_state(paths),
         "routing_policy": _policy_state(state_root),
@@ -5483,11 +5652,15 @@ def main(argv: list[str] | None = None) -> int:
     aud.add_argument("--since-hours", type=float, default=24.0,
                      help="window to account for; 0 for everything on record")
     aud.add_argument("--json", action="store_true", help="the full record rather than the summary")
+    over = sub.add_parser("overlaps", help="files two sessions both edited close together")
+    over.add_argument("--config"); over.add_argument("--state-root")
+    over.add_argument("--since-hours", type=float, default=168.0)
+    over.add_argument("--within-minutes", type=float, default=60.0)
     words = sys.argv[1:] if argv is None else argv
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
-        if exc.code in (0, None) or any(word in ("install", "report", "audit", "-h", "--help") for word in words):
+        if exc.code in (0, None) or any(word in ("install", "report", "audit", "overlaps", "-h", "--help") for word in words):
             raise
         # Hook mode with unusable arguments: the host must still read a
         # decision -- but argparse itself failed, so there is no parsed
@@ -5513,7 +5686,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "report":
         state_root = args.state_root or state_root_from_config(args.config)
-        print(json.dumps(report(args.home or home, state_root, events=args.events),
+        print(json.dumps(report(args.home or home, state_root, events=args.events,
+                                config_path=args.config),
                          indent=2, sort_keys=True))
         return 0
     if args.command == "audit":
@@ -5525,6 +5699,11 @@ def main(argv: list[str] | None = None) -> int:
                                 since_hours=args.since_hours)
         print(json.dumps(document, indent=2, sort_keys=True) if args.json
               else render(document), end="" if not args.json else "\n")
+        return 0
+    if args.command == "overlaps":
+        state_root = args.state_root or state_root_from_config(args.config)
+        print(json.dumps(overlapping_writes(state_root, since_hours=args.since_hours,
+                                            within_minutes=args.within_minutes), indent=2))
         return 0
     if args.event == "PostToolUse":
         # Phase 5 (design section 2.9): measurement only, never a decision.
@@ -5555,10 +5734,26 @@ def main(argv: list[str] | None = None) -> int:
     allowed_pilot_tasks = frozenset()
     out = _SingleDecision()
     payload = {}
+    raw = ""
+    # ``--state-root`` alone names no configuration, so there is no mode to read.
+    mode = "routing" if args.state_root and not args.config else gate_mode_from_config(args.config)
+    protected = ()
+    if mode == "protected_files":
+        protected = tuple({*map(os.path.realpath, install_paths(home).values()),
+                           *([os.path.realpath(args.config)] if args.config else [])})
+
+    def unjudged(code: str) -> tuple[str, Decision] | None:
+        if mode != "protected_files":
+            return None
+        return args.client or "unknown", unjudged_decision(raw, protected, code)
+
     watchdog = _arm_watchdog(out, lambda: (
         state_root, args.client or "unknown",
-        payload.get("tool_name", "unknown") if isinstance(payload, dict) else "unknown"))
+        payload.get("tool_name", "unknown") if isinstance(payload, dict) else "unknown"),
+        lambda: unjudged("gate_timeout"))
     try:
+        if mode == "protected_files":
+            raw = _hook_input()
         if not args.client:
             raise ValueError("--client is required in hook mode")
         if args.state_root:
@@ -5572,7 +5767,7 @@ def main(argv: list[str] | None = None) -> int:
             allowed_pilot_tasks = gemma_pilot_tasks_from_config(args.config or "")
         protected = protected_paths(state_root, args.config, home, capacity_db,
                                     local_queue_root)
-        payload = json.loads(_hook_input() or "{}")
+        payload = json.loads((raw if mode == "protected_files" else _hook_input()) or "{}")
         if not isinstance(payload, dict):
             raise ValueError("hook input is not a JSON object")
         if not args.no_automatic_routing and capacity_db:
@@ -5584,7 +5779,7 @@ def main(argv: list[str] | None = None) -> int:
                             protected=protected, local_queue_root=local_queue_root,
                             worker_executable=worker_executable,
                             allowed_pilot_tasks=allowed_pilot_tasks,
-                            config_path=args.config,
+                            config_path=args.config, mode=mode,
                             decide=None if args.no_automatic_routing else
                             automatic_decider(args.client, state_root, capacity_db,
                                               local_queue_root))
@@ -5594,6 +5789,8 @@ def main(argv: list[str] | None = None) -> int:
         decision = Decision("deny", "gate_error",
                             f"delegation-first gate: could not judge this call ({type(exc).__name__}); "
                             f"nothing is implemented until the gate can")
+        if (fallback := unjudged("gate_error")) is not None:
+            decision = replace(fallback[1], extra={"error": type(exc).__name__})
         if state_root:
             try:
                 record_event(state_root, args.client or "unknown", "unknown", decision)

@@ -72,7 +72,14 @@ class OrchestrationConfig:
     # backend remains summarize-only unless this list names a pilot task.
     gemma_pilot_tasks: tuple[str, ...] = ()
     worktree_prune_roots: tuple[Path, ...] = ()
+    # What the PreToolUse gate refuses; see ``GATE_MODES``.
+    gate_mode: str = "protected_files"
 
+
+#: ``protected_files`` refuses only writes to the protected files.
+#: ``routing`` is the older gate: it also refuses work routed elsewhere,
+#: commands it cannot parse, and whole-file reads owed a local digest.
+GATE_MODES = ("protected_files", "routing")
 
 _KEYS = frozenset({
     "config_version", "state_root", "local_queue_root", "capacity_db",
@@ -90,6 +97,7 @@ _KEYS = frozenset({
     "client_derived_routes",
     "gemma_pilot_tasks",
     "worktree_prune_roots",
+    "gate_mode",
 })
 
 #: The certified delegate's own current budget. Config may only widen this,
@@ -328,6 +336,9 @@ def load(path: str | Path) -> OrchestrationConfig:
     gemma_paths = _gemma_paths(raw)
     health = _client_data_health(raw)
     prune_roots = parse_worktree_prune_roots(raw)
+    gate_mode = raw.get("gate_mode", "protected_files")
+    if gate_mode not in GATE_MODES:
+        raise OrchestrationConfigError("gate_mode_invalid")
     if capacity_db == local_root or capacity_db == state_root:
         raise OrchestrationConfigError("capacity_db_must_be_file")
     return OrchestrationConfig(
@@ -346,6 +357,7 @@ def load(path: str | Path) -> OrchestrationConfig:
         claude_config_dir=claude_config_dir,
         client_derived_routes=operator_settings.client_derived_routes(legacy=[client_routes]),
         worktree_prune_roots=prune_roots,
+        gate_mode=gate_mode,
         **windows_paths,
         **gemma_paths,
         **health,

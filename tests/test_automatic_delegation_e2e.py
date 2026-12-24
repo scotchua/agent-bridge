@@ -235,7 +235,7 @@ class Workflow(unittest.TestCase):
             "config_version": "1",
             "state_root": str(self.state),
             "local_queue_root": str(self.local_root),
-            "capacity_db": str(self.db),
+            "gate_mode": "routing", "capacity_db": str(self.db),
             "worker_executable": str(self.bin / "local-worker"),
             "worker_state": str(self.worker_state),
             "execution_queue_root": str(self.exec_root),

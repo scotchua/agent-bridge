@@ -73,7 +73,7 @@ class AutoCase(unittest.TestCase):
         self.db = self.state / "capacity.sqlite3"
         self.config = self.base / "orchestration.json"
         self.config.write_text(json.dumps(
-            {"state_root": str(self.state), "capacity_db": str(self.db)}),
+            {"state_root": str(self.state), "gate_mode": "routing", "capacity_db": str(self.db)}),
             encoding="utf-8")
         self.repo = git_repo(self.base / "repo")
 
@@ -171,7 +171,7 @@ class CommandTargetsAndTaskOwnership(AutoCase):
         (self.state / "routing").mkdir(parents=True)
         self.db = self.state / "capacity.sqlite3"
         self.config.write_text(json.dumps({"state_root": str(self.state),
-                                          "capacity_db": str(self.db)}), encoding="utf-8")
+                                          "gate_mode": "routing", "capacity_db": str(self.db)}), encoding="utf-8")
         self.tasks = self.home / "Claude/team-state/tasks"
         self.item = "product-task"
         self.task = self.tasks / self.item
@@ -1132,7 +1132,7 @@ class WorktreeCleanup(AutoCase):
 
     def configure_roots(self, roots):
         self.config.write_text(json.dumps({"state_root": str(self.state),
-                                           "capacity_db": str(self.db),
+                                           "gate_mode": "routing", "capacity_db": str(self.db),
                                            "worktree_prune_roots": roots}), encoding="utf-8")
 
     def bash(self, command):

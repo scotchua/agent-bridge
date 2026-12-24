@@ -662,7 +662,14 @@ can turn on.
 `onboard apply` installs this for you when you enable automatic delegation.
 The steps below are the manual path, and what to do next either way.
 
-A PreToolUse hook makes the routing decision mandatory *and* automatic.
+By default the hook refuses only a write to a
+[protected file](docs/DELEGATION-GATE.md#protected-files), and there is nothing
+to set up after installing it. Add `gemini` to `--clients` to cover Gemini too.
+
+The rest of this section applies only with `"gate_mode": "routing"` in the
+orchestration configuration.
+
+In that mode the hook makes the routing decision mandatory *and* automatic.
 Claude Code and the Codex CLI refuse to edit a repository unless a durable
 receipt names the route that owns the work, and when there is no receipt the
 hook computes one itself from your routing policy, the routes with fresh
