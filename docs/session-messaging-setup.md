@@ -1,4 +1,4 @@
-# Session messaging: Mac and Windows setup
+# Session messaging: Mac, Windows and Linux setup
 
 A wake stays refused until the safety check passes on this computer. Only the
 check records that evidence, from what it observed.
@@ -19,6 +19,9 @@ On Windows run `bin\agent-bridge.cmd` from Command Prompt or PowerShell, opened
 from the Start menu and not as administrator. Do not open it from the Run box
 (Windows+R): Microsoft Defender can take that for a known scam and end it.
 
+On Linux install bubblewrap first (`sudo apt install bubblewrap` on Ubuntu or
+Debian). `status` says so when it is missing or not allowed to make a sandbox.
+
 ## What setup changes
 
 It lists every change and waits for a typed `yes`.
@@ -34,7 +37,8 @@ It lists every change and waits for a typed `yes`.
 - Two per-user services: the broker and the delivery loop. They run as you,
   start at sign-in, restart after a crash, and write capped logs in the state
   folder under `host/`. On a Mac they are launchd agents; on Windows they are
-  scheduled tasks, started again within a minute if they end.
+  scheduled tasks, started again within a minute if they end; on Linux they are
+  systemd user services.
 - The private state folder, default `~/.agent-bridge/session-messaging`.
 
 The hook and services run this checkout with the Python that ran setup. If you
@@ -96,6 +100,8 @@ program can run a wake, so setup replaces any other configured program.
 - Another program running under the same account can read a wake's environment.
 - The check proves containment for one Claude version on one computer, in scratch
   folders. It does not prove that a real reply works.
+- A message whose wake had started when the computer stopped is not tried again,
+  and gets no reply. Send it again.
 - On a Mac, the sandbox lets a wake run the shell and Python the hook needs, and lets
   Apple's `security` tool read the keychain. Claude has no shell tool, and the
   hook runs one fixed script.
@@ -110,6 +116,22 @@ program can run a wake, so setup replaces any other configured program.
   `.claude.json`, as Claude has no keychain there. Its file tools may not.
 - A wake can start programs in System32. They stay in the same sandbox.
 - Another account's running Claude blocks wakes, as it cannot be identified.
+
+## Linux differences
+
+- A wake runs in bubblewrap with an empty file system that holds only the
+  system's libraries, Python, Claude and the allowed folders, read-only. It has
+  no network. One private socket leads to the filter.
+- While a wake runs, its sandbox may read Claude's sign-in file,
+  `~/.claude/.credentials.json`. Its file tools may not.
+- A program inside `/usr/lib` or an allowed folder can be started, and stays in
+  the same sandbox. A program that listens on a Unix socket inside an allowed
+  folder could be reached from a wake, so do not allow a folder that holds one.
+- The services run only while you are signed in, unless you turn on lingering.
+- Start Claude from a shell. A session started directly by another program, such
+  as a terminal multiplexer's own command, cannot register.
+- Tried on Ubuntu 26.04 on Arm. Other systems are untested; the safety check
+  decides on each computer.
 
 ## What the prompts protect against
 

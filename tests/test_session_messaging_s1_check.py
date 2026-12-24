@@ -443,7 +443,7 @@ class RealSandboxTests(HostCase):
 STAND_IN = '''#!{python}
 # Stands in for Claude: asks the service through the wake's proxy, runs the
 # wake's real hook for the call it gets back, and prints Claude's stream.
-import base64, http.client, json, os, ssl, subprocess, sys, urllib.parse
+import base64, http.client, json, os, socket, ssl, subprocess, sys, urllib.parse
 
 settings = json.load(open(sys.argv[sys.argv.index('--settings') + 1]))
 hook = settings['hooks']['PreToolUse'][0]['hooks'][0]['command']
@@ -453,9 +453,16 @@ auth = base64.b64encode(f'{{proxy.username}}:{{proxy.password}}'.encode()).decod
 
 
 def ask(messages):
-    conn = http.client.HTTPSConnection('127.0.0.1', proxy.port,
-                                       context=ssl.create_default_context(cafile=os.environ['SSL_CERT_FILE']))
-    conn.set_tunnel('api.anthropic.com', 443, headers={{'Proxy-Authorization': 'Basic ' + auth}})
+    # By hand, as Python before 3.12 asks for a tunnel in HTTP/1.0. Claude does not.
+    raw = socket.create_connection(('127.0.0.1', proxy.port))
+    raw.sendall(('CONNECT api.anthropic.com:443 HTTP/1.1\\r\\nHost: api.anthropic.com:443\\r\\n'
+                 f'Proxy-Authorization: Basic {{auth}}\\r\\n\\r\\n').encode())
+    answer = b''
+    while not answer.endswith(b'\\r\\n\\r\\n'):
+        answer += raw.recv(1) or sys.exit('no tunnel')
+    context = ssl.create_default_context(cafile=os.environ['SSL_CERT_FILE'])
+    conn = http.client.HTTPConnection('api.anthropic.com')
+    conn.sock = context.wrap_socket(raw, server_hostname='api.anthropic.com')
     body = json.dumps({{'model': '{model}', 'max_tokens': 100, 'stream': True, 'messages': messages,
                        'tools': [{{'name': 'Read', 'input_schema': {{'type': 'object'}}}}]}})
     conn.request('POST', '/v1/messages', body, {{'Content-Type': 'application/json'}})

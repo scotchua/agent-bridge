@@ -107,6 +107,11 @@ class MarkerSource:
         """Whether the system itself holds this wake's processes together."""
         return False
 
+    def ended(self, marker):
+        """Whether all of this wake is known to have ended with an earlier run
+        of the computer, whatever now has its processes' numbers."""
+        return False
+
     def marker_for(self, process):
         raise NotImplementedError
 
@@ -134,6 +139,10 @@ class LinuxMarkerSource(EnvMarkerSource):
     def contained(self, marker):
         from . import linux_sandbox
         return linux_sandbox.is_marker(marker)
+
+    def ended(self, marker):
+        from . import linux_sandbox
+        return self.contained(marker) and linux_sandbox.ended(marker)
 
     def marker_for(self, process):
         from . import linux_sandbox
@@ -307,6 +316,8 @@ class WakeProcessTree:
             with closing(sqlite3.connect(self.store)) as db, db:
                 db.execute('INSERT INTO tracker_markers VALUES (?,?)', (wake, marker))
             self.markers[wake] = marker
+        if self.marker_source.ended(marker):
+            return []
         processes = {}
         unreadable = set()
         for pid in self.enumerate_pids():

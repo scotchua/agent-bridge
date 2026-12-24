@@ -1,5 +1,6 @@
 """Linux: the sandbox, its services and setup. The sandbox tests are real, so
 they need bubblewrap; nothing here starts Claude or uses a sign-in."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -330,6 +331,53 @@ class LinuxProblemTests(unittest.TestCase):
         for path in (real / 'bin/python3', real / 'lib/python3', real / 'lib64/python3', real / 'lib/libpython3.so',
                      link / 'lib/libpython3.so'):
             self.assertEqual(given.count(str(path)), 1, path)
+
+
+    def test_the_library_of_a_python_since_moved_is_given(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            (base / 'lib').mkdir()
+            library = base / 'lib/libpython3.so'
+            library.write_text('')
+            names = {'LIBDIR': '/install/lib', 'INSTSONAME': library.name}
+            with patch.object(linux_sandbox.sysconfig, 'get_config_var', names.get), \
+                    patch.object(linux_sandbox.sys, 'base_prefix', str(base)):
+                self.assertEqual(linux_sandbox._python(str(base / 'python3'))[2::3].count(str(library)), 1)
+
+
+class EarlierRunTests(unittest.TestCase):
+    """A wake that was running when the computer restarted."""
+
+    def test_nothing_of_it_is_left_whatever_has_its_numbers(self):
+        signals, now = [], [0]
+        # One has the same number and start, one cannot be read.
+        same = SimpleNamespace(pid=70, ppid=1, start='500', executable='/usr/bin/editor')
+        table = SimpleNamespace(get=lambda pid: same if pid == 70 else None, is_zombie=lambda pid: False)
+        with tempfile.TemporaryDirectory() as folder, patch.object(linux_sandbox, '_boot', lambda: 'this run'):
+            tree = tracker.WakeProcessTree(
+                table, lambda: [70, 71], lambda pid: None, lambda *a: signals.append(a),
+                store=str(Path(folder) / 'store'), clock=lambda: now[0],
+                sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+                marker_source=tracker.LinuxMarkerSource(lambda pid: None))
+            for run, left in (('this run', True), ('an earlier run', False)):
+                with tracker.closing(tracker.sqlite3.connect(tree.store)) as db, db:
+                    db.execute('INSERT INTO tracker_markers VALUES (?,?)', (run, json.dumps([72, '501', 9, run])))
+                    db.executemany('INSERT INTO tracker_bound VALUES (?,?,?)', [(run, 70, '500'), (run, 71, '500')])
+                self.assertEqual(bool(tree.find(run)), left)
+            tree.terminate('an earlier run', tree.find('an earlier run'))
+            self.assertTrue(tree.confirm_none_survive('an earlier run'))
+        self.assertEqual((signals, now[0] < 5), ([], True))
+
+    def test_a_number_that_is_now_another_programs_thread_is_nothing_to_stop(self):
+        name = json.dumps([72, '501', 9, 'this run'])
+        with patch.object(linux_sandbox, '_boot', lambda: 'this run'):
+            for number, ends in ((errno.EINVAL, True), (errno.ESRCH, True), (errno.EMFILE, False)):
+                with self.subTest(number=number), patch.object(linux_sandbox.os, 'pidfd_open', create=True,
+                                                               side_effect=OSError(number, 'no')):
+                    if ends:
+                        linux_sandbox.stop(name)
+                    else:
+                        self.assertRaises(OSError, linux_sandbox.stop, name)
 
 
 class LinuxStartTests(unittest.TestCase):

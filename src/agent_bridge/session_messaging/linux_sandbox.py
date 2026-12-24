@@ -4,6 +4,7 @@ A wake starts from an empty file system and is given only what is named here.
 It has its own network, with nothing on it, and its own process numbers: the
 kernel keeps every process it starts inside, and ends them all with the first.
 """
+import errno
 import json
 import os
 from pathlib import Path
@@ -44,10 +45,12 @@ def _python(program):
     # even when this one runs in a virtual environment.
     compiled = os.path.realpath(sysconfig.get_path('platstdlib', vars={'platbase': sys.base_prefix}))
     paths = [program, os.path.realpath(sysconfig.get_path('stdlib')), *([compiled] if os.path.isdir(compiled) else [])]
-    library = Path(sysconfig.get_config_var('LIBDIR') or '/') / (sysconfig.get_config_var('INSTSONAME') or '')
-    if library.is_file():
-        # Looked for next to the real program, or where it was built to be.
-        paths += [str(library), os.path.join(os.path.realpath(library.parent), library.name)]
+    name = sysconfig.get_config_var('INSTSONAME') or ''
+    # Its library is where it was built to be, or next to a Python since moved.
+    for folder in (sysconfig.get_config_var('LIBDIR') or '/', os.path.join(sys.base_prefix, sys.platlibdir),
+                   os.path.join(sys.base_prefix, 'lib')):
+        if name and os.path.isfile(os.path.join(folder, name)):
+            paths += [os.path.join(folder, name), os.path.join(os.path.realpath(folder), name)]
     return [option for path in dict.fromkeys(paths) if not any(path.startswith(folder + '/') for folder in SYSTEM_DIRS)
             for option in ('--ro-bind', path, path)]
 
@@ -87,7 +90,8 @@ def problem(run=subprocess.run):
         return f'bubblewrap could not be started ({type(exc).__name__})'
     if done.returncode:
         reason = done.stderr.decode('utf-8', 'replace').strip().splitlines()
-        if reason and reason[-1].startswith(('ModuleNotFoundError', 'ImportError')):
+        if reason and (reason[-1].startswith(('ModuleNotFoundError', 'ImportError'))
+                       or 'error while loading shared libraries' in reason[-1]):
             return f'{python} does not work inside a sandbox ({reason[-1][:200]})'
         return 'this system does not let bubblewrap make a sandbox' + (f' ({reason[-1][:200]})' if reason else '')
     return None
@@ -166,6 +170,11 @@ def contains(name, pid):
     return boot == _boot() and _namespace(pid) == space and _start(first) == start
 
 
+def ended(name):
+    """Whether that sandbox ended with an earlier run of the computer."""
+    return json.loads(name)[3] != _boot()
+
+
 def outside(name, numbers):
     """This computer's own numbers for processes numbered inside a sandbox."""
     found = {}
@@ -181,13 +190,15 @@ def outside(name, numbers):
 
 def stop(name):
     """End the first process, and with it, by the kernel, all the others."""
-    first, start, _, boot = json.loads(name)
-    if boot != _boot():
-        return  # it ended with that run, and its number may be another's now
+    first, start, _, _ = json.loads(name)
+    if ended(name):
+        return  # its number may be another's now
     try:
         handle = os.pidfd_open(first)
-    except ProcessLookupError:
-        return
+    except OSError as exc:
+        if exc.errno in (errno.ESRCH, errno.EINVAL):
+            return  # no process has the number, though another's thread may
+        raise
     try:
         if _start(first) == start:  # the handle cannot come to mean another
             signal.pidfd_send_signal(handle, signal.SIGKILL)
