@@ -619,7 +619,7 @@ class QualityTests(unittest.TestCase):
         server = Server("codex", service, StageRouter(self.home / "stages.db"), state_root=str(self.state))
         self.addCleanup(server.stop)
         observed = []
-        def once():
+        def once(hold=None):
             observed.append(self.queue.status(queued["job_id"]))
             server._stop.set()
         service.once = once

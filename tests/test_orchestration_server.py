@@ -29,7 +29,7 @@ class Service:
         self.queue = LocalQueue(root, sampler=Sampler(), backend=FakeBackend(), clock=lambda: 100.0)
         self.calls = 0
 
-    def once(self):
+    def once(self, hold=None):
         self.calls += 1
         return self.queue.run_once("integration-test")
 

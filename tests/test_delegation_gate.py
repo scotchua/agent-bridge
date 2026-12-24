@@ -1987,14 +1987,15 @@ class ReadGateCase(unittest.TestCase):
         store.atomic_write_json(localfirst.calibration_path(str(self.state)), {
             "version": 1, "created_at": created_at, "worker_sha256": sha, "sizes": sizes})
 
-    def write_heartbeat(self, *, updated_at=None, verdict="admissible"):
+    def write_heartbeat(self, *, updated_at=None, verdict="admissible", hold=None):
         updated_at = updated_at if updated_at is not None else self.now
         if verdict == "admissible":
             resource = {"verdict": {"interactive": "admissible", "bulk": "deferred"}}
         else:
             resource = {"verdict": {"interactive": "deferred", "bulk": "deferred"}}
         store.atomic_write_json(localfirst.heartbeat_path(str(self.local_root)), {
-            "version": 1, "updated_at": updated_at, "queue": {"resource": resource}})
+            "version": 1, "updated_at": updated_at,
+            "queue": {"resource": resource, "dependency_hold": hold}})
 
     def make_ready(self):
         """Every readiness() condition passing: the ordinary case."""
@@ -2154,6 +2155,24 @@ class ReadGateReadinessWaiverTests(ReadGateCase):
         target = self.write_log()
         self.assert_waived(self.read("claude", target), "resource_deferred")
 
+    def test_a_hold_waives_only_the_reads_it_covers(self):
+        self.write_calibration()
+        target = self.write_log()
+        for dependency, client_only, classification, waived in (
+                ("gemma_model", True, "client_derived", True),
+                ("gemma_model", True, "internal_nonclient", False),
+                ("gemma_delegate", False, "internal_nonclient", True)):
+            with self.subTest(dependency=dependency, classification=classification), \
+                    mock.patch("agent_bridge.orchestration.autoroute.probe_load",
+                               return_value=autoroute.Load(ratio=0.1, known=True)):
+                self.write_policy(classification=classification)
+                self.write_heartbeat(hold={"dependency": dependency, "client_derived_only": client_only})
+                decision = self.read("claude", target)
+                if waived:
+                    self.assert_waived(decision, "dependency_held")
+                else:
+                    self.assertEqual(decision.code, "local_digest_required")
+
     def test_waived_when_load_is_unknown(self):
         self.write_policy()
         self.make_ready()
@@ -2247,6 +2266,13 @@ class ReadGateReceiptTests(ReadGateCase):
         self.assertTrue(decision.allowed, decision)
         self.assertEqual(decision.code, "local_first_waived")
         self.assertEqual(decision.extra.get("waiver_reason"), "digest_deferred:resource_pressure")
+
+    def test_waived_when_the_job_waits_for_a_check(self):
+        job_id = self.submit_job(status="queued", error="waiting_on_dependency:gemma_model")
+        self.write_receipt(self.target, job_id=job_id)
+        decision = self.read("claude", self.target)
+        self.assertEqual((decision.allowed, decision.code), (True, "local_first_waived"))
+        self.assertEqual(decision.extra.get("waiver_reason"), "digest_held:gemma_model")
 
     def test_waived_recent_digest_changed_file_within_the_grace_window(self):
         job_id = self.submit_job(status="complete")

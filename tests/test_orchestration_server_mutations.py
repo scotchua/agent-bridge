@@ -64,7 +64,7 @@ class WorkerMutationTests(unittest.TestCase):
         server._stop.is_set.side_effect = [False, True]
         server._executor()
         server.service.queue.hold_dependency.assert_called_once_with("gemma_validator")
-        server.service.once.assert_not_called()
+        server.service.once.assert_called_once_with("gemma_validator")
         server._stop.wait.assert_called_once_with(server.interval)
 
     def test_worker_loop_releases_persisted_ollama_hold_and_runs_job(self):
@@ -78,7 +78,7 @@ class WorkerMutationTests(unittest.TestCase):
             queue.hold_dependency("ollama")
             self.assertIn("waiting_on_dependency", str(queue.status(job["job_id"])))
             server = make_server(dependency_check=lambda: None)
-            server.service = SimpleNamespace(queue=queue, once=queue.run_once)
+            server.service = SimpleNamespace(queue=queue, once=lambda hold: queue.run_once())
             server._stop = mock.Mock()
             server._stop.is_set.side_effect = [False, True]
             server._executor()
@@ -244,6 +244,17 @@ class MainMutationTests(unittest.TestCase):
                 mock.patch.object(drift, "requalify_on_detect") as requalify:
             self.assertEqual(check(), "gemma_validator")
         requalify.assert_called_once()
+
+    def test_changed_file_wins_over_changed_model(self):
+        _, _, constructor, _ = self.run_main()
+        check = constructor.call_args.kwargs["dependency_check"]
+        from agent_bridge import drift
+        for changed, expected in ((["gemma_model", "gemma_delegate"], "gemma_delegate"),
+                                  (["gemma_model", "gemma_validator"], "gemma_validator"),
+                                  (["gemma_model"], "gemma_model")):
+            with mock.patch.object(drift, "quick_check", return_value={"changed": changed, "local_blocking_changed": changed}), \
+                    mock.patch.object(drift, "report_attention"), mock.patch.object(drift, "requalify_on_detect"):
+                self.assertEqual(check(), expected)
 
     def test_ollama_runtime_update_does_not_hold_local_jobs(self):
         _, _, constructor, _ = self.run_main()
