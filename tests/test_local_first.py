@@ -869,6 +869,12 @@ class ReadinessTests(unittest.TestCase):
         self._write_heartbeat(verdict="deferred_dict")
         codes.add(self._readiness(self._enabled_policy()).code)
         self._write_heartbeat()
+        path = localfirst.heartbeat_path(str(self.local_queue))
+        held = json.loads(Path(path).read_text(encoding="utf-8"))
+        held["queue"]["dependency_hold"] = {"dependency": "gemma_delegate", "client_derived_only": False}
+        Path(path).write_text(json.dumps(held), encoding="utf-8")
+        codes.add(self._readiness(self._enabled_policy()).code)
+        self._write_heartbeat()
         codes.add(self._readiness(self._enabled_policy(), load=autoroute.Load(known=False)).code)
         codes.add(self._readiness(self._enabled_policy(max_local_load_ratio=0.1),
                                   load=autoroute.Load(ratio=0.9, known=True)).code)

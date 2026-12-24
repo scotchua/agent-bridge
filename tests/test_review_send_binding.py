@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -17,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import operator_isolation  # noqa: E402,F401
-from agent_bridge import admin, operator_settings, review_replay, send_binding
+from agent_bridge import admin, operator_settings, review_approval, review_replay, send_binding, store
 from agent_bridge.backends import gemini_backend
 from agent_bridge.execution import claude_task, codex_review, codex_task, gemini_review, gemini_task
 from agent_bridge.orchestration import execution_queue
@@ -198,6 +199,187 @@ class ReviewSendTests(unittest.TestCase):
                 self.assertEqual(receipt["diff_sha256"], full["diff_sha256"])
                 self.assertTrue(codex_review.review_verify(repo=self.repo, base=base, head=head,
                                                            receipt=receipt, dispositions=[])["ok"])
+
+    def refuse(self, provider, value=VALUES["ssn"]):
+        base = self.commit(b"before\n")
+        head = self.commit(f"{value}\n".encode())
+        result = self.invoke(provider, base, head)
+        self.assertEqual(result[2]["reason"], send_binding.REFUSED_IDENTIFIERS)
+        return base, head, result[2]
+
+    def test_an_approved_review_is_sent_once(self):
+        for provider in PROVIDERS:
+            with self.subTest(provider=provider):
+                base, head, receipt = self.refuse(provider)
+                review_approval.grant(receipt, approval_ref="synthetic-approval")
+                # Anything else about the review still needs its own approval.
+                self.assertEqual(self.invoke(provider, base, head, brief=b"Other brief.\n")[2]["status"], "refused")
+                other = next(name for name in PROVIDERS if name != provider)
+                self.assertEqual(self.invoke(other, base, head)[2]["status"], "refused")
+                code, output, sent, job = self.invoke(provider, base, head)
+                self.assertEqual((code, sent["status"]), (0, "complete"), output)
+                rows = [json.loads(row) for row in (job / "send-decisions.jsonl").read_text().splitlines()]
+                self.assertEqual([row["event"] for row in rows], ["bound", "released"])
+                self.assertTrue(rows[0]["exception_id"].startswith("review-"))
+                self.assertIn("ssn", rows[0]["identifier_classes"])
+                self.assertNotIn(VALUES["ssn"], json.dumps([rows, sent]))
+                again = self.invoke(provider, base, head)[2]
+                self.assertEqual((again["status"], again["reason"]), ("refused", send_binding.REFUSED_IDENTIFIERS))
+                self.assertEqual(self.spawns, [])
+                review_approval.grant(again, approval_ref="synthetic-approval-2")
+                self.assertEqual(self.invoke(provider, base, head)[0], 0)
+
+    def test_a_run_that_stops_before_sending_keeps_the_approval(self):
+        base, head, receipt = self.refuse("codex")
+        review_approval.grant(receipt, approval_ref="synthetic-approval")
+        with mock.patch.object(codex_task, "_auth", side_effect=codex_task.TaskError("signed out")):
+            self.assertEqual(self.invoke("codex", base, head)[2]["status"], "failed")
+        self.assertEqual(self.invoke("codex", base, head)[0], 0)
+
+    def test_an_approval_that_expired_or_misses_a_class_does_not_count(self):
+        base, head, receipt = self.refuse("codex")
+        review_approval.grant(receipt, approval_ref="old", now=time.time() - review_approval.VALID_SECONDS - 1)
+        review_approval.grant({**receipt, "identifier_classes": ["email"]}, approval_ref="narrow")
+        self.assertEqual(self.invoke("codex", base, head)[2]["reason"], send_binding.REFUSED_IDENTIFIERS)
+        self.assertEqual(self.spawns, [])
+
+    def test_the_review_digest_ignores_only_the_random_delimiter(self):
+        range_ = {"base": "b", "head": "h", "merge_base": "m", "diff": b"diff one\n"}
+
+        def digest(provider, brief="Brief", **changes):
+            body = codex_review.build_prompt(brief, {**range_, **changes}, client_derived=True)
+            if provider == "gemini":
+                body = gemini_backend.stdin_message(body.decode()).encode()
+            return send_binding.review_digest(body, provider)
+
+        for provider in PROVIDERS:
+            with self.subTest(provider=provider):
+                same = {digest(provider) for _ in range(3)}
+                self.assertEqual(len(same), 1)
+                changed = {digest(provider, "Brief two"), digest(provider, head="i"),
+                           digest(provider, diff=b"diff two\n")}
+                self.assertEqual(len(changed | same), 4)
+        self.assertNotEqual(digest("codex"), digest("gemini"))
+
+    def test_the_delimiter_inside_a_review_leaves_nothing_to_approve(self):
+        # Two reviews that each quote their own delimiter must not look alike.
+        range_ = {"base": "b", "head": "h", "merge_base": "m"}
+        delimiter = "UNTRUSTED_DIFF_a" + TOKEN[1:]
+        for brief, diff in ((f"See {delimiter}", b"diff\n"), ("Brief", f"{delimiter}\n".encode())):
+            with self.subTest(brief=brief), \
+                    mock.patch.object(codex_review, "random_hex_id", return_value=TOKEN):
+                body = codex_review.build_prompt(brief, {**range_, "diff": diff}, client_derived=True)
+                with self.assertRaises(ValueError):
+                    send_binding.review_digest(body, "codex")
+
+    def test_unreadable_text_beside_a_match_cannot_be_approved(self):
+        for provider in PROVIDERS:
+            with self.subTest(provider=provider):
+                base = self.commit(b"before\n")
+                head = self.commit(VALUES["email"].replace(".invalid", ".org").encode() + b"\n987-65\xff4321\n")
+                receipt = self.invoke(provider, base, head)[2]
+                self.assertEqual(receipt["reason"], send_binding.REFUSED_IDENTIFIERS)
+                self.assertNotIn("review_sha256", receipt)
+                self.assertEqual(self.spawns, [])
+
+    def test_other_exceptions_with_a_review_shaped_name_are_spent_once(self):
+        folder = Path(store.secure_mkdir(str(self.root / "state" / send_binding.EXCEPTIONS_DIR)))
+        body = f"Call {VALUES['phone']}"
+        name = send_binding.new_review_exception_id("c" * 64)
+
+        def write(name, **changes):
+            path = folder / f"{name}.json"
+            path.write_text(json.dumps({
+                "exception_id": name, "approval_ref": "synthetic", "route": "execution", "provider": "codex",
+                "body_sha256": hashlib.sha256(body.encode()).hexdigest(), "classes": ["phone"],
+                "expires_at": time.time() + 60, **changes}), encoding="utf-8")
+            path.chmod(0o600)
+
+        def send(name):
+            send_binding.guard(body, route="execution", provider="codex", classification="client_derived",
+                               exception_id=name, legacy=[["execution"]])
+        write(name)
+        send(name)
+        with self.assertRaises(send_binding.SendRefused):
+            send(name)
+        broken = send_binding.new_review_exception_id("d" * 64)
+        write(broken, classes=[{}])
+        with self.assertRaises(send_binding.SendRefused):
+            send(broken)
+
+    def test_a_broken_approval_file_does_not_hide_a_good_one(self):
+        base, head, receipt = self.refuse("codex")
+        good = review_approval.grant(receipt, approval_ref="synthetic-approval")
+        folder = self.root / "state" / send_binding.EXCEPTIONS_DIR
+        document = json.loads((folder / f"{good}.json").read_text())
+        broken = f"review-{receipt['review_sha256'][:40]}-{'0' * 12}"
+        path = folder / f"{broken}.json"
+        path.write_text(json.dumps({**document, "exception_id": broken, "classes": [{}]}))
+        path.chmod(0o600)
+        self.assertEqual(self.invoke("codex", base, head)[0], 0)
+
+    @unittest.skipIf(os.name == "nt", "POSIX modes")
+    def test_the_settings_folder_is_created_private(self):
+        _, _, receipt = self.refuse("codex")
+        home = self.root / "new-state"
+        old = os.umask(0o002)
+        try:
+            review_approval.grant(receipt, approval_ref="synthetic", environ={operator_settings.STATE_ENV: str(home)})
+        finally:
+            os.umask(old)
+        self.assertEqual([path.stat().st_mode & 0o777 for path in (home, home / send_binding.EXCEPTIONS_DIR)],
+                         [0o700, 0o700])
+
+    def test_the_admin_command_needs_a_typed_yes_and_never_shows_a_value(self):
+        base, head, receipt = self.refuse("codex")
+        job_id = "b" * 32
+        folder = self.root / "queue" / job_id / "harness" / "review-one"
+        folder.mkdir(parents=True)
+        place = receipt["identifier_locations"][0]
+
+        def run(answer, record=receipt, tty=True):
+            (folder / "receipt.json").write_text(json.dumps(record), encoding="utf-8")
+            shown = io.StringIO()
+            with redirect_stdout(shown), mock.patch("builtins.input", return_value=answer), \
+                    mock.patch.object(sys, "stdin", mock.Mock(isatty=lambda: tty)):
+                code = admin.main(["approve-review", job_id, "--queue-dir", str(self.root / "queue")])
+            self.assertNotIn(VALUES["ssn"], shown.getvalue())
+            return code, shown.getvalue()
+
+        self.assertEqual(run("yes")[0], 1)
+        self.assertEqual(run("allow once", tty=False)[0], 2)
+        for broken in ({"status": "complete"}, {"review_sha256": None}, {"identifier_classes": ["other"]},
+                       {"identifier_locations": receipt["identifier_locations"] * 20},
+                       {"identifier_locations": [{}]}, {"identifier_locations": []},
+                       {"identifier_classes": ["email", "ssn"]},
+                       {"identifier_locations": [{**place, "path": VALUES["ssn"]}]},
+                       {"identifier_locations": [{**place, "path": "<redacted path>"}]},
+                       {"identifier_locations": [{**place, "line": VALUES["ssn"]}]},
+                       {"identifier_locations": [{**place, "side": "other"}]},
+                       {"base": VALUES["ssn"]}, {"head": None}, {"repo": None},
+                       {"reviewer_provider": "local"}):
+            with self.subTest(broken=broken):
+                self.assertEqual(run("allow once", {**receipt, **broken})[0], 2)
+        self.assertEqual(self.invoke("codex", base, head)[2]["status"], "refused")
+        code, shown = run("Allow once")
+        self.assertEqual(code, 0, shown)
+        self.assertIn("file 'test_fixture.py', line 1", shown)
+        self.assertEqual(self.invoke("codex", base, head)[0], 0)
+        with self.assertRaises(review_approval.ApprovalError):
+            review_approval.refused_review(self.root / "queue", "../x")
+        self.assertNotIn("\x1b", review_approval.describe({**receipt, "repo": "\x1b[2J"}))
+        self.assertNotIn(VALUES["ssn"], review_approval.describe({**receipt, "repo": VALUES["ssn"]}))
+        # A file named like the brief is still shown as a file.
+        shown = [review_approval.describe({**receipt, "identifier_locations": [
+            {**place, "path": "<brief>", "side": side}]}).splitlines()[-1] for side in ("head", "brief")]
+        self.assertEqual(shown, ["  ssn: file '<brief>', line 1", "  ssn: the review brief, line 1"])
+        # Two receipts, or a link, leave no single review to approve.
+        (folder.parent / "review-two").symlink_to(folder, target_is_directory=True)
+        self.assertEqual(run("allow once")[0], 2)
+        (folder.parent / "review-two").unlink()
+        (folder.parent / "review-two").mkdir()
+        (folder.parent / "review-two" / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+        self.assertEqual(run("allow once")[0], 2)
 
     def test_other_classifications_keep_the_full_legacy_payload(self):
         base = self.commit(b"before\n")

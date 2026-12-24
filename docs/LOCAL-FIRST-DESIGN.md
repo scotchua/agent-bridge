@@ -356,6 +356,7 @@ In order, first failure wins:
 | `calibration_stale` | record older than `calibration_max_age_days` (default 30, the retention default this project already uses for "old") | record |
 | `calibration_worker_changed` | recorded `worker_sha256` differs from the executable on disk | record vs disk |
 | `executor_not_running` | `<local_queue_root>/runtime-state.json` is missing or its `updated_at` is older than `executor_liveness_seconds` (default 60, twelve times the 5-second service interval) | disk |
+| `dependency_held` | the runtime state shows a hold that covers this repository's classification: a changed delegate or validator covers every one, a changed model only `client_derived` | disk |
 | `resource_deferred:<reason>` | the runtime state's last `queue.resource.verdict.interactive` is `deferred` | disk |
 | `load_unknown` / `load_high` | `autoroute.probe_load()` unknown, or at or above `max_local_load_ratio` | `os.getloadavg` |
 | `over_latency_budget` | calibrated median for the smallest calibrated size at or above this window's bytes exceeds `latency_budget_seconds` | record |

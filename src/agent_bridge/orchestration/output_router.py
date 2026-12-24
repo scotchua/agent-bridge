@@ -387,7 +387,7 @@ def route_output(output: bytes, *, state_root: str, repo: str, classification: s
         while clock() < deadline:
             result = intake.queue.result(job_id)
             if (result.get("status") == "queued"
-                    and str(result.get("error") or "").startswith("deferred:")):
+                    and str(result.get("error") or "").startswith(("deferred:", "waiting_on_dependency:"))):
                 waiver = str(result["error"])
                 break
             if result.get("ready"):

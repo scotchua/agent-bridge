@@ -251,8 +251,10 @@ enabled, the worker that notices a changed Claude, Codex, or certified Gemma
 identity starts one detached `doctor --requalify-only` run right away.
 Execution jobs continue after compatible CLI updates. They are held if the
 executable, version probe, or required isolation flags fail. Consultation
-admission can hold a changed peer until it is qualified. A changed certified
-Gemma model or file holds local work until the existing Gemma check passes. An
+admission can hold a changed peer until it is qualified. When the certified
+Gemma model changes, local work keeps running and the change is logged; only
+client-derived jobs wait until the existing Gemma check passes. A changed
+delegate or validator file holds all local work until that check passes. An
 Ollama runtime version or binary update is recorded and reported without a
 Gemma check or requalification. Ollama being missing or down does not hold
 local work either: a local job sent then fails with an error the caller can

@@ -13,7 +13,7 @@ import sys
 from typing import Any
 
 from .runtime import MacSampler
-from .spool import Backend, LocalQueue, QueueCaps, SubprocessBackend
+from .spool import CLIENT_ONLY_DEPENDENCIES, Backend, LocalQueue, QueueCaps, SubprocessBackend
 from . import worker_child
 
 
@@ -120,11 +120,23 @@ class Service:
                   client_data_health_gate=health_gate,
                   state_root=Path(queue_root).parent if root is not None else cfg.state_root)
 
-    def once(self) -> dict:
-        result = self.queue.run_once("localq-service")
+    def once(self, hold: str | None = None) -> dict:
+        """Run at most one job. ``hold`` names a change that needs a check first.
+
+        A changed model holds only client-derived jobs; any other change holds
+        them all. The heartbeat names the hold, so nobody is told to wait for a
+        local job that cannot run.
+        """
+        hold = hold or None
+        client_only = hold in CLIENT_ONLY_DEPENDENCIES
+        result = None
+        if hold is None or client_only:
+            result = self.queue.run_once("localq-service", skip_client_derived=client_only)
         state = {"version": 1, "updated_at": time.time(), "backend_id": self.backend_id,
                  "last_result": result,
-                 "queue": self.queue.state_report(), "sampler": getattr(self.sampler, "last_details", {}),
+                 "queue": {**self.queue.state_report(), "dependency_hold": (
+                     {"dependency": hold, "client_derived_only": client_only} if hold else None)},
+                 "sampler": getattr(self.sampler, "last_details", {}),
                  "loop_error": self._last_loop_error}
         atomic_state(self.state_path, state)
         return state
