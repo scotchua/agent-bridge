@@ -23,7 +23,7 @@ sys.path.insert(0, str(SRC))
 from agent_bridge import drift, runner, store
 from agent_bridge.capacity_router import CapacityObservation, StageRouter
 from agent_bridge.execution import gemini_sessions
-from agent_bridge.orchestration import execution_queue as eq, execution_worker as ew
+from agent_bridge.orchestration import autoroute, execution_queue as eq, execution_worker as ew
 from git_fixture import git_env, make_git_repo
 import platform_support
 
@@ -40,6 +40,10 @@ class LaneTests(unittest.TestCase):
         self.repo = make_git_repo(self.root / "repo")
         self.brief = self.root / "brief.md"
         self.brief.write_text("Original brief", encoding="utf-8")
+        policy = Path(autoroute.policy_path(str(self.root)))
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text(json.dumps({"version": 1, "repos": {str(self.repo): {
+            "classification": "synthetic", "allowed_routes": ["claude", "codex", "gemini"]}}}), encoding="utf-8")
         self.sent = events.Queue()
         self.queue = eq.ExecutionQueue(self.root / "execution-queue", self.send,
                                        model_reserved=eq.reserve_nothing, state_root=str(self.root))
@@ -543,7 +547,8 @@ print(json.dumps({"ok": True, "status": "complete"}))
         self.queue.claim_next("old-worker")
         self.request_restart()
         self.assertEqual(self.queue.status(waiting)["wait_reason"], "draining")
-        replacement = eq.ExecutionQueue(self.queue.root, self.send, model_reserved=eq.reserve_nothing)
+        replacement = eq.ExecutionQueue(self.queue.root, self.send, model_reserved=eq.reserve_nothing,
+                                        state_root=str(self.root))
         self.queue = replacement
         self.assertEqual(self.dispatch(once=True), 0)
         self.assertFalse(self.restart_request.exists())
@@ -1418,7 +1423,7 @@ with (ew.WorkerLock(root),
     executor = eq.SubprocessHarnessExecutor(eq.Harnesses(
         codex=harness, claude=harness, python=Path(sys.executable), gemini=harness,
         claude_config_dir=root))
-    queue = eq.ExecutionQueue(root, executor, model_reserved=eq.reserve_nothing)
+    queue = eq.ExecutionQueue(root, executor, model_reserved=eq.reserve_nothing, state_root=str(root.parent))
     ew._dispatch(queue, "fixture", str(root / "restart.lock"), root / "restart.json",
                  "fixture-config", cfg, once=False, interval=0.01,
                  stopping=lambda: False, single_slot=False)
@@ -1451,7 +1456,8 @@ with (ew.WorkerLock(root),
 
             with (ew.WorkerLock(self.queue.root),
                   mock.patch.object(eq.host_platform, "process_group_identity", side_effect=identity)):
-                recovered = eq.ExecutionQueue(self.queue.root, self.send, model_reserved=eq.reserve_nothing)
+                recovered = eq.ExecutionQueue(self.queue.root, self.send, model_reserved=eq.reserve_nothing,
+                                              state_root=str(self.root))
                 for job in (codex, claude):
                     result = recovered.result(job)
                     self.assertEqual(result["state"], "blocked")

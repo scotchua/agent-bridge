@@ -280,10 +280,9 @@ covered tool by the same rule that protects the receipts:
  }}
 ```
 
-**A repository with no entry is retained and never dispatched.** That is the
-default, and it is deliberate: installing this feature must not begin sending
-repositories nobody has classified to a provider. `onboard apply` writes an
-inert scaffold with no repositories in it and never rewrites one that exists.
+Automatic hand-offs and the delegation gate use the `repos` entries.
+`onboard apply` writes an inert scaffold with no repositories and leaves an
+existing policy file in place.
 
 **`prefer` is empty by default, and empty means the eligible peer wins.** That
 is what delegation-first means: when a repository permits both providers and
@@ -296,6 +295,57 @@ belong in a default, so there is no longer one.
 
 An unreadable or malformed policy is a deny (`gate_auto_decision_failed`
 naming `policy_unreadable`), never a permissive default.
+
+### Explicit project access
+
+For `execution_dispatch` and `review_dispatch`, an exact repository entry
+decides which routes the project allows. A linked worktree without its own
+entry inherits the full entry of its verified main checkout. If neither has
+an entry, the operator can cover new projects with an optional top-level
+`repo_roots` list. Each rule requires an absolute `path` (with optional `~`),
+a `classification` and an `allowed_routes` list.
+
+```json
+{
+  "version": 1,
+  "repo_roots": [
+    {"path": "~/projects", "classification": "internal_nonclient",
+     "allowed_routes": ["claude", "codex", "gemini"]}
+  ]
+}
+```
+
+Rules cover Git checkouts strictly inside the folder at any depth. The
+nearest matching ancestor wins. A checkout nested inside another one below
+that folder gets only what both the rule and the checkout around it allow.
+Give the nested checkout its own entry to change that. A folder matches
+however its path is spelled, letter case and links included. Two `repos`
+entries for the same folder allow only what both do. A linked worktree uses the
+location of its main checkout. An exact entry can
+reserve a project for local work or leave its route list empty.
+
+A linked worktree holds the work of the project it was made from. Its own
+entry can say that this is not client work only when that project has an entry
+that says so too. Otherwise the worktree is treated as `client_derived`. A
+folder rule does not count here.
+
+Projects without a matching rule have no explicit access. A submodule or a
+worktree of a bare repository needs its own entry. A checkout made with
+`--separate-git-dir` is refused, because nothing in it proves which project
+the data belongs to.
+
+The policy is read again just before a queued job starts. A job whose project
+no longer allows it fails with `project_access_changed`. While the policy
+cannot be read, the job waits. The provider's
+classification restrictions and the client-derived opt-in still apply.
+
+Run `agent-bridge-admin project-access <path>` to read the classification,
+project route list and deciding rule. Runtime checks such as capacity and
+stage ownership still run at dispatch. The command can also take
+`--config <orchestration-config>` before the subcommand.
+
+Upgrade the bridge before adding `repo_roots`. Older bridge versions reject
+policies containing the key.
 
 ### What the receipt records
 

@@ -428,7 +428,7 @@ def select_executor(cfg, *, os_name: str | None = None):
         gemini_review=gemini_review,
         gemini_allowed_account_domains=getattr(cfg, "gemini_allowed_account_domains", ()),
         provider_executable=_provider_executable),
-        client_derived_routes=cfg.client_derived_routes,
+        client_derived_routes=cfg.legacy_client_derived_routes,
         state_root=str(cfg.state_root) if getattr(cfg, "state_root", None) is not None else None)
 
 
@@ -446,7 +446,7 @@ def _configured_queue(config_path: str) -> ExecutionQueue:
         model_reserved=autoroute.model_reserved_for(str(cfg.state_root)),
         state_root=str(cfg.state_root),
         model_catalog=drift.admission_model_catalog(),
-        client_derived_routes=cfg.client_derived_routes,
+        client_derived_routes=cfg.legacy_client_derived_routes,
         stage_router=stage_router, require_stage_binding=True,
         jobs_per_provider=cfg.execution_jobs_per_provider)
 
