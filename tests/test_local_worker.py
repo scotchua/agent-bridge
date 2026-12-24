@@ -2,15 +2,19 @@
 import io
 import json
 import os
+import queue
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import IncompleteRead
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from agent_bridge.local_worker import (MAX_MCP_LINE_BYTES, MAX_OUTPUT_CHARS,
-                                       LocalWorkerServer, validate_endpoint)
+                                       METADATA_TIMEOUT_SECONDS, LocalWorkerServer,
+                                       validate_endpoint)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verification_capabilities
 
@@ -20,6 +24,10 @@ class _Ollama(BaseHTTPRequestHandler):
     show_response = {"details": {"format": "gguf", "family": "synthetic"}}
     generate_response = {"model": "actual-model", "response": "local draft", "done": True}
     redirect_show = False
+    delay = 0.0
+    release = threading.Event()
+    refuse_think = False
+    asked = []
 
     def do_POST(self):
         size = int(self.headers["Content-Length"])
@@ -33,12 +41,20 @@ class _Ollama(BaseHTTPRequestHandler):
             body = json.dumps(type(self).show_response).encode()
         else:
             type(self).received = (self.path, request)
+            type(self).asked.append(request)
+            if type(self).refuse_think and "think" in request:
+                self.send_error(400)
+                return
             body = json.dumps(type(self).generate_response).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+            type(self).release.wait(type(self).delay)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError:
+            pass  # the worker gave up first
 
     def log_message(self, *args):
         pass
@@ -51,6 +67,10 @@ class LocalWorkerTests(unittest.TestCase):
         _Ollama.show_response = {"details": {"format": "gguf", "family": "synthetic"}}
         _Ollama.generate_response = {"model": "actual-model", "response": "local draft", "done": True}
         _Ollama.redirect_show = False
+        _Ollama.delay = 0.0
+        _Ollama.release = threading.Event()
+        _Ollama.refuse_think = False
+        _Ollama.asked = []
         try:
             self.http = ThreadingHTTPServer(("127.0.0.1", 0), _Ollama)
         except PermissionError:
@@ -60,6 +80,7 @@ class LocalWorkerTests(unittest.TestCase):
         self.endpoint = "http://127.0.0.1:%s" % self.http.server_port
 
     def tearDown(self):
+        _Ollama.release.set()
         self.http.shutdown()
         self.http.server_close()
         self.thread.join()
@@ -82,6 +103,186 @@ class LocalWorkerTests(unittest.TestCase):
         self.assertTrue(result["structuredContent"]["ok"])
         self.assertEqual(result["structuredContent"]["model_admission"], "metadata_checked")
         self.assertIsNone(_Ollama.received)
+
+    def draft(self, server):
+        return self.call(server, "local_worker_process", {
+            "task": "summary", "text": "synthetic", "instructions": "One line.",
+            "source_classification": "synthetic", "purpose": "test",
+            "caller": "claude"})["structuredContent"]
+
+    def test_a_slow_first_answer_is_allowed_while_metadata_stays_quick(self):
+        server, waits = LocalWorkerServer(self.endpoint, "chosen"), []
+        real = server._post_json
+
+        def post(path, payload, timeout=METADATA_TIMEOUT_SECONDS):
+            waits.append((path, timeout))
+            return real(path, payload, timeout)
+        with patch.object(server, "_post_json", post):
+            self.assertTrue(self.draft(server)["ok"])
+        self.assertEqual(waits, [("/api/show", 30.0), ("/api/generate", 600.0)])
+
+    def test_reasoning_is_never_returned(self):
+        _Ollama.generate_response = {**_Ollama.generate_response, "thinking": "private steps"}
+        self.assertNotIn("private steps", json.dumps(self.draft(LocalWorkerServer(self.endpoint, "chosen"))))
+
+    def test_failures_say_what_to_do_next(self):
+        _Ollama.delay = 30
+        slow = self.draft(LocalWorkerServer(self.endpoint, "chosen", timeout_seconds=1))
+        self.assertEqual((slow["error"], slow["detail"]),
+                         ("local_model_unavailable",
+                          "no answer within 1 seconds; try again, or send less text"))
+        server = LocalWorkerServer(self.endpoint, "chosen", timeout_seconds=5)
+        for error, detail in ((ConnectionRefusedError(), "Ollama is not running"),
+                              (OSError("other"), "OSError"),
+                              (IncompleteRead(b""), "IncompleteRead"),
+                              (TimeoutError(), "no answer within 5 seconds; try again")):
+            with self.subTest(detail=detail), patch.object(server, "_post_json", side_effect=error):
+                answer = self.draft(server)["detail"]
+                self.assertIn(detail, answer)
+                self.assertNotIn("less text", answer)  # nothing had been sent yet
+
+    def test_reasoning_is_turned_off_only_where_the_model_has_it(self):
+        self.assertTrue(self.draft(LocalWorkerServer(self.endpoint, "chosen"))["ok"])
+        self.assertNotIn("think", _Ollama.asked[-1])
+        _Ollama.show_response = {**_Ollama.show_response, "capabilities": ["completion", "thinking"]}
+        self.assertTrue(self.draft(LocalWorkerServer(self.endpoint, "chosen"))["ok"])
+        self.assertIs(_Ollama.asked[-1]["think"], False)
+        _Ollama.refuse_think = True
+        self.assertTrue(self.draft(LocalWorkerServer(self.endpoint, "chosen"))["ok"])
+        self.assertNotIn("think", _Ollama.asked[-1])
+
+    def request(self, number):
+        return json.dumps({"jsonrpc": "2.0", "id": number, "method": "tools/call", "params": {
+            "name": "local_worker_process", "arguments": {
+                "task": "summary", "text": "synthetic", "instructions": "One line.",
+                "source_classification": "synthetic", "purpose": "test", "caller": "claude"}}}) + "\n"
+
+    def serving(self, server):
+        """Run ``serve`` on a thread. Returns its input lines, its answers and the thread."""
+        lines, answers = queue.Queue(), queue.Queue()
+
+        class Input:
+            def readline(self, limit):
+                return lines.get(timeout=30)
+
+        class Output:
+            def write(self, text):
+                answers.put(json.loads(text))
+
+            def flush(self):
+                pass
+        thread = threading.Thread(target=server.serve, args=(Input(), Output()), daemon=True)
+        thread.start()
+        return lines, answers, thread
+
+    def wait_until_asked(self, times):
+        until = time.monotonic() + 10
+        while len(_Ollama.asked) < times and time.monotonic() < until:
+            time.sleep(0.01)
+        self.assertEqual(len(_Ollama.asked), times)
+
+    def cancelled(self, number):
+        return json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                           "params": {"requestId": number}}) + "\n"
+
+    def test_a_cancelled_request_stops_and_the_next_one_works(self):
+        lines, answers, serving = self.serving(LocalWorkerServer(self.endpoint, "chosen"))
+        _Ollama.delay = 60
+        lines.put(self.request(1))
+        lines.put(self.request(2))
+        self.wait_until_asked(1)
+        lines.put('{"jsonrpc":"2.0","id":3,"method":"ping"}\n')
+        self.assertEqual(answers.get(timeout=10)["id"], 3)  # answered while the model works
+        for number in (2, 1):  # one still waiting, then the one in progress
+            lines.put(self.cancelled(number))
+        _Ollama.delay = 0.0
+        lines.put(self.request(4))
+        answer = answers.get(timeout=10)
+        self.assertEqual((answer["id"], answer["result"]["isError"]), (4, False))
+        self.assertEqual(len(_Ollama.asked), 2)
+        lines.put("")
+        serving.join(10)
+        self.assertFalse(serving.is_alive())
+        self.assertTrue(answers.empty())
+
+    def test_a_cancel_covers_every_unanswered_call_with_its_id(self):
+        lines, answers, serving = self.serving(LocalWorkerServer(self.endpoint, "chosen"))
+        _Ollama.delay = 60
+        for number in (1, 2, 2):
+            lines.put(self.request(number))
+        self.wait_until_asked(1)
+        lines.put(self.cancelled(2))
+        lines.put(self.request(2))  # the id used again, after the cancel
+        lines.put('{"jsonrpc":"2.0","id":3,"method":"ping"}\n')
+        self.assertEqual(answers.get(timeout=10)["id"], 3)
+        _Ollama.release.set()
+        self.assertEqual([answers.get(timeout=10)["id"] for _ in range(2)], [1, 2])
+        lines.put("")
+        serving.join(10)
+        self.assertEqual((len(_Ollama.asked), answers.empty()), (2, True))
+
+    def test_a_late_cancel_does_not_stop_the_next_call(self):
+        server = LocalWorkerServer(self.endpoint, "chosen")
+        case = self
+
+        class Lock:
+            """Lets the next call start as soon as the cancel lets go of the lock."""
+            inner, watched = threading.Lock(), None
+
+            def __enter__(self):
+                self.inner.acquire()
+
+            def __exit__(self, *_):
+                self.inner.release()
+                if threading.current_thread() is self.watched:
+                    self.watched = None
+                    first, _Ollama.release = _Ollama.release, threading.Event()
+                    first.set()
+                    case.wait_until_asked(2)
+        server._lock = lock = Lock()
+        lines, answers, serving = self.serving(server)
+        _Ollama.delay = 60
+        lines.put(self.request(1))
+        lines.put(self.request(2))
+        lines.put('{"jsonrpc":"2.0","id":3,"method":"ping"}\n')
+        self.assertEqual(answers.get(timeout=10)["id"], 3)  # both calls are in
+        self.wait_until_asked(1)
+        lock.watched = serving
+        lines.put(self.cancelled(1))
+        lines.put('{"jsonrpc":"2.0","id":4,"method":"ping"}\n')
+        self.assertEqual(answers.get(timeout=15)["id"], 4)
+        _Ollama.release.set()
+        answer = answers.get(timeout=10)
+        self.assertEqual((answer["id"], answer["result"]["isError"]), (2, False))
+        lines.put("")
+        serving.join(10)
+
+    def test_a_caller_that_leaves_during_a_call_ends_it(self):
+        lines = queue.Queue()
+
+        class Input:
+            def readline(self, limit):
+                return lines.get(timeout=30)
+
+        class Closed(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError
+        serving = threading.Thread(target=LocalWorkerServer(self.endpoint, "chosen").serve,
+                                   args=(Input(), Closed()), daemon=True)
+        serving.start()
+        _Ollama.delay = 60
+        lines.put(self.request(1))
+        self.wait_until_asked(1)
+        lines.put('{"jsonrpc":"2.0","id":2,"method":"ping"}\n')
+        serving.join(10)
+        self.assertFalse(serving.is_alive())
+
+    def test_a_caller_that_left_ends_the_worker_quietly(self):
+        class Closed(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError
+        server = LocalWorkerServer(self.endpoint, "chosen")
+        self.assertEqual(server.serve(io.StringIO(self.request(1) + self.request(2)), Closed()), 0)
 
     def test_redirect_and_unknown_model_metadata_are_refused(self):
         _Ollama.redirect_show = True

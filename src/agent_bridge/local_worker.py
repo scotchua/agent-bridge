@@ -10,12 +10,17 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import os
+import queue
 import re
+import select
+import socket
 import sys
+import threading
+import time
+from http.client import HTTPConnection, HTTPException
 from typing import Any
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -25,6 +30,12 @@ MAX_TEXT_BYTES = 24_000
 MAX_MODEL_BYTES = 256
 MAX_MCP_LINE_BYTES = 262_144
 MAX_OUTPUT_CHARS = 8_000
+METADATA_TIMEOUT_SECONDS = 30.0
+# A backstop for a stuck model, not a target. The first request after a restart
+# also loads the whole model from disk, and a slow computer may then need
+# minutes for the largest input.
+GENERATE_TIMEOUT_SECONDS = 600.0
+STOP_CHECK_SECONDS = 0.25  # how soon a cancelled request is noticed
 TASKS = ("summary", "extract", "classify", "checklist", "log_triage")
 CLASSIFICATIONS = ("synthetic", "public", "internal")
 
@@ -33,10 +44,15 @@ class EndpointError(ValueError):
     """The configured URL is outside this worker's loopback boundary."""
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str,
-                         headers: Any, newurl: str) -> None:
-        return None
+class _Status(ValueError):
+    """Ollama answered with something other than success, a redirect included."""
+
+    def __init__(self, code: int):
+        super().__init__(f"Ollama answered with HTTP {code}")
+        self.code = code
+
+
+_REQUEST_ERRORS = (HTTPException, OSError, ValueError, RecursionError)
 
 
 def validate_endpoint(value: str) -> str:
@@ -67,6 +83,17 @@ def validate_endpoint(value: str) -> str:
     if ":" in canonical_host:
         canonical_host = "[" + canonical_host + "]"
     return "http://" + canonical_host + ":" + str(port)
+
+
+def _explain(exc: BaseException, seconds: float, advice: str = "try again") -> str:
+    """Say what to do next where the cause is known, else name the error type."""
+    if isinstance(exc, (TimeoutError, socket.timeout)):  # separate types before Python 3.10
+        return f"no answer within {seconds:g} seconds; {advice}"
+    if isinstance(exc, ConnectionRefusedError):
+        return "Ollama is not running on this computer; open it and try again"
+    if isinstance(exc, _Status):
+        return str(exc)
+    return type(exc).__name__
 
 
 def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -109,7 +136,7 @@ def build_tools(allow_internal: bool) -> dict[str, dict[str, Any]]:
 
 class LocalWorkerServer:
     def __init__(self, endpoint: str, model: str, *, allow_internal: bool = False,
-                 timeout_seconds: float = 30.0):
+                 timeout_seconds: float = GENERATE_TIMEOUT_SECONDS):
         self.endpoint = validate_endpoint(endpoint)
         if not isinstance(model, str) or not model.strip():
             raise ValueError("model must be a non-empty name")
@@ -124,6 +151,9 @@ class LocalWorkerServer:
         self.allow_internal = allow_internal
         self.timeout_seconds = timeout_seconds
         self.tools = build_tools(allow_internal)
+        self._can_think = False  # set from the model's own metadata
+        self._lock = threading.Lock()
+        self._stopped = False  # the call in progress is to end
 
     def _content(self, payload: dict[str, Any], error: bool = False) -> dict[str, Any]:
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=True,
@@ -138,26 +168,45 @@ class LocalWorkerServer:
     def _failure(self, category: str, detail: str) -> dict[str, Any]:
         return self._content({"ok": False, "error": category, "detail": detail}, True)
 
-    def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """Make one bounded same-origin request. Redirects are always errors."""
+    def _post_json(self, path: str, payload: dict[str, Any],
+                   timeout: float = METADATA_TIMEOUT_SECONDS) -> dict[str, Any]:
+        """Make one bounded request. It follows no redirect and uses no proxy."""
         body = json.dumps(payload).encode("utf-8")
-        request = Request(self.endpoint + path, data=body,
-                          headers={"Content-Type": "application/json"}, method="POST")
-        opener = build_opener(ProxyHandler({}), _NoRedirect())
+        target = urlsplit(self.endpoint)
+        connection = HTTPConnection(target.hostname or "", target.port, timeout=timeout)
         try:
-            with opener.open(request, timeout=self.timeout_seconds) as response:
-                if response.geturl() != request.full_url:
-                    raise ValueError("redirect refused")
-                raw = response.read(1_048_577)
-        except HTTPError as exc:
-            exc.close()
-            raise
+            connection.connect()
+            if self._stopped:
+                raise ConnectionAbortedError("cancelled")
+            connection.request("POST", path, body, {"Content-Type": "application/json"})
+            self._wait_for_answer(connection.sock, timeout)
+            response = connection.getresponse()
+            if response.status != 200:
+                raise _Status(response.status)
+            raw = response.read(1_048_577)
+        finally:
+            connection.close()  # Ollama stops working when its caller hangs up
         if len(raw) > 1_048_576:
             raise ValueError("local response exceeded 1 MiB")
         result = json.loads(raw.decode("utf-8"))
         if not isinstance(result, dict):
             raise ValueError("local response was not an object")
         return result
+
+    def _wait_for_answer(self, answer: socket.socket, timeout: float) -> None:
+        """Wait until the answer starts, the time is up, or the call is stopped.
+
+        On Windows a thread that waits on a connection does not notice when
+        another thread shuts it down, so this one looks for itself.
+        """
+        deadline = time.monotonic() + timeout
+        while not self._stopped:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("no answer")
+            if select.select([answer], [], [], min(left, STOP_CHECK_SECONDS))[0]:
+                return
+        raise ConnectionAbortedError("cancelled")
 
     @staticmethod
     def _has_cloud_marker(value: Any, depth: int = 0) -> bool:
@@ -183,10 +232,13 @@ class LocalWorkerServer:
         """Require local GGUF evidence before a request contains caller text."""
         if "cloud" in self.model.lower():
             return False, "configured model name indicates a cloud model"
+        timeout = min(METADATA_TIMEOUT_SECONDS, self.timeout_seconds)
         try:
-            shown = self._post_json("/api/show", {"model": self.model})
-        except (HTTPError, URLError, TimeoutError, OSError, ValueError, RecursionError) as exc:
-            return False, "model metadata unavailable: " + type(exc).__name__
+            shown = self._post_json("/api/show", {"model": self.model}, timeout)
+        except _REQUEST_ERRORS as exc:
+            return False, "model metadata unavailable: " + _explain(exc, timeout)
+        capabilities = shown.get("capabilities")
+        self._can_think = isinstance(capabilities, list) and "thinking" in capabilities
         details = shown.get("details")
         if not isinstance(details, dict) or str(details.get("format", "")).lower() != "gguf":
             return False, "model metadata lacks local GGUF evidence"
@@ -215,11 +267,23 @@ class LocalWorkerServer:
         if not local:
             return self._failure("local_model_refused", detail)
         prompt = "Task: " + task + "\nInstructions: " + instructions + "\n\nSource text:\n" + text
+        request: dict[str, Any] = {"model": self.model, "prompt": prompt, "stream": False}
+        if self._can_think:
+            # These are settled mechanical tasks. A model's reasoning is never
+            # returned, so asking for less of it only saves time.
+            request["think"] = False
         try:
-            result = self._post_json("/api/generate", {"model": self.model, "prompt": prompt,
-                                                         "stream": False})
-        except (HTTPError, URLError, TimeoutError, OSError, ValueError, RecursionError) as exc:
-            return self._failure("local_model_unavailable", type(exc).__name__)
+            try:
+                result = self._post_json("/api/generate", request, self.timeout_seconds)
+            except _Status as exc:
+                if exc.code != 400 or "think" not in request:
+                    raise
+                # Some models cannot turn their reasoning off.
+                del request["think"]
+                result = self._post_json("/api/generate", request, self.timeout_seconds)
+        except _REQUEST_ERRORS as exc:
+            return self._failure("local_model_unavailable", _explain(
+                exc, self.timeout_seconds, "try again, or send less text"))
         output = result.get("response") if isinstance(result, dict) else None
         if not isinstance(output, str):
             return self._failure("local_model_error", "Ollama response did not contain text")
@@ -281,28 +345,102 @@ class LocalWorkerServer:
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
     def serve(self, stdin: Any = None, stdout: Any = None) -> int:
+        """Answer messages until the input ends.
+
+        Tool calls run one at a time on a second thread, so a model that takes
+        minutes does not hold up a ping or the cancel meant for it.
+        """
         stdin = stdin or sys.stdin
         stdout = stdout or sys.stdout
-        while True:
+        calls: queue.Queue[Any] = queue.Queue()
+        writing, caller_gone = threading.Lock(), threading.Event()
+        # One record per call, not per id: a caller may use an id again.
+        unanswered: list[dict[str, Any]] = []
+        running: list[dict[str, Any]] = []  # the one in progress, if any
+
+        def write(response: dict[str, Any]) -> None:
+            with writing:
+                if caller_gone.is_set():
+                    return
+                try:
+                    stdout.write(json.dumps(response, ensure_ascii=True) + "\n")
+                    stdout.flush()
+                except OSError:
+                    caller_gone.set()
+                    with self._lock:
+                        self._stopped = True  # nobody is left to answer
+                    try:  # so the interpreter's own flush at exit stays quiet
+                        with open(os.devnull, "wb") as nowhere:
+                            os.dup2(nowhere.fileno(), stdout.fileno())
+                    except (OSError, ValueError, AttributeError):
+                        pass
+
+        def run_calls() -> None:
+            while True:
+                call = calls.get()
+                if call is None:
+                    return
+                message = call["message"]
+                with self._lock:
+                    skip = call["cancelled"] or caller_gone.is_set()
+                    self._stopped = False
+                    if not skip:
+                        running.append(call)
+                response = None
+                if not skip:
+                    try:
+                        response = self.handle(message)
+                    except Exception:  # one bad call must not end the others
+                        response = self._error(message["id"], -32603, "internal error")
+                with self._lock:
+                    running.clear()
+                    unanswered[:] = [other for other in unanswered if other is not call]
+                    if call["cancelled"]:
+                        response = None
+                if response is not None:
+                    write(response)
+
+        def cancel(params: Any) -> None:
+            wanted = json.dumps(params.get("requestId") if isinstance(params, dict) else None)
+            with self._lock:
+                for call in unanswered:
+                    if json.dumps(call["message"]["id"]) == wanted:
+                        call["cancelled"] = True
+                        if any(call is other for other in running):
+                            self._stopped = True
+
+        caller = threading.Thread(target=run_calls, daemon=True)
+        caller.start()
+        while not caller_gone.is_set():
             line = stdin.readline(MAX_MCP_LINE_BYTES + 1)
             if not line:
                 break
             if len(line.encode("utf-8", "replace")) > MAX_MCP_LINE_BYTES:
                 while line and not line.endswith("\n"):
                     line = stdin.readline(MAX_MCP_LINE_BYTES + 1)
-                response = self._error(None, -32600, "request exceeds line limit")
-                stdout.write(json.dumps(response, ensure_ascii=True) + "\n")
-                stdout.flush()
+                write(self._error(None, -32600, "request exceeds line limit"))
                 continue
             try:
                 message = json.loads(line)
             except ValueError:
                 response = self._error(None, -32700, "parse error")
             else:
+                method = message.get("method") if isinstance(message, dict) else None
+                if method == "notifications/cancelled":
+                    cancel(message.get("params"))
+                    continue
+                if method == "tools/call" and message.get("id") is not None:
+                    call = {"message": message, "cancelled": False}
+                    with self._lock:
+                        unanswered.append(call)
+                    calls.put(call)
+                    continue
                 response = self.handle(message)
             if response is not None:
-                stdout.write(json.dumps(response, ensure_ascii=True) + "\n")
-                stdout.flush()
+                write(response)
+        # The input ended. Finish what was asked, as a one-shot pipe expects.
+        calls.put(None)
+        caller.join()
         return 0
 
 
