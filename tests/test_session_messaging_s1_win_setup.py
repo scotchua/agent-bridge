@@ -12,6 +12,8 @@ import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree
 
+from agent_bridge.session_messaging import account
+
 REPO = Path(__file__).resolve().parents[1]
 ORIGINAL = b'{\r\n  "model": "x",\r\n  "hooks": {"PreToolUse": []},\r\n  "z": "\\u00e9"\r\n}\r\n'
 TASK = '{http://schemas.microsoft.com/windows/2004/02/mit/task}'
@@ -62,7 +64,7 @@ class WindowsSetupTests(unittest.TestCase):
     def host(self, answer='yes'):
         from agent_bridge.session_messaging.host import Host
         return Host(home=self.home, repo=self.repo, config_path=self.repo / 'config' / 'local.json',
-                    python=sys._base_executable, manager=self.manager, platform='win32',
+                    python=account.python(), manager=self.manager, platform='win32',
                     stdin=Terminal(answer + '\n'), stdout=Terminal(), env={}, pid=500,
                     rows=lambda: {500: (400, 'python.exe', 'python.exe x'), 400: (0, 'cmd.exe', 'cmd.exe')},
                     durable=lambda path: True)
@@ -79,7 +81,7 @@ class WindowsSetupTests(unittest.TestCase):
         host = self.setup_done()
         document = json.loads(self.settings.read_bytes())
         self.assertEqual(document['hooks']['SessionStart'], [{'hooks': [{
-            'type': 'command', 'command': sys._base_executable,
+            'type': 'command', 'command': account.python(),
             'args': ['-P', str(self.repo / 'bin' / 'agent-bridge.py'), 'session-hook', 'start'], 'timeout': 5}]}])
         self.assertEqual(document['z'], '\u00e9')
         self.assertEqual(set(self.manager.loaded), set(services.LABELS.values()))
@@ -110,20 +112,29 @@ class WindowsSetupTests(unittest.TestCase):
                     installer.setup(self.host(), [str(self.project)])
 
     def test_a_service_and_a_terminal_use_the_same_python(self):
-        from agent_bridge.session_messaging import account, runner
+        from agent_bridge.session_messaging import runner
         program = Path(account.python())
-        self.assertEqual(program, Path(sys._base_executable))
+        self.assertEqual(program, Path(os.path.realpath(sys._base_executable)))
         seen = runner.identity(True, False, 'policy')
         with patch.object(sys, '_base_executable', str(program.with_name('pythonw.exe'))), \
              patch.object(sys, 'executable', str(program.with_name('pythonw.exe'))):
             self.assertEqual(Path(account.python()), program)
             self.assertEqual(runner.identity(True, False, 'policy'), seen)
 
+    def test_a_link_to_python_is_followed(self):
+        program, link = account.python(), self.home / 'python3.exe'
+        try:
+            link.symlink_to(program)
+        except OSError:
+            self.skipTest('this account may not make links')
+        with patch.object(sys, '_base_executable', str(link)):
+            self.assertEqual(account.python(), program)
+
     def test_uninstall_leaves_other_hooks_that_start_the_same_python(self):
         from agent_bridge.session_messaging import installer
         self.setup_done()
         document = json.loads(self.settings.read_bytes())
-        other = {'hooks': [{'type': 'command', 'command': sys._base_executable, 'args': ['other.py']}]}
+        other = {'hooks': [{'type': 'command', 'command': account.python(), 'args': ['other.py']}]}
         document['hooks']['SessionStart'].append(other)
         self.settings.write_text(json.dumps(document))
         host = self.host()
@@ -200,7 +211,7 @@ class WindowsSetupTests(unittest.TestCase):
     def test_an_assistant_above_us_is_recognised(self):
         from agent_bridge.session_messaging.host import is_provider_program, process_rows
         rows = process_rows()
-        self.assertEqual(os.path.basename(rows[os.getpid()][1]).lower(), os.path.basename(sys._base_executable).lower())
+        self.assertEqual(os.path.basename(rows[os.getpid()][1]).lower(), os.path.basename(account.python()).lower())
         self.assertIn(os.getppid(), rows)
         self.assertTrue(is_provider_program(r'C:\Users\x\.local\bin\claude.exe', r'claude.exe --resume'))
         self.assertFalse(is_provider_program(r'C:\Windows\System32\cmd.exe', 'cmd.exe'))

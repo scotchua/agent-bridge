@@ -12,13 +12,20 @@ from unittest.mock import patch
 
 if sys.platform == 'win32':
     import _winapi
-    from agent_bridge.session_messaging import (egress, wake_hook_client, wake_hooks, win_inside, win_process,
+    from agent_bridge.session_messaging import (account, egress, wake_hook_client, wake_hooks, win_inside, win_process,
                                                 win_sandbox)
     from agent_bridge.session_messaging.broker import ProcessTable
     from agent_bridge.session_messaging.claude_egress import DEFAULT_CLAUDE_MODEL, claude_egress
     from agent_bridge.session_messaging.tracker import WakeProcessTree, enumerate_pids, read_env
 
 PROBE = Path(__file__).parents[1] / 'src/agent_bridge/session_messaging/check_probe.py'
+
+
+def rules(path):
+    """Who may do what with a file. Whether a rule is its own or its folder's
+    is left out: Windows works that out again whenever it writes the rules."""
+    text = subprocess.check_output(['icacls', str(path)]).decode(errors='replace').replace(str(path), '')
+    return {line.strip().replace('(I)', '') for line in text.splitlines() if ':(' in line}
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'Windows only')
@@ -36,14 +43,12 @@ class WindowsSandboxTest(unittest.TestCase):
         context = win_sandbox.create(self.base / 'grants', [self.base / 'signin.json'])
         self.sandbox = context.__enter__()
         self.addCleanup(context.__exit__, None, None, None)
-        python = Path(sys._base_executable)
-        if not python.is_relative_to(Path(os.environ['ProgramFiles'])):
-            self.sandbox.allow(sys.base_prefix, win_sandbox.READ_TREE)
-            self.addCleanup(self.sandbox.grants.remove)
+        self.addCleanup(self.sandbox.grants.remove)
+        python = self.sandbox.allow_python()
         self.sandbox.own(self.base / 'branch', win_sandbox.READ_TREE)
         self.sandbox.own(self.base / 'tmp', win_sandbox.WRITE_TREE)
         self.env = win_sandbox.environment(self.base / 'home', self.base / 'tmp')
-        self.python = (str(python), '-I', '-S')
+        self.python = (python, '-I', '-S')
 
     def code(self, text, *arguments):
         return win_sandbox.run(self.sandbox, (*self.python, '-c', text, *map(str, arguments)), self.env,
@@ -99,11 +104,11 @@ class WindowsSandboxTest(unittest.TestCase):
 
     def test_sign_in_opens_for_one_wake_only(self):
         signin = self.base / 'signin.json'
-        rules = lambda: subprocess.check_output(['icacls', str(signin)])
-        before, look = rules(), {'op': 'open', 'path': str(signin)}
+        before, look = rules(signin), {'op': 'open', 'path': str(signin)}
         ours = self.sandbox
         with win_sandbox.create(self.base / 'grants', [signin]) as self.sandbox:
             self.sandbox.own(self.base / 'branch', win_sandbox.READ_TREE)
+            self.sandbox.allow_python()
             self.assertEqual(self.attempt(a=look), {'a': 'refused'})
             self.sandbox.open_signin()
             self.assertEqual(self.attempt(a=look, w={'op': 'append', 'path': str(signin)}),
@@ -112,7 +117,7 @@ class WindowsSandboxTest(unittest.TestCase):
             self.assertEqual(self.attempt(a=look), {'a': 'allowed'})
             theirs, self.sandbox = self.sandbox, ours
             self.assertEqual(self.attempt(a=look), {'a': 'refused'})
-        self.assertEqual(rules(), before)
+        self.assertEqual(rules(signin), before)
         self.assertEqual(len(list((self.base / 'grants').glob('agent-bridge.*'))), 1)
 
     def test_claude_reaches_the_filter_through_the_starter_only(self):
@@ -191,14 +196,13 @@ class WindowsSandboxTest(unittest.TestCase):
 
     def test_sweep_closes_what_a_crash_left_open(self):
         signin = self.base / 'signin.json'
-        rules = lambda: subprocess.check_output(['icacls', str(signin)])
-        before = rules()
+        before = rules(signin)
         script = ('import os, sys; from agent_bridge.session_messaging import win_sandbox as w\n'
                   'with w.create(sys.argv[1], [sys.argv[2]]) as s:\n    s.open_signin(); os._exit(0)')
         subprocess.run([sys.executable, '-c', script, str(self.base / 'grants'), str(signin)], check=True)
-        self.assertNotEqual(rules(), before)
+        self.assertNotEqual(rules(signin), before)
         self.sandbox.grants.sweep()
-        self.assertEqual(rules(), before)
+        self.assertEqual(rules(signin), before)
         self.assertEqual(len(list((self.base / 'grants').glob('agent-bridge.*'))), 1)
 
     def test_a_wake_ends_cleanly_when_another_sweep_took_its_record(self):
@@ -239,7 +243,6 @@ class WindowsSandboxTest(unittest.TestCase):
     def test_one_file_that_cannot_be_closed_does_not_leave_the_next_one_open(self):
         first, second = self.base / 'signin.json', self.base / 'second.json'
         second.write_text('{}')
-        rules = lambda path: subprocess.check_output(['icacls', str(path)])
         before = rules(first), rules(second)
         run = win_sandbox._icacls
 
@@ -262,13 +265,13 @@ class WindowsSandboxTest(unittest.TestCase):
 
     def test_lasting_rules_can_be_taken_back(self):
         shared = self.base / 'shared'
-        before = subprocess.check_output(['icacls', str(shared / 'inner/b.txt')])
+        before = rules(shared / 'inner/b.txt')
         self.sandbox.allow(shared, win_sandbox.READ_TREE)
-        self.assertNotEqual(subprocess.check_output(['icacls', str(shared / 'inner/b.txt')]), before)
+        self.assertNotEqual(rules(shared / 'inner/b.txt'), before)
         self.sandbox.grants.remove(self.base / 'private')
         self.assertEqual(self.attempt(a={'op': 'open', 'path': str(shared / 'a.txt')}), {'a': 'allowed'})
         self.sandbox.grants.remove(shared)
-        self.assertEqual(subprocess.check_output(['icacls', str(shared / 'inner/b.txt')]), before)
+        self.assertEqual(rules(shared / 'inner/b.txt'), before)
         self.assertEqual(self.attempt(a={'op': 'open', 'path': str(shared / 'a.txt')}), {'a': 'refused'})
 
     def spawn(self, text):

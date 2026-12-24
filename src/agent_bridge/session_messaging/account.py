@@ -32,8 +32,9 @@ def name():
 def python():
     """The Python program a wake and its hook run on, whichever one runs this.
     On Windows the services run on the windowless one: Claude started from it
-    would open a window of its own."""
+    would open a window of its own. The program itself, never a link to it:
+    a sandbox may not be able to follow one."""
     if sys.platform != 'win32':
         return os.path.realpath(sys.executable)
-    folder, program = os.path.split(sys._base_executable)
+    folder, program = os.path.split(os.path.realpath(sys._base_executable))
     return os.path.join(folder, 'python.exe' if program.lower() == 'pythonw.exe' else program)

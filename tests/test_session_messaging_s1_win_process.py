@@ -107,11 +107,13 @@ class WindowsProcessTests(unittest.TestCase):
         from agent_bridge.session_messaging.broker import ProcessTable, computer_run
         own, table = os.getpid(), ProcessTable()
         self.assertEqual(self.win.listed_start(own), self.win.start(own))
-        self.assertIsNone(self.win.start(4))
+        # An administrator, as on GitHub, may open the System process.
+        self.assertIn(self.win.start(4), (None, self.win.listed_start(4)))
         self.assertEqual(computer_run(), self.win.listed_start(4))
         self.assertLessEqual(int(computer_run()), int(self.win.start(own)))
         hidden = [pid for pid in self.win.enumerate_pids() if self.win.start(pid) is None and not self.win.absent(pid)]
-        self.assertTrue(hidden)
+        if self.win.start(4) is None:
+            self.assertTrue(hidden)
         self.assertEqual([pid for pid in hidden if table.start(pid) is None and not self.win.absent(pid)], [])
         gone = self.child()
         self.assertIsNotNone(table.start(gone.pid))
