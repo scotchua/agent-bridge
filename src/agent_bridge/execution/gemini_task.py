@@ -54,6 +54,18 @@ DEFAULT_TASK_ROOT = claude_task.DEFAULT_TASK_ROOT
 MAX_BRIEF_BYTES = claude_task.MAX_BRIEF_BYTES
 
 EXEC_TOOL_GATE_SCRIPT = Path(__file__).with_name("gemini_exec_tool_gate.py")
+# agy lets a tool run when this hook times out. On a busy machine 10 seconds
+# was not always enough to start Python, so steps ran unchecked.
+HOOK_TIMEOUT_SECONDS = 60
+UNCHECKED_STEP = "Gemini ran a step that the safety check did not approve, so the run was stopped"
+# agy sometimes starts work before it has loaded the check. A new process loads it again.
+MAX_UNCHECKED_RESTARTS = 2
+# After signing in, agy fetches its settings from Google. If they do not arrive
+# within a minute it starts work without them, and then it never loads the
+# check. A slow fetch rarely finishes, but a new process usually gets them.
+SETTINGS_SECONDS = 90
+SETTINGS_BUDGET_SECONDS = 600
+LOG_START_SECONDS = 10
 ALLOWED_SUBSCRIPTION_ALIASES = frozenset({"", "default", "pro", "flash", "flash_lite"})
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "default"})
 EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max")
@@ -344,7 +356,7 @@ def _install_worktree_guards(
                 "hooks": [{
                     "type": "command",
                     "command": shlex.join(cmd_parts),
-                    "timeout": 10,
+                    "timeout": HOOK_TIMEOUT_SECONDS,
                 }],
             }],
         },
@@ -414,7 +426,8 @@ def _read_gate_entries(log_path: Path, nonce: str) -> list[dict[str, Any]]:
     if not log_path.is_file():
         return []
     entries: list[dict[str, Any]] = []
-    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    # A row without its newline was cut short, and the check refused that step.
+    for line in log_path.read_text(encoding="utf-8", errors="replace").split("\n")[:-1]:
         line = line.strip()
         if not line:
             continue
@@ -425,6 +438,148 @@ def _read_gate_entries(log_path: Path, nonce: str) -> list[dict[str, Any]]:
         if isinstance(row, dict) and row.get("nonce") == nonce:
             entries.append(row)
     return entries
+
+
+class StepRecordGuard:
+    """Stop Gemini at the first finished step that its check did not approve.
+
+    agy runs a tool anyway when the PreToolUse hook is not loaded yet, times
+    out or crashes. The hook writes its record before it answers, so a checked
+    step always has one by the time agy reports that step finished. agy gives
+    the hook the same step number and conversation id that it prints, so a
+    record can only vouch for its own step.
+    """
+
+    def __init__(self, log_path: Path, nonce: str) -> None:
+        self.log_path = log_path
+        self.nonce = nonce
+
+    def __call__(self, raw_line: bytes) -> dict[str, str] | None:
+        text = raw_line.decode("utf-8", "replace").strip()
+        if not text.startswith("{"):
+            return None
+        try:
+            event = json.loads(text)
+        except ValueError:
+            return {"reason": "unreadable_event", "tool_name": "unknown"}
+        step = event.get("step_update")
+        if not isinstance(step, dict):
+            return None
+        if step.get("step_type") != "tool" and "tool_name" not in step and "tool_info" not in step:
+            return None
+        state, tool = step.get("state"), step.get("tool_name")
+        if state == "ACTIVE":
+            return None
+        number, conversation = step.get("step_index"), step.get("conversation_id")
+        if type(number) is int and isinstance(conversation, str) and conversation:
+            decisions = {row.get("decision") for row in _read_gate_entries(self.log_path, self.nonce)
+                         if type(row.get("step")) is int and row["step"] == number
+                         and row.get("conversation") == conversation and row.get("tool") == tool}
+            # A refused step can only fail. One that finished was not stopped by the check.
+            if decisions == {"allow"} or (decisions and state == "ERROR"):
+                return None
+        return {"reason": "step_without_check_record", "tool_name": str(tool)[:64], "state": str(state)[:32]}
+
+
+class SettingsWait:
+    """Keeps the prompt back until agy's own log says its settings arrived.
+
+    Only a hint: StepRecordGuard still stops a run whose check did not load.
+    So when the log is missing or worded differently, the prompt is sent. It is
+    also sent after a ``limit`` shorter than the usual wait, because then there
+    is no time left for another start.
+    """
+
+    def __init__(self, log: Path, limit: float | None = None) -> None:
+        self.log = log
+        self.limit = SETTINGS_SECONDS if limit is None else limit
+        self.started = time.monotonic()
+        self.looked = 0.0
+
+    def __call__(self) -> bool | dict[str, str] | None:
+        now = time.monotonic()
+        if now - self.looked < 0.2:
+            return None
+        self.looked = now
+        try:
+            text = self.log.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        waited = now - self.started
+        if "Experiments refreshed after login" in text:
+            return True
+        if not text:
+            return True if waited >= min(LOG_START_SECONDS, self.limit) else None
+        if waited < self.limit:
+            return None
+        if self.limit < SETTINGS_SECONDS:
+            return True
+        signing_in = "trying silent auth" in text and "silent auth succeeded" not in text
+        return {"reason": "settings_not_loaded"} if signing_in or "experiment" in text.lower() else True
+
+
+def _run_checked(
+    argv: list[str], *, cwd: Path, env: dict[str, str], timeout: float, input_bytes: bytes,
+    guard: StepRecordGuard, job: Path, receipt: dict[str, object],
+) -> Any:
+    """Run Gemini, stopping it at the first unchecked step. Keeps its output for diagnosis."""
+    receipt["gemini_starts"] = receipt.get("gemini_starts", 0) + 1
+    log = job / "agy.log"
+    argv = [argv[0], "--log-file", str(log), *argv[1:]]
+    deadline = time.monotonic() + timeout
+    budget = min(SETTINGS_BUDGET_SECONDS, timeout / 2)
+    # agy's own limit starts when it gets the prompt. It must end before ours,
+    # or a run out of time is killed and its output is lost.
+    own_limit = argv.index("--print-timeout") + 1
+    margin = timeout - int(argv[own_limit].removesuffix("s"))
+    try:
+        while True:
+            log.unlink(missing_ok=True)
+            began = time.monotonic()
+            waited = receipt.get("settings_wait_seconds", 0)
+            hold = (SettingsWait(log, min(SETTINGS_SECONDS, budget - waited))
+                    if waited < budget and runner.can_hold_stdin() else None)
+            try:
+                return claude_task._run(argv, cwd=cwd, env=env, timeout=deadline - began, input_bytes=input_bytes,
+                                        line_check=guard, hold=hold)
+            except claude_task.StreamStopped as exc:
+                if exc.detail != {"reason": "settings_not_loaded"}:
+                    raise
+                # Nothing was sent, so a new process can take the same prompt.
+                receipt["settings_waits"] = receipt.get("settings_waits", 0) + 1
+                receipt["settings_wait_seconds"] = round(waited + time.monotonic() - began, 1)
+                argv[own_limit] = f"{max(1, int(deadline - time.monotonic() - margin))}s"
+            finally:
+                if log.exists():
+                    os.chmod(log, 0o600)
+    except claude_task.StreamStopped as exc:
+        for name, data in (("gemini.stdout", exc.stdout), ("gemini.stderr", exc.stderr)):
+            (job / name).write_bytes(_redact_output(data, env))
+            os.chmod(job / name, 0o600)
+        receipt.setdefault("unchecked_steps", []).append(exc.detail)
+        raise TaskError(UNCHECKED_STEP) from exc
+
+
+def _start_over(gen: Path, job: Path, receipt: dict[str, object], gate_log: Path, nonce: str,
+                env: dict[str, str], guard_state: dict[str, object]) -> bool:
+    """Set a stopped run aside, if the check left no trace and the worktree is exactly as handed over."""
+    stopped = len(receipt["unchecked_steps"])
+    if stopped > MAX_UNCHECKED_RESTARTS:
+        return False
+    try:
+        try:
+            if os.lstat(gate_log).st_size:
+                return False
+        except FileNotFoundError:
+            pass
+        _verify_guard_integrity(guard_state)
+        if _verify_modified_paths(gen, gate_log, nonce, env, guard_state):
+            return False
+        for name in ("stdout", "stderr"):
+            os.replace(job / f"gemini.{name}", job / f"gemini.unchecked-{stopped}.{name}")
+    except (OSError, TaskError):
+        return False
+    return True
 
 
 def _read_gate_invocations(log_path: Path, nonce: str) -> int:
@@ -751,6 +906,7 @@ def run_task(
         guard_state = _install_worktree_guards(
             gen, agent_name, readonly=False, nonce=gate_nonce, log_path=gate_log,
         )
+        step_guard = StepRecordGuard(gate_log, gate_nonce)
         settings_file = _scoped_settings(gen, job / "agy-settings.json", readonly=False)
         gen_command = _command(
             gemini_bin,
@@ -781,14 +937,18 @@ def run_task(
         deadline = time.monotonic() + timeout
         session_id = resolved_resume_id
         previous_hash = None
-        previous_patch = None
+        previous_patch = b""
+        previous_paths: list[str] = []
         timed_out_patch = None
         flat_rounds = 0
+        first_message = (workspace, rules)
         receipt.update(rounds=0, round_status=[], stop_reason=None, token_usage_per_round=[])
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 receipt["stop_reason"] = "timeout"
+                if not previous_patch:
+                    raise TaskError(f"command timed out after {math.ceil(timeout)}s")
                 break
             gen_command = _command(gemini_bin, settings_file=settings_file, agent_name=agent_name,
                                    model=resolved_model, effort=resolved_effort, timeout=remaining,
@@ -805,15 +965,23 @@ def run_task(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 receipt["stop_reason"] = "timeout"
+                if not previous_patch:
+                    raise TaskError(f"command timed out after {math.ceil(timeout)}s")
                 break
             try:
-                r = claude_task._run(gen_command, cwd=gen, env=gen_env, timeout=remaining + 15, input_bytes=stdin_payload)
+                r = _run_checked(gen_command, cwd=gen, env=gen_env, timeout=remaining + 15,
+                                 input_bytes=stdin_payload, guard=step_guard, job=job, receipt=receipt)
             except TaskError as exc:
                 if str(exc).startswith("command timed out after "):
                     receipt["stop_reason"] = "timeout"
-                    if receipt["rounds"] > 0:
+                    if previous_patch:
                         timed_out_patch = previous_patch
                         break
+                if (str(exc) == UNCHECKED_STEP and receipt["rounds"] == 0 and not resolved_resume_id
+                        and exception_id is None
+                        and _start_over(gen, job, receipt, gate_log, gate_nonce, env, guard_state)):
+                    workspace, rules = first_message
+                    continue
                 raise
             receipt["rounds"] += 1
             for name, data in (("gemini.stdout", r.stdout), ("gemini.stderr", r.stderr)):
@@ -867,6 +1035,15 @@ def run_task(
                 detail_raw = _error_detail(parsed, res_obj, r.stderr, r.returncode, label="Gemini")
                 detail = _redact_output(detail_raw.encode("utf-8", "replace"), env).decode("utf-8", "replace")
                 raise TaskError(detail[:300])
+            if gemini_backend.print_timed_out(r.stderr):
+                # agy's own limit ends before the runner's, so this is how a
+                # round normally runs out of time. Keep the last finished round.
+                receipt["stop_reason"] = "timeout"
+                receipt["round_status"][-1] = "timeout"
+                if previous_patch:
+                    timed_out_patch = previous_patch
+                    break
+                raise TaskError(f"command timed out after {math.ceil(timeout)}s")
             if not isinstance(res_obj, dict) or res_obj.get("status") != "SUCCESS":
                 raise TaskError("Gemini output failed success contract")
             resp_text = res_obj.get("response") if isinstance(res_obj.get("response"), str) else ""
@@ -889,7 +1066,7 @@ def run_task(
             claude_task._drop_caches(gen, env)
             snapshot_env = {**env, "GIT_INDEX_FILE": str(job / "snapshot-index")}
             claude_task._git(gen, "read-tree", base_sha, env=snapshot_env)
-            previous_patch = b""
+            previous_patch, previous_paths = b"", round_paths
             if round_paths:
                 pathspecs = [":(literal)" + path for path in round_paths]
                 added = claude_task._run(claude_task._git_argv("add", "-N", "--", *pathspecs), cwd=gen, env=snapshot_env, timeout=30)
@@ -921,9 +1098,11 @@ def run_task(
         elif (gen / ".git").read_bytes() != marker:
             raise TaskError("Gemini altered git metadata")
 
+        # The whole worktree is checked, but the receipt lists the paths of the
+        # patch it comes with: a cut-off round's own edits are not in it.
         receipt["modified_paths"] = _verify_modified_paths(gen, gate_log, gate_nonce, env)
-        if timed_out_patch is not None and not timed_out_patch:
-            raise NoPatchError("provider reported success but produced no patch")
+        if timed_out_patch is not None:
+            receipt["modified_paths"] = previous_paths
         patch = _redact_output(timed_out_patch if timed_out_patch is not None else claude_task._patch(gen, base_sha, env), env)
         if patch and gate_count == 0:
             raise TaskError("Gemini PreToolUse gate recorded zero invocations for edited worktree")

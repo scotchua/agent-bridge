@@ -243,6 +243,32 @@ def main() -> int:
         time.sleep(float(os.environ.get("FAKE_GEMINI_SLEEP", "60")))
         return 0
 
+    if mode.startswith("error_step"):
+        # Shape captured from agy 1.6.3: the step names no tool and no reason.
+        _emit({"event": "init", "conversation_id": cid, "init": {"agent": _AGENT[0], "tools": [], "permission_mode": "request-review"}})
+        step = {"conversation_id": cid, "step_index": 1, "state": "DONE", "step_type": "error_message"}
+        if mode == "error_step_tool":
+            step["tool_name"] = "search_web"
+        _emit({"event": "step_update", "step_update": step})
+        if mode == "error_step_tool":
+            time.sleep(60)
+        if mode == "error_step_agy_error":
+            sys.stdout.write("AGY_ERROR: failed to execute model stream\n")
+            return 1
+        if mode == "error_step_silent":
+            return 0
+        if mode == "error_step_then_tool":
+            _emit({"event": "step_update", "step_update": {
+                "conversation_id": cid, "step_index": 2, "state": "ACTIVE", "step_type": "tool",
+                "tool_name": "search_web", "tool_info": {"name": "search_web"}}})
+            time.sleep(60)
+        answer = "" if mode == "error_step_empty" else json.dumps(VALID)
+        result = {"status": "SUCCESS", "num_turns": 1, "response": answer, "conversation_id": cid}
+        if answer:
+            result["structured_output"] = VALID
+        _emit({"event": "result", "result": result})
+        return 0
+
     if mode == "agy_error":
         _emit({"event": "init", "conversation_id": cid, "init": {"agent": _AGENT[0], "tools": [], "permission_mode": "request-review"}})
         sys.stdout.write("AGY_ERROR: failed to execute model stream\n")
@@ -271,6 +297,27 @@ def main() -> int:
                 "usage": {"total_input_tokens": 100, "total_output_tokens": 5},
             },
         })
+        return 0
+
+    if mode in ("print_timeout", "migrate_timeout"):
+        if mode == "migrate_timeout":
+            cid = f"agy-migrated-{uuid.uuid4().hex[:8]}"
+        # Recorded from agy 1.6.2: exit 0, SUCCESS, and the cutoff only on stderr.
+        _emit_turn_events(cid, "", resume=resume)
+        _emit({
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "num_turns": 1,
+                "response": os.environ.get("FAKE_GEMINI_PARTIAL", ""),
+                "conversation_id": cid,
+                "usage": {"total_input_tokens": 100, "total_output_tokens": 0},
+            },
+        })
+        sys.stderr.write(
+            "[agy] print timeout after 4m52s with turn in progress; returning partial output\n"
+            'AGY_ERROR: {"short_error":"print timeout after 4m52s","status":"DEADLINE_EXCEEDED",'
+            '"retryable":false,"reason":"print_timeout"}\n')
         return 0
 
     if mode == "empty":

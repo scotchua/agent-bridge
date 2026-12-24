@@ -32,6 +32,20 @@ class UsageTests(unittest.TestCase):
                 self.assertIsNone(parser(json.dumps({'usage': {'input_tokens': value, 'output_tokens': 3}})))
             self.assertIsNone(parser(b'bad'))
 
+    def test_input_counts_that_grow_during_a_stream_are_counted(self):
+        start = {'type': 'message_start', 'message': {'usage': {'input_tokens': 2, 'cache_read_input_tokens': 5}}}
+        stop = {'type': 'message_stop'}
+
+        def total(*usages):
+            return anthropic(stream(start, *({'type': 'message_delta', 'usage': usage} for usage in usages), stop), True)
+
+        self.assertEqual(total({'input_tokens': 20, 'cache_read_input_tokens': 30, 'output_tokens': 1}), (50, 1))
+        self.assertEqual(total({'input_tokens': 20, 'cache_creation_input_tokens': 4, 'output_tokens': 1},
+                               {'input_tokens': None, 'output_tokens': 3}), (29, 3))
+        self.assertEqual(total({'input_tokens': 0, 'output_tokens': 1}), (7, 1))  # never below the start
+        for bad in (-1, True, '20', 1.5):
+            self.assertIsNone(total({'input_tokens': bad, 'output_tokens': 1}))
+
     def test_reviewer_invalid_sequences(self):
         bad = {'type': 'message_start', 'message': {'usage': None}}
         start = {'type': 'message_start', 'message': {'usage': {'input_tokens': 1}}}

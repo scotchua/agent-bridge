@@ -66,11 +66,6 @@ class ProvenanceTests(WakeTests):
         self.assertFalse(gate.route_enabled('codex_resume', 'codex'))
         self.assertEqual(self.deliver().outcome, 'refused')
 
-    @unittest.skip('Live unit: run headless resume and verify approval-receipt stores no candidate')
-    def test_live_headless_resume_creates_no_approval_candidate(self):
-        pass
-
-
 class LaunchHygieneTests(unittest.TestCase):
     def test_launch_env_is_allow_list(self):
         from agent_bridge.session_messaging.adapters import launch_env

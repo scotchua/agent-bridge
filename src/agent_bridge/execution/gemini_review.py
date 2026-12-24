@@ -273,19 +273,36 @@ def run_review(
         settings_file = gemini_task._scoped_settings(
             worktree, job / "agy-review-settings.json", readonly=True,
         )
-        argv = _review_command(
-            gemini_bin,
-            settings_file=settings_file,
-            agent_name=agent_name,
-            model=resolved_model,
-            effort=resolved_effort,
-            timeout=timeout,
-        )
         child_env = runner.env_with_script_runtime(
             str(gemini_bin), gemini_task._env(worktree, readonly=True),
         )
-        release_send()
-        result = claude_task._run(argv, cwd=worktree, env=child_env, timeout=timeout + 15, input_bytes=stdin_payload)
+        deadline = time.monotonic() + timeout
+        while True:
+            release_send()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TaskError(f"command timed out after {timeout} seconds")
+            argv = _review_command(
+                gemini_bin,
+                settings_file=settings_file,
+                agent_name=agent_name,
+                model=resolved_model,
+                effort=resolved_effort,
+                timeout=remaining,
+            )
+            try:
+                result = gemini_task._run_checked(
+                    argv, cwd=worktree, env=child_env, timeout=remaining + 15, input_bytes=stdin_payload,
+                    guard=gemini_task.StepRecordGuard(gate_log, gate_nonce), job=job, receipt=receipt,
+                )
+                break
+            except TaskError as exc:
+                if str(exc) != gemini_task.UNCHECKED_STEP or not gemini_task._start_over(
+                        worktree, job, receipt, gate_log, gate_nonce, env, guard_state):
+                    raise
+                # Each send is checked and logged on its own.
+                release_send = codex_review.prepare_review_send(
+                    stdin_payload, "gemini", classification, job, client_routes)
         for name, data in (("gemini.stdout", result.stdout), ("gemini.stderr", result.stderr)):
             redacted = gemini_task._redact_output(data, env)
             (job / name).write_bytes(redacted)
@@ -328,6 +345,8 @@ def run_review(
             detail_raw = gemini_task._error_detail(parsed, res_obj, result.stderr, result.returncode, label="Gemini review")
             detail = gemini_task._redact_output(detail_raw.encode("utf-8", "replace"), env).decode("utf-8", "replace")
             raise TaskError(detail[:300])
+        if gemini_backend.print_timed_out(result.stderr):
+            raise TaskError(f"command timed out after {math.ceil(timeout)}s")
         if not isinstance(res_obj, dict) or res_obj.get("status") != "SUCCESS":
             raise TaskError("Gemini review output failed success contract")
         structured = res_obj.get("structured_output")

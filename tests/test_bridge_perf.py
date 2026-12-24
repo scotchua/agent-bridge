@@ -41,7 +41,7 @@ CLEAN_PAYLOAD = "Summarize the synthetic ledger for Example Co: revenue up, cost
 
 
 class TestSendBindingPerf(unittest.TestCase):
-    """P-01: Incremental tail verification for send-decisions.jsonl."""
+    """P-01: Full-log integrity verification for send-decisions.jsonl."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

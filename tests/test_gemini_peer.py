@@ -304,6 +304,17 @@ class PreflightGeminiTests(unittest.TestCase):
             preflight.assert_peer_mcp_disabled("gemini", bad_fmt, env)
 
 
+class PrintTimeoutTests(unittest.TestCase):
+    def test_only_the_tools_own_timeout_record_counts(self) -> None:
+        hit = b'AGY_ERROR: {"reason":"print_timeout"}'
+        self.assertTrue(gemini_backend.print_timed_out(hit))
+        self.assertTrue(gemini_backend.print_timed_out(b"[agy] note\r\n" + hit + b"\r\n"))
+        for stderr in (b"", b"print timeout after 4m52s", b"AGY_ERROR: print_timeout",
+                       b'AGY_ERROR: ["print_timeout"]', b'AGY_ERROR: {"reason":"other"}',
+                       b'{"reason":"print_timeout"}', b"AGY_ERROR: {broken", b"\xff\xfe"):
+            self.assertFalse(gemini_backend.print_timed_out(stderr), stderr)
+
+
 class GuardedStreamReadTests(unittest.TestCase):
     """Review GP2-C11 / GP2-C12, through the current platform's reader."""
 
@@ -417,6 +428,54 @@ class GeminiPeerLifecycleTests(unittest.TestCase):
         for line in (b"not json", b"[1,2]", b"{broken", b'{"event":"step_update","step_update":"x"}',
                      b'{"event":"step_update","step_update":{"conversation_id":"x"}}'):
             self.assertIsNotNone(gemini_backend.detect_tool_call_line(line), line)
+
+    def test_error_step_without_tool_fields_is_not_tool_use(self) -> None:
+        step = {"conversation_id": "x", "step_index": 4, "state": "DONE", "step_type": "error_message"}
+        for extra in ({}, {"duration_seconds": 300.1}):
+            line = json.dumps({"event": "step_update", "step_update": {**step, **extra}}).encode()
+            self.assertIsNone(gemini_backend.detect_tool_call_line(line), line)
+        for event in ({"event": "step_update", "step_update": {**step, "tool_name": "search_web"}},
+                      {"event": "step_update", "step_update": {**step, "tool_info": None}},
+                      {"event": "step_update", "step_update": {**step, "toolCall": {}}},
+                      {"event": "step_update", "tool_name": "search_web", "step_update": step},
+                      {"event": "step_update", "step_update": {**step, "step_type": "error"}},
+                      {"event": "step_update", "step_update": {**step, "step_type": "error_message_tool"}},
+                      {"event": "tool_error", "step_update": step}):
+            self.assertIsNotNone(gemini_backend.detect_tool_call_line(json.dumps(event).encode()), event)
+        # Every other kind of record is held to the same rule.
+        for event in ({"event": "step_update", "step_update": {"step_type": "agent_response", "toolCall": None}},
+                      {"event": "step_update", "step_update": {"step_type": "thought", "tool_calls": []}},
+                      {"event": "step_update", "toolUse": {}, "step_update": {"step_type": "finish"}},
+                      {"event": "result", "tool_calls": [], "result": {"status": "SUCCESS"}}):
+            self.assertIsNotNone(gemini_backend.detect_tool_call_line(json.dumps(event).encode()), event)
+        # It still may not come before the init record that proves the agent.
+        guard = gemini_backend.StreamGuard(FIXED_AGENT)
+        self.assertEqual(guard(json.dumps({"event": "step_update", "step_update": step}).encode())["reason"],
+                         "record_before_init")
+
+    def test_error_step_lets_the_run_finish_and_report(self) -> None:
+        cases = [
+            ("error_step_recovers", None, 1),
+            # One plain retry, the same as any other failed Gemini process.
+            ("error_step_agy_error", ErrorCategory.PEER_NONZERO_EXIT, 2),
+            ("error_step_silent", ErrorCategory.PEER_NONZERO_EXIT, 2),
+            ("error_step_empty", ErrorCategory.PEER_NONZERO_EXIT, 2),
+            # Real tool use is still refused at once and never retried.
+            ("error_step_then_tool", ErrorCategory.PEER_TOOL_USE_REFUSED, 1),
+            ("error_step_tool", ErrorCategory.PEER_TOOL_USE_REFUSED, 1),
+        ]
+        for mode, category, attempts in cases:
+            with self.subTest(mode=mode):
+                self.sb.env(FAKE_GEMINI_MODE=mode)
+                started = self._call("claude", "gemini_start", {
+                    "prompt": f"Test {mode}", "source_classification": "synthetic"})
+                status = self.sb.wait(started["job_id"], timeout=30.0)
+                self.assertEqual(status["status"], "failed" if category else "complete", status)
+                self.assertEqual(status["error_category"], category.value if category else "ok")
+                self.assertEqual(status["attempts"], attempts)
+                notes = self.sb.provenance(started["job_id"])["attempts"][0]["notes"]
+                if category is not ErrorCategory.PEER_TOOL_USE_REFUSED:
+                    self.assertEqual(notes["provider_error_steps"], 1)
 
     def test_executable_never_falls_back_to_path(self) -> None:
         # Review GP2-C3: no configured executable means refusal, not a PATH lookup.
@@ -577,19 +636,36 @@ class GeminiPeerLifecycleTests(unittest.TestCase):
                 if mode == "auth_error":
                     self.assertEqual(status["attempts"], 1)
 
+        # agy's own time limit is a timeout, with or without partial text, and
+        # is not sent back to the peer as a badly shaped reply.
+        for partial in ("", "Half an answ"):
+            with self.subTest(partial=partial):
+                self.sb.env(FAKE_GEMINI_MODE="print_timeout", FAKE_GEMINI_PARTIAL=partial)
+                started = self._call("codex", "gemini_start", {
+                    "prompt": "Test print timeout",
+                    "source_classification": "synthetic",
+                })
+                status = self.sb.wait(started["job_id"])
+                self.assertEqual(status["status"], "timed_out", status)
+                self.assertEqual(status["error_category"], ErrorCategory.PEER_TIMEOUT.value)
+                self.assertEqual(status["attempts"], 1)
+
         # Session migration on continue must fail closed with peer_session_migrated.
-        self.sb.env(FAKE_GEMINI_MODE="ok", FAKE_GEMINI_SESSION_ID="agy-orig-1")
-        s1 = self._call("claude", "gemini_start", {"prompt": "t1", "source_classification": "synthetic"})
-        self.assertEqual(self.sb.wait(s1["job_id"])["status"], "complete")
-        self.sb.env(FAKE_GEMINI_MODE="migrate_session", FAKE_GEMINI_SESSION_ID="")
-        s2 = self._call("claude", "gemini_continue", {
-            "conversation_id": s1["conversation_id"],
-            "prompt": "t2",
-            "source_classification": "synthetic",
-        })
-        st2 = self.sb.wait(s2["job_id"])
-        self.assertEqual(st2["status"], "failed")
-        self.assertEqual(st2["error_category"], ErrorCategory.PEER_SESSION_MIGRATED.value)
+        # The same holds when the reply was also cut off by the time limit.
+        for mode in ("migrate_session", "migrate_timeout"):
+            with self.subTest(mode=mode):
+                self.sb.env(FAKE_GEMINI_MODE="ok", FAKE_GEMINI_SESSION_ID=f"agy-orig-{mode}")
+                s1 = self._call("claude", "gemini_start", {"prompt": "t1", "source_classification": "synthetic"})
+                self.assertEqual(self.sb.wait(s1["job_id"])["status"], "complete")
+                self.sb.env(FAKE_GEMINI_MODE=mode, FAKE_GEMINI_SESSION_ID="")
+                s2 = self._call("claude", "gemini_continue", {
+                    "conversation_id": s1["conversation_id"],
+                    "prompt": "t2",
+                    "source_classification": "synthetic",
+                })
+                st2 = self.sb.wait(s2["job_id"])
+                self.assertEqual(st2["status"], "failed")
+                self.assertEqual(st2["error_category"], ErrorCategory.PEER_SESSION_MIGRATED.value)
 
     def test_three_by_three_caller_peer_ownership_isolation(self) -> None:
         self.sb.env(FAKE_GEMINI_MODE="ok")

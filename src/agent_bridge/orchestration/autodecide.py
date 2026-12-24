@@ -606,6 +606,17 @@ def _measured_cpu_idle_ratio(local_queue_root: str | None) -> float | None:
     return None
 
 
+def _close_own_stages(router: StageRouter, generations: list, item_id: str, *,
+                      client: str, chosen: str) -> None:
+    """Work routed away must not go on under a stage this client still has open."""
+    owner = owner_id_for(client)
+    for candidate, current in generations:
+        if (current is not None and candidate != chosen and current.get("archived_at") is None
+                and current.get("state") == "owned" and current.get("owner_id") == owner
+                and current.get("owner_route") == client):
+            router.supersede(item_id, candidate, owner_id=owner, assignment=current["assignment"])
+
+
 def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str,
                     task_type: str = "implementation", is_review: bool = False,
                     author_route: str | None = None,
@@ -720,6 +731,8 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
             raise AutoDecisionError(f"receipt_write_failed:{type(exc).__name__}") from None
         except (OSError, ValueError) as exc:
             raise AutoDecisionError(f"receipt_write_failed:{type(exc).__name__}") from None
+        # The client may have opened its own stage while this handoff had lapsed.
+        _close_own_stages(router, generations, item_id, client=original, chosen=candidate)
         return Outcome(decision=decision, receipt=receipt, intent=read_intent(state_root, repo_root))
     eligible_peers = autoroute.eligible_handoff_peers(signal, policy)
     ranked_peers = autoroute.rank_peers(policy, autoroute.PEERS_FOR_CLIENT[client])
@@ -824,15 +837,10 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
                 task_type=task_type, is_review=is_review, author_route=author_route,
                 lease_seconds=lease_seconds, ttl_seconds=ttl_seconds, clock=clock, load=load,
                 local_queue_root=local_queue_root, retained_alongside=retained_alongside)
-        # A stage kept for a queued job leaves this client's own stage open
-        # beside it. Work routed away must not go on under that one.
-        if route != client:
-            for candidate, current in generations:
-                if (current is not None and candidate != stage and current.get("archived_at") is None
-                        and current.get("state") == "owned" and current.get("owner_id") == owner
-                        and current.get("owner_route") == client):
-                    router.supersede(item_id, candidate, owner_id=owner, assignment=current["assignment"])
 
+    # A stage kept for a queued job leaves this client's own stage open beside it.
+    if route != client:
+        _close_own_stages(router, generations, item_id, client=client, chosen=stage)
     record = _own_stage(router, item_id=item_id, stage=stage, route=route,
                         owner_id=owner, lease_seconds=lease_seconds)
     if record.get("state") != "owned":

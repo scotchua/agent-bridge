@@ -24,6 +24,7 @@ def render(coordinator):
     html += table('Threads', ('Message ID', 'Thread', 'Kind', 'Sender', 'Target', 'Created', 'Delivered', 'Digest'), messages)
     blocked = coordinator.caps.blocked_threads() if coordinator.caps is not None else []
     html += '<h2>Blocked threads</h2>' + ''.join('<div>' + escape(thread) + ' <button type="button" data-thread="' + escape(thread, quote=True) + '">Continue thread</button></div>' for thread in blocked)
-    html += table('Wakes', ('Wake', 'Session', 'State', 'Created'), wakes)
-    html += table('Audit', ('Event', 'Digest', 'Reason', 'Time'), ((a['event'], a['digest'], a['reason'], a['created']) for a in audit))
+    # Both stores are permanent, so show only the newest rows.
+    html += table('Wakes', ('Wake', 'Session', 'State', 'Created'), wakes[-500:])
+    html += table('Audit', ('Event', 'Digest', 'Reason', 'Time'), ((a['event'], a['digest'], a['reason'], a['created']) for a in audit[-500:]))
     return html.encode('utf-8')

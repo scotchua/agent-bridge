@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"synthetic-thread"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"synthetic-first","type":"agent_message","text":"Synthetic progress"}}
+{"type":"item.completed","item":{"id":"synthetic-second","type":"agent_message","text":"Synthetic Codex reply"}}
+{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":6,"output_tokens":4}}

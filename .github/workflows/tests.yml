@@ -171,6 +171,8 @@ jobs:
           python3 -m unittest discover -s tests -p "test_hostenv.py"
           python3 -m unittest discover -s tests -p "test_worktree_containment.py"
           python3 -m unittest discover -s tests -p "test_gate_effective_directory.py"
+          python3 -m unittest discover -s tests -p "test_gate_charge_owners.py"
+          python3 -m unittest discover -s tests -p "test_worktree_own_commit.py"
           python3 -m unittest discover -s tests -p "test_automatic_gate.py"
           python3 -m unittest discover -s tests -p "test_delegation_audit.py"
 
@@ -238,6 +240,7 @@ jobs:
           python3 -m unittest discover -s tests -p "test_claude_task.py"
           python3 -m unittest discover -s tests -p "test_codex_task.py"
           python3 -m unittest discover -s tests -p "test_gemini_execution.py"
+          python3 -m unittest discover -s tests -p "test_gemini_step_records.py"
           python3 -m unittest discover -s tests -p "test_execution_queue_mutations.py"
 
       # The whole workflow, through the installed hook, the MCP server as a

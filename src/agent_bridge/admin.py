@@ -13,6 +13,7 @@ import os
 import shutil
 import sqlite3
 import sys
+from pathlib import Path
 from typing import Any
 
 from . import claude_token, drift, operator_settings, registry, store
@@ -801,6 +802,27 @@ def cmd_operator_settings(cfg: Config, args: argparse.Namespace,
     return 0 if plan["writable"] else 2
 
 
+def cmd_review_check_replay(args: argparse.Namespace) -> int:
+    from .review_replay import replay
+
+    try:
+        queue = args.queue_dir
+        if queue is None:
+            config_path = drift.discover_config(args.config)
+            raw, _ = _read_raw(config_path) if config_path else (None, None)
+            root = raw.get("execution_queue_root") if raw else None
+            if not isinstance(root, str) or not os.path.isabs(root):
+                print(json.dumps({"error": "queue_not_configured"}))
+                return 2
+            queue = Path(root)
+        report = replay(queue)
+    except (OSError, ValueError, RecursionError):
+        print(json.dumps({"error": "queue_unreadable"}))
+        return 2
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     store.set_umask()
     parser = argparse.ArgumentParser(prog="agent-bridge-admin")
@@ -809,6 +831,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="Show broker state.")
     access = sub.add_parser("project-access", help="Show the routing policy entry for an explicit checkout.")
     access.add_argument("path")
+    replay = sub.add_parser("review-check-replay",
+                            help="Measure the identifier check on stored client-derived reviews.")
+    replay.add_argument("--queue-dir", type=Path,
+                        help="Execution queue folder. Defaults to the configured execution queue.")
     token = sub.add_parser("claude-token", help="Show or maintain the non-secret Claude token date record.")
     token_sub = token.add_subparsers(dest="claude_token_command", required=True)
     token_sub.add_parser("status", help="Show credential source and token mint date.")
@@ -867,6 +893,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--dry-run", action="store_true", help="Print the plan only (the default).")
     mode.add_argument("--write", action="store_true", help="Write the file, mode 0600.")
     args = parser.parse_args(argv)
+    if args.command == "review-check-replay":
+        return cmd_review_check_replay(args)
     if args.command == "archive" and args.stage and not args.item:
         parser.error("--stage applies only to --item")
     if args.command == "project-access":

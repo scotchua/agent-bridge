@@ -133,11 +133,20 @@ def _git_bin()->Path:
         except hostenv.HostCapabilityError as exc: raise TaskError(str(exc)) from None
     return _GIT_BIN
 
-def _run(argv:list[str],*,cwd:Path,env:dict[str,str],timeout:int,input_bytes:bytes|None=None):
+class StreamStopped(TaskError):
+    """A live output check stopped the process. Keeps what it had printed."""
+    def __init__(self,detail,stdout:bytes,stderr:bytes):
+        super().__init__("a live output check stopped the run")
+        self.detail,self.stdout,self.stderr=detail,stdout,stderr
+
+def _run(argv:list[str],*,cwd:Path,env:dict[str,str],timeout:int,input_bytes:bytes|None=None,line_check=None,hold=None):
     """Use the bridge's measured streaming caps and bounded post-kill drain."""
+    live={"abort_on_stdout_line":line_check} if line_check is not None else {}
+    if hold is not None: live["hold_stdin"]=hold
     r=runner.run(argv,cwd=str(cwd),env=env,stdin_data=(input_bytes or b"").decode("utf-8"),timeout=timeout,
-                 grace=2,stdout_cap=MAX_STREAM_BYTES,stderr_cap=MAX_STREAM_BYTES)
+                 grace=2,stdout_cap=MAX_STREAM_BYTES,stderr_cap=MAX_STREAM_BYTES,**live)
     if r.spawn_failed: raise TaskError(_spawn_detail(argv))
+    if line_check is not None and r.aborted: raise StreamStopped(r.abort_detail,r.stdout,r.stderr)
     if r.timed_out: raise TaskError(f"command timed out after {timeout}s")
     if r.cap_exceeded: raise TaskError("command output exceeded bounded capture")
     if r.descendant_held_pipes: raise TaskError("command output stream did not close")
@@ -596,6 +605,9 @@ def _sandbox_exec_confined(command:list[str],tree:Path,scratch:Path,env:dict[str
     # packages from that environment, not from the resolved base binary.
     if command and command[0]==sys.executable and sys.prefix!=sys.base_prefix:
         read_roots.append(Path(sys.prefix).resolve())
+    if command and command[0]==sys.executable:
+        try: read_roots.extend(verify_policy.homebrew_python_read_roots())
+        except verify_policy.VerifyPolicyError as exc: raise TaskError(str(exc)) from None
     # A linked worktree's index and object database live under the source
     # repository's git directory. Permit only those git internals, never the
     # source working tree or its local config.

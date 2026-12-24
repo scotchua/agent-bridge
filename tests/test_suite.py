@@ -4943,7 +4943,7 @@ def main() -> int:
     review_send = subprocess.run(
         [sys.executable, "-m", "unittest", "discover", "-s", os.path.dirname(__file__),
          "-p", "test_review_send_binding.py"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, shell=False,
     )
     check("client-derived review sends are checked before provider startup",
           review_send.returncode == 0, review_send.stdout + review_send.stderr)

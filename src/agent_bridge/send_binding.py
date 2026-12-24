@@ -63,7 +63,7 @@ import threading
 import time
 from bisect import bisect_right
 from dataclasses import asdict, dataclass, field
-from typing import Mapping
+from typing import Callable, Mapping
 
 from . import operator_settings
 from .platform import platform
@@ -171,6 +171,80 @@ _HUNK = re.compile(r"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@.*")
 # The usual account pattern stops at nineteen digits.
 _REVIEW_PATTERNS = (*_PATTERNS, ("account", re.compile(r"\d{20,}")))
 IDENTIFIER_CLASSES = frozenset(name for name, _ in _PATTERNS)
+_REVIEW_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2} (?:[01][0-9]|2[0-3]):[0-5][0-9]"
+    r"(?::[0-5][0-9])?(?:[.,][0-9]+)?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)?"
+    r"(?![\w:+-]|[.,]\d)"
+)
+# Joined names are split into words first, so "bank_acct", "GLAccount" and
+# "account1" are labels too. A few run-on compounds have no visible join.
+_JOINED = re.compile(
+    r"_+|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])")
+_RUN_ON_LABEL = re.compile(r"(?i)account(?!ing|ab|ed)|acct|(?:credit|debit)card")
+
+
+def _review_labelled(window: str) -> bool:
+    return _labelled(_JOINED.sub(" ", window)) or _RUN_ON_LABEL.search(window) is not None
+
+
+def _is_review_timestamp(text: str, match: re.Match[str], side_windows: list[str]) -> bool:
+    """``side_windows`` is the text before the match on each side of the diff holding it.
+
+    Outside a hunk there are no sides, and the text itself is read.
+    """
+    start = match.start()
+    timestamp = _REVIEW_TIMESTAMP.match(text, start)
+    if timestamp is None or match.end() > timestamp.end():
+        return False
+    try:
+        datetime.date.fromisoformat(text[start:start + 10])
+    except ValueError:
+        return False
+    windows = side_windows or [text[max(0, start - _LABEL_WINDOW):start]]
+    return not any(map(_review_labelled, windows))
+
+
+# Runs of digits in code that cannot be an account number. Each shape is matched
+# whole, so a longer run that only contains one of these is still refused.
+_COLOR = re.compile(
+    r"(?<![\w-])rgba?\((?:25[0-5]|2[0-4]\d|1?\d?\d)(?: (?:25[0-5]|2[0-4]\d|1?\d?\d)){2}"
+    r"(?: / (?:0|1|[01]?\.\d{1,3}|\d{1,3}%))?\)")
+_SMALL = r"(?:0|[1-9]\d{0,2})"
+_UNLABELLED_SHAPES = (
+    # A percentage with a long fraction: 1.005000000001%
+    re.compile(r"(?<![\w.,-])\d{1,3}\.\d{1,15}%"),
+    # PDF drawing: a painted rectangle, or a placed image. An image's name is
+    # free text, so only the numbers before it count.
+    re.compile(rf"(?<![\w.-])(?<!\d[ -]){_SMALL}(?: {_SMALL}){{3}} re (?:f\*?|F|S|s|B\*?|b\*?|W\*? n|n)(?![\w*])"),
+    re.compile(rf"(?<![\w.-])(?<!\d[ -])({_SMALL}(?: {_SMALL}){{5}}) cm /\w{{1,64}} Do(?!\w)"),
+)
+# Every shape above starts and ends within this many characters of its digits, so
+# a long line is not read again for each number in it.
+_SHAPE_REACH = 128
+# The .test ending is reserved (RFC 6761), so no real mailbox can use it.
+_TEST_ADDRESS = re.compile(r"(?i)[a-z0-9._-]{1,64}@(?:[a-z0-9-]+\.)+test")
+
+
+def _is_harmless_number(line: str, start: int, end: int, label_windows: list[str]) -> bool:
+    """Whether the digits at ``start:end`` of ``line`` are wholly inside one of the shapes above.
+
+    ``label_windows`` is the text before the digits, on each side of a diff.
+    """
+    def inside(pattern: re.Pattern[str]) -> bool:
+        near = pattern.finditer(line, max(0, start - _SHAPE_REACH), end + _SHAPE_REACH)
+        return any(m.start(m.lastindex or 0) <= start and end <= m.end(m.lastindex or 0) for m in near)
+
+    return inside(_COLOR) or (any(map(inside, _UNLABELLED_SHAPES))
+                              and not any(map(_review_labelled, label_windows)))
+
+
+def _is_test_address(text: str, match: re.Match[str]) -> bool:
+    # An address can carry a real one: jane=example.com@example.test, or
+    # "jane@example.test"@example.com, whose real part has no name of its own.
+    return (_TEST_ADDRESS.fullmatch(match.group()) is not None
+            and text[max(0, match.start() - 1):match.start()] not in ("=", "!", "/")
+            and re.match(r"[\w-]|\.\w|\S?@", text[match.end():match.end() + 2]) is None)
 
 
 def safe_review_path(path: str) -> str:
@@ -199,14 +273,14 @@ def _review_diff_lines(diff: str):
         if old_left or new_left:
             marker, line = line[:1], line[1:]
             if marker == "\\" and line == " No newline at end of file":
-                yield marker + line, "<diff>", number, "diff"
+                yield marker + line, "<diff>", number, "note"
                 continue
             if marker not in ("-", "+", " "):
                 raise ValueError("invalid review hunk")
             if marker == "-":
                 yield line, old_path or "<diff>", old, "base"
             else:
-                yield line, new_path or "<diff>", new, "head"
+                yield line, new_path or "<diff>", new, "head" if marker == "+" else "context"
             if marker != "+":
                 old += 1
                 old_left -= 1
@@ -256,7 +330,15 @@ def _review_lines(text: str):
     yield end[0][1:-1], "<prompt>", 1, "prompt"
 
 
-def _review_identifiers(data: bytes, provider: str) -> tuple[tuple[str, ...], list[dict]]:
+# Context lines are on both sides and are reported at their new line number.
+_REPORTED_SIDE = {"context": "head", "note": "diff"}
+# The running texts a hunk line belongs to: its side's, and both sides as shown.
+_LINE_TAILS = {"base": ("base", "both"), "head": ("head", "both"), "context": ("base", "head", "both")}
+
+
+def _review_identifiers(
+    data: bytes, provider: str, *, on_match: Callable[[str, str, str, int, int], None] | None = None,
+) -> tuple[tuple[str, ...], list[dict]]:
     text = data.decode("utf-8", "replace")
     if provider == "gemini":
         turn = json.loads(text)
@@ -266,11 +348,22 @@ def _review_identifiers(data: bytes, provider: str) -> tuple[tuple[str, ...], li
             raise ValueError("invalid review turn")
         text = prompt
     classes = set()
-    lines, origins, starts = [], [], []
+    lines, origins, starts, before = [], [], [], []
+    # The end of each running text so far in this hunk. In the diff itself, lines
+    # from the other side can separate a label from its value.
+    tails = {"base": "", "head": "", "both": ""}
     offset = 0
     for line, path, number, side in _review_lines(text):
         starts.append(offset)
-        origins.append((path, number, side))
+        origins.append((path, number, _REPORTED_SIDE.get(side, side)))
+        sides = _LINE_TAILS.get(side, ())
+        before.append([tails[name] for name in sides])
+        for name in sides:
+            tails[name] = (tails[name] + line[-_LABEL_WINDOW:] + "\n")[-_LABEL_WINDOW:]
+        if not sides and side != "note":
+            # A hunk header can end with the line its text sits under.
+            heading = line.split("@@", 2)[2] if side == "diff" and _HUNK.fullmatch(line) else ""
+            tails = dict.fromkeys(tails, heading[-_LABEL_WINDOW:] + "\n" if heading else "")
         lines.append(line)
         offset += len(line) + 1
     unmasked = "\n".join(lines)
@@ -284,11 +377,26 @@ def _review_identifiers(data: bytes, provider: str) -> tuple[tuple[str, ...], li
         # A digest can be a constituent of an address, where it must not
         # hide the surrounding address.
         for match in pattern.finditer(unmasked if name == "email" else scan):
-            if name == "account" and _is_plain_date(scan, match):
+            line_index = bisect_right(starts, match.start()) - 1
+            if name == "account":
+                prefix = unmasked[max(starts[line_index], match.start() - _LABEL_WINDOW):match.start()]
+                side_windows = [(tail + prefix)[-_LABEL_WINDOW:] for tail in before[line_index]]
+                if _is_plain_date(scan, match) or _is_review_timestamp(unmasked, match, side_windows):
+                    continue
+                line_start = starts[line_index]
+                label_windows = side_windows or [unmasked[max(0, match.start() - _LABEL_WINDOW):match.start()]]
+                if _is_harmless_number(lines[line_index], match.start() - line_start,
+                                       match.end() - line_start, label_windows):
+                    continue
+            elif name == "email" and _is_test_address(unmasked, match):
                 continue
             classes.add(name)
+            if on_match is None and len(locations) >= 20:
+                continue
+            path, number, side = origins[line_index]
+            if on_match is not None:
+                on_match(name, path, unmasked, match.start(), match.end())
             if len(locations) < 20:
-                path, number, side = origins[bisect_right(starts, match.start()) - 1]
                 key = (path, number, side, name)
                 if key not in seen:
                     seen.add(key)
@@ -378,31 +486,94 @@ def _owned(st: os.stat_result, mask: int) -> bool:
     return (getuid is None or st.st_uid == getuid()) and not st.st_mode & mask
 
 
-def _log_intact(fd: int, size: int) -> bool:
-    """True when every line of the log is one complete JSON object."""
+_UNSEALED_LOG_KEYS = frozenset({
+    "event", "logged_at", "reason", "body_sha256", "body_length", "route",
+    "provider", "classification", "identifier_classes", "schema_version",
+    "record_id", "policy_revision", "exception_id", "approval_ref",
+    "approval_ref_sha256", "created_at", "expires_at",
+})
+_SEALED_LINE = re.compile(rb'(\{.+), "log_sha256": "([0-9a-f]{64})"\}\Z')
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _log_intact(fd: int, size: int):
+    """Verify the send log and return its running SHA-256, or None if damaged.
+
+    Every line must be one UTF-8 JSON object with unique keys. Sealed lines end
+    with ``log_sha256``, the SHA-256 over all prior bytes of the log plus the
+    line up to that field. Unsealed lines from older bridge versions (using
+    only known pre-seal field names, or ``{}``) are still accepted and folded
+    into the running hash so the next sealed record covers them.
+
+    Limits: the hash is not keyed, so it does not stop a process running as the
+    same user that rewrites the log and recomputes the hashes. Emptying or
+    deleting the log, or cutting whole records off the end, is not detected.
+    Everything after the last remaining sealed record is also unprotected (the
+    cost of accepting lines from older versions): stripping the seal from the
+    last record and editing it, replacing it with ``{}``, or appending a forged
+    unsealed line are all accepted without recomputing a hash, and the next
+    append seals the altered history.
+    """
+    if size < 0:
+        return None
+    running = hashlib.sha256()
+    if size == 0:
+        return running
     os.lseek(fd, 0, os.SEEK_SET)
     chunks, remaining = [], size
     while remaining:
         chunk = os.read(fd, min(remaining, 1 << 16))
         if not chunk:
-            return False
+            return None
         chunks.append(chunk)
         remaining -= len(chunk)
     raw = b"".join(chunks)
     if not raw.endswith(b"\n"):
-        return False
-    try:
-        return all(isinstance(json.loads(line), dict) for line in raw[:-1].split(b"\n"))
-    except ValueError:
-        return False
+        return None
+    for line in raw[:-1].split(b"\n"):
+        try:
+            obj = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_object,
+                             parse_constant=_reject_constant)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return None
+        if not isinstance(obj, dict):
+            return None
+        sealed = _SEALED_LINE.fullmatch(line)
+        if sealed is not None:
+            check = running.copy()
+            check.update(sealed.group(1))
+            if not hmac.compare_digest(check.hexdigest().encode("ascii"), sealed.group(2)):
+                return None
+        elif not obj.keys() <= _UNSEALED_LOG_KEYS:
+            return None
+        running.update(line)
+        running.update(b"\n")
+    return running
 
 
 def _log(log_path: str | None, event: str, entry: Mapping) -> None:
     """Append one decision. A log that cannot be trusted refuses the send."""
     if not log_path:
         return
-    line = json.dumps({"event": event, "logged_at": time.time(), **entry},
-                      sort_keys=True) + "\n"
+    if "log_sha256" in entry:
+        raise SendRefused(REFUSED_LOG)
+    try:
+        prefix = json.dumps({"event": event, "logged_at": time.time(), **entry},
+                            sort_keys=True, allow_nan=False)[:-1].encode("utf-8")
+    except ValueError:
+        raise SendRefused(REFUSED_LOG) from None
     try:
         parent = os.stat(os.path.dirname(os.path.abspath(log_path)))
         fd = os.open(log_path, os.O_RDWR | os.O_CREAT | os.O_APPEND
@@ -415,13 +586,22 @@ def _log(log_path: str | None, event: str, entry: Mapping) -> None:
                 or not stat.S_ISDIR(parent.st_mode) or not _owned(parent, 0o022)):
             raise SendRefused(REFUSED_LOG)
         # One writer at a time, and only onto an intact log (F11): a fragment
-        # left by a failed append is cut back, and a log holding any damaged
-        # record refuses every later send until it is repaired.
+        # left by a failed append is cut back, and a damaged or edited record
+        # refuses every later send until the original bytes are restored or the
+        # log is moved aside. Each new line ends with an unkeyed running
+        # SHA-256 over prior bytes and the line so far; see _log_intact for the
+        # limits of this check.
         with platform.lock_exclusive(fd, log_path, 10.0):
             start = os.fstat(fd).st_size
-            if start and not _log_intact(fd, start):
-                raise SendRefused(REFUSED_LOG)
-            data = memoryview(line.encode("utf-8"))
+            if start:
+                running = _log_intact(fd, start)
+                if running is None:
+                    raise SendRefused(REFUSED_LOG)
+            else:
+                running = hashlib.sha256()
+            running.update(prefix)
+            line = prefix + f', "log_sha256": "{running.hexdigest()}"}}\n'.encode("ascii")
+            data = memoryview(line)
             try:
                 while data:
                     written = os.write(fd, data)

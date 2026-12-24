@@ -182,7 +182,7 @@ def _check_tree(path: str, root: str, *, deleting: bool) -> str | None:
         return None
     def walk_error(error: OSError) -> None:
         raise error
-    deadline = time.monotonic() + 2.0  # Leave headroom inside the 10s agy hook timeout.
+    deadline = time.monotonic() + 2.0  # Leave headroom inside the agy hook timeout.
     checked = 0
     try:
         for directory, dirs, files in os.walk(candidate, followlinks=False, onerror=walk_error):
@@ -391,22 +391,27 @@ def _record_invocation(
     tool: Any,
     decision: dict[str, str],
     rel_paths: list[str] | None = None,
-) -> None:
+    step: Any = None,
+    conversation: Any = None,
+) -> bool:
+    """Whether the decision is on record, or no record was asked for."""
     if not log_path or not nonce:
-        return
+        return True
     try:
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(log_path, flags, 0o600)
         try:
-            row: dict[str, Any] = {"nonce": nonce, "tool": tool, "decision": decision.get("decision")}
+            row: dict[str, Any] = {"nonce": nonce, "tool": tool, "decision": decision.get("decision"),
+                                   "step": step, "conversation": conversation}
             if rel_paths and decision.get("decision") == "allow":
                 row["rel_paths"] = rel_paths
             line = json.dumps(row, sort_keys=True) + "\n"
-            os.write(fd, line.encode("utf-8"))
+            data = line.encode("utf-8")
+            return os.write(fd, data) == len(data)
         finally:
             os.close(fd)
     except OSError:
-        pass
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -436,14 +441,18 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:  # noqa: BLE001
             out = _deny("internal hook refusal")
 
-    tool_name = None
+    tool_name = step = conversation = None
     try:
         parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            step, conversation = parsed.get("stepIdx"), parsed.get("conversationId")
         if isinstance(parsed, dict) and isinstance(parsed.get("toolCall"), dict):
             tool_name = parsed["toolCall"].get("name")
     except Exception:  # noqa: BLE001
         pass
-    _record_invocation(args.log, args.nonce, tool_name, out, rel_paths=rel_paths)
+    if not _record_invocation(args.log, args.nonce, tool_name, out, rel_paths=rel_paths,
+                              step=step, conversation=conversation):
+        out = _deny("the safety check could not record its decision")
     sys.stdout.write(json.dumps(out) + "\n")
     sys.stdout.flush()
     return 0

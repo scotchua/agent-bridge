@@ -93,6 +93,14 @@ class CapacityObservation:
     source: str
 
 
+def stage_superseded(db: sqlite3.Connection, item_id: str, stage: str) -> bool:
+    """Whether a later decision chose another stage and none has taken this one up since."""
+    last = db.execute("""SELECT event FROM events WHERE item_id=? AND stage=?
+        AND event IN ('superseded','assigned','renewed','rerouted') ORDER BY id DESC LIMIT 1""",
+                      (item_id, stage)).fetchone()
+    return last is not None and last[0] == "superseded"
+
+
 class StageRouter:
     """SQLite-backed assignment ledger with one owner per item/stage.
 
@@ -882,20 +890,13 @@ class StageRouter:
             db.execute("BEGIN IMMEDIATE")
             row = self._row(db, item_id, stage)
             if (row["state"] == "owned" and row["owner_id"] == owner_id
-                    and row["assignment"] == assignment and not self._superseded(db, item_id, stage)):
+                    and row["assignment"] == assignment and not stage_superseded(db, item_id, stage)):
                 self._event(db, item_id, stage, "superseded", owner_id, {"assignment": assignment})
             db.execute("COMMIT")
 
-    @staticmethod
-    def _superseded(db: sqlite3.Connection, item_id: str, stage: str) -> bool:
-        last = db.execute("""SELECT event FROM events WHERE item_id=? AND stage=?
-            AND event IN ('superseded','assigned','renewed','rerouted') ORDER BY id DESC LIMIT 1""",
-                          (item_id, stage)).fetchone()
-        return last is not None and last["event"] == "superseded"
-
     def superseded(self, item_id: str, stage: str) -> bool:
         with self._db() as db:
-            return self._superseded(db, item_id, stage)
+            return stage_superseded(db, item_id, stage)
 
     def holds_queued_job(self, item_id: str, stage: str) -> bool:
         with self._db() as db:

@@ -99,6 +99,27 @@ def agent_definition(name: str) -> str:
 #: allowed on stdout (review GP2-C2, round 2).
 AGY_ERROR_PREFIX = "AGY_ERROR:"
 
+
+def print_timed_out(stderr: bytes) -> bool:
+    """Whether agy stopped at its own ``--print-timeout``.
+
+    agy 1.6.2 then exits 0 with a ``SUCCESS`` result holding whatever partial
+    text it had, often none. Only its stderr diagnostic says the turn was cut
+    off, so a caller that trusts the result would misread it.
+    """
+    for raw_line in stderr.splitlines():
+        text = raw_line.decode("utf-8", "replace").strip()
+        if not text.startswith(AGY_ERROR_PREFIX):
+            continue
+        try:
+            detail = json.loads(text[len(AGY_ERROR_PREFIX):])
+        except ValueError:
+            continue
+        if isinstance(detail, dict) and detail.get("reason") == "print_timeout":
+            return True
+    return False
+
+
 SAFE_STEP_TYPES = frozenset({
     "user_input",
     "system_message",
@@ -277,7 +298,7 @@ def detect_tool_call_line(raw_line: bytes, agent_name: str | None = None) -> dic
         if not expected_ok:
             # The no-tools agent was not applied, so tools are declared.
             return {"reason": "agent_not_applied", "event": "init", "tool_name": "unknown"}
-    if isinstance(ev_type, str) and "tool" in ev_type.lower():
+    if (isinstance(ev_type, str) and "tool" in ev_type.lower()) or _names_tool(event):
         raw_name = event.get("tool_name") or event.get("name")
         return {
             "reason": "tool_event",
@@ -285,13 +306,15 @@ def detect_tool_call_line(raw_line: bytes, agent_name: str | None = None) -> dic
             "tool_name": str(raw_name)[:64] if isinstance(raw_name, str) else "unknown",
         }
 
+    if is_provider_error_step(event):
+        return None
     su = event.get("step_update")
     if ev_type == "step_update" and not isinstance(su, dict):
         return {"reason": "malformed_step", "step_type": "unknown", "tool_name": "unknown"}
     if isinstance(su, dict):
         step_type = str(su.get("step_type") or "")
         # A step with no recognised type fails closed as well (review GP2-C2).
-        if "tool_name" in su or "tool_info" in su or step_type not in SAFE_STEP_TYPES:
+        if _names_tool(su) or step_type not in SAFE_STEP_TYPES:
             info = su.get("tool_info")
             raw_name = su.get("tool_name") or (info.get("name") if isinstance(info, dict) else None)
             return {
@@ -300,6 +323,23 @@ def detect_tool_call_line(raw_line: bytes, agent_name: str | None = None) -> dic
                 "tool_name": str(raw_name)[:64] if isinstance(raw_name, str) else "unknown",
             }
     return None
+
+
+def _names_tool(record: dict[str, Any]) -> bool:
+    """Whether any field name mentions a tool. No answer stored from agy 1.6 has one."""
+    return any("tool" in key.lower() for key in record)
+
+
+def is_provider_error_step(event: dict[str, Any]) -> bool:
+    """Whether this is agy's note that a request to the model failed.
+
+    agy often recovers after one and still answers (seen on 1.6.3), so it does
+    not end the run. A step that also carries any tool field is still tool use.
+    """
+    step = event.get("step_update")
+    return (event.get("event") == "step_update" and isinstance(step, dict)
+            and step.get("step_type") == "error_message"
+            and not _names_tool(event) and not _names_tool(step))
 
 
 class StreamGuard:
@@ -545,6 +585,13 @@ def run_consultation(
     )
     outcome.peer_session_id = conversation_id if (resume and conversation_id) else returned_cid
 
+    error_steps = sum(is_provider_error_step(event) for event in parsed["events"])
+    if error_steps:
+        outcome.notes["provider_error_steps"] = error_steps
+    # After a failed model request, a missing or empty answer is the service's
+    # failure, not a badly formed answer that a reworded prompt could correct.
+    no_answer = ErrorCategory.PEER_NONZERO_EXIT if error_steps else ErrorCategory.PEER_OUTPUT_MALFORMED
+
     outcome.notes.update({
         "descendant_held_pipes": result.descendant_held_pipes,
         "requested_model": spec.get("model"),
@@ -576,8 +623,13 @@ def run_consultation(
             outcome.category = ErrorCategory.PEER_NONZERO_EXIT
         return outcome
 
+    if print_timed_out(result.stderr):
+        # A reply from another conversation must not look like one to resume.
+        outcome.category = ErrorCategory.PEER_SESSION_MIGRATED if migrated else ErrorCategory.PEER_TIMEOUT
+        return outcome
+
     if not isinstance(res_obj, dict):
-        outcome.category = ErrorCategory.PEER_OUTPUT_MALFORMED
+        outcome.category = no_answer
         return outcome
 
     status_val = res_obj.get("status")
@@ -603,7 +655,7 @@ def run_consultation(
     response_text = res_obj.get("response")
     structured = res_obj.get("structured_output")
     if not isinstance(response_text, str) or not response_text.strip():
-        outcome.category = ErrorCategory.PEER_OUTPUT_MALFORMED
+        outcome.category = no_answer
         return outcome
     if not isinstance(structured, dict) or not structured:
         outcome.category = ErrorCategory.PEER_OUTPUT_MALFORMED

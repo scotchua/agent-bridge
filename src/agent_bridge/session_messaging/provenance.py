@@ -25,7 +25,8 @@ class Route:
 ROUTES = {
     'codex_queue': Route('codex live queue', 'bridge', False),
     'codex_resume': Route('codex exec resume stdin', None),
-    'claude_resume': Route('claude -p --resume', None),
+    # Keep the stored route key. The channel and launch fingerprint invalidate old evidence.
+    'claude_resume': Route('claude -p with the message on stdin', None),
     'peer_rounds': Route('headless resume stdin', None),
 }
 HUMAN_ORIGINS = frozenset(('composer', 'bridge', 'remote control', 'composer injection'))
@@ -50,7 +51,9 @@ def adapter_fingerprint(adapter, provider_version, route, executable, provider, 
     identity = runner.provenance_identity()
     if not isinstance(identity, str) or not identity.strip():
         raise ValueError('A runner identity is required')
-    resolved = shutil.which(launch.argv[0], path=launch.env.get('PATH', ''))
+    resolve = getattr(runner, 'provider_executable', None)
+    resolved = (resolve(launch) if resolve is not None
+                else shutil.which(launch.argv[0], path=launch.env.get('PATH', '')))
     if not resolved:
         raise ValueError('Launch executable cannot be resolved')
     resolved = os.path.realpath(resolved)

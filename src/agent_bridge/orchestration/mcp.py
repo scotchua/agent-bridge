@@ -756,7 +756,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         try:
             current = router.get(args.get("item_id"), args.get("stage"))
             if (current["state"] != "owned" or current["owner_id"] != args.get("owner_id")
-                    or current["revision"] != args.get("stage_revision")):
+                    or current["revision"] != args.get("stage_revision")
+                    or router.superseded(current["item_id"], current["stage"])):
                 raise RoutingError("execution_stage_binding_invalid")
             # The same lock the gate holds while it decides, so a hand-made
             # receipt never lands between the gate's decision and its read.
