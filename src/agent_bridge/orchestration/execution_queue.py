@@ -2811,6 +2811,9 @@ class ExecutionQueue:
                 raise
             _clear_scratch(selected)
             reason = str(exc)
+            if reason == "reservation_policy_check_failed":
+                # The same unreadable policy file, met by an earlier check.
+                reason = "project_policy_unavailable"
             if (not claim.launch_started and isinstance(exc, ExecutionAdmissionError)
                     and reason in WAIT_AT_LAUNCH and not any(
                         step.get("step") == STEP_PROVIDER_SPAWNED and step.get("phase") == "begin"

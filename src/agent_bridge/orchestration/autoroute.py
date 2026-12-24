@@ -382,8 +382,7 @@ class Policy:
         elif found.classification in PEER_CLASSIFICATIONS and (main := _main_worktree(real)):
             # As in ``for_explicit_repo``: a worktree of a client project
             # holds client work whatever its own entry says.
-            entry = _listed(self.repos, main) or self._folder_entry(Path(main), frozenset({_identity(real)}))
-            if entry is not None and entry.classification == "client_derived":
+            if self._may_hold_client_work(Path(main), frozenset({_identity(real)})):
                 found = replace(found, classification="client_derived")
         return found if found is not None else self.default
 
@@ -410,9 +409,8 @@ class Policy:
             return ProjectAccess()
         project_entry = _listed(self.repos, str(project))
         if exact is not None:
-            main_entry = project_entry if project_entry is not None else self._folder_entry(project, seen)
-            if main and main_entry is not None and main_entry.classification == "client_derived" \
-                    and exact.classification in PEER_CLASSIFICATIONS:
+            if (main and exact.classification in PEER_CLASSIFICATIONS
+                    and self._may_hold_client_work(project, seen)):
                 exact = replace(exact, classification="client_derived")
             return ProjectAccess(exact, "exact_entry", str(project))
         if main is not None and not _verified_explicit_checkout(project, project):
@@ -423,6 +421,32 @@ class Policy:
         if folder_entry is not None:
             return ProjectAccess(folder_entry, "folder_rule", str(project))
         return ProjectAccess()
+
+    def _may_hold_client_work(self, project: Path, seen: frozenset[Any]) -> bool:
+        """Whether a main checkout's worktrees must be treated as client work.
+
+        Kept apart from ``_folder_entry``, which answers what a folder allows:
+        there, no answer safely means no access. Here, no answer must not mean
+        "not client work". An entry that names no classification says nothing,
+        so the search goes on past it, and a checkout on the way to a folder
+        rule that cannot be verified counts as client work.
+        """
+        own = _listed(self.repos, str(project))
+        if own is not None and own.classification != "unclassified":
+            return own.classification == "client_derived"
+        if not self.repo_roots:
+            return False
+        unsure = False
+        for folder in project.parents:
+            rule = _listed(self.repo_roots, folder)
+            if rule is not None and rule.classification != "unclassified":
+                return unsure or rule.classification == "client_derived"
+            if not absent(folder / ".git") and _identity(folder) not in seen:
+                outer = self.for_explicit_repo(str(folder), _seen=seen)
+                if outer.entry.classification == "client_derived":
+                    return True
+                unsure = unsure or outer.rule == "none"
+        return False
 
     def _folder_entry(self, project: Path, seen: frozenset[Any]) -> RepoPolicy | None:
         """The nearest folder rule, limited by any checkout between it and ``project``.

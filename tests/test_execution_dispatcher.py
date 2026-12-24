@@ -1667,6 +1667,53 @@ class ExplicitProjectAccessTests(unittest.TestCase):
         self.assertEqual(policy.for_explicit_repo(str(linked)).entry.classification, "client_derived")
         self.check_dispatch(linked, reason="classification_not_allowed_for_route")
 
+    def test_a_worktree_is_client_work_when_its_main_checkout_may_be(self):
+        client = self.folder(classification="client_derived")
+        outer = make_git_repo(self.projects / "outer")
+        (outer / "group").mkdir()
+        unknown = self.projects / "unknown"
+        unknown.mkdir()
+        (unknown / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        around = self.link(make_git_repo(self.root / "elsewhere"), self.projects / "around")
+        plain = make_git_repo(self.projects / "plain")
+        locked = {"allowed_routes": []}  # no classification given
+        cases = (
+            ("no classification", plain, {str(plain): locked}, [client], True),
+            ("around it, no classification", make_git_repo(outer / "one"), {str(outer): locked}, [client], True),
+            ("around it, not verified", make_git_repo(unknown / "two"), {}, [client], True),
+            ("around it, not verified, ordinary folder", make_git_repo(unknown / "three"), {},
+             [self.folder()], True),
+            ("around it, a client worktree", make_git_repo(around / "four"),
+             {str(self.root / "elsewhere"): self.entry("client_derived"), str(around): self.entry()},
+             [self.folder()], True),
+            ("nearer folder, no classification", make_git_repo(outer / "group" / "five"), {},
+             [client, self.folder(outer / "group", classification="unclassified")], True),
+            ("its own entry decides", plain, {str(plain): self.entry()}, [client], False),
+            ("ordinary folder", plain, {}, [self.folder()], False),
+            ("no folder rule above", make_git_repo(self.root / "six"), {}, [client], False),
+        )
+        for number, (name, main, repos, roots, client_work) in enumerate(cases):
+            linked = self.link(main, self.root / f"linked-{number}")
+            policy = self.write_policy(repos={**repos, str(linked): self.entry()}, repo_roots=roots)
+            wanted = "client_derived" if client_work else "synthetic"
+            with self.subTest(name):
+                self.assertEqual((policy.for_explicit_repo(str(linked)).entry.classification,
+                                  policy.for_repo(str(linked)).classification), (wanted, wanted))
+
+    def test_a_main_checkout_inside_its_own_worktree_is_still_client_work(self):
+        import subprocess
+        first = make_git_repo(self.projects / "first")
+        linked = self.link(first, self.projects / "linked")
+        main = linked / "main"
+        first.rename(main)
+        subprocess.run(["git", "-C", str(main), "worktree", "repair", str(linked)],
+                       check=True, capture_output=True)
+        policy = self.write_policy(repos={str(linked): self.entry()},
+                                   repo_roots=[self.folder(classification="client_derived")])
+        self.assertEqual((policy.for_explicit_repo(str(linked)).entry.classification,
+                          policy.for_repo(str(linked)).classification),
+                         ("client_derived", "client_derived"))
+
     def test_folder_rules_never_reach_automatic_routing(self):
         repo = make_git_repo(self.projects / "main")
         policy = self.write_policy(repo_roots=[self.folder()])
@@ -1916,7 +1963,8 @@ class ExplicitProjectAccessTests(unittest.TestCase):
             return {"status": "complete", "returncode": 0, "stdout": "", "stderr": ""}
 
         self.queue = ExecutionQueue(self.root / f"queue-{len(os.listdir(self.root))}", executor,
-                                    model_reserved=reserve_nothing, state_root=str(self.state), **options)
+                                    model_reserved=autoroute.model_reserved_for(str(self.state)),
+                                    state_root=str(self.state), **options)
         extra = {"head": "HEAD", "author_provider": "claude"} if kind == "review" else {}
         job = self.queue.submit(caller="claude", provider="gemini", repo=str(repo), brief=str(self.brief),
                                 base="HEAD", classification=classification, model="pro", effort="medium",

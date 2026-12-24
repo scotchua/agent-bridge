@@ -325,6 +325,9 @@ location of its main checkout. An exact entry can
 reserve a project for local work or leave its route list empty. A main
 checkout's `client_derived` classification also applies to its worktrees
 when an exact worktree entry specifies a less restrictive classification.
+So does a `client_derived` folder rule around the main checkout, when the main
+checkout's own entry names no classification or a checkout in between cannot
+be verified.
 Projects without a matching rule have no explicit access. A submodule or a
 worktree of a bare repository needs its own entry. A checkout made with
 `--separate-git-dir` is refused, because nothing in it proves which project
