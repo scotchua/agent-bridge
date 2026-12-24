@@ -1,6 +1,7 @@
 """Opt-in launcher helpers for session messaging (internal_nonclient)."""
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import sqlite3
 from pathlib import Path
 
 from .. import config
+from . import account
 
 
 def settings():
@@ -20,16 +22,28 @@ def settings():
     return value if isinstance(value, dict) else {}
 
 
-def request(path, payload, timeout=0.5):
-    deadline = time.monotonic() + timeout
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+def _connected(path, timeout):
+    if sys.platform == 'win32':
+        from . import win_pipe
+        return win_pipe.connect(path, timeout)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
         sock.settimeout(timeout)
         sock.connect(os.fspath(path))
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def request(path, payload, timeout=0.5):
+    deadline = time.monotonic() + timeout
+    with _connected(path, timeout) as sock:
         # Security: send nothing until the listener is proven to run as this
         # account, so a substituted socket cannot receive message data.
         from .broker import PeerCredentials
         try:
-            if PeerCredentials().uid(sock) != os.geteuid():
+            if PeerCredentials().uid(sock) != account.current():
                 return None
         except OSError:
             return None
@@ -49,22 +63,40 @@ def request(path, payload, timeout=0.5):
         return json.loads(data.split(b'\n', 1)[0])
 
 
+def _hook_input(timeout, limit=65536):
+    """All of stdin, or None when it is too slow or too long."""
+    data, deadline = bytearray(), time.monotonic() + timeout
+    if sys.platform == 'win32':  # only a socket can be waited on there
+        ended = threading.Event()
+
+        def read():
+            with contextlib.suppress(OSError):
+                while len(data) <= limit and (chunk := os.read(sys.stdin.fileno(), 4096)):
+                    data.extend(chunk)
+                ended.set()
+
+        threading.Thread(target=read, daemon=True).start()
+        if not ended.wait(timeout):
+            return None
+    else:
+        while len(data) <= limit:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([sys.stdin], [], [], remaining)[0]:
+                return None
+            chunk = os.read(sys.stdin.fileno(), 4096)
+            if not chunk:
+                break
+            data += chunk
+    return bytes(data) if len(data) <= limit else None
+
+
 def start_hook():
     try:
         cfg = settings()
         if cfg.get('enabled') is not True or not isinstance(cfg.get('socket'), str):
             return 0
-        deadline = time.monotonic() + 0.5
-        data = b''
-        while len(data) <= 65536:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([sys.stdin], [], [], remaining)[0]:
-                return 0
-            chunk = os.read(sys.stdin.fileno(), 4096)
-            if not chunk:
-                break
-            data += chunk
-        if len(data) > 65536:
+        data = _hook_input(0.5)
+        if data is None:
             return 0
         payload = json.loads(data)
         session_id = payload.get('session_id') if isinstance(payload, dict) else None
@@ -93,9 +125,11 @@ def trusted_state_dir(root, resolve=True):
     and root-owned, like /tmp), and every existing entry must be a regular
     file or directory owned by this account, never a symlink."""
     import stat as st
-    if not hasattr(os, 'geteuid'):
-        # Session messaging needs POSIX ownership checks; fail closed elsewhere.
-        raise ValueError('session messaging state requires macOS or Linux')
+    if sys.platform == 'win32':
+        from . import win_files
+        root = Path(os.path.realpath(root)) if resolve else Path(root)
+        win_files.private_folder(root, account.home())
+        return root
     uid = os.geteuid()
     # Resolve once and use only the resolved path afterwards, so a symlink in
     # the configured path cannot redirect later opens. Validate the real
@@ -142,15 +176,12 @@ def _state(cfg):
     cached = _RESOLVED_STATE.get(configured)
     if cached is None:
         candidate = Path(os.path.realpath(configured))
-        if hasattr(os, 'geteuid'):
-            import pwd
-
-            home = Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
-            protected = (home / name for name in ('.codex', '.claude', '.claude.json', 'Library/Keychains'))
-            configured_path = Path(os.path.abspath(configured))
-            if any(location == path or path in location.parents or location in path.parents
-                   for path in protected for location in (configured_path, candidate)):
-                raise ValueError('Session messaging state overlaps provider configuration')
+        home = Path(account.home()).resolve()
+        protected = (home / name for name in ('.codex', '.claude', '.claude.json', 'Library/Keychains'))
+        configured_path = Path(os.path.abspath(configured))
+        if any(location == path or path in location.parents or location in path.parents
+               for path in protected for location in (configured_path, candidate)):
+            raise ValueError('Session messaging state overlaps provider configuration')
         candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Cache only a path that passed validation; later calls re-check that
         # exact path without following symlinks again.
@@ -164,7 +195,7 @@ def _state(cfg):
 
 
 def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
-    from .broker import IdentityBroker, ProcessTable
+    from .broker import IdentityBroker, ProcessTable, computer_run
     from .registry import Registry
     root, audit, switches = _state(cfg)
     processes = ProcessTable()
@@ -179,8 +210,9 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
     else:
         table = {name: (PROVIDER_CONFIG[name] if not entry and name in PROVIDER_CONFIG else entry)
                  for name, entry in table.items() if entry or name in PROVIDER_CONFIG}
-        providers, ceilings, routes = configured_providers(table, cfg.get('store_checks', {}))
-    registry = Registry(root / 'registry.db', audit, providers=ceilings, process_info=lambda pid: (p.start if (p := processes.get(pid)) else None))
+        providers, ceilings, routes = configured_providers(table, cfg.get('store_checks', {}), processes)
+    registry = Registry(root / 'registry.db', audit, providers=ceilings, process_info=processes.start,
+                        run=computer_run())
     os.chmod(root / 'registry.db', 0o600)
     verified = cfg.get('verified_launch_paths', {})
     # JSON configuration expresses provider and mode as nested keys.
@@ -202,6 +234,13 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
         wake = probed.pop(session_id, FAILED_PROBE)
         threading.Thread(target=cancel_probed_wake, args=(root / 'cancel.db', root / 'lifecycle.db', session_id, wake),
                          daemon=True, name='session-cancel-write').start()
+    # Setup's opt-in: accept the installed Claude versions as they are now, so
+    # an update needs no hand edit. This admits registration only; a wake still
+    # needs its pinned executable and evidence for it.
+    if cfg.get('claude_installed_paths') is True:
+        from . import install_paths
+        for mode, kind in (('tui', 'installer'), ('resume', 'installer'), ('desktop', 'desktop')):
+            verified['claude', mode] = (*verified.get(('claude', mode), ()), install_paths.matcher(kind))
     broker = IdentityBroker(registry, providers, verified, process_table=processes, wake_lease=lease)
     broker.cancel_sink = write_cancel
     broker.switches = switches
@@ -215,6 +254,14 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
             raise ValueError('Invalid wake configuration')
         enabled = {name: entry for name, entry in wakes.items()
                    if isinstance(entry, dict) and entry.get('enabled') is True}
+        if 'claude' in enabled:
+            # Program, version and input sizes come from the passing safety
+            # check. Without one there is no Claude adapter: wakes are refused.
+            from . import check_result
+
+            claude = check_result.resolve(root, Path(account.home()), enabled.pop('claude'))
+            if claude is not None:
+                enabled['claude'] = claude
         if enabled:
             broker.wake_coordinator = _coordinator(broker, root, cfg, enabled)
     return broker
@@ -230,8 +277,10 @@ def hook_failures_block(version):
 
 
 def _coordinator(broker, root, cfg, enabled):
+    from . import check_result
     from .adapters import ClaudeAdapter, CodexAdapter, ProviderAdapters
     from .branches import WakeBranchStore
+    from .broker import computer_run
     from .caps import Caps
     from .claude_config import verify_real_config
     from .egress import Policy, proxy
@@ -261,10 +310,11 @@ def _coordinator(broker, root, cfg, enabled):
         processes = WakeProcessTree(broker.processes, enumerate_pids, read_env, os.kill,
                                     store=tracker_path, clock=time.monotonic, sleep=time.sleep)
         os.chmod(tracker_path, 0o600)
+        # A wake this tracker launched has no session record of its own, and
+        # must not make every other session's owner unknown.
+        broker.wake_exempt = processes.launched_by_us
     if enabled:
-        import pwd
-
-        home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        home = Path(account.home())
         adapters, routes, versions, executables, transcripts, policies = {}, {}, {}, {}, {}, {}
         for name, entry in enabled.items():
             transcripts[name] = entry.get('transcripts', {})
@@ -282,7 +332,7 @@ def _coordinator(broker, root, cfg, enabled):
             if 'input' in entry and not isinstance(entry['input'], dict):
                 raise ValueError('Invalid wake input measurements')
 
-        def egress(provider, wake, directory):
+        def egress(provider, wake, directory, **inside):
             if provider not in policies:
                 raise RuntimeError('Wake egress policy unavailable')
 
@@ -292,7 +342,8 @@ def _coordinator(broker, root, cfg, enabled):
                 else:
                     ledger.feed(wake, provider, body, streamed=streamed)
 
-            return proxy(directory, policies[provider], audit, usage, admit=lambda: ledger.admits(wake))
+            return proxy(directory, policies[provider], audit, usage, admit=lambda: ledger.admits(wake),
+                         **inside)
 
         runner = ProcessRunner(processes, branches=branches, transcripts=transcripts,
                                executables={name: entry.get('executable') for name, entry in enabled.items()},
@@ -335,7 +386,12 @@ def _coordinator(broker, root, cfg, enabled):
             if handle.wake_id != wake_id:
                 raise ValueError('Wake binding mismatch')
 
-    lifecycle = Lifecycle(root / 'lifecycle.db', audit, processes, branches)
+    # From the operator's settings, not ``enabled``: that leaves Claude out until
+    # the safety check passes, and a first message must wait for the check.
+    entry = check_result.claude_entry(cfg)
+    switches.folder_rule = in_allowed_folder(
+        broker.registry, entry.get('shared_folders', []) if entry.get('enabled') is True else [])
+    lifecycle = Lifecycle(root / 'lifecycle.db', audit, processes, branches, run=computer_run())
     if adapter is not None:
         adapter.runner.spawning = lifecycle.spawning
     try:
@@ -355,6 +411,7 @@ def _coordinator(broker, root, cfg, enabled):
         raise
     coordinator.provider_routes = broker.provider_routes
     coordinator.cancel_path = root / 'cancel.db'
+    coordinator.last_block = lambda: broker.last_block
     return coordinator
 
 
@@ -378,6 +435,24 @@ def _allowed(cfg):
 RETRY_LIMITS = {'deferred': 60, 'refused': 900}
 
 
+def in_allowed_folder(registry, folders):
+    """The switches' folder rule: a Claude session may be woken only when it opted
+    in and works inside a folder the operator allowed. None for any other."""
+    from .profile import check_shared_folders
+    folders = check_shared_folders(folders)
+
+    def rule(session_id):
+        record = registry.lookup_session(session_id)
+        if record is None or record.provider != 'claude':
+            return None
+        if not registry.is_opted_in(session_id):
+            return False
+        cwd = os.path.realpath(record.cwd)
+        return any(cwd == folder or cwd.startswith(folder + os.sep) for folder in folders
+                   if os.path.isdir(folder) and os.path.realpath(folder) == folder)
+    return rule
+
+
 def deliver_once(coordinator, stop_event=None, clock=time.monotonic):
     # Each attempt writes permanent rows, so an undeliverable message must not
     # be tried on every one-second pass. A restart simply tries again.
@@ -393,6 +468,15 @@ def deliver_once(coordinator, stop_event=None, clock=time.monotonic):
         if not coordinator.switches.is_enabled(target):
             coordinator.messages.hold(message_id=message_id)
             continue
+        # Waits, untouched, while the safety check does not cover the program.
+        # The delivery service sets this; see check_watch.
+        hold = coordinator.__dict__.get('hold')
+        if hold is not None:
+            if hold(target):
+                continue
+            # A check that ended just now needs a new coordinator first.
+            if stop_event is not None and stop_event.is_set():
+                return
         due, delay = retries.get(message_id, (0, 1))
         if message_id in retries and clock() < due:
             continue
@@ -403,6 +487,30 @@ def deliver_once(coordinator, stop_event=None, clock=time.monotonic):
         else:
             delay = min(delay * 2, limit)
             retries[message_id] = (clock() + delay, delay)
+
+
+def serve_broker(broker, cfg, stop_event):
+    # S1R-1: any socket_group key, even null, is refused as obsolete.
+    group = None
+    if 'socket_group' in cfg:
+        group = cfg['socket_group'] if cfg['socket_group'] is not None else ''
+    with broker.bind(cfg['socket'], group) as sock:
+        bound = _file_id(cfg['socket'])
+        try:
+            broker.serve_forever(sock, stop_event)
+        finally:
+            # Only the one made here: another broker may listen by now.
+            if bound is not None and _file_id(cfg['socket']) == bound:
+                with contextlib.suppress(FileNotFoundError):  # uninstall removes it too
+                    os.unlink(cfg['socket'])
+
+
+def _file_id(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
 
 
 def main(argv=None):
@@ -416,9 +524,22 @@ def main(argv=None):
     broker_command.add_parser('serve')
     snippet = messaging.add_parser('hook-config')
     snippet.add_argument('--provider', required=True, choices=tuple(HOOKS))
+    setup = messaging.add_parser('setup', help='preview, then set up session messaging')
+    setup.add_argument('--folder', action='append', help='a folder woken sessions may share (repeatable)')
+    setup.add_argument('--dry-run', action='store_true', help='print the changes and stop')
+    uninstall = messaging.add_parser('uninstall', help='remove what setup added')
+    uninstall.add_argument('--delete-data', action='store_true', help='also delete messages and the audit log')
+    uninstall.add_argument('--dry-run', action='store_true', help='print the changes and stop')
+    for name in ('status', 'on', 'off', 'deliver', 'broker-service', 'check'):
+        messaging.add_parser(name)
+    for name in ('allow-folder', 'remove-folder'):
+        messaging.add_parser(name).add_argument('folder')
     args = parser.parse_args(argv)
     if args.command == 'session-hook':
         return start_hook()
+    if args.command == 'session-messaging' and args.action not in ('deliver-once', 'hook-config'):
+        from . import controls
+        return controls.run(args)
     if args.command == 'session-broker' or args.action == 'deliver-once':
         effective_config = config.load()
         cfg = effective_config.raw.get('session_messaging', {})
@@ -430,12 +551,7 @@ def main(argv=None):
         if args.command == 'session-broker':
             # The identity listener and delivery worker use separate lifetimes.
             broker = build_broker(cfg, effective_config.local_first_min_bytes(), include_wakes=False)
-            # S1R-1: any socket_group key, even null, is refused as obsolete.
-            group = None
-            if 'socket_group' in cfg:
-                group = cfg['socket_group'] if cfg['socket_group'] is not None else ''
-            with broker.bind(cfg['socket'], group) as sock:
-                broker.serve_forever(sock, threading.Event())
+            serve_broker(broker, cfg, threading.Event())
         else:
             try:
                 coordinator = build_coordinator(cfg, effective_config.local_first_min_bytes())

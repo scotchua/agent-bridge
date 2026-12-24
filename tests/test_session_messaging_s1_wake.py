@@ -1,8 +1,10 @@
+from contextlib import nullcontext
 import tempfile
 import threading
 import unittest
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from agent_bridge.session_messaging.spawn import NotStarted
@@ -616,6 +618,45 @@ class WakeTests(unittest.TestCase):
         self.coordinator.ownership = lambda target: 'closed'
         self.assertEqual(self.deliver().outcome, 'reply_posted')
 
+    def filtered(self, outcome, asks=False):
+        """The adapter as it is in use: the filter counts the model calls."""
+        self.adapter.runner.filter_accounts_usage = True
+        self.adapter.prepare = lambda *args: nullcontext(SimpleNamespace(stdin='', transcript=None))
+        self.adapter.start_prepared = lambda prepared: None
+
+        def wait(handle, timeout):
+            wake, = self.lifecycle.active_wakes('target')
+            if asks:
+                self.assertTrue(self.coordinator.ledger.admits(wake))
+            return outcome, 'reply' if outcome == 'reply_posted' else None, [None]
+        self.adapter.wait = wait
+
+    def reservations(self):
+        with sqlite3.connect(self.coordinator.caps.path) as db:
+            return db.execute('SELECT COUNT(*) FROM reservations').fetchone()[0]
+
+    def test_a_wake_that_asked_for_no_model_call_is_tried_again(self):
+        """As when Claude's sign-in has expired."""
+        for outcome in ('reply_failed', 'timed_out'):
+            with self.subTest(outcome=outcome):
+                self.filtered(outcome)
+                result = self.deliver()
+                self.assertEqual((result.outcome, result.released), ('refused', True))
+                self.assertIn((self.mid, 'target'), self.messages.pending_wakes())
+                self.assertTrue(self.switches.is_enabled('target'))
+                self.assertEqual(self.reservations(), 0)
+                self.assertIn('no_model_call', [row['reason'] for row in self.audit.records()])
+        self.filtered('reply_failed', asks=True)
+        self.assertEqual(self.deliver().outcome, 'reply_failed')
+        self.assertEqual(self.messages.pending_wakes(), [])
+        self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
+        self.assertEqual(self.coordinator.ledger.asked, set())
+
+    def test_a_reply_without_a_counted_call_still_ends_wakes(self):
+        self.filtered('reply_posted')
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+        self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
+
     def test_pending_accounting_recovered_before_release(self):
         self.assertTrue(self.lifecycle.acquire('target', 'crashed'))
         self.lifecycle.running('crashed')
@@ -623,6 +664,23 @@ class WakeTests(unittest.TestCase):
         self.lifecycle.recover()
         self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
         self.assertEqual(self.lifecycle.active_wakes('target'), [])
+
+    def test_a_power_cut_before_the_message_was_given_shuts_nothing_off(self):
+        self.lifecycle.close()
+        for run in ('one', 'two'):
+            lifecycle = Lifecycle(self.lifecycle.path, self.audit, self.processes, self.branches, run=run)
+            self.addCleanup(lifecycle.close)
+            lifecycle.accounting_recover = self.coordinator._recover_accounting
+            lifecycle.recover()
+            if run == 'one':
+                self.assertTrue(lifecycle.acquire('target', 'cut'))
+                lifecycle.running('cut')
+                self.assertTrue(lifecycle.launching('cut', 'codex', True))
+                lifecycle.spawning('cut')
+                lifecycle.close()
+        self.assertEqual(lifecycle.active_wakes('target'), [])
+        self.assertIsNone(self.coordinator.ledger.shutoff_reason('target'))
+        self.assertTrue(self.switches.is_enabled('target'))
 
     def _reopen(self, legacy):
         self.lifecycle.close()

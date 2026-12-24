@@ -29,11 +29,23 @@ class FramingTests(InspectionTests):
         self.assertEqual(headers, (b'anthropic-beta: ' + KNOWN_BETA,))
         self.audit.assert_called_once_with(self.host, '/v1/messages', 60, True)
 
-    def test_other_queries_unknown_betas_and_headers_are_refused(self):
+    def test_unknown_betas_never_leave_and_do_not_stop_the_request(self):
+        for sent, forwarded in ((b'synthetic-unknown-2099-01-01', ()),
+                                (KNOWN_BETA + b',synthetic-unknown', (b'anthropic-beta: ' + KNOWN_BETA,)),
+                                (b'synthetic-unknown,' + KNOWN_BETA, (b'anthropic-beta: ' + KNOWN_BETA,))):
+            with self.subTest(sent=sent):
+                self.forward.reset_mock()
+                self.assertEqual(self.inspect(sni=self.host, extra=b'Anthropic-Beta: ' + sent + b'\r\n'),
+                                 [b'filtered response'])
+                self.assertEqual(self.forward.call_args.args[3], forwarded)
+
+    def test_other_queries_malformed_betas_and_headers_are_refused(self):
         for kwargs in ({'path': '/v1/messages?beta=false'}, {'path': '/v1/messages?beta=true&x=1'},
                        {'path': '/v1/messages?'},
-                       {'extra': b'anthropic-beta: synthetic-unknown-2099-01-01\r\n'},
-                       {'extra': b'anthropic-beta: ' + KNOWN_BETA + b',synthetic-unknown\r\n'},
+                       {'extra': b'anthropic-beta: ' + KNOWN_BETA + b', spaced\r\n'},
+                       {'extra': b'anthropic-beta: ' + KNOWN_BETA + b',\r\n'},
+                       {'extra': b'anthropic-beta: ' + b'a' * 81 + b'\r\n'},
+                       {'extra': b'anthropic-beta: free text, "quoted"\r\n'},
                        {'extra': b'anthropic-beta: \r\n'},
                        {'extra': b'x-synthetic-extra: 1\r\n'},
                        {'extra': b'x-stainless-' + b'a' * 41 + b': 1\r\n'}):

@@ -137,6 +137,10 @@ jobs:
           trap 'rm -rf "$test_home"' EXIT
           HOME="$test_home" PYTHONPATH=src python3 -m unittest discover -v -s tests -p "test_session_messaging_s1_*.py"
 
+      - name: Session messaging on Windows (offline)
+        if: runner.os == 'Windows'
+        run: PYTHONPATH=src python3 -m unittest discover -v -s tests -p "test_session_messaging_s1_win_*.py"
+
       - name: Portable orchestration tests
         run: |
           python3 -m unittest discover -s tests -p "test_capacity_router.py"

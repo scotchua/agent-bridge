@@ -1,9 +1,9 @@
 """Provider usage accounting for internal_nonclient data; no network access."""
 import hashlib
 import json
-import sqlite3
 from pathlib import Path
 
+from . import database
 
 INPUT_COUNTS = ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')
 
@@ -259,9 +259,10 @@ class UsageLedger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.cap_tokens, self.input_cap = cap_tokens, input_cap
         self.switches, self.audit = switches, audit
+        self.asked = set()  # wakes that asked for a model call, while they run
         self.parsers = dict(PARSERS)
         self.parsers.update(parsers or {})
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS usage_calls (wake TEXT, provider TEXT, input_tokens INTEGER, output_tokens INTEGER, cost REAL, missing INTEGER NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS usage_shutoffs (session TEXT PRIMARY KEY, reason TEXT NOT NULL)')
 
@@ -269,7 +270,7 @@ class UsageLedger:
         usage = usage_or_None
         if not isinstance(usage, (tuple, list)) or len(usage) != 2 or not all(_number(x) for x in usage):
             usage = None
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             db.execute('INSERT INTO usage_calls VALUES (?, ?, ?, ?, ?, ?)', (wake, provider, *(usage or (None, None)), cost, int(usage is None)))
 
     def feed(self, wake, provider, body, *, streamed=False, cost=None):
@@ -282,22 +283,23 @@ class UsageLedger:
         return usage
 
     def total(self, wake):
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             return db.execute('SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage_calls WHERE wake=?', (wake,)).fetchone()[0]
 
     def has_calls(self, wake):
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             return db.execute('SELECT 1 FROM usage_calls WHERE wake=? LIMIT 1', (wake,)).fetchone() is not None
 
     def admits(self, wake):
         """Whether a running wake may make another model call. One call can
         still pass the cap, since its size is known only afterwards."""
-        with sqlite3.connect(self.path) as db:
+        self.asked.add(wake)
+        with database.connect(self.path) as db:
             total, missing = db.execute('SELECT COALESCE(SUM(input_tokens + output_tokens), 0), COALESCE(SUM(missing), 0) FROM usage_calls WHERE wake=?', (wake,)).fetchone()
         return not missing and total < self.cap_tokens
 
     def finish_wake(self, wake, session):
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             missing = db.execute('SELECT 1 FROM usage_calls WHERE wake=? AND missing=1 LIMIT 1', (wake,)).fetchone()
         # Reaching the limit is certain, so it is named even if a call that was
         # cut off also left unknown usage. Either one turns the session off.
@@ -306,12 +308,12 @@ class UsageLedger:
             if self.switches is None or self.audit is None:
                 raise ValueError('Switches and audit required for shutoff')
             self.switches.set_session(session, False)
-            with sqlite3.connect(self.path) as db:
+            with database.connect(self.path) as db:
                 db.execute('INSERT OR REPLACE INTO usage_shutoffs VALUES (?, ?)', (session, reason))
             self.audit.append('wake_refuse', hashlib.sha256(session.encode()).hexdigest(), reason)
         return reason
 
     def shutoff_reason(self, session):
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             row = db.execute('SELECT reason FROM usage_shutoffs WHERE session=?', (session,)).fetchone()
         return row[0] if row else None

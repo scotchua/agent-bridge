@@ -78,9 +78,11 @@ class MessageTests(unittest.TestCase):
             real_connect = sqlite3.connect
             class FailingCommit:
                 def __init__(self, *args, **kwargs): self.db = real_connect(*args, **kwargs)
-                def __enter__(self): return self.db
+                def __enter__(self): return self
+                def execute(self, *args): return self.db.execute(*args)
+                def close(self): self.db.close()
                 def __exit__(self, *exc):
-                    self.db.rollback(); self.db.close()
+                    self.db.rollback()
                     if exc[0] is None:
                         raise sqlite3.OperationalError('commit failed')
                     return False

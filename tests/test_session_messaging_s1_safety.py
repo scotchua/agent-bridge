@@ -22,6 +22,7 @@ from agent_bridge.session_messaging.lifecycle import Lifecycle
 from agent_bridge.session_messaging.tracker import WakeProcessTree
 from agent_bridge.session_messaging.wake_hook_client import run
 from agent_bridge.session_messaging.wake_hooks import HookReports, hook_socket, install
+from mac_wakes import as_mac
 
 
 @unittest.skipUnless(os.name == 'posix', 'wake state requires POSIX')
@@ -95,6 +96,7 @@ class WakeStateTests(unittest.TestCase):
         self.assertTrue(self.export.is_file())
 
     def test_claude_config_preflight_reads_only_metadata(self):
+        as_mac(self)
         home = self.root / 'home'
         home.mkdir(mode=0o700)
         config = home / '.claude.json'
@@ -490,7 +492,8 @@ class HookTests(unittest.TestCase):
                          43: process(43, 1, 3)}
             table.get.side_effect = processes.get
             tree = WakeProcessTree(table, lambda: [], Mock(), Mock(), store=Path(tmp) / 'tracker.db',
-                                   clock=Mock(), sleep=Mock(), marker_source=Mock(marker_for=lambda p: 'marker'))
+                                   clock=Mock(), sleep=Mock(), marker_source=Mock(
+                                       marker_for=lambda p: 'marker', contained=lambda marker: False))
             tree.bind_launch('wake', 41)
             reports = HookReports(lambda pid: tree.proves_descendant('wake', pid, 41))
             report = {'hook': 'delegation_gate', 'call': 'synthetic-call', 'tool': 'Read', 'decision': 'allow'}
@@ -532,7 +535,7 @@ class HookTests(unittest.TestCase):
                     config = branch / ('settings.json' if provider == 'claude' else 'hooks.json')
                     hook = json.loads(config.read_text())['hooks']['PreToolUse'][0]['hooks'][0]
                     self.assertEqual(hook.get('onFailure'), 'block' if provider == 'claude' else None)
-                    command = shlex.split(hook['command'])
+                    command = [*shlex.split(hook['command']), *hook.get('args', ())]
                     self.assertIn(str(socket_path), command)
                     self.assertEqual(json.loads(command[-1]), ['/project/a b.txt'])
                     self.assertEqual(args, ('--settings', str(config)) if provider == 'claude' else ())

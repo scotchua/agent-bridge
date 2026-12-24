@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 import tempfile
 
 
@@ -56,10 +57,21 @@ class BranchStore:
 
 def private_directory(path):
     info = path.lstat()
+    if sys.platform == 'win32':
+        # A new folder copies the rules of the state folder it lies in.
+        from .win_files import is_private
+        if not stat.S_ISDIR(info.st_mode) or not is_private(path, inherited=True):
+            raise ValueError('Wake directory is not private')
+        return path
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
             or stat.S_IMODE(info.st_mode) != 0o700):
         raise ValueError('Wake directory is not private')
     return path
+
+
+def _make(path, **options):
+    # On Windows a mode would replace the rules taken from the state folder.
+    path.mkdir(**options, **({} if sys.platform == 'win32' else {'mode': 0o700}))
 
 
 def _export(path):
@@ -97,12 +109,20 @@ def _snapshot(source, target=None):
     return [digest.hexdigest(), size]
 
 
+def _writable(remove, path, error):
+    """Windows does not delete a file marked read-only."""
+    if not isinstance(error, PermissionError):
+        raise error
+    os.chmod(path, stat.S_IWRITE)
+    remove(path)
+
+
 class WakeBranchStore:
     """A durable lease names the private per-wake directory before it exists."""
 
     def __init__(self, root):
         self.root = Path(root)
-        self.root.mkdir(mode=0o700, exist_ok=True)
+        _make(self.root, exist_ok=True)
         private_directory(self.root)
 
     def _path(self, wake):
@@ -114,9 +134,9 @@ class WakeBranchStore:
 
     def create(self, wake):
         path = self._path(wake)
-        path.mkdir(mode=0o700)
+        _make(path)
         for name in ('branch', 'tmp', 'capture'):
-            (path / name).mkdir(mode=0o700)
+            _make(path / name)
 
     def stage(self, wake, provider, session, source):
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', session):
@@ -170,6 +190,12 @@ class WakeBranchStore:
         try:
             info = path.lstat()
         except FileNotFoundError:
+            return
+        if sys.platform == 'win32':
+            # Every process of the wake has ended, so nothing can swap a folder
+            # for a link here; rmtree removes a link without following it.
+            private_directory(path)
+            shutil.rmtree(path, onexc=_writable)
             return
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
             raise ValueError('Invalid wake directory')

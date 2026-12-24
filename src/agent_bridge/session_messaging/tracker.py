@@ -14,6 +14,8 @@ import sys
 
 MARKER_VAR = 'AGENT_BRIDGE_WAKE_MARKER'
 CONFIRM_SCANS = 8
+# Windows has one way to end a process, and it cannot be ignored.
+KILL = getattr(signal, 'SIGKILL', signal.SIGTERM)
 
 
 def new_marker():
@@ -22,6 +24,9 @@ def new_marker():
 
 def _pid_alive(pid):
     """True unless the kernel reports the pid gone (unknown counts as alive)."""
+    if sys.platform == 'win32':
+        from . import win_process
+        return not win_process.absent(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -36,6 +41,9 @@ def launch_env(base_env, marker):
 
 
 def enumerate_pids():
+    if sys.platform == 'win32':
+        from . import win_process
+        return win_process.enumerate_pids()
     if sys.platform.startswith('linux'):
         return [int(name) for name in os.listdir('/proc') if name.isdigit()]
     if sys.platform == 'darwin':
@@ -57,6 +65,9 @@ def enumerate_pids():
 
 
 def read_env(pid):
+    if sys.platform == 'win32':
+        from . import win_process
+        return win_process.environment(pid)
     try:
         if sys.platform.startswith('linux'):
             data = (Path('/proc') / str(pid) / 'environ').read_bytes().split(b'\0')
@@ -88,6 +99,19 @@ def read_env(pid):
 
 
 class MarkerSource:
+    # Whether a match is the system's own answer, not something a process
+    # could have copied.
+    kernel = False
+
+    def contained(self, marker):
+        """Whether the system itself holds this wake's processes together."""
+        return False
+
+    def ended(self, marker):
+        """Whether all of this wake is known to have ended with an earlier run
+        of the computer, whatever now has its processes' numbers."""
+        return False
+
     def marker_for(self, process):
         raise NotImplementedError
 
@@ -108,7 +132,57 @@ class EnvMarkerSource(MarkerSource):
         return bool(env and env.get(MARKER_VAR) == marker)
 
 
+class LinuxMarkerSource(EnvMarkerSource):
+    """Linux: a sandboxed wake is the processes in its own process-number
+    space, which none can leave. Anything else has only its environment."""
+
+    def contained(self, marker):
+        from . import linux_sandbox
+        return linux_sandbox.is_marker(marker)
+
+    def ended(self, marker):
+        from . import linux_sandbox
+        return self.contained(marker) and linux_sandbox.ended(marker)
+
+    def marker_for(self, process):
+        from . import linux_sandbox
+        return linux_sandbox.marker(process.pid) or super().marker_for(process)
+
+    def matches(self, pid, marker):
+        if not self.contained(marker):
+            return super().matches(pid, marker)
+        from . import linux_sandbox
+        return linux_sandbox.contains(marker, pid)
+
+    def stop(self, marker):
+        from . import linux_sandbox
+        linux_sandbox.stop(marker)
+
+
+class JobMarkerSource(MarkerSource):
+    """Windows: a wake is the processes in its job object. A process cannot
+    leave the job, and the job's end is the end of them all."""
+    kernel = True
+
+    def contained(self, marker):
+        return True
+
+    def marker_for(self, process):
+        from . import win_sandbox
+        return win_sandbox.job_name(process.pid)
+
+    def matches(self, pid, marker):
+        from . import win_sandbox
+        return pid in win_sandbox.members(marker)
+
+    def stop(self, marker):
+        from . import win_sandbox
+        win_sandbox.stop(marker)
+
+
 class ResponsibleMarkerSource(MarkerSource):
+    kernel = True
+
     def __init__(self, table, library=None, alive=None):
         self.table = table
         self.alive = alive or _pid_alive
@@ -180,8 +254,13 @@ class WakeProcessTree:
             raise ValueError('invalid timing')
         self.table, self.enumerate_pids, self.read_env, self.signal_fn = table, enumerate_pids, read_env, signal_fn
         self.store, self.clock, self.sleep, self.grace, self.interval = store, clock, sleep, grace, interval
-        self.marker_source = marker_source or (ResponsibleMarkerSource(table) if sys.platform == 'darwin' else EnvMarkerSource(read_env))
+        self.marker_source = marker_source or (
+            ResponsibleMarkerSource(table) if sys.platform == 'darwin' else
+            JobMarkerSource() if sys.platform == 'win32' else LinuxMarkerSource(read_env))
         self.bound, self.markers = {}, {}
+        # (pid, start) -> wake for the roots this instance launched. Kept in
+        # memory only: a stored pair is not proof after a restart.
+        self.launched = {}
         with closing(sqlite3.connect(self.store)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS tracker_bound (wake TEXT NOT NULL, pid INTEGER NOT NULL, start TEXT NOT NULL, PRIMARY KEY(wake,pid,start))')
             db.execute('CREATE TABLE IF NOT EXISTS tracker_unconfirmed (wake TEXT NOT NULL, pid INTEGER NOT NULL, start TEXT NOT NULL, PRIMARY KEY(wake,pid,start))')
@@ -216,6 +295,30 @@ class WakeProcessTree:
             db.execute('INSERT OR IGNORE INTO tracker_bound VALUES (?,?,?)', (wake, pid, str(process.start)))
         self.markers[wake] = marker
         self.bound[wake].add((pid, str(process.start)))
+        self.launched[pid, str(process.start)] = wake
+
+    def launched_by_us(self, pid, start):
+        """True only for a wake root this tracker itself launched."""
+        if (pid, str(start)) in self.launched:
+            return True
+        # In a sandbox the root is a small program that starts Claude.
+        return any(self._contained(wake) and self.marker_source.matches(pid, self.markers[wake])
+                   for wake in set(self.launched.values()))
+
+    def _contained(self, wake):
+        return wake in self.markers and self.marker_source.contained(self.markers[wake])
+
+    def _over(self, pid, wake):
+        """Whether what has an unreadable number cannot be a running process of
+        this wake: it has exited and runs nothing, or the system lists all of
+        the wake's processes and it is not one. Only a Windows job lists the
+        process we started too; on Linux that one is outside the sandbox."""
+        try:
+            return (self.table.is_zombie(pid) is True
+                    or (self.marker_source.kernel and self._contained(wake)
+                        and self.marker_source.matches(pid, self.markers[wake]) is False))
+        except Exception:
+            return False
 
     def scan(self, wake, marker):
         self._ensure(wake)
@@ -225,12 +328,16 @@ class WakeProcessTree:
             with closing(sqlite3.connect(self.store)) as db, db:
                 db.execute('INSERT INTO tracker_markers VALUES (?,?)', (wake, marker))
             self.markers[wake] = marker
+        if self.marker_source.ended(marker):
+            return []
         processes = {}
         unreadable = set()
         for pid in self.enumerate_pids():
             p = self.table.get(pid)
             if p is None:
-                unreadable.add(pid)
+                # Windows still lists an ended process that someone holds.
+                if sys.platform != 'win32' or _pid_alive(pid):
+                    unreadable.add(pid)
             elif p.pid == pid:
                 processes[pid] = p
         bound = self.bound[wake]
@@ -251,9 +358,9 @@ class WakeProcessTree:
                 db.executemany('DELETE FROM tracker_unconfirmed WHERE wake=? AND pid=? AND start=?', [(wake, pid, start) for pid, start in added])
             remembered.difference_update(added)
         result = [ProcessMatch(pid, start, '', 'unreadable_bound')
-                  for pid, start in bound if pid in unreadable]
+                  for pid, start in bound if pid in unreadable and not self._over(pid, wake)]
         result.extend(ProcessMatch(pid, start, '', 'marker_only')
-                      for pid, start in remembered if pid in unreadable)
+                      for pid, start in remembered if pid in unreadable and not self._over(pid, wake))
         for p in processes.values():
             pair = (p.pid, str(p.start))
             if pair in bound:
@@ -264,6 +371,8 @@ class WakeProcessTree:
                     matches = self.marker_source.matches(p.pid, marker)
                 except Exception:
                     matches = None
+                if matches is None and self._over(p.pid, wake):
+                    continue  # it exited during this scan
                 if pair in remembered or uncertain_parent or matches is not False:
                     reason = 'responsibility_unknown' if matches is None else ('unconfirmed' if uncertain_parent else 'marker_only')
                     result.append(ProcessMatch(p.pid, str(p.start), os.path.basename(p.executable), reason))
@@ -283,6 +392,9 @@ class WakeProcessTree:
         """Resolve a live parent chain to the wake's durable launch pair."""
         if type(pid) is not int or type(root_pid) is not int or pid <= 0 or pid == root_pid:
             return False
+        if self._contained(wake):
+            # A parent may already have left; the system still names the child.
+            return self.marker_source.matches(pid, self.markers[wake])
         bound = self.bound.get(wake, ())
         if not bound:
             return False
@@ -314,13 +426,40 @@ class WakeProcessTree:
             except ProcessLookupError:
                 pass
 
+    def _ours(self, wake, found, owned):
+        """The matches to signal: bound to the launch, or named by the kernel
+        as this launch's responsibility while the launch was still there. A
+        process that detached before any scan is only found the second way. A
+        copied environment marker is never enough."""
+        kernel = self.marker_source.kernel or self._contained(wake)
+        ours = []
+        for match in found:
+            pair = (match.pid, match.start)
+            if (match.reason == 'bound' or pair in owned
+                    or (kernel and match.reason == 'marker_only'
+                        and self.marker_source.matches(match.pid, self.markers[wake]) is True)):
+                owned.add(pair)
+                ours.append(match)
+        return ours
+
     def terminate(self, wake, found):
-        sent = set()
+        if self._contained(wake):
+            self.marker_source.stop(self.markers[wake])
+            # A job is empty a moment before its last process is gone. On Linux
+            # our own ended child stays listed until the runner collects it.
+            deadline = self.clock() + self.grace
+            while any(not self.table.is_zombie(match.pid) for match in self.find(wake)):
+                if self.clock() >= deadline:
+                    break
+                self.sleep(self.interval)
+            else:
+                return
+        sent, owned = set(), set()
         deadline = self.clock() + self.grace
         while True:
-            for match in self.find(wake):
+            for match in self._ours(wake, self.find(wake), owned):
                 pair = (match.pid, match.start)
-                if match.reason == 'bound' and pair not in sent:
+                if pair not in sent:
                     self._signal(match, signal.SIGTERM)
                     sent.add(pair)
             remaining = deadline - self.clock()
@@ -329,9 +468,8 @@ class WakeProcessTree:
             self.sleep(min(self.interval, remaining))
         deadline = self.clock() + self.grace
         while True:
-            for match in self.find(wake):
-                if match.reason == 'bound':
-                    self._signal(match, signal.SIGKILL)
+            for match in self._ours(wake, self.find(wake), owned):
+                self._signal(match, KILL)
             remaining = deadline - self.clock()
             if remaining <= 0:
                 break
@@ -347,5 +485,9 @@ class WakeProcessTree:
                 self.sleep(self.interval)
             clean = 0 if self.find(wake) else clean + 1
             if clean == 2:
+                # Nothing of this wake is alive, so its root cannot be either.
+                for pair, owner in list(self.launched.items()):
+                    if owner == wake:
+                        self.launched.pop(pair, None)
                 return True
         return False
