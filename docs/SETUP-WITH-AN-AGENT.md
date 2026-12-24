@@ -285,13 +285,28 @@ If the user says yes:
    read confinement; say so if asked how it is confined. Do not claim it works
    around any of this.
 
-### The delegation-first gate, which is what makes it automatic
+### The gate
 
 Saying yes also installs a `PreToolUse` hook in Claude Code and the Codex CLI.
 `onboard apply` does it as a sequenced step after the main write set commits,
 with its own receipt and backups, and reports the result under
-`automatic_delegation.gate`. Explain these four things to the user, and do not
-overstate any of them:
+`automatic_delegation.gate`. Tell the user:
+
+* **What it does.** It stops the assistants' editing tools from changing a
+  short list of [protected files](DELEGATION-GATE.md#protected-files): the
+  bridge's own records and the hook settings. Everything else goes ahead.
+* **What it cannot do.** It does not check commands, so a command can still
+  change one of those files.
+* **What they must do next.** Start Codex once and accept the hook in `/hooks`,
+  or it does not run for Codex. To let one assistant hand work in a project to
+  another, list that project in `<state_root>/routing/routing-policy.json`. Ask
+  which projects, one at a time, and never classify one for them.
+
+### Optional: automatic routing
+
+Only if the user asks for it, set `"gate_mode": "routing"` in the orchestration
+configuration. The same hook then also decides which assistant does each piece
+of work. Explain these four things, and do not overstate any of them:
 
 1. **What it does.** Before a substantial edit, the hook computes the route
    from the user's own routing policy, the stage router's fresh capacity

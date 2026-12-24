@@ -4472,34 +4472,19 @@ def judge(client: str, tool_name: str, tool_input: Any, cwd: str, *,
 
 def judge_protected_files(client: str, tool_name: str, tool_input: Any, cwd: str,
                           protected: tuple[str, ...]) -> Decision:
-    """The ``protected_files`` mode: refuse a write to a protected file, allow the rest.
+    """The ``protected_files`` mode: refuse an edit to a protected file, allow the rest.
 
-    No routing, receipts, ownership or read digests. An allowed write is still
-    logged, so :func:`overlapping_writes` can show work two sessions touched.
+    No routing, receipts, ownership or read digests, and commands are not
+    checked. An allowed edit is still logged, so :func:`overlapping_writes` can
+    show work two sessions touched.
     """
     from . import protected_files
 
-    if client not in CLIENTS:
-        return Decision("allow", "not_gated", "unknown client", logged=False)
-    if tool_name in EDIT_TOOLS[client]:
-        paths = [path.replace("\0", "") for path in _edit_paths(client, tool_input, cwd)]
-        hits = protected_files.edit_hits(
-            [*paths, *(protected_files.as_written(path, cwd) for path in paths)], protected)
-        extra = {"paths": sorted({os.path.realpath(path) for path in paths})[:50]}
-    elif tool_name in SHELL_TOOLS[client]:
-        command = _command_text(tool_input)
-        for key in ("workdir", "Cwd", "cwd", "dir_path", "directory"):
-            # The tool can be told which folder to run the command in.
-            folder = tool_input.get(key) if isinstance(tool_input, dict) else None
-            if isinstance(folder, str) and folder.strip("\0 "):
-                cwd = os.path.join(cwd, os.path.expanduser(folder.replace("\0", "")))
-        hits = protected_files.shell_hits(command, cwd, protected)
-        if not hits and not shell_writes(command):
-            return Decision("allow", "shell_read_only_heuristic",
-                            "command does not look like it writes (heuristic)", logged=False)
-        paths, extra = [cwd], {}
-    else:
-        return Decision("allow", "not_gated", "tool is not an implementation write", logged=False)
+    if client not in CLIENTS or tool_name not in EDIT_TOOLS[client]:
+        return Decision("allow", "not_gated", "not an editing tool", logged=False)
+    paths = [path.replace("\0", "") for path in _edit_paths(client, tool_input, cwd)]
+    hits = protected_files.edit_hits(
+        [*paths, *(protected_files.as_written(path, cwd) for path in paths)], protected)
     if hits:
         return Decision("deny", "gate_state_protected",
                         "agent-bridge: this would change a protected settings or records file. "
@@ -4507,20 +4492,8 @@ def judge_protected_files(client: str, tool_name: str, tool_input: Any, cwd: str
                         + _explain_protected(hits),
                         tuple(sorted({root for _, root in hits})))
     repos = tuple(sorted({repo for repo in map(repo_key, paths) if repo}))
-    return Decision("allow", "protected_files_clear", "no protected file is written", repos, extra=extra)
-
-
-def names_protected_file(raw: str, protected: tuple[str, ...]) -> bool:
-    """Whether a call that could not be judged names a protected file at all."""
-    from . import protected_files
-
-    text = protected_files.one_spelling(raw.replace("\\/", "/"))
-    if protected_files.mentioned(text, protected):
-        return True
-    # The whole folder, as in ``rm -rf ~/.claude``.
-    home = re.escape(protected_files.one_spelling(os.path.expanduser("~")))
-    return bool(re.search(r"(?:~|\$home|\$\{home\}|" + home + r")[\\/]+\.(?:claude|codex|gemini|agent-bridge)"
-                          r"[\\/]*(?![\w./\\-])", text, re.I))
+    return Decision("allow", "protected_files_clear", "no protected file is edited", repos,
+                    extra={"paths": sorted({os.path.realpath(path) for path in paths})[:50]})
 
 
 def _paths_in_broken_config(config_path: str | None) -> list[str]:
@@ -4537,13 +4510,15 @@ def _paths_in_broken_config(config_path: str | None) -> list[str]:
 def unjudged_decision(raw: str, protected: tuple[str, ...], code: str) -> Decision:
     """What ``protected_files`` mode does when the check itself could not run.
 
-    A broken check must not stop all work, so the call goes ahead unless it
-    names a protected file.
+    A broken check must not stop all work, so the call goes ahead unless it is
+    an edit that names a protected file.
     """
-    if names_protected_file(raw, protected):
-        return Decision("deny", code, "agent-bridge: this call names a protected settings or records "
+    from . import protected_files
+
+    if protected_files.named_in_edit(raw, protected):
+        return Decision("deny", code, "agent-bridge: this edit names a protected settings or records "
                         "file and could not be checked. Try again, or ask the person to do it")
-    return Decision("allow", code, "the call could not be checked and names no protected file")
+    return Decision("allow", code, "could not be checked, and is not an edit that names a protected file")
 
 
 def overlapping_writes(state_root: str, *, since_hours: float = 168.0, within_minutes: float = 60.0,
@@ -4551,8 +4526,7 @@ def overlapping_writes(state_root: str, *, since_hours: float = 168.0, within_mi
     """Files two sessions both edited within ``within_minutes`` of each other.
 
     Read from the event ledger. Each is a place to look, not proof that work
-    was lost. Edit tools only: a shell command's event names its repository,
-    not the files it wrote.
+    was lost. Edit tools only: this mode does not look at commands.
     """
     path = os.path.join(receipt_dir(state_root), EVENT_LEDGER)
     since = float(clock()) - since_hours * 3600

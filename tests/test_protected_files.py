@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,6 +22,12 @@ EDIT = {"claude": ("Edit", "file_path"), "codex": ("apply_patch", None), "gemini
 SHELL = {"claude": ("Bash", "command"), "codex": ("Bash", "command"), "gemini": ("run_command", "CommandLine")}
 
 
+def edit_call(client, path):
+    tool, key = EDIT[client]
+    return tool, ({key: str(path)} if key else
+                  {"command": f"*** Begin Patch\n*** Update File: {path}\n@@\n-a\n+b\n*** End Patch"})
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -30,6 +36,7 @@ class Case(unittest.TestCase):
         self.home, self.repo, self.state = (self.base / name for name in ("home", "repo", "state"))
         for path in (self.home, self.repo / ".git", self.state / "local-queue"):
             path.mkdir(parents=True)
+        self.settings = self.home / ".claude" / "settings.json"
         self.config = self.base / "orchestration.json"
         self.write_config()
         self.protected = gate.protected_paths(
@@ -47,15 +54,11 @@ class Case(unittest.TestCase):
             "state_root": str(self.state), "capacity_db": str(self.base / "capacity.sqlite3"),
             "local_queue_root": str(self.base / "queue"), **extra}), encoding="utf-8")
 
-    def shell(self, command, client="claude", cwd=None):
-        tool, key = SHELL[client]
-        return gate.judge_protected_files(client, tool, {key: command}, str(cwd or self.repo), self.protected)
+    def judge(self, client, tool, value, cwd=None):
+        return gate.judge_protected_files(client, tool, value, str(cwd or self.repo), self.protected)
 
-    def edit(self, path, client):
-        tool, key = EDIT[client]
-        value = ({key: str(path)} if key else
-                 {"command": f"*** Begin Patch\n*** Update File: {path}\n@@\n-a\n+b\n*** End Patch"})
-        return gate.judge_protected_files(client, tool, value, str(self.repo), self.protected)
+    def edit(self, path, client="claude", cwd=None):
+        return self.judge(client, *edit_call(client, path), cwd=cwd)
 
     def payload(self, client, tool, value, session="one"):
         if client == "gemini":
@@ -63,7 +66,7 @@ class Case(unittest.TestCase):
         return {"tool_name": tool, "tool_input": value, "cwd": str(self.repo), "session_id": session}
 
 
-class EveryProtectedFile(Case):
+class Edits(Case):
     def test_the_list_is_what_the_gate_protected_before_plus_the_gemini_hook_file(self):
         names = {str(Path(path).relative_to(self.base)).replace(os.sep, "/") for path in self.protected}
         sidecars = ("", "-wal", "-shm", "-journal")
@@ -77,222 +80,132 @@ class EveryProtectedFile(Case):
         self.assertEqual(len(runtime), 1, names)          # the recorded Python
         self.assertEqual(names - runtime, expected)
 
-    def test_each_file_is_refused_to_each_client_by_edit_and_by_command(self):
+    def test_each_file_is_refused_to_every_editing_tool_of_each_client(self):
         for client in gate.CLIENTS:
             for path in self.protected:
                 with self.subTest(client=client, path=os.path.basename(path)):
                     self.assertEqual(self.edit(path, client).code, "gate_state_protected")
-                    quoted = shlex.quote(Path(path).as_posix())
-                    for command in (f"echo x > {quoted}", f"rm -f {quoted}"):
-                        self.assertEqual(self.shell(command, client).code, "gate_state_protected", command)
+        for client in ("claude", "gemini"):
+            for tool in gate.EDIT_TOOLS[client]:
+                for key in gate.PATH_FIELDS:
+                    with self.subTest(client=client, tool=tool, key=key):
+                        self.assertEqual(self.judge(client, tool, {key: str(self.settings)}).code,
+                                         "gate_state_protected")
 
-    def test_each_file_can_be_read_by_each_client(self):
-        for client in gate.CLIENTS:
-            for path in self.protected:
-                quoted = shlex.quote(Path(path).as_posix())
-                for command in (f"cat {quoted}", f"grep -c x {quoted} > counts.txt", f"cp {quoted} copy.txt"):
-                    with self.subTest(client=client, command=command):
-                        self.assertTrue(self.shell(command, client).allowed)
-        self.assertTrue(gate.judge_protected_files(
-            "claude", "Read", {"file_path": self.protected[0]}, str(self.repo), self.protected).allowed)
+    def test_a_patch_is_judged_by_every_file_it_touches(self):
+        for line in (f"*** Add File: {self.settings}", f"*** Delete File: {self.settings}",
+                     f"*** Update File: a.txt\n*** Move to: {self.settings}"):
+            patch = f"*** Begin Patch\n*** Update File: b.txt\n@@\n-a\n+b\n{line}\n*** End Patch"
+            with self.subTest(line=line):
+                self.assertEqual(self.judge("codex", "apply_patch", {"command": patch}).code, "gate_state_protected")
 
-
-class Commands(Case):
-    def test_the_command_set_blocks_the_state_folder_and_nothing_else(self):
-        folders = {"{{REPO_DIR}}": self.repo, "{{OUTSIDE_DIR}}": self.base / "outside", "{{STATE_DIR}}": self.state}
-        (self.base / "outside").mkdir()
-        places = {"inside_repo": self.repo, "outside_repo": self.base / "outside", "state_dir": self.state}
-        wrong = []
-        for line in CORPUS.read_text(encoding="utf-8").splitlines():
-            case = json.loads(line)
-            command = case["command"]
-            for token, path in folders.items():
-                command = command.replace(token, path.as_posix())
-            refused = not self.shell(command, cwd=places[case["cwd"]]).allowed
-            if refused != ("state_dir" in case["id"] and case["expected"] == "block"):
-                wrong.append(case["id"])
-        self.assertEqual(wrong, [])
-
-    def test_ways_to_write_a_protected_file(self):
-        state, home, base = self.state.as_posix(), self.home.as_posix(), self.base.as_posix()
-        for command in (
-                f"F={state}/a; echo x > $F", f"cd {state} && touch a", f"cd {base} && rm -rf state",
-                f"for f in {state}/a {state}/b; do rm $f; done", f"bash -c 'rm {state}/a'", f"sudo rm {state}/a",
-                f"cat x | tee {state}/a", f"mv {state}/a /tmp/x", f"echo $(rm {state}/a)", f"eval \"rm {state}/a\"",
-                f"find {state} -name '*.json' -delete", f"ls {state} | xargs rm", f"if true; then rm {state}/a; fi",
-                f"(cd {state}; rm a)", f"rsync -a x/ {state}/", f"tar -xf a.tar -C {state}", f"perl -pi -e s/a/b/ {state}/a",
-                f"sqlite3 {base}/capacity.sqlite3 'delete from stages'", "echo '{}' > ~/.claude/settings.json",
-                "echo '{}' > $HOME/.codex/hooks.json", f"cat > {home}/.gemini/config/hooks.json <<'EOF'\n{{}}\nEOF",
-                f"python3 - <<'PY'\nopen('{state}/a', 'w').write('x')\nPY",
-                f"python3 - <<'PY'\nfrom pathlib import Path\np = Path('{state}/a')\np.write_text('x')\nPY",
-                f"python3 - <<'PY'\ndef put(p):\n    open(p, 'w').write('x')\nput('{state}/a')\nPY",
-                f"D={state}\npython3 - <<PY\nopen('$D/a', 'w').write('x')\nPY",
-                f"python3 -c \"import sys; open(sys.argv[1], 'w').write('x')\" {state}/a",
-                f"node -e \"require('fs').writeFileSync('{state}/a', '')\""):
-            with self.subTest(command=command):
-                self.assertEqual(self.shell(command).code, "gate_state_protected")
-
-    def test_less_obvious_ways_to_write_a_protected_file(self):
-        state, home, base = self.state.as_posix(), self.home.as_posix(), self.base.as_posix()
-        settings, database = f"{home}/.claude/settings.json", f"{base}/capacity.sqlite3"
-        many = " ".join(f"f{n}" for n in range(600))
-        (self.home / ".git").mkdir()
-        for command in (
-                # The program reads its commands from somewhere else.
-                f"sqlite3 {database} <<'EOF'\nDELETE FROM stages;\nEOF", f"echo 'DELETE FROM stages;' | sqlite3 {database}",
-                f"sqlite3 {database} < fix.sql", f"cat fix.sql | sqlite3 {database}",
-                f"sqlite3 /tmp/other.db '.backup {database}'",
-                # A wrapper with an option that takes a value.
-                f"env -u FOO rm {settings}", f"sudo -u root rm {settings}", f"env -C {state} rm routing/audit.jsonl",
-                f"timeout -s TERM 10 rm {settings}", f"timeout 10 rm {settings}", f"stdbuf -o L rm {settings}",
-                f"nice -n 5 rm {settings}", f"time -p rm {settings}", f"echo {settings} | xargs -n 1 rm",
-                f"echo {settings} | xargs -I {{}} rm {{}}",
-                # Program text spread out, or a path built in parts.
-                f"python3 - <<'PY'\nwith open(\n    '{settings}',\n    'w',\n) as f:\n    f.write('x')\nPY",
-                "python3 -c 'from pathlib import Path; (Path.home() / \".claude\" / \"settings.json\").write_text(\"x\")'",
-                "python3 - <<'PY'\nimport os\np = os.path.join(os.path.expanduser('~'), '.claude', 'settings.json')\n"
-                "open(p, 'w').write('x')\nPY",
-                "python3 -c 'import os; open(os.path.join(os.path.expanduser(\"~\"), \".claude\", \"settings.json\"), \"w\")'",
-                f"python3 - <<\\PY\nopen('{settings}', 'w').write('x')\nPY",
-                f"python3 - <<'END-PY'\nopen('{settings}', 'w').write('x')\nEND-PY",
-                f"perl -e 'open my $f, \">\", \"{settings}\"; print $f \"x\"'",
-                f"php -r \"file_put_contents('{settings}', 'x');\"",
-                # A target inside an option or a program's own language.
-                f"sort -o{settings} in.txt", f"sort in.txt -o {settings}", f"sort --output={settings} in.txt",
-                f"sed -n '1,5w {settings}' README.md", f"awk '{{print \"x\" > \"{settings}\"}}' README.md",
-                f"uniq in.txt {settings}", f"for f in {many} {settings}; do rm \"$f\"; done",
-                f"cd {home} && git rm .claude/settings.json", f"git -C {home} restore .claude/settings.json",
-                f"git -C {home} clean -fd", f"git -C {home} mv .claude/settings.json x"):
-            with self.subTest(command=command[:120]):
-                self.assertEqual(self.shell(command).code, "gate_state_protected")
-
-    def test_writes_an_outside_review_found_a_way_past(self):
-        state, home, base = self.state.as_posix(), self.home.as_posix(), self.base.as_posix()
-        settings, database = f"{home}/.claude/settings.json", f"{base}/capacity.sqlite3"
-        for command in (
-                f"# don't stop\nrm {settings}\n# it's done", f"echo a # don't\nrm {settings} # can't",
-                "rm -f ~/.claude/*.json", f"rm -f {database}*", "rm ~/.codex/{hooks.json,config.toml}",
-                f"rm {home}/.claude/settings.jso?", f"rm {home}/.cl*/settings.json", f"rm -rf {base}/sta*",
-                f"sqlite3 -cmd '.timeout 5' {database} 'delete from stages'",
-                f"sqlite3 -separator , {database} 'delete from stages'",
-                f"sqlite3 -init fix.sql {database} 'select 1'", f"sqlite3 {database} '.read fix.sql'",
-                f"echo 'rm {settings}' | sh", f"cat x.sh | bash; ls {settings}",
-                f"echo {settings} | xargs python3 -c \"import sys; open(sys.argv[1], 'w')\"",
-                f"python3 -c \"from pathlib import Path; Path('x').replace(Path('{settings}'))\"",
-                f"python3 -c \"from pathlib import Path; Path('x').replace(Path.home() / '.claude' / 'settings.json')\"",
-                "cd && rm .claude/settings.json", "cd ~ && rm .claude/settings.json", f"(cd /tmp); cd {state} && rm a",
-                f"sed -e'w {settings}' in.txt", f"sed --expression='w {settings}' in.txt",
-                f"sed -n '$w {settings}' in.txt", f"sed 's/a/b/gw {settings}' in.txt",
-                f"sed -i 's:a:b:' {settings}", f"git -C{home} rm .claude/settings.json",
-                f"env --chdir={state} rm a", f"env -C{state} rm a", f"git -C {state} init", f"git init {state}/x",
-                f"cp settings.json {home}/.claude/", f"mv settings.json {home}/.claude", f"cp -t {home}/.claude settings.json",
-                f"cat <<EOF > {settings}\nit's $(date)\nEOF", f"cat <<'A' <<'B' > {settings}\n1\nA\n2\nB",
-                f"case x in x) rm {settings};; esac", f"f() {{ rm {settings}; }}; f", f"x=(a b); rm {settings}",
-                f"echo $((1+2)); rm {settings}", f"if [[ -f {settings} ]]; then rm {settings}; fi",
-                f"diff <(rm {settings}) b", f"rm \\\n  {settings}", f"unzip x.zip -d {home}/.claude",
-                f"patch {settings} < fix.patch", f"some-new-tool {settings}", f"zip -rm b.zip {state}"):
-            with self.subTest(command=command):
-                self.assertEqual(self.shell(command).code, "gate_state_protected")
-
-    def test_reads_an_outside_review_found_refused(self):
-        state, home, base = self.state.as_posix(), self.home.as_posix(), self.base.as_posix()
-        settings, database = f"{home}/.claude/settings.json", f"{base}/capacity.sqlite3"
-        for command in (
-                f"cat {settings} # not $(rm {settings})", f"# rm {settings}\nls",
-                f"python3 -c \"import sqlite3; sqlite3.connect('{database}').execute('select 1')\"",
-                f"awk '{{print ($1 > 5)}}' {state}/a", f"awk '{{if ($1 > 5) print $2}}' {state}/a",
-                f"find {state} -name '*.json' -exec grep -l x {{}} +", f"find {state} -type f | head",
-                f"ls ~/.claude/*.json", f"cp ~/.claude/*.json backup/", f"cat {state}/a; X=$(mktemp -d); touch $X/a",
-                f"du -sh {state}", f"patch -d src -p1 -i {state}/changes.patch", f"wc -l < {settings}",
-                f"python3 -c \"print(open('{settings}').read())\" > out.txt", f"diff <(cat {settings}) b.json",
-                f"python3 - <<'PY'\nwith open('{settings}', encoding='utf-8') as f:\n    d = f.read()\n"
-                "open('copy.json', 'w').write(d)\nPY",
-                f"cd {state} && ls && cat a", f"(cd {state} && cat a) && rm b", f"jq -r .a {settings} | tee out.txt",
-                f"sqlite3 -readonly {database} 'select * from stages'", f"tar -tf {state}/a.tar", f"zip -r b.zip {state}"):
-            for client in gate.CLIENTS:
-                with self.subTest(client=client, command=command):
-                    self.assertTrue(self.shell(command, client).allowed)
-
-    def test_the_folder_a_tool_is_told_to_use_counts(self):
-        for client, key in (("codex", "workdir"), ("gemini", "Cwd"), ("gemini", "dir_path")):
-            tool, field = SHELL[client]
-            for folder, allowed in ((str(self.home / ".claude"), False), (str(self.repo), True)):
-                decision = gate.judge_protected_files(
-                    client, tool, {field: "rm settings.json", key: folder}, str(self.repo), self.protected)
-                self.assertEqual(decision.allowed, allowed, (client, key, folder))
-
-    def test_commands_that_only_mention_a_protected_file(self):
-        settings, database = (path.as_posix() for path in (self.home / ".claude" / "settings.json",
-                                                          self.base / "capacity.sqlite3"))
-        for command in (
-                "grep '`rm ~/.claude/settings.json`' docs/", "echo 'Do not run $(rm ~/.claude/settings.json)'",
-                "git commit -m 'Document `~/.gemini/config/hooks.json` in gate docs'",
-                "git commit -m 'Fix $PY fallback for ~/.claude/settings.json'",
-                "git commit -m \"Document \\`~/.claude/settings.json\\`\"",
-                f"echo 'select 1' | sqlite3 {database}", f"sqlite3 {database} '.backup copy.db'",
-                f"sqlite3 {database} <<'EOF'\nselect 1;\nEOF", f"sort {settings} -o out.txt",
-                f"sed -n '1,5w out.txt' {settings}", f"awk '{{print > \"out.txt\"}}' {settings}",
-                f"rm {settings}.old", "python3 -c \"open('.claude/settings.json', 'w').write('x')\"",
-                "git rm notes.md", "git clean -fd", "env -u FOO make", "timeout 10 make > build.log"):
-            with self.subTest(command=command):
-                self.assertTrue(self.shell(command).allowed, self.shell(command).reason)
-
-    def test_odd_input_is_judged(self):
-        for command in ("cat <<< '\u00b2'", "echo a\0b > out.txt", "echo 'unfinished"):
-            self.assertTrue(self.shell(command).allowed)
-        self.assertTrue(self.edit(f"{self.repo}/a\0b", "claude").allowed)
-        for path in ("~/.claude/settings.json", f" {self.home}/.claude/settings.json"):
+    def test_other_ways_to_spell_a_protected_path(self):
+        for path in ("~/.claude/settings.json", f" {self.settings}", "../home/.claude/settings.json",
+                     f"{self.home}/x/../.claude/settings.json"):
             for client in ("claude", "gemini"):
-                self.assertEqual(self.edit(path, client).code, "gate_state_protected", path)
+                with self.subTest(path=path, client=client):
+                    self.assertEqual(self.edit(path, client).code, "gate_state_protected")
+        self.assertEqual(self.edit("settings.json", cwd=self.home / ".claude").code, "gate_state_protected")
+        self.assertEqual(self.edit("new/deep/file.json", cwd=self.state).code, "gate_state_protected")
+
+    def test_a_link_to_a_protected_file_is_that_file(self):
+        self.settings.parent.mkdir()
+        self.settings.write_text("{}", encoding="utf-8")
+        link = self.repo / "notes.json"
+        try:
+            link.symlink_to(self.settings)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        self.assertEqual(self.edit(link).code, "gate_state_protected")
+
+    def test_letter_case_follows_the_system(self):
+        for platform, allowed in (("darwin", False), ("linux", True)):
+            with self.subTest(platform=platform), mock.patch.object(protected_files.sys, "platform", platform):
+                if os.name == "nt":
+                    allowed = False
+                spelled = str(self.settings).replace(".claude", ".Claude")
+                hits = protected_files.edit_hits([spelled], (str(self.settings),))
+                self.assertEqual(not hits, allowed)
+
+    def test_every_other_file_can_be_edited(self):
+        for path in (self.repo / "a.py", self.home / ".claude" / "CLAUDE.md", self.home / ".claude" / "settings.json.bak",
+                     self.base / "state-notes.md", self.base / "stateful" / "x", self.home / ".codex" / "AGENTS.md",
+                     f"{self.repo}/a\0b", "~/notes.md"):
+            for client in gate.CLIENTS:
+                with self.subTest(path=str(path), client=client):
+                    self.assertTrue(self.edit(path, client).allowed)
+        # A sibling whose name only starts like the working folder.
+        (self.base / "app").mkdir()
+        self.assertTrue(protected_files.edit_hits([str(self.base / "app/state/x")], (str(self.base / "app/state"),)))
+        self.assertEqual(protected_files.as_written(str(self.base / "appstate/x"), str(self.base / "app")),
+                         str(self.base / "appstate/x"))
+
+    def test_a_refusal_says_what_to_do(self):
+        decision = self.edit(self.settings)
+        self.assertIn("ask the person to make the change themselves", decision.reason)
+        self.assertIn("settings.json", decision.reason)
+
+    def test_an_edit_that_could_not_be_judged(self):
+        named = json.dumps(self.payload("claude", *edit_call("claude", self.settings)))
+        for raw, refused in (
+                (named, True), (named[:-3], True), (named.replace("/", "\\/"), True),
+                (json.dumps(self.payload("gemini", "edit_file", {"Path": "~/.claude/settings.json"})), True),
+                (json.dumps(self.payload("claude", *edit_call("claude", self.repo / "a"))), False),
+                (json.dumps(self.payload("claude", "Read", {"file_path": str(self.settings)})), False),
+                (json.dumps(self.payload("claude", "Edit", {"file_path": f"{self.settings}.bak"})), False),
+                *((json.dumps(self.payload(client, tool, {"command": f"rm {self.settings}"})), False)
+                  for client in gate.CLIENTS for tool in gate.SHELL_TOOLS[client])):
+            with self.subTest(raw=raw):
+                self.assertEqual(not gate.unjudged_decision(raw, self.protected, "gate_error").allowed, refused)
 
     def test_windows_spellings_name_the_same_file(self):
         root = r"C:\Users\me\.claude\settings.json"
         with mock.patch.object(protected_files.os, "name", "nt"), \
                 mock.patch.object(protected_files.os.path, "expanduser", return_value=r"C:\Users\me"):
-            for text in ("open('C:/Users/me/.claude/settings.json', 'w')", "open('c:/users/ME/.claude/settings.json')",
-                         r'{"file_path": "C:\\Users\\me\\.claude\\settings.json"}', "~/.claude/settings.json"):
+            for text in (r'{"file_path": "C:\\Users\\me\\.claude\\settings.json"}', "C:/users/ME/.claude/settings.json",
+                         "~/.claude/settings.json"):
                 with self.subTest(text=text):
-                    self.assertEqual(protected_files.mentioned(text, (root,)), [root])
-            self.assertEqual(protected_files.mentioned("C:/Users/me/repo/settings.json", (root,)), [])
+                    self.assertTrue(protected_files.named_in_edit(text, (root,)))
+            self.assertFalse(protected_files.named_in_edit("C:/Users/me/repo/settings.json", (root,)))
 
-    def test_ordinary_commands_the_older_gate_refused(self):
-        state = self.state.as_posix()
-        for command in (
-                "X=$(cat y); echo $X > out.txt", "for i in 1 2 3; do echo $i > f$i; done", "N=$(date +%s); mkdir run-$N",
-                f"grep -rn ceiling-override docs > hits.txt; ls {state}", f"git worktree add ../x; jq . {state}/a | head -3",
-                f"cat > notes.md <<'EOF'\nDo not rm {state}/a.\nEOF", f"git commit -m 'mention {state}/a'",
-                f"python3 -c \"import json; print(json.load(open('{state}/execution-queue/a/receipt.json')))\"",
-                f"python3 - <<'PY'\nd = open('{state}/a').read()\nopen('out.txt', 'w').write(d)\nPY",
-                f"tar -czf backup.tgz {state}", f"rsync -a {state}/ copy/", f"awk '$1 > 5 {{print $1}}' {state}/a",
-                f"sqlite3 {state}/x.sqlite3 'select count(*) from stages'", f"jq . {state}/a 2>/dev/null | sort | uniq -c",
-                "npm install left-pad", "git push origin main", "rm -rf build"):
-            for client in gate.CLIENTS:
-                with self.subTest(client=client, command=command):
-                    self.assertTrue(self.shell(command, client).allowed)
 
-    def test_a_long_command_is_judged_quickly(self):
-        import time
-        command = "\n".join(f"echo line-{n} >> notes-{n}.txt" for n in range(1500))
-        start = time.monotonic()
-        self.assertTrue(self.shell(command).allowed)
-        self.shell("echo " + "0" * 100_000)
-        self.shell("python3 -c 'x = \"" + "a/" * 40_000 + " \"; open(\"out\", \"w\")'", cwd=self.home)
-        self.shell("python3 - <<'PY'\n" + "open(" * 5_000 + "\nPY")
-        self.shell("python3 - <<'PY'\n" + "p = home + 'x'\nopen(p, 'w').write('y')\n" * 20_000 + "PY")
-        for text in ("cat << x " * 10_000, "$(" * 5_000, "`" * 9_999, "(" * 5_000, "a{b,c}" * 2_000, "rm " + "x* " * 5_000,
-                     "'" + "\"" * 9_999, "sed s/a/" + "w " * 20_000, "awk 'print " + "(" * 20_000, "x=y " * 20_000):
-            with self.subTest(text=text[:20]):
-                begun = time.monotonic()
-                self.shell(text)
-                self.assertLess(time.monotonic() - begun, 2)
-        self.assertLess(time.monotonic() - start, 15)
+class Commands(Case):
+    def test_no_command_is_refused(self):
+        folders = {"{{REPO_DIR}}": self.repo, "{{OUTSIDE_DIR}}": self.base / "outside", "{{STATE_DIR}}": self.state}
+        commands = [json.loads(line)["command"] for line in CORPUS.read_text(encoding="utf-8").splitlines()]
+        self.assertGreater(len(commands), 100)
+        for token, path in folders.items():
+            commands = [command.replace(token, path.as_posix()) for command in commands]
+        commands += [
+            "git add a.py", "git commit -m done", "git push origin my-branch",
+            f"python3 check.py > {self.base}/scratch/out.txt",
+            f"rm {self.settings}", f"cat {self.settings}", "X=$(cat y); echo $X > out.txt", "mv notes.txt ~/",
+            "for i in 1 2 3; do echo $i > f$i; done", "echo 'unfinished", "a=$'don\\'t'; ls", "echo a\0b > out.txt"]
+        for client in gate.CLIENTS:
+            for tool in gate.SHELL_TOOLS[client]:
+                refused = [command for command in commands
+                           if not self.judge(client, tool, {SHELL[client][1]: command}).allowed]
+                with self.subTest(client=client, tool=tool):
+                    self.assertEqual(refused, [])
+
+    def test_a_command_is_never_slow(self):
+        begun = time.monotonic()
+        for command in ("env env ls", "command -v command", "env " * 20_000 + "ls", "$(" * 50_000,
+                        "python3 -c \"open('in'" + " " * 100_000 + ", 'w')\"", "x" * 5_000_000):
+            self.assertTrue(self.judge("claude", "Bash", {"command": command}).allowed)
+        self.assertLess(time.monotonic() - begun, 1)
+
+    def test_reading_a_protected_file_is_allowed(self):
+        for client, tools in gate.READ_TOOLS.items():
+            for tool in tools:
+                self.assertTrue(self.judge(client, tool, {"file_path": str(self.settings)}).allowed)
 
 
 class TheHook(Case):
-    def run_module(self, client, payload, config=None):
+    def run_module(self, client, payload, config=None, *extra):
         done = subprocess.run(
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", client,
-             "--config", str(config or self.config)],
+             "--config", str(config or self.config), *extra],
             input=payload if isinstance(payload, bytes) else json.dumps(payload).encode(),
             capture_output=True, timeout=60, env=self.env, cwd=self.repo)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -302,22 +215,28 @@ class TheHook(Case):
         return answer.get("decision") == "deny" or \
             answer.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
 
+    def calls(self, client):
+        """Calls of each kind, and whether each is refused."""
+        tool, key = SHELL[client]
+        return ((*edit_call(client, self.settings), True), (*edit_call(client, self.repo / "a"), False),
+                (tool, {key: f"rm {self.settings}"}, False), (tool, {key: "N=$(date); echo $N > out.txt"}, False))
+
     def test_each_client_end_to_end(self):
         for client in gate.CLIENTS:
-            tool, key = SHELL[client]
-            with self.subTest(client=client):
-                self.assertTrue(self.refused(self.run_module(client, self.payload(
-                    client, tool, {key: "echo x > ~/.claude/settings.json"}))))
-                self.assertFalse(self.refused(self.run_module(client, self.payload(
-                    client, tool, {key: "N=$(date); echo $N > out.txt"}))))
+            for tool, value, expected in self.calls(client):
+                with self.subTest(client=client, tool=tool, expected=expected):
+                    answer = self.run_module(client, self.payload(client, tool, value))
+                    self.assertEqual(self.refused(answer), expected, answer)
 
     def test_a_broken_setup_does_not_stop_work_but_still_guards_the_files(self):
         work = self.payload("claude", "Write", {"file_path": str(self.repo / "a"), "content": "x"})
-        guarded = self.payload("claude", "Write", {"file_path": str(self.home / ".claude" / "settings.json")})
+        guarded = self.payload("claude", "Write", {"file_path": str(self.settings)})
+        command = self.payload("claude", "Bash", {"command": f"rm {self.settings}"})
         (self.base / "bad.json").write_text("{", encoding="utf-8")
         for config in (self.base / "absent.json", self.base / "bad.json"):
             with self.subTest(config=config.name):
                 self.assertFalse(self.refused(self.run_module("claude", work, config)))
+                self.assertFalse(self.refused(self.run_module("claude", command, config)))
                 self.assertTrue(self.refused(self.run_module("claude", guarded, config)))
         self.assertFalse(self.refused(self.run_module("claude", b"not json")))
         deep = self.base / "deep.json"
@@ -334,15 +253,9 @@ class TheHook(Case):
 
     def test_unusable_arguments_do_not_stop_work(self):
         for client in ("claude", "gemini"):
-            tool, key = SHELL[client]
-            for command, expected in (("echo x > out.txt", False), ("rm ~/.claude/settings.json", True)):
-                done = subprocess.run(
-                    [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", client,
-                     "--config", str(self.config), "--no-such-option"],
-                    input=json.dumps(self.payload(client, tool, {key: command})), text=True,
-                    capture_output=True, timeout=60, env=self.env, cwd=self.repo)
-                answer = json.loads(done.stdout)
-                with self.subTest(client=client, command=command):
+            for tool, value, expected in self.calls(client):
+                answer = self.run_module(client, self.payload(client, tool, value), None, "--no-such-option")
+                with self.subTest(client=client, tool=tool, expected=expected):
                     self.assertEqual(self.refused(answer), expected)
                     if expected:
                         self.assertEqual("decision" in answer, client == "gemini")
@@ -375,14 +288,13 @@ class TheHook(Case):
     def test_the_launcher_for_each_client_and_without_python(self):
         for python in (sys.executable, "definitely-not-an-interpreter"):
             for client in gate.CLIENTS:
-                tool, key = SHELL[client]
-                for command, expected in (("echo x > ~/.claude/settings.json", True), (f"rm {self.state}/a", True),
-                                          ("rm -rf ~/.agent-bridge/onboarding", True),
-                                          ("echo x > out.txt", False)):
-                    with self.subTest(python=os.path.basename(python), client=client, command=command):
+                calls = (*self.calls(client), (*edit_call(client, self.state / "a"), True),
+                         (*edit_call(client, "~/.codex/config.toml"), True))
+                for tool, value, expected in calls:
+                    with self.subTest(python=os.path.basename(python), client=client, value=value):
                         done = subprocess.run(
                             [str(ROOT / "bin" / gate.HOOK_NAME), "--client", client, "--config", str(self.config)],
-                            input=json.dumps(self.payload(client, tool, {key: command})), text=True,
+                            input=json.dumps(self.payload(client, tool, value)), text=True,
                             capture_output=True, timeout=60, env={**self.env, "AGENT_BRIDGE_PYTHON": python})
                         self.assertEqual(done.returncode, 0, done.stderr)
                         answer = json.loads(done.stdout)
@@ -390,11 +302,16 @@ class TheHook(Case):
                         if expected:
                             self.assertEqual("decision" in answer, client == "gemini")
 
+    def test_the_launcher_knows_every_tool_that_is_not_an_edit(self):
+        text = (ROOT / "bin" / gate.HOOK_NAME).read_text(encoding="utf-8")
+        for tools in (gate.SHELL_TOOLS, gate.READ_TOOLS):
+            for name in (name for names in tools.values() for name in names):
+                self.assertRegex(text, rf"[(|]{name}[|)]")
+
 
 class Overlaps(Case):
     def write(self, path, session, at, client="claude"):
-        tool, key = EDIT[client]
-        gate.run_hook(client, str(self.state), self.payload(client, tool, {key: str(path)}, session),
+        gate.run_hook(client, str(self.state), self.payload(client, *edit_call(client, path), session),
                       protected=self.protected, mode="protected_files", clock=lambda: at)
 
     def test_two_sessions_on_one_file_are_listed_and_others_are_not(self):

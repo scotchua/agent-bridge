@@ -1,5 +1,5 @@
 #!/bin/sh
-# PreToolUse hook for Claude Code, the Codex CLI and Gemini: refuse a write to a
+# PreToolUse hook for Claude Code, the Codex CLI and Gemini: refuse an edit to a
 # protected file. With "gate_mode": "routing" in the configuration it also
 # refuses work a routing receipt gives to another client.
 # Also `install`, `report`, `audit` and `overlaps` subcommands.
@@ -9,8 +9,8 @@
 # stdout, but that contract only starts once the interpreter is running. A host
 # reads a hook that produced no decision as a non-blocking error and runs the
 # tool. So a launch failure is decided here: in routing mode it is always a
-# deny; otherwise it is a deny only when the call names a protected file, so a
-# broken installation does not stop everyone's work.
+# deny; otherwise it is a deny only for an edit that names a protected file, so
+# a broken installation does not stop everyone's work.
 set -u
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO=$(dirname -- "$HERE")
@@ -67,8 +67,12 @@ payload_names() {
   return 1
 }
 
-# Whether the call names a protected file. Used only when the check cannot run.
+# Whether this is an edit that names a protected file. Used only when the check
+# cannot run. Commands and reads always go ahead.
 names_protected() {
+  if printf '%s' "$payload" | LC_ALL=C grep -Eq '"(tool_name|name)"[[:space:]]*:[[:space:]]*"(Bash|local_shell|shell|shell_command|exec_command|run_shell_command|run_command|Read|read_file|view_file)"'; then
+    return 1
+  fi
   case "$payload" in
     *.claude/settings.json*|*.codex/hooks.json*|*.codex/config.toml*) return 0 ;;
     *.gemini/config/hooks.json*|*.agent-bridge*) return 0 ;;

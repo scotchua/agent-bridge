@@ -76,7 +76,7 @@ class OrchestrationConfig:
     gate_mode: str = "protected_files"
 
 
-#: ``protected_files`` refuses only writes to the protected files.
+#: ``protected_files`` refuses only edits to the protected files.
 #: ``routing`` is the older gate: it also refuses work routed elsewhere,
 #: commands it cannot parse, and whole-file reads owed a local digest.
 GATE_MODES = ("protected_files", "routing")

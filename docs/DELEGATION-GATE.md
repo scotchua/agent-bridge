@@ -1,20 +1,20 @@
 # The gate
 
-A hook that looks at each edit and command before it runs. It has two modes,
-set by `gate_mode` in the orchestration configuration:
+A hook that runs before an assistant uses a tool. It has two modes, set by
+`gate_mode` in the orchestration configuration:
 
 | `gate_mode` | What it refuses |
 |---|---|
-| `protected_files` (the default) | Only a write to one of the protected files below. |
-| `routing` | Also work routed to another client, commands it cannot work out, and whole-file reads owed a local digest. The rest of this document describes this mode. |
+| `protected_files` (the default) | Only an edit to one of the protected files below. |
+| `routing` | Edits and commands that change a protected file, and also work routed to another client, commands it cannot work out, and whole-file reads owed a local digest. The rest of this document describes this mode. |
 
 To go back to the older behavior, set `"gate_mode": "routing"`. The next tool
 call uses it, with no restart and no reinstall.
 
 ## Protected files
 
-The default mode refuses a write to these, for Claude Code, the Codex CLI and
-Gemini alike. Reading them is always allowed.
+The default mode stops the editing tools of Claude Code, the Codex CLI and
+Gemini from changing these. Reading them is always allowed.
 
 * the whole state folder (`state_root`)
 * the orchestration configuration file
@@ -38,23 +38,19 @@ the last week. Each is a place to look, not proof that work was lost. It covers
 the editing tools, not files written by a shell command.
 
 **When the check itself breaks** (no Python, an unreadable configuration, or it
-runs out of time), the call goes ahead unless it names a protected file. On
-Windows, if Python cannot start, the launcher cannot look for a protected file,
-so the call goes ahead.
+runs out of time), the call goes ahead unless it is an edit that names a
+protected file. On Windows, if Python cannot start, the launcher cannot look
+for a protected file, so the call goes ahead.
 
-**The rule for commands.** A command that names a protected file, and is not
-plainly just reading it, is refused. Every other command goes ahead. A program
-the check does not know counts as writing. So does program text that changes
-any file and also mentions a protected one, even in a note.
-
-**Limits.** The check reads the command's text, so a command that changes a
-protected file *without naming it* goes ahead. A script that opens the file
-itself is the usual case: `python3 fix.py` says nothing about what `fix.py`
-does. Nothing else in the bridge stops that. To protect a file from it, lock
-the file in the operating system (on a Mac, `sudo chflags schg <file>`), which
-suits a file that rarely changes, such as the orchestration configuration. The
-databases and the state folder change all day and cannot be locked. The check
-prevents mistakes, not an agent that means to get around it.
+**Commands are not checked.** A shell command can change a protected file, and
+nothing else in the bridge stops that. An editing tool says exactly which file
+it will change. A command does not, and there is always another way to write
+one, so a check that read commands missed changes and refused harmless work. To
+protect a file from commands too, lock it in the operating system (on a Mac,
+`sudo chflags schg <file>`). That suits a file that rarely changes, such as the
+orchestration configuration. The databases and the state folder change all day
+and cannot be locked. The check prevents mistakes, not an agent that means to
+get around it.
 
 Google's hook contract runs the tool if a hook crashes or
 times out, so for Gemini a failed check protects nothing. Gemini's hook is

@@ -662,9 +662,9 @@ can turn on.
 `onboard apply` installs this for you when you enable automatic delegation.
 The steps below are the manual path, and what to do next either way.
 
-By default the hook refuses only a write to a
-[protected file](docs/DELEGATION-GATE.md#protected-files), and there is nothing
-to set up after installing it. Add `gemini` to `--clients` to cover Gemini too.
+By default the hook refuses only an edit to a
+[protected file](docs/DELEGATION-GATE.md#protected-files). It does not check
+commands, and there is nothing to set up after installing it. Add `gemini` to `--clients` to cover Gemini too.
 
 With `"gate_mode": "routing"` in the orchestration configuration, the hook makes the routing decision mandatory *and* automatic.
 Claude Code and the Codex CLI refuse to edit a repository unless a durable
