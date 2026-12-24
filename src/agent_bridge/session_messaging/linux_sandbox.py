@@ -40,11 +40,15 @@ def _system():
 
 def _python(program):
     """The interpreter and what it loads, which may be outside the system's."""
-    paths = [program, os.path.realpath(sysconfig.get_path('stdlib'))]
+    # Compiled modules may have a folder of their own, next to the base Python
+    # even when this one runs in a virtual environment.
+    compiled = os.path.realpath(sysconfig.get_path('platstdlib', vars={'platbase': sys.base_prefix}))
+    paths = [program, os.path.realpath(sysconfig.get_path('stdlib')), *([compiled] if os.path.isdir(compiled) else [])]
     library = Path(sysconfig.get_config_var('LIBDIR') or '/') / (sysconfig.get_config_var('INSTSONAME') or '')
     if library.is_file():
-        paths.append(str(library))
-    return [option for path in paths if not any(path.startswith(folder + '/') for folder in SYSTEM_DIRS)
+        # Looked for next to the real program, or where it was built to be.
+        paths += [str(library), os.path.join(os.path.realpath(library.parent), library.name)]
+    return [option for path in dict.fromkeys(paths) if not any(path.startswith(folder + '/') for folder in SYSTEM_DIRS)
             for option in ('--ro-bind', path, path)]
 
 
@@ -76,12 +80,15 @@ def problem(run=subprocess.run):
         return f"{BWRAP} is not the system's own program"
     try:
         python = os.path.realpath(sys.executable)
-        done = run(command((python, '-I', '-S', '-c', ''), python=python, cwd='/'), capture_output=True,
-                   timeout=30, stdin=subprocess.DEVNULL, env={}, cwd='/')
+        # What the programs in a wake load, some of it compiled.
+        done = run(command((python, '-I', '-S', '-c', 'import json, socket, subprocess'), python=python,
+                           cwd='/'), capture_output=True, timeout=30, stdin=subprocess.DEVNULL, env={}, cwd='/')
     except (OSError, subprocess.SubprocessError) as exc:
         return f'bubblewrap could not be started ({type(exc).__name__})'
     if done.returncode:
         reason = done.stderr.decode('utf-8', 'replace').strip().splitlines()
+        if reason and reason[-1].startswith(('ModuleNotFoundError', 'ImportError')):
+            return f'{python} does not work inside a sandbox ({reason[-1][:200]})'
         return 'this system does not let bubblewrap make a sandbox' + (f' ({reason[-1][:200]})' if reason else '')
     return None
 
@@ -94,11 +101,18 @@ def _namespace(pid):
         return None
 
 
+def _boot():
+    """Names this run of the computer. Process numbers and start times begin
+    again with the next one."""
+    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
 def _start(pid):
     try:
         fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-        # An ended process keeps its number until it is collected.
-        return None if fields[0] in 'ZX' else fields[19]
+        # An ended process keeps its number until it is collected. One whose
+        # main thread alone has ended also reads Z, and still runs.
+        return None if fields[0] == 'X' or (fields[0] == 'Z' and fields[17] == '1') else fields[19]
     except (OSError, IndexError):
         return None
 
@@ -130,7 +144,7 @@ def spawn(argv, env, cwd, *, stdin=None, stdout=None, stderr=None):
     finally:
         os.close(reader)
     with _lock:
-        _wakes[child.pid] = json.dumps([first, start, space])
+        _wakes[child.pid] = json.dumps([first, start, space, _boot()])
     return child
 
 
@@ -148,8 +162,8 @@ def is_marker(name):
 def contains(name, pid):
     """Whether the kernel has this process in that sandbox. A space is gone,
     and its number free for another, once its first process has ended."""
-    first, start, space = json.loads(name)
-    return _namespace(pid) == space and _start(first) == start
+    first, start, space, boot = json.loads(name)
+    return boot == _boot() and _namespace(pid) == space and _start(first) == start
 
 
 def outside(name, numbers):
@@ -167,7 +181,9 @@ def outside(name, numbers):
 
 def stop(name):
     """End the first process, and with it, by the kernel, all the others."""
-    first, start, _ = json.loads(name)
+    first, start, _, boot = json.loads(name)
+    if boot != _boot():
+        return  # it ended with that run, and its number may be another's now
     try:
         handle = os.pidfd_open(first)
     except ProcessLookupError:

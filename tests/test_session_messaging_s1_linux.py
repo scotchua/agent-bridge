@@ -162,15 +162,38 @@ class LinuxSandboxTests(unittest.TestCase):
 
     def test_a_marker_dies_with_its_sandbox(self):
         pid = self.start('import time;time.sleep(60)')
-        first, start, space = json.loads(linux_sandbox.marker(pid))
+        first, start, space, boot = json.loads(linux_sandbox.marker(pid))
+        name = lambda **other: json.dumps([*{'first': first, 'start': start, 'space': space, 'boot': boot,
+                                             **other}.values()])
+        later = str(int(start) + 1)
         mine = linux_sandbox._namespace(os.getpid())
         # Another start, and another process's space, are not this sandbox.
-        self.assertFalse(linux_sandbox.contains(json.dumps([first, str(int(start) + 1), space]), first))
-        self.assertFalse(linux_sandbox.contains(json.dumps([first, start, mine]), first))
-        linux_sandbox.stop(json.dumps([first, str(int(start) + 1), space]))
-        self.assertTrue(linux_sandbox.contains(json.dumps([first, start, space]), first))
+        for other in (name(start=later), name(space=mine), name(boot='an earlier run')):
+            self.assertFalse(linux_sandbox.contains(other, first))
+        # The same number and time after a restart name another process.
+        for other in (name(start=later), name(boot='an earlier run')):
+            linux_sandbox.stop(other)
+        time.sleep(.2)
+        self.assertTrue(linux_sandbox.contains(name(), first))
         spawn.release(pid)
-        self.wait_for(lambda: not linux_sandbox.contains(json.dumps([first, start, space]), first))
+        self.wait_for(lambda: not linux_sandbox.contains(name(), first))
+
+    def test_a_first_process_without_its_main_thread_still_runs(self):
+        """It reads as ended, but its other threads and children go on."""
+        child = subprocess.Popen((sys.executable, '-c',
+                                  'import ctypes, threading, time\n'
+                                  'threading.Thread(target=time.sleep, args=(60,)).start()\n'
+                                  'ctypes.CDLL(None).pthread_exit(None)'))
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        state = lambda: Path(f'/proc/{child.pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
+        self.wait_for(lambda: state() == 'Z')
+        start = linux_sandbox._start(child.pid)
+        self.assertIsNotNone(start)
+        name = json.dumps([child.pid, start, linux_sandbox._namespace(os.getpid()), linux_sandbox._boot()])
+        self.assertTrue(linux_sandbox.contains(name, os.getpid()))
+        linux_sandbox.stop(name)
+        self.wait_for(lambda: linux_sandbox._start(child.pid) is None)
 
     def test_a_sandbox_that_cannot_start_leaves_nothing(self):
         argv = list(self.argv(''))
@@ -286,6 +309,27 @@ class LinuxProblemTests(unittest.TestCase):
         with patch.object(linux_sandbox.os, 'stat', return_value=system):
             self.assertIn('No permissions', linux_sandbox.problem(run=lambda *a, **k: refused))
             self.assertIsNone(linux_sandbox.problem(run=lambda *a, **k: SimpleNamespace(returncode=0)))
+            broken = SimpleNamespace(returncode=1, stderr=b"ModuleNotFoundError: No module named '_socket'\n")
+            self.assertIn('does not work inside', linux_sandbox.problem(run=lambda *a, **k: broken))
+
+    def test_all_of_a_python_from_elsewhere_is_given(self):
+        """Its compiled modules in lib64, and a home folder that is a link."""
+        with tempfile.TemporaryDirectory() as folder:
+            real = Path(folder).resolve() / 'var'
+            for name in ('lib/python3', 'lib64/python3', 'bin'):
+                (real / name).mkdir(parents=True)
+            (real / 'lib/libpython3.so').write_text('')
+            link = real.parent / 'home'
+            link.symlink_to(real)
+            paths = {'stdlib': link / 'lib/python3', 'platstdlib': link / 'lib64/python3'}
+            names = {'LIBDIR': str(link / 'lib'), 'INSTSONAME': 'libpython3.so'}
+            with patch.object(linux_sandbox.sysconfig, 'get_path', lambda name, **k: str(paths[name])), \
+                    patch.object(linux_sandbox.sysconfig, 'get_config_var', names.get):
+                options = linux_sandbox._python(str(real / 'bin/python3'))
+        given = options[2::3]
+        for path in (real / 'bin/python3', real / 'lib/python3', real / 'lib64/python3', real / 'lib/libpython3.so',
+                     link / 'lib/libpython3.so'):
+            self.assertEqual(given.count(str(path)), 1, path)
 
 
 class LinuxStartTests(unittest.TestCase):
@@ -380,6 +424,14 @@ class LinuxSetupTests(HostCase):
         host = self.host(platform='linux', sandbox_problem=lambda: 'bubblewrap is not installed')
         status.status(host)
         self.assertIn('no sandbox for a wake is available: bubblewrap is not installed', host.stdout.getvalue())
+
+    def test_status_names_the_sign_in_file_where_there_is_one(self):
+        block = {'state_dir': str(self.root / 'state')}
+        with patch.object(status.check_result, 'cause', return_value=None), \
+                patch.object(status, 'verify_real_config', return_value=False):
+            self.assertIn('sign in to Claude', status._cause(self.linux(), block))
+            with patch.object(status.os.path, 'isfile', return_value=True):
+                self.assertNotIn('sign', status._cause(self.host(platform='darwin'), block))
 
 
 if __name__ == '__main__':

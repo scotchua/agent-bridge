@@ -142,7 +142,10 @@ def _cause(host, block):
     if cause:
         return cause
     if not verify_real_config(host.home):
-        return 'the Claude settings folder or ~/.claude.json is missing or not as expected'
+        if host.platform == 'darwin':
+            return 'the Claude settings folder or ~/.claude.json is missing or not as expected'
+        return ('the Claude settings folder, ~/.claude.json or the sign-in file ~/.claude/.credentials.json is '
+                'missing or not as expected; sign in to Claude first')
     result = check_result.read(root)
     folders = {*check_result.allowed_folders(block), *_session_folders(root)}
     uncovered = [f for f in folders if os.path.isdir(f) and not check_result.covered(result, f)]
