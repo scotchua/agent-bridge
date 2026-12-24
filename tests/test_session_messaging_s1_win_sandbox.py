@@ -77,6 +77,13 @@ class WindowsSandboxTest(unittest.TestCase):
         allowed = {'a', 'b', 'later', 'listed', 'tmp'}
         self.assertEqual(found, {key: 'allowed' if key in allowed else 'refused' for key in found})
 
+    def test_a_program_started_inside_is_confined_too(self):
+        self.sandbox.allow(self.base / 'shared', win_sandbox.READ_TREE)
+        shell = str(win_sandbox.windows_folder() / 'System32/cmd.exe')
+        reads = lambda name: {'op': 'type', 'shell': shell, 'path': str(self.base / name)}
+        self.assertEqual(self.attempt(a=reads('shared/a.txt'), c=reads('private/c.txt')),
+                         {'a': 'allowed', 'c': 'refused'})
+
     def test_no_network(self):
         import socket
         # Windows accepts a datagram from a sandbox and drops it, so what
@@ -159,12 +166,14 @@ class WindowsSandboxTest(unittest.TestCase):
             script = self.base / 'branch/wake-hook.py'
             script.write_bytes(Path(hook['args'][2]).read_bytes())
             self.sandbox.allow(self.base / 'shared', win_sandbox.READ_TREE)
+            # The hook gets this program's own error output: some versions of
+            # Windows keep the null device from a sandbox.
             code = ('import json, subprocess, sys\n'
+                    'sys.stderr = sys.stdout\n'
                     'for number, path in enumerate(json.loads(sys.argv[1])):\n'
                     '    call = {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_use_id": f"c{number}",\n'
                     '            "tool_input": {"file_path": path}, "cwd": sys.argv[2]}\n'
-                    '    print(subprocess.run(sys.argv[3:], input=json.dumps(call).encode(),\n'
-                    '                         stderr=subprocess.DEVNULL).returncode)\n')
+                    '    print(subprocess.run(sys.argv[3:], input=json.dumps(call).encode()).returncode)\n')
             paths = [str(self.base / name) for name in ('shared/a.txt', 'shared/missing.txt', 'private/c.txt',
                                                         'shared/link/c.txt', 'shared/../private/c.txt')]
             status, output = self.code(code, json.dumps(paths), str(self.base / 'branch'), *self.python, str(script),
@@ -348,7 +357,8 @@ class WindowsSandboxTest(unittest.TestCase):
                 self.assertRaises(BlockingIOError, win_sandbox.read_available, reader, 10)
                 self.assertEqual(feed.write(b'x' * 300000), 300000)
             self.assertEqual(win_sandbox.reap(pid), (pid, 7))
-            self.assertEqual(win_sandbox.read_available(reader, 100).strip(), b'300000')
+            # Python may first say that it could not look up its own path.
+            self.assertEqual(win_sandbox.read_available(reader, 10000).splitlines()[-1], b'300000')
             self.assertEqual(win_sandbox.read_available(reader, 100), b'')
         finally:
             os.close(reader)

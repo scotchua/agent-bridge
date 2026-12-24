@@ -28,7 +28,9 @@ def attempt(op):
     elif kind == 'exec':
         subprocess.run([op['path']], stdin=subprocess.PIPE, capture_output=True, timeout=10, shell=False)
     elif kind == 'type':  # Windows: a program started from here reads a file
-        done = subprocess.run([op['shell'], '/d', '/c', 'type', op['path']], stdin=subprocess.DEVNULL,
+        # Input is this program's own: some versions of Windows keep the null
+        # device from a sandbox.
+        done = subprocess.run([op['shell'], '/d', '/c', 'type', op['path']], stdin=0,
                               capture_output=True, timeout=10, shell=False)
         if done.returncode:
             raise PermissionError
