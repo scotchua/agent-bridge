@@ -4,13 +4,16 @@ import json
 import os
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
+from urllib.error import URLError
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from agent_bridge.local_worker import (MAX_MCP_LINE_BYTES, MAX_OUTPUT_CHARS,
-                                       LocalWorkerServer, validate_endpoint)
+                                       METADATA_TIMEOUT_SECONDS, LocalWorkerServer,
+                                       validate_endpoint)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verification_capabilities
 
@@ -20,6 +23,7 @@ class _Ollama(BaseHTTPRequestHandler):
     show_response = {"details": {"format": "gguf", "family": "synthetic"}}
     generate_response = {"model": "actual-model", "response": "local draft", "done": True}
     redirect_show = False
+    delay = 0.0
 
     def do_POST(self):
         size = int(self.headers["Content-Length"])
@@ -33,6 +37,7 @@ class _Ollama(BaseHTTPRequestHandler):
             body = json.dumps(type(self).show_response).encode()
         else:
             type(self).received = (self.path, request)
+            time.sleep(type(self).delay)
             body = json.dumps(type(self).generate_response).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -51,6 +56,7 @@ class LocalWorkerTests(unittest.TestCase):
         _Ollama.show_response = {"details": {"format": "gguf", "family": "synthetic"}}
         _Ollama.generate_response = {"model": "actual-model", "response": "local draft", "done": True}
         _Ollama.redirect_show = False
+        _Ollama.delay = 0.0
         try:
             self.http = ThreadingHTTPServer(("127.0.0.1", 0), _Ollama)
         except PermissionError:
@@ -83,6 +89,39 @@ class LocalWorkerTests(unittest.TestCase):
         self.assertEqual(result["structuredContent"]["model_admission"], "metadata_checked")
         self.assertIsNone(_Ollama.received)
 
+    def draft(self, server):
+        return self.call(server, "local_worker_process", {
+            "task": "summary", "text": "synthetic", "instructions": "One line.",
+            "source_classification": "synthetic", "purpose": "test",
+            "caller": "claude"})["structuredContent"]
+
+    def test_a_slow_first_answer_is_allowed_while_metadata_stays_quick(self):
+        server, waits = LocalWorkerServer(self.endpoint, "chosen"), []
+        real = server._post_json
+
+        def post(path, payload, timeout=METADATA_TIMEOUT_SECONDS):
+            waits.append((path, timeout))
+            return real(path, payload, timeout)
+        with patch.object(server, "_post_json", post):
+            self.assertTrue(self.draft(server)["ok"])
+        self.assertEqual(waits, [("/api/show", 30.0), ("/api/generate", 600.0)])
+
+    def test_reasoning_is_never_returned(self):
+        _Ollama.generate_response = {**_Ollama.generate_response, "thinking": "private steps"}
+        self.assertNotIn("private steps", json.dumps(self.draft(LocalWorkerServer(self.endpoint, "chosen"))))
+
+    def test_failures_say_what_to_do_next(self):
+        _Ollama.delay = 0.5
+        slow = self.draft(LocalWorkerServer(self.endpoint, "chosen", timeout_seconds=0.05))
+        self.assertEqual((slow["error"], slow["detail"]),
+                         ("local_model_unavailable",
+                          "no answer within 0.05 seconds; try again, or send less text"))
+        server = LocalWorkerServer(self.endpoint, "chosen")
+        with patch.object(server, "_post_json", side_effect=URLError(ConnectionRefusedError())):
+            self.assertIn("Ollama is not running", self.draft(server)["detail"])
+        with patch.object(server, "_post_json", side_effect=URLError("other")):
+            self.assertIn("URLError", self.draft(server)["detail"])
+
     def test_redirect_and_unknown_model_metadata_are_refused(self):
         _Ollama.redirect_show = True
         result = self.call(LocalWorkerServer(self.endpoint, "chosen"), "local_worker_info", {})
@@ -107,6 +146,7 @@ class LocalWorkerTests(unittest.TestCase):
         self.assertEqual(_Ollama.received[0], "/api/generate")
         self.assertEqual(_Ollama.received[1]["model"], "chosen")
         self.assertFalse(_Ollama.received[1]["stream"])
+        self.assertIs(_Ollama.received[1]["think"], False)
         _Ollama.generate_response = {"response": "local draft", "done": True}
         result = self.call(server, "local_worker_process", args)["structuredContent"]
         self.assertEqual(result["metadata"]["actual_model"], "unknown")

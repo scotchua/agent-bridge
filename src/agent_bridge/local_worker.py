@@ -11,6 +11,7 @@ import argparse
 import ipaddress
 import json
 import re
+import socket
 import sys
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -25,6 +26,11 @@ MAX_TEXT_BYTES = 24_000
 MAX_MODEL_BYTES = 256
 MAX_MCP_LINE_BYTES = 262_144
 MAX_OUTPUT_CHARS = 8_000
+METADATA_TIMEOUT_SECONDS = 30.0
+# A backstop for a stuck model, not a target. The first request after a restart
+# also loads the whole model from disk, and a slow computer may then need
+# minutes for the largest input.
+GENERATE_TIMEOUT_SECONDS = 600.0
 TASKS = ("summary", "extract", "classify", "checklist", "log_triage")
 CLASSIFICATIONS = ("synthetic", "public", "internal")
 
@@ -69,6 +75,17 @@ def validate_endpoint(value: str) -> str:
     return "http://" + canonical_host + ":" + str(port)
 
 
+def _explain(exc: BaseException, seconds: float) -> str:
+    """Say what to do next where the cause is known, else name the error type."""
+    reason = getattr(exc, "reason", None)
+    timeouts = (TimeoutError, socket.timeout)  # separate types before Python 3.10
+    if isinstance(exc, timeouts) or isinstance(reason, timeouts):
+        return f"no answer within {seconds:g} seconds; try again, or send less text"
+    if isinstance(reason, ConnectionRefusedError):
+        return "Ollama is not running on this computer; open it and try again"
+    return type(exc).__name__
+
+
 def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
     return {"type": "object", "additionalProperties": False,
             "required": required, "properties": properties}
@@ -109,7 +126,7 @@ def build_tools(allow_internal: bool) -> dict[str, dict[str, Any]]:
 
 class LocalWorkerServer:
     def __init__(self, endpoint: str, model: str, *, allow_internal: bool = False,
-                 timeout_seconds: float = 30.0):
+                 timeout_seconds: float = GENERATE_TIMEOUT_SECONDS):
         self.endpoint = validate_endpoint(endpoint)
         if not isinstance(model, str) or not model.strip():
             raise ValueError("model must be a non-empty name")
@@ -138,14 +155,15 @@ class LocalWorkerServer:
     def _failure(self, category: str, detail: str) -> dict[str, Any]:
         return self._content({"ok": False, "error": category, "detail": detail}, True)
 
-    def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _post_json(self, path: str, payload: dict[str, Any],
+                   timeout: float = METADATA_TIMEOUT_SECONDS) -> dict[str, Any]:
         """Make one bounded same-origin request. Redirects are always errors."""
         body = json.dumps(payload).encode("utf-8")
         request = Request(self.endpoint + path, data=body,
                           headers={"Content-Type": "application/json"}, method="POST")
         opener = build_opener(ProxyHandler({}), _NoRedirect())
         try:
-            with opener.open(request, timeout=self.timeout_seconds) as response:
+            with opener.open(request, timeout=timeout) as response:
                 if response.geturl() != request.full_url:
                     raise ValueError("redirect refused")
                 raw = response.read(1_048_577)
@@ -186,7 +204,7 @@ class LocalWorkerServer:
         try:
             shown = self._post_json("/api/show", {"model": self.model})
         except (HTTPError, URLError, TimeoutError, OSError, ValueError, RecursionError) as exc:
-            return False, "model metadata unavailable: " + type(exc).__name__
+            return False, "model metadata unavailable: " + _explain(exc, METADATA_TIMEOUT_SECONDS)
         details = shown.get("details")
         if not isinstance(details, dict) or str(details.get("format", "")).lower() != "gguf":
             return False, "model metadata lacks local GGUF evidence"
@@ -216,10 +234,13 @@ class LocalWorkerServer:
             return self._failure("local_model_refused", detail)
         prompt = "Task: " + task + "\nInstructions: " + instructions + "\n\nSource text:\n" + text
         try:
+            # These are settled mechanical tasks. A model's reasoning is never
+            # returned, so asking for less of it only saves time.
             result = self._post_json("/api/generate", {"model": self.model, "prompt": prompt,
-                                                         "stream": False})
+                                                       "stream": False, "think": False},
+                                     self.timeout_seconds)
         except (HTTPError, URLError, TimeoutError, OSError, ValueError, RecursionError) as exc:
-            return self._failure("local_model_unavailable", type(exc).__name__)
+            return self._failure("local_model_unavailable", _explain(exc, self.timeout_seconds))
         output = result.get("response") if isinstance(result, dict) else None
         if not isinstance(output, str):
             return self._failure("local_model_error", "Ollama response did not contain text")
