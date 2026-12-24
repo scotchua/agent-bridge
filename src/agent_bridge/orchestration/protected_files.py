@@ -25,10 +25,11 @@ def one_spelling(text: str) -> str:
     """One form for every spelling the system takes as the same path.
 
     Windows accepts either separator, and it and macOS any letter case. macOS
-    also accepts an accented letter as one character or as two.
+    also accepts an accented letter as one character or as two. A Windows path
+    in a hook's input has each backslash doubled, once for each layer of JSON.
     """
     if os.name == "nt":
-        text = text.replace("\\\\", "/").replace("\\", "/")
+        text = re.sub(r"[\\/]+", "/", text)
     if sys.platform == "darwin":
         text = unicodedata.normalize("NFD", text)
     return text.casefold() if os.name == "nt" or sys.platform == "darwin" else text

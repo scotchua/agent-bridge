@@ -129,6 +129,17 @@ class Edits(Case):
                 hits = protected_files.edit_hits([spelled], (str(self.settings),))
                 self.assertEqual(not hits, allowed)
 
+    def test_a_windows_path_is_found_however_often_its_backslashes_are_doubled(self):
+        path = "C:\\Users\\Ada\\.claude\\settings.json"
+        with mock.patch.object(protected_files.os, "name", "nt"):
+            text = path
+            for layer in range(4):
+                with self.subTest(layer=layer):
+                    self.assertTrue(protected_files.named_in_edit(text, (path,)))
+                    self.assertFalse(protected_files.named_in_edit(text.replace("Ada", "Bob"), (path,)))
+                text = json.dumps({"file_path": text})
+
+    @unittest.skipIf(os.name == "nt", "Windows turns these paths into its own before they are compared")
     def test_an_accented_letter_in_either_form_on_a_mac(self):
         one, two = "/Users/Ren\u00c9/state", "/Users/Rene\u0301/state/x"
         for platform in ("darwin", "linux"):
