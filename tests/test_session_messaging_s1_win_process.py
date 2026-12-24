@@ -49,6 +49,17 @@ class WindowsProcessTests(unittest.TestCase):
         self.assertEqual(self.win.owner(found.pid), self.win.owner())
         self.assertTrue(table.may_be_local(found.pid))
 
+    def test_a_system_program_is_not_taken_for_a_session(self):
+        from agent_bridge.session_messaging.broker import IdentityBroker, ProcessTable, Provider
+        from agent_bridge.session_messaging.providers import executable_matches
+        from agent_bridge.session_messaging.registry import SessionRecord
+        table = ProcessTable()
+        broker = IdentityBroker(SimpleNamespace(), {'claude': Provider(lambda p: executable_matches(p, 'claude'), None, None)}, {}, table)
+        hidden = [pid for pid in self.win.enumerate_pids() if table.executable(pid) is None]
+        self.assertTrue(hidden)
+        for pid in hidden:
+            self.assertTrue(broker._moved(SessionRecord('claude', 'one', pid, 2, 'claude.exe', 'C:', '5')), pid)
+
     def test_a_running_program_set_aside_by_an_update_keeps_its_name(self):
         from agent_bridge.session_messaging.broker import ProcessTable
         from agent_bridge.session_messaging.providers import executable_matches

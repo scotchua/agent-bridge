@@ -195,7 +195,7 @@ def _state(cfg):
 
 
 def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
-    from .broker import IdentityBroker, ProcessTable
+    from .broker import IdentityBroker, ProcessTable, computer_run
     from .registry import Registry
     root, audit, switches = _state(cfg)
     processes = ProcessTable()
@@ -211,7 +211,8 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
         table = {name: (PROVIDER_CONFIG[name] if not entry and name in PROVIDER_CONFIG else entry)
                  for name, entry in table.items() if entry or name in PROVIDER_CONFIG}
         providers, ceilings, routes = configured_providers(table, cfg.get('store_checks', {}), processes)
-    registry = Registry(root / 'registry.db', audit, providers=ceilings, process_info=lambda pid: (p.start if (p := processes.get(pid)) else None))
+    registry = Registry(root / 'registry.db', audit, providers=ceilings, process_info=lambda pid: (p.start if (p := processes.get(pid)) else None),
+                        run=computer_run())
     os.chmod(root / 'registry.db', 0o600)
     verified = cfg.get('verified_launch_paths', {})
     # JSON configuration expresses provider and mode as nested keys.
@@ -279,6 +280,7 @@ def _coordinator(broker, root, cfg, enabled):
     from . import check_result
     from .adapters import ClaudeAdapter, CodexAdapter, ProviderAdapters
     from .branches import WakeBranchStore
+    from .broker import computer_run
     from .caps import Caps
     from .claude_config import verify_real_config
     from .egress import Policy, proxy
@@ -389,7 +391,7 @@ def _coordinator(broker, root, cfg, enabled):
     entry = check_result.claude_entry(cfg)
     switches.folder_rule = in_allowed_folder(
         broker.registry, entry.get('shared_folders', []) if entry.get('enabled') is True else [])
-    lifecycle = Lifecycle(root / 'lifecycle.db', audit, processes, branches)
+    lifecycle = Lifecycle(root / 'lifecycle.db', audit, processes, branches, run=computer_run())
     if adapter is not None:
         adapter.runner.spawning = lifecycle.spawning
     try:

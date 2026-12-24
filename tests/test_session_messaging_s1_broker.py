@@ -1,9 +1,12 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from agent_bridge.session_messaging import broker as broker_module
 from agent_bridge.session_messaging.audit import Audit
-from agent_bridge.session_messaging.registry import Registry
-from agent_bridge.session_messaging.broker import IdentityBroker, Process, Provider
+from agent_bridge.session_messaging.registry import Announcement, Registry, SessionRecord
+from agent_bridge.session_messaging.broker import IdentityBroker, Process, ProcessTable, Provider
 
 
 def unix_bind_works():
@@ -22,6 +25,34 @@ class FakeTable:
         self.rows = {1: Process(1, 0, 'a', '/provider', ('provider',), '/work'), 2: Process(2, 1, 'b', '/hook', ('hook',), '/work'), 3: Process(3, 1, 'c', '/tool', ('tool',), '/work')}
     def get(self, pid):
         return self.rows.get(pid)
+    def executable(self, pid):
+        return self.rows[pid].executable if pid in self.rows else None
+    def may_be_local(self, pid):
+        return pid not in self.others
+    def is_zombie(self, pid):
+        return False
+    def exec_identity(self, pid):
+        return None
+    others = ()
+
+
+class EarlierProcessTests(unittest.TestCase):
+    """A session's old process number, once something else has it."""
+
+    def test_a_real_program_of_another_account_is_not_the_session(self):
+        from agent_bridge.session_messaging.tracker import enumerate_pids
+        table = ProcessTable()
+        others = [pid for pid in enumerate_pids() if table.get(pid) is None
+                  and (table.executable(pid) or not table.may_be_local(pid))]
+        broker = IdentityBroker(SimpleNamespace(), {'claude': Provider(lambda p: p.endswith('/claude'), None, None)}, {}, table)
+        for pid in others[:40]:
+            self.assertTrue(broker._moved(SessionRecord('claude', 'one', pid, 2, '/claude', '/work', '5')), pid)
+
+    def test_this_run_of_the_computer_has_one_name(self):
+        name = broker_module.computer_run()
+        self.assertEqual(name, broker_module.computer_run())
+        if sys.platform == 'darwin' or sys.platform.startswith('linux'):
+            self.assertRegex(name, '^[0-9A-Fa-f-]{36}$')
 
 
 class BrokerTests(unittest.TestCase):
@@ -57,6 +88,54 @@ class BrokerTests(unittest.TestCase):
         self.table.rows[6] = Process(6, 0, 'f', '/tool', ('tool',), '/work')
         self.table.rows[7] = Process(7, 6, 'g', '/hook', ('hook',), '/work')
         self.assertEqual(self.broker.dispatch(7, {'action': 'start_hook', 'session_id': 'one'}), {'ok': False})
+
+    def reopened(self):
+        """Session one signs up, then is opened again as another process."""
+        self.assertTrue(self.broker.start_hook(2, 'one'))
+        self.registry.opt_in(self.registry.lookup_session('one'))
+        self.registry.pid_absent = lambda pid: False
+        self.table.rows[4] = Process(4, 0, 'd', '/provider', ('provider',), '/work')
+        self.table.rows[5] = Process(5, 4, 'e', '/hook', ('hook',), '/work')
+        return self.table.rows.pop(1)
+
+    def test_a_session_opened_again_replaces_a_row_whose_number_was_taken(self):
+        first = self.reopened()
+        # Nothing at all can be told about it: it may be the session.
+        self.assertFalse(self.broker.start_hook(5, 'one'))
+        self.assertTrue(self.registry.is_opted_in('one'))
+        # Another program with its number, even with its start.
+        self.table.rows[1] = Process(1, 0, first.start, '/editor', ('editor',), '/work')
+        self.assertTrue(self.broker.start_hook(5, 'one'))
+        self.assertEqual(self.registry.lookup_session('one').provider_pid, 4)
+        self.assertFalse(self.registry.is_opted_in('one'))
+
+    def test_another_accounts_program_with_the_number_is_not_the_session(self):
+        self.reopened()
+        self.table.others = (1,)
+        self.assertTrue(self.broker.start_hook(5, 'one'))
+
+    def test_after_a_restart_no_row_is_a_live_process(self):
+        path, info = self.registry.path, self.registry.process_info
+        open_registry = lambda run: Registry(path, self.audit, process_info=info, providers=self.registry.providers, run=run)
+        open_registry('first')
+        self.assertTrue(self.broker.start_hook(2, 'one'))
+        self.registry.opt_in(self.registry.lookup_session('one'))
+        self.registry.announce(Announcement('third', 'two', 1, 2, 'a', 5.0))
+        same = open_registry('first')
+        self.assertIsNotNone(same.lookup_caller(1))
+        self.assertEqual(len(same.announcements()), 1)
+        for run in ('second', 'third'):
+            later = open_registry(run)
+            row = later.lookup_session('one')
+            self.assertEqual(row.provider_start, 'earlier run a')
+            self.assertIsNone(later.lookup_caller(1))
+            self.assertTrue(later.is_opted_in('one'))  # a closed session can still be woken
+            self.assertTrue(later._ended(1, row.provider_start))
+            self.assertEqual(later.announcements(), [])
+        # The same number and start are now a new process, and it signs up anew.
+        self.assertTrue(self.broker.start_hook(2, 'one'))
+        self.assertFalse(self.registry.is_opted_in('one'))
+        self.assertIsNotNone(self.registry.lookup_caller(1))
 
     def test_wake_own_noninteractive_start_does_not_cancel(self):
         """S1R-38: the wake's own headless resume firing SessionStart cannot cancel itself."""

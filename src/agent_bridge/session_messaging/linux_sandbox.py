@@ -106,9 +106,11 @@ def _namespace(pid):
 
 
 def _boot():
-    """Names this run of the computer. Process numbers and start times begin
-    again with the next one."""
-    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    from .broker import computer_run
+    run = computer_run()
+    if run is None:
+        raise OSError('this run of the computer has no name')
+    return run
 
 
 def _start(pid):

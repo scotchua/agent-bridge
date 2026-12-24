@@ -86,6 +86,24 @@ def _darwin_procargs(lib, pid):
     return argc, exec_path, data[end:].split(b'\0')
 
 
+def computer_run():
+    """Names this run of the computer, from start to shutdown, or None where
+    it cannot be told. Process numbers begin again with the next one."""
+    try:
+        if sys.platform.startswith('linux'):
+            return Path('/proc/sys/kernel/random/boot_id').read_text().strip() or None
+        if sys.platform == 'darwin':
+            lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+            lib.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+            lib.sysctlbyname.restype = ctypes.c_int
+            text = ctypes.create_string_buffer(64)
+            if not lib.sysctlbyname(b'kern.bootsessionuuid', text, ctypes.byref(ctypes.c_size_t(len(text))), None, 0):
+                return text.value.decode('ascii') or None
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
 class ProcessTable:
     def executable(self, pid):
         """Inspect the executable alone when scanning for session owners."""
@@ -401,10 +419,20 @@ class IdentityBroker:
             return registered
 
     def _moved(self, record):
-        """True only when the row's own live process now holds another session."""
+        """True only when what now has the row's number is another program, or
+        is the row's own process and holds another session."""
         provider = self.providers.get(record.provider)
+        if provider is None:
+            return False
+        # Many programs of other accounts hide when they started.
+        path = self.processes.executable(record.provider_pid)
+        if path is None:
+            return (not self.processes.may_be_local(record.provider_pid)
+                    or self._harmless_without_path(provider, record.provider_pid))
+        if not provider.matches(path):
+            return True
         process = self.processes.get(record.provider_pid)
-        if provider is None or process is None or process.start != record.provider_start:
+        if process is None or process.start != record.provider_start:
             return False
         current = self._session_of(provider, process)
         again = self.processes.get(record.provider_pid)

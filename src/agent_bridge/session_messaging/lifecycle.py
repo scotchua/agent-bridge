@@ -172,12 +172,13 @@ class CancelGate:
 
 class Lifecycle:
     def __init__(self, path, audit, processes, branches, *, clock=time.time,
-                 approval_verifier=lambda wake, reference: False):
+                 approval_verifier=lambda wake, reference: False, run=None):
         self.path, self.audit = Path(path), audit
         self.processes, self.branches = processes, branches
         self.clock, self.approval_verifier = clock, approval_verifier
         self.ready = False
         self.accounting_recover = None
+        self._before = frozenset()  # wakes that ended with an earlier run of the computer
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = open(str(self.path.resolve()) + '.lock', 'a+b')
         try:
@@ -213,7 +214,14 @@ class Lifecycle:
                 # messages stay delivered rather than run twice.
                 db.execute('CREATE TABLE started_wakes AS SELECT wake FROM launched_wakes')
                 db.execute('CREATE UNIQUE INDEX started_wake ON started_wakes(wake)')
+            last = db.execute("SELECT value FROM lifecycle_meta WHERE key='run'").fetchone()
+        if run is not None and last is not None and last[0] != run:
+            self._before = frozenset(self.active_wakes())
         self.recover()
+        if run is not None:
+            # Only now, so that a recovery cut short is done again as this one.
+            with database.connect(self.path) as db:
+                db.execute("INSERT OR REPLACE INTO lifecycle_meta VALUES ('run', ?)", (run,))
 
     def close(self):
         self.ready = False
@@ -346,8 +354,9 @@ class Lifecycle:
                     return self._fail(wake, session, 'termination_unconfirmed')
             except MarkerUnavailable:
                 # S1R-37: no marker because no process was ever launched.
-                # A launched wake without a marker stays held.
-                if launched:
+                # A launched wake without a marker stays held, unless the
+                # computer has restarted since, which ended all it had.
+                if launched and wake not in self._before:
                     return self._fail(wake, session, 'termination_unconfirmed')
             except Exception:
                 return self._fail(wake, session, 'termination_unconfirmed')

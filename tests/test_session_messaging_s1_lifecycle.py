@@ -4,6 +4,7 @@ from pathlib import Path
 from agent_bridge.session_messaging.audit import Audit
 from agent_bridge.session_messaging.lifecycle import Lifecycle
 from agent_bridge.session_messaging.switches import Switches
+from agent_bridge.session_messaging.tracker import MarkerUnavailable
 from agent_bridge.session_messaging.usage import UsageLedger
 
 
@@ -80,6 +81,28 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn('terminate', self.log)
         self.assertNotIn('delete', self.log)
         self.assertEqual(self.l.active_wakes('s'), ['w'])
+
+    def test_a_launch_cut_off_by_a_restart_of_the_computer_is_over(self):
+        """The process was about to start, or had, and was never recorded."""
+        def find(wake):
+            raise MarkerUnavailable('synthetic')
+        def again(run):
+            self.l.close()
+            self.l = Lifecycle(self.path/'db', self.audit, self.p, self.b, run=run)
+            self.addCleanup(self.l.close)
+            self.l.accounting_recover = lambda *a: None
+        self.p.find = find
+        for runs, released in ((('one', 'one'), False), (('two', 'three'), True), ((None, 'four'), True)):
+            with self.subTest(runs=runs):
+                again(runs[0])
+                session = f'session {runs}'
+                self.assertTrue(self.l.acquire(session, session))
+                self.l.running(session)
+                self.assertTrue(self.l.launching(session, 'claude', True))
+                self.l.spawning(session)
+                again(runs[1])
+                self.l.recover()
+                self.assertEqual(self.l.active_wakes(session), [] if released else [session])
 
     def test_recovery_failure(self):
         self.l.acquire('s', 'w'); self.p.survives = True

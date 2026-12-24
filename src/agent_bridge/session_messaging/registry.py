@@ -34,6 +34,7 @@ class Announcement:
 
 
 ANNOUNCEMENT_CAP = 256
+EARLIER_RUN = 'earlier run '  # before the start of a process that ended with it
 
 
 def pid_absent(pid):
@@ -52,7 +53,7 @@ def pid_absent(pid):
 
 
 class Registry:
-    def __init__(self, path, audit, verified_paths=(), *, process_info=lambda pid: None, approval_verifier=lambda reference: False, providers=None, pid_absent=pid_absent):
+    def __init__(self, path, audit, verified_paths=(), *, process_info=lambda pid: None, approval_verifier=lambda reference: False, providers=None, pid_absent=pid_absent, run=None):
         self.path, self.audit = Path(path), audit
         self.pid_absent = pid_absent
         self.process_info, self.approval_verifier = process_info, approval_verifier
@@ -69,6 +70,20 @@ class Registry:
                     db.execute(f'ALTER TABLE sessions ADD COLUMN {name} {definition}')
             # Kept here so the listener and the delivery worker both see it.
             db.execute('CREATE TABLE IF NOT EXISTS announcements (provider_pid INTEGER PRIMARY KEY, provider TEXT, session_id TEXT, hook_pid INTEGER, provider_start TEXT, announced REAL)')
+            db.execute('CREATE TABLE IF NOT EXISTS registry_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        if run is not None:
+            self._begin_run(run)
+
+    def _begin_run(self, run):
+        """After a restart of the computer, no row's process is running, and
+        its number and start may be another's. The sessions stay, as closed."""
+        with database.connect(self.path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("SELECT value FROM registry_meta WHERE key='run'").fetchone()
+            if row is None or row[0] != run:
+                db.execute('UPDATE sessions SET provider_start=? || provider_start WHERE provider_start NOT LIKE ?', (EARLIER_RUN, EARLIER_RUN + '%'))
+                db.execute('DELETE FROM announcements')
+                db.execute("INSERT OR REPLACE INTO registry_meta VALUES ('run', ?)", (run,))
 
     def announce(self, note):
         """Keep the latest announcement of each process. Past the cap, only
@@ -160,6 +175,8 @@ class Registry:
         return True
 
     def _ended(self, pid, start):
+        if start.startswith(EARLIER_RUN):
+            return True
         try:
             current = self.process_info(pid)
         except Exception:
