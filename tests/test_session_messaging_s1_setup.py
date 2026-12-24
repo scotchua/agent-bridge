@@ -854,8 +854,8 @@ class ControlTests(HostCase):
 
 
 class InstallPathTests(HostCase):
-    def desktop(self, *parts):
-        path = self.home.joinpath(*install_paths.DESKTOP, *parts, 'claude.app', 'Contents', 'MacOS', 'claude')
+    def desktop(self, *parts, folder=install_paths.DESKTOP):
+        path = self.home.joinpath(*folder, *parts, 'claude.app', 'Contents', 'MacOS', 'claude')
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('x')
         path.chmod(0o755)
@@ -877,6 +877,27 @@ class InstallPathTests(HostCase):
             self.assertIsNone(accepted(self.claude))
             target.chmod(mode)
         self.assertIsNone(install_paths.accepted(str(self.claude), self.home, uid=os.geteuid() + 1))
+
+    def test_the_desktop_apps_lettered_folder(self):
+        accepted = lambda path: install_paths.accepted(str(path), self.home)
+        fixed = lambda *parts: self.desktop(*parts, folder=install_paths.DESKTOP_FIXED)
+        path = fixed('a')
+        self.assertEqual(accepted(path), ('desktop', None))
+        self.assertFalse(install_paths.is_installer_layout(str(path), self.home))
+        for parts in ((), ('ab',), ('1',), ('2.1.301',), ('a', 'b')):
+            self.assertIsNone(accepted(fixed(*parts)), parts)
+        self.assertIsNone(accepted(self.desktop('a')))
+        cfg = {'state_dir': str(self.root / 'state'), 'claude_installed_paths': True}
+        with patch.object(install_paths, 'account_home', return_value=self.home):
+            broker = launcher.build_broker(cfg, 8000)
+            process = Process(9, 8, '1', str(path), (str(path), '--args-from-env'), str(self.project))
+            app = Process(8, 1, '1', '/Applications/Claude.app/Contents/Helpers/disclaimer', ('disclaimer',), '/')
+            shell = Process(8, 1, '1', '/bin/zsh', ('zsh',), str(self.project))
+            self.assertEqual(broker._verified_mode('claude', process, (app,)), 'desktop')
+            self.assertIsNone(broker._verified_mode('claude', process, (shell,)))
+        folder = path.parents[3]
+        folder.chmod(folder.stat().st_mode | 0o020)
+        self.assertIsNone(accepted(path))
 
     def test_newest_skips_untrusted_versions(self):
         self.install('2.1.400').chmod(0o777)

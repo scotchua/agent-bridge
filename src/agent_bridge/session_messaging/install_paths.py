@@ -1,7 +1,7 @@
 """Which installed Claude programs are accepted, so an update needs no hand edit.
 
-Only two layouts count: the native installer's version folder and the copy the
-desktop app keeps in its own bundle. Both must be owned by this account or root
+Only these layouts count: the native installer's version folder, and the copies
+the desktop app keeps in its own folders. All must be owned by this account or root
 with no part of the path writable by anyone else. Accepting a path lets a
 session register; it never allows a wake, which needs its own evidence.
 """
@@ -17,6 +17,9 @@ _VERSION = re.compile(r'(\d{1,6})\.(\d{1,6})\.(\d{1,6})')
 LAUNCHER = ('.local', 'bin', 'claude.exe')
 INSTALLER = ('.local', 'share', 'claude', 'versions')
 DESKTOP = ('Library', 'Application Support', 'Claude', 'claude-code')
+# The app also runs a copy from a folder named by one letter, not a version.
+DESKTOP_FIXED = (*DESKTOP[:-1], 'claude-code-fixed')
+_SLOT = re.compile(r'[a-z]')
 _BUNDLE = ('claude.app', 'Contents', 'MacOS', 'claude')
 
 
@@ -43,6 +46,9 @@ def _shape(path, home):
     if (parts[:len(DESKTOP)] == DESKTOP and len(rest) in (len(_BUNDLE) + 1, len(_BUNDLE) + 2)
             and rest[-len(_BUNDLE):] == _BUNDLE and _VERSION.fullmatch(rest[0])):
         return 'desktop', rest[0]
+    if (parts[:len(DESKTOP_FIXED)] == DESKTOP_FIXED and rest[1:] == _BUNDLE
+            and _SLOT.fullmatch(rest[0])):
+        return 'desktop', None
     return None
 
 
