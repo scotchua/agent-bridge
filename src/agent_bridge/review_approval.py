@@ -17,11 +17,14 @@ import re
 import time
 from pathlib import Path
 
-from . import operator_settings, send_binding
+from . import operator_settings, send_binding, store
 
 VALID_SECONDS = 7 * 24 * 3600
 PHRASE = "allow once"
 _JOB_ID = re.compile(r"[0-9a-f]{32}")
+_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_SIDES = {"base", "head", "brief", "prompt", "diff"}
+_REDACTED = "<redacted path>"
 _COMPANY = {"codex": "OpenAI", "gemini": "Google"}
 # The review check lists at most this many places, so a full list may be partial.
 _MAX_LISTED = 20
@@ -31,48 +34,84 @@ class ApprovalError(Exception):
     """A fixed message for the operator."""
 
 
+def _read_receipt(job: Path) -> dict | None:
+    """The job's only review receipt. A link could lead outside the queue."""
+    harness = job / "harness"
+    if job.is_symlink() or harness.is_symlink() or not harness.is_dir():
+        return None
+    found = []
+    for folder in harness.iterdir():
+        if folder.name.startswith("review-"):
+            path = folder / "receipt.json"
+            if folder.is_symlink() or path.is_symlink():
+                return None
+            if path.is_file():
+                found.append(path)
+    if len(found) != 1:
+        return None
+    receipt = json.loads(found[0].read_text(encoding="utf-8"))
+    return receipt if isinstance(receipt, dict) else None
+
+
+def _valid_place(place) -> bool:
+    return (isinstance(place, dict) and isinstance(place.get("path"), str) and place["path"] != ""
+            and send_binding.safe_review_path(place["path"]) == place["path"]
+            and type(place.get("line")) is int and place["line"] >= 1
+            and place.get("side") in _SIDES and isinstance(place.get("class"), str))
+
+
 def refused_review(queue_root: Path, job_id: str) -> dict:
     """The refused review's receipt, checked field by field."""
     if not _JOB_ID.fullmatch(job_id):
         raise ApprovalError("That is not a job id. It should be 32 letters and numbers.")
     try:
-        paths = sorted((queue_root / job_id / "harness").glob("review-*/receipt.json"),
-                       key=lambda path: path.stat().st_mtime)
-        receipt = json.loads(paths[-1].read_text(encoding="utf-8")) if paths else None
+        receipt = _read_receipt(queue_root / job_id)
     except (OSError, ValueError, RecursionError):
         receipt = None
-    if not isinstance(receipt, dict):
-        raise ApprovalError("No finished review was found for that job.")
+    if receipt is None:
+        raise ApprovalError("No single finished review was found for that job.")
     if receipt.get("status") != "refused" or receipt.get("reason") != send_binding.REFUSED_IDENTIFIERS:
         raise ApprovalError("That review was not blocked for containing a possible identifier.")
     digest, classes = receipt.get("review_sha256"), receipt.get("identifier_classes")
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-        raise ApprovalError("That review was blocked by an older version. Send it again, then approve the new job.")
+        raise ApprovalError("That review cannot be approved. If an older version blocked it, send it again and use "
+                            "the new job id. Otherwise it holds text that cannot be read reliably.")
     places = receipt.get("identifier_locations")
     if (receipt.get("reviewer_provider") not in _COMPANY
+            or not isinstance(receipt.get("repo"), str)
+            or not all(isinstance(receipt.get(key), str) and _COMMIT.fullmatch(receipt[key])
+                       for key in ("base", "head"))
             or not isinstance(classes, list) or not classes
-            or not all(name in send_binding.IDENTIFIER_CLASSES for name in classes if isinstance(name, str))
-            or not all(isinstance(name, str) for name in classes)
-            or not isinstance(places, list) or not places
-            or not all(isinstance(place, dict) for place in places)):
+            or not all(isinstance(name, str) and name in send_binding.IDENTIFIER_CLASSES for name in classes)
+            or not isinstance(places, list) or not all(map(_valid_place, places))
+            # Every class being approved must have a place to look at.
+            or {place["class"] for place in places} != set(classes)):
         raise ApprovalError("That review's record is incomplete, so it cannot be approved.")
     if len(places) >= _MAX_LISTED:
         raise ApprovalError("That review has too many matches to list them all, so it cannot be approved here.")
+    if any(place["path"] == _REDACTED for place in places):
+        raise ApprovalError("A match is in a file whose own name may hold an identifier, so it cannot be shown "
+                            "or approved here.")
     return receipt
 
 
 def describe(receipt: dict) -> str:
-    """What the operator is approving. Escaped, because paths come from the repository."""
-    def plain(value) -> str:
-        return ascii(str(value))[1:-1]
+    """What the operator is approving. Repository text is quoted and escaped."""
+    def where(place: dict) -> str:
+        line = f"line {place['line']}"
+        if place["side"] == "brief":
+            return f"the review brief, {line}"
+        if place["side"] == "prompt":
+            return f"the bridge's own instructions, {line}"
+        if place["side"] == "diff":
+            return f"the list of changes, {line}"
+        return f"file {ascii(place['path'])}, {line}" + (" (old version)" if place["side"] == "base" else "")
 
-    lines = [f"Repository: {plain(receipt.get('repo'))}",
-             f"Commits: {plain(receipt.get('base'))[:12]} to {plain(receipt.get('head'))[:12]}",
+    lines = [f"Repository: {ascii(send_binding.safe_review_path(receipt['repo']))}",
+             f"Commits: {receipt['base'][:12]} to {receipt['head'][:12]}",
              f"Reviewer: {receipt['reviewer_provider'].capitalize()} ({_COMPANY[receipt['reviewer_provider']]})",
              "Possible identifiers:"]
-    for place in receipt["identifier_locations"]:
-        side = " (old version)" if place.get("side") == "base" else ""
-        lines.append(f"  {plain(place.get('class'))}: {plain(place.get('path'))} line {plain(place.get('line'))}{side}")
+    lines += [f"  {place['class']}: {where(place)}" for place in receipt["identifier_locations"]]
     return "\n".join(lines)
 
 
@@ -88,7 +127,7 @@ def grant(receipt: dict, *, approval_ref: str, now: float | None = None, home=No
                 "route": "execution", "provider": provider, "classes": classes,
                 "expires_at": now + VALID_SECONDS}
     try:
-        os.makedirs(folder, mode=0o700, exist_ok=True)
+        store.secure_mkdir(folder)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(document, handle, sort_keys=True)

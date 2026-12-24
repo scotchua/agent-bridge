@@ -318,24 +318,35 @@ def _review_diff_lines(diff: str):
         raise ValueError("truncated review hunk")
 
 
-def _review_lines(text: str):
+def _brief_marker(delimiter: str) -> str:
+    return f"<{delimiter}>. Only the coordinator chose it.\n\n<TRUSTED_BRIEF>\n"
+
+
+def _review_frame(text: str) -> tuple[str, str, str, str, str]:
+    """The delimiter, prompt, brief, the marker line after it, and the diff."""
     end = _DIFF_END.search(text)
     if end is None:
         raise ValueError("review delimiter missing")
     delimiter = end[1]
-    brief_open = f"<{delimiter}>. Only the coordinator chose it.\n\n<TRUSTED_BRIEF>\n"
+    brief_open = _brief_marker(delimiter)
     diff_open = f"\n</TRUSTED_BRIEF>\n\n<{delimiter}>\n"
     prompt, brief_marker, rest = text[:end.start()].partition(brief_open)
     brief, diff_marker, diff = rest.partition(diff_open)
     if not brief_marker or not diff_marker or diff_open in diff:
         raise ValueError("invalid review framing")
+    return delimiter, prompt, brief, diff_marker, diff
+
+
+def _review_lines(text: str):
+    delimiter, prompt, brief, diff_marker, diff = _review_frame(text)
+    brief_marker = _brief_marker(delimiter)
     for chunk, path, side in ((prompt + brief_marker[:-1], "<prompt>", "prompt"),
                               (brief, "<brief>", "brief"),
                               (diff_marker[1:-1], "<prompt>", "prompt")):
         for number, line in enumerate(chunk.split("\n"), 1):
             yield line, path, number, side
     yield from _review_diff_lines(diff)
-    yield end[0][1:-1], "<prompt>", 1, "prompt"
+    yield f"</{delimiter}>", "<prompt>", 1, "prompt"
 
 
 # Context lines are on both sides and are reported at their new line number.
@@ -359,14 +370,19 @@ def _review_text(data: bytes, provider: str) -> str:
 def review_digest(data: bytes, provider: str) -> str:
     """A hash of everything this review sends except its random delimiter.
 
-    The bytes between delimiters are hashed one piece at a time, so moving,
-    adding or removing a delimiter changes the result too.
+    Only the framing may hold the delimiter, so the three parts around it are
+    the whole review. ValueError means this review cannot be approved: text that
+    did not decode cleanly may hide a value nobody was shown.
     """
-    end = _DIFF_END.search(_review_text(data, provider))
-    if end is None:
-        raise ValueError("review delimiter missing")
-    pieces = b"".join(hashlib.sha256(piece).digest() for piece in data.split(end[1].encode("ascii")))
-    return hashlib.sha256(b"review\0" + provider.encode("ascii") + b"\0" + pieces).hexdigest()
+    text = _review_text(data, provider)
+    if "\ufffd" in text:
+        raise ValueError("ambiguous review encoding")
+    delimiter, prompt, brief, _, diff = _review_frame(text)
+    parts = (prompt, brief, diff)
+    if any(delimiter in part for part in parts):
+        raise ValueError("review delimiter repeated")
+    hashes = b"".join(hashlib.sha256(part.encode("utf-8")).digest() for part in parts)
+    return hashlib.sha256(b"review\0" + provider.encode("ascii") + b"\0" + hashes).hexdigest()
 
 
 def _review_identifiers(
@@ -475,6 +491,8 @@ class Binding:
 
 _KEY = secrets.token_bytes(32)
 _SPENT: set[str] = set()
+# Bindings whose exception release() spends, at the send itself.
+_SPEND_AT_RELEASE: set[str] = set()
 _LOCK = threading.Lock()
 
 
@@ -676,6 +694,7 @@ def _load_exception(exception_id: str, *, body_sha256: str, route: str, provider
             or document.get("route") != route
             or document.get("provider") != provider
             or not isinstance(document.get("classes"), list)
+            or not all(isinstance(name, str) for name in document["classes"])
             or not set(classes) <= set(document["classes"])
             or type(document.get("expires_at")) not in (int, float)
             or not math.isfinite(document["expires_at"])
@@ -767,9 +786,13 @@ def bind(body: str | bytes, *, route: str, provider: str, classification: str,
         exception = None
         spend_now = True
         if classes and content == "review" and exception_id is None:
-            review_sha256 = review_digest(data, provider)
-            found = _find_review_exception(review_sha256, route=route, provider=provider,
-                                           classes=classes, now=now, home=home, environ=environ)
+            try:
+                review_sha256 = review_digest(data, provider)
+            except ValueError:
+                review_sha256 = found = None
+            else:
+                found = _find_review_exception(review_sha256, route=route, provider=provider,
+                                               classes=classes, now=now, home=home, environ=environ)
             if found is None:
                 refusal = SendRefused(REFUSED_IDENTIFIERS, classes)
                 refusal.locations = locations
@@ -806,6 +829,9 @@ def bind(body: str | bytes, *, route: str, provider: str, classification: str,
             _spend_exception(exception_id, classes, home, environ)
         binding = Binding(**record, capability=_sign({**record,
                                                       "identifier_classes": list(classes)}))
+        if exception is not None and not spend_now:
+            with _LOCK:
+                _SPEND_AT_RELEASE.add(binding.record_id)
     except SendRefused as exc:
         _log(log_path, "refused", {**base, "reason": exc.reason,
                                     "identifier_classes": list(exc.classes)})
@@ -850,7 +876,7 @@ def release(binding: Binding | None, body: str | bytes, *, route: str, provider:
         if fail_closed or route not in routes or revision != binding.policy_revision:
             raise SendRefused(REFUSED_POLICY)
         _spend("record:" + binding.record_id, REFUSED_REPLAY)
-        if binding.exception_id is not None and _REVIEW_EXCEPTION.fullmatch(binding.exception_id):
+        if binding.record_id in _SPEND_AT_RELEASE:
             _spend_exception(binding.exception_id, binding.identifier_classes, home, environ)
     except SendRefused as exc:
         _log(log_path, "release_refused", {**base, "reason": exc.reason,

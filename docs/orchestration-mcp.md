@@ -697,7 +697,8 @@ approval names a hash of the whole outbound review except its random
 delimiter, so a changed brief, commit range or reviewer needs a new one. It is
 spent when the review is sent. A run that stops earlier leaves it usable, and a
 send that fails afterward needs a new approval. A review with 20 or more
-listed matches cannot be approved. The approval is recorded in the job's
+listed matches cannot be approved, nor can one with text that does not decode
+cleanly or a match in a file whose own name is redacted. The approval is recorded in the job's
 `send-decisions.jsonl` by its id and a hash of its reference.
 
 Run `agent-bridge-admin review-check-replay` against the configured execution
