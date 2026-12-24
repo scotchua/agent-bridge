@@ -1,7 +1,9 @@
 """Which installed Claude programs are accepted, so an update needs no hand edit.
 
-Only these layouts count: the native installer's version folder, and the copies
-the desktop app keeps in its own folders. All must be owned by this account or root
+Only two layouts count: the native installer's version folder and the copy the
+desktop app keeps in its own bundle. On a Mac the app moves that copy, so one
+found elsewhere in the app's own folder counts too, if macOS confirms that
+Anthropic signed it. All must be owned by this account or root
 with no part of the path writable by anyone else. Accepting a path lets a
 session register; it never allows a wake, which needs its own evidence.
 """
@@ -9,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 
 from . import account
@@ -17,10 +20,14 @@ _VERSION = re.compile(r'(\d{1,6})\.(\d{1,6})\.(\d{1,6})')
 LAUNCHER = ('.local', 'bin', 'claude.exe')
 INSTALLER = ('.local', 'share', 'claude', 'versions')
 DESKTOP = ('Library', 'Application Support', 'Claude', 'claude-code')
-# The app also runs a copy from a folder named by one letter, not a version.
-DESKTOP_FIXED = (*DESKTOP[:-1], 'claude-code-fixed')
-_SLOT = re.compile(r'[a-z]')
+APP_FOLDER = DESKTOP[:-1]
 _BUNDLE = ('claude.app', 'Contents', 'MacOS', 'claude')
+# Claude Code's own identifier, under Anthropic's Developer ID certificate.
+_REQUIREMENT = ('identifier "com.anthropic.claude-code" and anchor apple generic'
+                ' and certificate 1[field.1.2.840.113635.100.6.2.6] exists'
+                ' and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+                ' and certificate leaf[subject.OU] = Q6L2SF6YDW')
+_signed_files = {}
 
 
 def account_home():
@@ -46,10 +53,33 @@ def _shape(path, home):
     if (parts[:len(DESKTOP)] == DESKTOP and len(rest) in (len(_BUNDLE) + 1, len(_BUNDLE) + 2)
             and rest[-len(_BUNDLE):] == _BUNDLE and _VERSION.fullmatch(rest[0])):
         return 'desktop', rest[0]
-    if (parts[:len(DESKTOP_FIXED)] == DESKTOP_FIXED and rest[1:] == _BUNDLE
-            and _SLOT.fullmatch(rest[0])):
-        return 'desktop', None
     return None
+
+
+def is_app_copy(path):
+    """Whether a path is named like the program inside the app's Claude bundle."""
+    return Path(path).parts[-len(_BUNDLE):] == _BUNDLE
+
+
+def _signed(path):
+    """Whether macOS confirms Anthropic signed the bundle this program is in.
+
+    It takes about a second, so an unchanged file is asked about once."""
+    try:
+        info = os.lstat(path)
+        state = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if _signed_files.get(path) == state:
+            return True
+        # Shorter than the hook's own limit of 5 seconds.
+        done = subprocess.run(['/usr/bin/codesign', '--verify', '--strict', f'-R={_REQUIREMENT}',
+                               str(Path(path).parents[2])], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, env={}, timeout=4, shell=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if done.returncode != 0:
+        return False
+    _signed_files[path] = state
+    return True
 
 
 def _trusted(path, uid):
@@ -77,7 +107,9 @@ def accepted(path, home=None, *, uid=None):
         return None
     shape = _shape(path, home)
     if shape is None:
-        return None
+        moved = (sys.platform == 'darwin' and is_app_copy(path) and home.joinpath(*APP_FOLDER) in Path(path).parents
+                 and _trusted(path, os.geteuid() if uid is None else uid) and _signed(path))
+        return ('desktop', None) if moved else None
     if sys.platform == 'win32':
         from .win_files import ours_below
         trusted = ours_below(path, home)

@@ -85,6 +85,10 @@ class HostCase(unittest.TestCase):
         sandbox = patch.object(status, 'SANDBOX_EXEC', sys.executable)
         sandbox.start()
         self.addCleanup(sandbox.stop)
+        # Not what the app is really running on the computer the tests run on.
+        apps = patch.object(status, '_app_copies', return_value=[])
+        self.app_copies = apps.start()
+        self.addCleanup(apps.stop)
 
     def install(self, version):
         path = self.home.joinpath(*install_paths.INSTALLER, version)
@@ -878,26 +882,60 @@ class InstallPathTests(HostCase):
             target.chmod(mode)
         self.assertIsNone(install_paths.accepted(str(self.claude), self.home, uid=os.geteuid() + 1))
 
-    def test_the_desktop_apps_lettered_folder(self):
+    def test_a_signed_app_copy_counts_wherever_the_app_keeps_it(self):
         accepted = lambda path: install_paths.accepted(str(path), self.home)
-        fixed = lambda *parts: self.desktop(*parts, folder=install_paths.DESKTOP_FIXED)
-        path = fixed('a')
-        self.assertEqual(accepted(path), ('desktop', None))
-        self.assertFalse(install_paths.is_installer_layout(str(path), self.home))
-        for parts in ((), ('ab',), ('1',), ('2.1.301',), ('a', 'b')):
-            self.assertIsNone(accepted(fixed(*parts)), parts)
-        self.assertIsNone(accepted(self.desktop('a')))
-        cfg = {'state_dir': str(self.root / 'state'), 'claude_installed_paths': True}
-        with patch.object(install_paths, 'account_home', return_value=self.home):
-            broker = launcher.build_broker(cfg, 8000)
-            process = Process(9, 8, '1', str(path), (str(path), '--args-from-env'), str(self.project))
-            app = Process(8, 1, '1', '/Applications/Claude.app/Contents/Helpers/disclaimer', ('disclaimer',), '/')
-            shell = Process(8, 1, '1', '/bin/zsh', ('zsh',), str(self.project))
-            self.assertEqual(broker._verified_mode('claude', process, (app,)), 'desktop')
-            self.assertIsNone(broker._verified_mode('claude', process, (shell,)))
-        folder = path.parents[3]
-        folder.chmod(folder.stat().st_mode | 0o020)
-        self.assertIsNone(accepted(path))
+        path = self.desktop('new-folder', 'a', folder=install_paths.APP_FOLDER)
+        with patch.object(install_paths.sys, 'platform', 'darwin'):
+            with patch.object(install_paths, '_signed', return_value=False):
+                self.assertIsNone(accepted(path))
+            with patch.object(install_paths, '_signed', return_value=True) as signed:
+                self.assertEqual(accepted(path), ('desktop', None))
+                self.assertFalse(install_paths.is_installer_layout(str(path), self.home))
+                self.assertIsNone(accepted(self.desktop('a', folder=('elsewhere',))))
+                other = path.with_name('other')
+                other.write_text('x')
+                other.chmod(0o755)
+                self.assertIsNone(accepted(other))
+                cfg = {'state_dir': str(self.root / 'state'), 'claude_installed_paths': True}
+                with patch.object(install_paths, 'account_home', return_value=self.home):
+                    broker = launcher.build_broker(cfg, 8000)
+                    process = Process(9, 8, '1', str(path), (str(path), '--args-from-env'), str(self.project))
+                    app = Process(8, 1, '1', '/Applications/Claude.app/Contents/Helpers/disclaimer', ('disclaimer',), '/')
+                    shell = Process(8, 1, '1', '/bin/zsh', ('zsh',), str(self.project))
+                    self.assertEqual(broker._verified_mode('claude', process, (app,)), 'desktop')
+                    self.assertIsNone(broker._verified_mode('claude', process, (shell,)))
+                signed.reset_mock()
+                folder = path.parents[3]
+                folder.chmod(folder.stat().st_mode | 0o020)
+                self.assertIsNone(accepted(path))
+                signed.assert_not_called()
+        with patch.object(install_paths.sys, 'platform', 'linux'), patch.object(install_paths, '_signed') as signed:
+            self.assertIsNone(accepted(path))
+            signed.assert_not_called()
+
+    def test_the_signature_is_asked_about_once_for_an_unchanged_file(self):
+        path = str(self.desktop('a', folder=install_paths.APP_FOLDER))
+        done = subprocess.CompletedProcess((), 0)
+        with patch.object(install_paths.subprocess, 'run', return_value=done) as run:
+            self.assertTrue(install_paths._signed(path) and install_paths._signed(path))
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][-1], str(Path(path).parents[2]))
+            Path(path).write_text('changed')
+            run.return_value = subprocess.CompletedProcess((), 3)
+            self.assertFalse(install_paths._signed(path))
+            run.side_effect = subprocess.TimeoutExpired('codesign', 4)
+            self.assertFalse(install_paths._signed(path))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'codesign is part of macOS')
+    def test_macos_refuses_programs_anthropic_did_not_sign(self):
+        path = self.desktop('a', folder=install_paths.APP_FOLDER)
+        self.assertFalse(install_paths._signed(str(path)))
+        shutil.copyfile('/bin/ls', path)
+        self.assertFalse(install_paths._signed(str(path)))
+        # The requirement itself must be readable, or everything is refused.
+        check = subprocess.run(['/usr/bin/csreq', f'-r={install_paths._REQUIREMENT}', '-t'],
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(check.returncode, 0, check.stderr)
 
     def test_newest_skips_untrusted_versions(self):
         self.install('2.1.400').chmod(0o777)

@@ -9,8 +9,8 @@ import stat
 import sys
 import time
 
-from . import account, check_result, database, installer, safe_edit, services
-from .broker import PeerCredentials
+from . import account, check_result, database, install_paths, installer, safe_edit, services
+from .broker import PeerCredentials, ProcessTable
 from .claude_config import verify_real_config
 from .profile import SANDBOX_EXEC
 
@@ -109,6 +109,21 @@ def _folders(host, block):
     return True, ', '.join(folders)
 
 
+def _app_copies():
+    """The programs the desktop app is running Claude sessions from, on a Mac."""
+    if sys.platform != 'darwin':
+        return []
+    from .tracker import enumerate_pids
+    table = ProcessTable()
+    paths = {table.executable(pid) for pid in enumerate_pids()}
+    return sorted(path for path in paths if path and install_paths.is_app_copy(path))
+
+
+def _unknown_apps(host):
+    """Where the app runs Claude from that a session could not sign up from."""
+    return [path for path in _app_copies() if install_paths.accepted(path, host.home) is None]
+
+
 def _sessions(state_dir):
     path = Path(state_dir).resolve() / 'registry.db'
     if not path.exists():
@@ -203,6 +218,13 @@ def status(host):
             working, reason = False, f'could not be checked ({type(exc).__name__})'
         ready = ready and working
         host.say(f'{name}: {"working" if working else "NOT working"} - {reason}')
+    try:
+        for path in _unknown_apps(host):
+            ready = False
+            host.say(f'desktop app: NOT working - sessions cannot sign up from {path}')
+    except Exception as exc:
+        ready = False
+        host.say(f'desktop app: NOT working - could not be checked ({type(exc).__name__})')
     blocked = services.read_last_block(state_dir)
     why = None
     if blocked is not None and blocked[0] in ('provenance_unverified', 'safety_unavailable'):

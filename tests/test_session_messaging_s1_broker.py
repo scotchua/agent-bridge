@@ -294,6 +294,14 @@ class BrokerTests(unittest.TestCase):
         self.assertIsNone(self.broker.identity(3))
         self.assertIsNone(self.broker.identity(999))
 
+    def test_a_refused_sign_up_says_why(self):
+        sign_up = lambda: self.broker.dispatch(3, {'action': 'register_session'})
+        self.assertIn('start it again', sign_up()['error'])
+        self.broker.verified = {}
+        self.assertIn('/provider', sign_up()['error'])
+        self.assertIs(sign_up()['ok'], False)
+        self.assertEqual(self.broker.dispatch(3, {'action': 'read_session_inbox'}), {'ok': False})
+
     def test_nested(self):
         self.assertTrue(self.broker.start_hook(2, 'one'))
         self.table.rows[4] = Process(4, 3, 'd', '/provider', ('provider',), '/work')

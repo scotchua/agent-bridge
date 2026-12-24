@@ -742,6 +742,22 @@ class IdentityBroker:
                     return None
         return None
 
+    def _why_unknown(self, caller_pid):
+        """Told to a session that could not sign up: where its Claude was found,
+        when that is what was refused."""
+        chain = list(self._chain(caller_pid))
+        for index, process in enumerate(chain):
+            name = self._provider(process)
+            if not name:
+                if name is False:
+                    break
+                continue
+            if self._verified_mode(name, process, tuple(chain[index + 1:])) is None:
+                return ('session messaging did not accept how this session was started, or where its program is: '
+                        f'{process.executable}. Run "agent-bridge session-messaging status".')
+            break
+        return 'this session is not known to session messaging. If it was open before messaging was on, start it again.'
+
     def dispatch(self, pid, request):
         if not isinstance(request, dict):
             return {'ok': False}
@@ -758,7 +774,12 @@ class IdentityBroker:
                 return response
         record = self.identity(pid)
         if not record:
-            return {'ok': False}
+            if action != 'register_session':
+                return {'ok': False}
+            try:
+                return {'ok': False, 'error': self._why_unknown(pid)}
+            except Exception:
+                return {'ok': False}
         try:
             if action in ('register_session', 'deregister_session', 'send_session_message',
                           'read_session_inbox', 'read_session_thread', 'reply_session_message'):
