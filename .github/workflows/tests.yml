@@ -244,6 +244,7 @@ jobs:
           python3 -m unittest discover -s tests -p "test_execution_queue_mutations.py"
           python3 -m unittest discover -s tests -p "test_send_binding.py"
           python3 -m unittest discover -s tests -p "test_review_send_binding.py"
+          python3 -m unittest discover -s tests -p "test_dispatch_selection.py"
 
       # The whole workflow, through the installed hook, the MCP server as a
       # subprocess, the real queue and both real harnesses, with stand-in
@@ -270,6 +271,7 @@ jobs:
           python3 -m unittest discover -s tests -p "test_windows_semantics.py"
           python3 -m unittest discover -s tests -p "test_success_gate_unity.py"
           python3 -m unittest discover -s tests -p "test_release_signing.py"
+          python3 -m unittest discover -s tests -p "test_consultation_named_risk.py"
 
       - name: The repository holds no private key
         shell: bash
