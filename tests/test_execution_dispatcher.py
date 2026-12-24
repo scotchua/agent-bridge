@@ -1667,38 +1667,74 @@ class ExplicitProjectAccessTests(unittest.TestCase):
         self.assertEqual(policy.for_explicit_repo(str(linked)).entry.classification, "client_derived")
         self.check_dispatch(linked, reason="classification_not_allowed_for_route")
 
-    def test_a_worktree_is_client_work_when_its_main_checkout_may_be(self):
-        client = self.folder(classification="client_derived")
-        outer = make_git_repo(self.projects / "outer")
-        (outer / "group").mkdir()
-        unknown = self.projects / "unknown"
-        unknown.mkdir()
-        (unknown / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
-        around = self.link(make_git_repo(self.root / "elsewhere"), self.projects / "around")
+    def test_a_worktree_is_not_client_work_only_when_its_main_checkout_is_listed_so(self):
+        client = make_git_repo(self.projects / "client")
         plain = make_git_repo(self.projects / "plain")
-        locked = {"allowed_routes": []}  # no classification given
+        nested = make_git_repo(client / "nested")
         cases = (
-            ("no classification", plain, {str(plain): locked}, [client], True),
-            ("around it, no classification", make_git_repo(outer / "one"), {str(outer): locked}, [client], True),
-            ("around it, not verified", make_git_repo(unknown / "two"), {}, [client], True),
-            ("around it, not verified, ordinary folder", make_git_repo(unknown / "three"), {},
-             [self.folder()], True),
-            ("around it, a client worktree", make_git_repo(around / "four"),
-             {str(self.root / "elsewhere"): self.entry("client_derived"), str(around): self.entry()},
-             [self.folder()], True),
-            ("nearer folder, no classification", make_git_repo(outer / "group" / "five"), {},
-             [client, self.folder(outer / "group", classification="unclassified")], True),
-            ("its own entry decides", plain, {str(plain): self.entry()}, [client], False),
-            ("ordinary folder", plain, {}, [self.folder()], False),
-            ("no folder rule above", make_git_repo(self.root / "six"), {}, [client], False),
+            ("listed the same", plain, {str(plain): self.entry()}, [], "synthetic"),
+            ("listed the same, inside a client folder", plain, {str(plain): self.entry()},
+             [self.folder(classification="client_derived")], "synthetic"),
+            ("listed as stricter", plain, {str(plain): self.entry("internal_nonclient")}, [], "internal_nonclient"),
+            ("listed as client work", plain, {str(plain): self.entry("client_derived")}, [], "client_derived"),
+            ("listed with no classification", plain, {str(plain): {"allowed_routes": []}}, [], "client_derived"),
+            ("not listed", plain, {}, [], "client_derived"),
+            ("only a folder rule", plain, {}, [self.folder()], "client_derived"),
+            ("not listed, inside a client project", nested, {str(client): self.entry("client_derived")}, [],
+             "client_derived"),
         )
-        for number, (name, main, repos, roots, client_work) in enumerate(cases):
+        for number, (name, main, repos, roots, wanted) in enumerate(cases):
             linked = self.link(main, self.root / f"linked-{number}")
             policy = self.write_policy(repos={**repos, str(linked): self.entry()}, repo_roots=roots)
-            wanted = "client_derived" if client_work else "synthetic"
             with self.subTest(name):
                 self.assertEqual((policy.for_explicit_repo(str(linked)).entry.classification,
                                   policy.for_repo(str(linked)).classification), (wanted, wanted))
+
+    def test_a_worktree_of_a_bare_repository_follows_that_repository(self):
+        source = make_git_repo(self.root / "source")
+        bare = self.projects / "acme.git"
+        self.git(self.root, "clone", "--quiet", "--bare", str(source), str(bare))
+        linked = self.link(bare, self.root / "linked")
+        client = self.folder(classification="client_derived")
+        for repos, roots, wanted in (
+                ({}, [client], "client_derived"), ({}, [], "client_derived"),
+                ({str(bare): self.entry("client_derived")}, [], "client_derived"),
+                ({str(bare): self.entry()}, [], "synthetic")):
+            policy = self.write_policy(repos={**repos, str(linked): self.entry()}, repo_roots=roots)
+            with self.subTest(repos=len(repos), roots=len(roots), wanted=wanted):
+                self.assertEqual((policy.for_explicit_repo(str(linked)).entry.classification,
+                                  policy.for_repo(str(linked)).classification), (wanted, wanted))
+
+    def test_a_listed_checkout_whose_project_cannot_be_told_is_client_work(self):
+        source = make_git_repo(self.root / "source")
+        parent = make_git_repo(self.root / "parent")
+        self.git(parent, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(source), "sub")
+        apart = self.root / "apart"
+        self.git(self.root, "clone", "--quiet", "--separate-git-dir", str(self.root / "data"),
+                 str(source), str(apart))
+        pointed = self.root / "pointed"
+        pointed.mkdir()
+        (pointed / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        borrowed = make_git_repo(self.root / "borrowed")
+        (borrowed / ".git" / "commondir").write_text(str(source / ".git"), encoding="utf-8")
+        everything = {str(path): self.entry() for path in (source, parent, parent / "sub")}
+        for checkout in (self.link(parent / "sub", self.root / "of-submodule"), apart, pointed, borrowed):
+            policy = self.write_policy(repos={**everything, str(checkout): self.entry()})
+            with self.subTest(checkout=checkout.name):
+                self.assertEqual(policy.for_repo(str(checkout)).classification, "client_derived")
+                self.assertEqual(policy.for_explicit_repo(str(checkout)).rule, "none")
+
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", int)() == 0, "POSIX folder permissions")
+    def test_a_listed_worktree_of_an_unreadable_project_is_client_work(self):
+        closed = self.root / "closed"
+        closed.mkdir()
+        main = make_git_repo(closed / "main")
+        linked = self.link(main, self.root / "linked")
+        policy = self.write_policy(repos={str(main): self.entry(), str(linked): self.entry()})
+        self.assertEqual(policy.for_repo(str(linked)).classification, "synthetic")
+        self.addCleanup(closed.chmod, 0o700)
+        closed.chmod(0)
+        self.assertEqual(policy.for_repo(str(linked)).classification, "client_derived")
 
     def test_a_main_checkout_inside_its_own_worktree_is_still_client_work(self):
         import subprocess
@@ -1872,7 +1908,8 @@ class ExplicitProjectAccessTests(unittest.TestCase):
             policy = self.write_policy(**options)
             for found in (policy.for_repo(str(linked)), policy.for_explicit_repo(str(linked)).entry):
                 self.assertEqual(found.classification, "client_derived")
-        self.assertEqual(self.write_policy(repos=own).for_repo(str(linked)).classification, "internal_nonclient")
+        policy = self.write_policy(repos={str(repo): self.entry("internal_nonclient"), **own})
+        self.assertEqual(policy.for_repo(str(linked)).classification, "internal_nonclient")
 
     def test_two_entries_that_share_no_file_pattern_do_not_get_the_default_ones(self):
         def entry(**fields):
@@ -1933,7 +1970,7 @@ class ExplicitProjectAccessTests(unittest.TestCase):
         hub.mkdir()
         self.git(self.root, "clone", "--quiet", "--bare", str(source), str(hub / ".git"))
         checkouts = [parent / "sub", self.link(bare, self.root / "tree"), self.link(hub, hub / "tree")]
-        self.write_policy(repos={str(path): self.entry() for path in checkouts})
+        self.write_policy(repos={str(path): self.entry() for path in (*checkouts, bare, hub)})
         for checkout in checkouts:
             self.check_dispatch(checkout)
         # A folder rule still needs to know which project it covers.

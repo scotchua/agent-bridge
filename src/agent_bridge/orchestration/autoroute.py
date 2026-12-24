@@ -252,7 +252,7 @@ def _parse_local_first(document: object) -> LocalFirstConfig:
 PROJECT_ACCESS_HINTS = {
     "project_not_listed": "Verify the Git checkout and add its repository or parent folder to the routing policy.",
     "route_not_allowed_for_project": "Add the requested route to this project's matching policy entry if appropriate.",
-    "classification_not_allowed_for_route": "Check this project's classification and the route's classification settings and opt-in.",
+    "classification_not_allowed_for_route": "Check this project's classification and the route's classification settings and opt-in. A linked worktree counts as client work until the project it was made from is listed too.",
 }
 
 
@@ -379,11 +379,8 @@ class Policy:
                 # limited to the checkouts the operator named.
                 found = replace(inherited, allowed_routes=tuple(
                     route for route in inherited.allowed_routes if route == "local"))
-        elif found.classification in PEER_CLASSIFICATIONS and (main := _main_worktree(real)):
-            # As in ``for_explicit_repo``: a worktree of a client project
-            # holds client work whatever its own entry says.
-            if self._may_hold_client_work(Path(main), frozenset({_identity(real)})):
-                found = replace(found, classification="client_derived")
+        else:
+            found = self._checked_label(found, Path(real))
         return found if found is not None else self.default
 
     def for_explicit_repo(self, repo: str, *, _seen: frozenset[Any] = frozenset()) -> ProjectAccess:
@@ -409,10 +406,7 @@ class Policy:
             return ProjectAccess()
         project_entry = _listed(self.repos, str(project))
         if exact is not None:
-            if (main and exact.classification in PEER_CLASSIFICATIONS
-                    and self._may_hold_client_work(project, seen)):
-                exact = replace(exact, classification="client_derived")
-            return ProjectAccess(exact, "exact_entry", str(project))
+            return ProjectAccess(self._checked_label(exact, real), "exact_entry", str(project))
         if main is not None and not _verified_explicit_checkout(project, project):
             return ProjectAccess()
         if project_entry is not None:
@@ -422,31 +416,24 @@ class Policy:
             return ProjectAccess(folder_entry, "folder_rule", str(project))
         return ProjectAccess()
 
-    def _may_hold_client_work(self, project: Path, seen: frozenset[Any]) -> bool:
-        """Whether a main checkout's worktrees must be treated as client work.
+    def _checked_label(self, entry: RepoPolicy, repo: Path) -> RepoPolicy:
+        """``entry`` as it counts for ``repo``, a checkout that has its own entry.
 
-        Kept apart from ``_folder_entry``, which answers what a folder allows:
-        there, no answer safely means no access. Here, no answer must not mean
-        "not client work". An entry that names no classification says nothing,
-        so the search goes on past it, and a checkout on the way to a folder
-        rule that cannot be verified counts as client work.
+        A checkout that keeps its data in another project holds that project's
+        work. Its own entry can say that this is not client work only when the
+        other project's entry says so too. Nothing else is searched: with no
+        such entry, or no way to tell whose data it is, it is client work.
         """
-        own = _listed(self.repos, str(project))
-        if own is not None and own.classification != "unclassified":
-            return own.classification == "client_derived"
-        if not self.repo_roots:
-            return False
-        unsure = False
-        for folder in project.parents:
-            rule = _listed(self.repo_roots, folder)
-            if rule is not None and rule.classification != "unclassified":
-                return unsure or rule.classification == "client_derived"
-            if not absent(folder / ".git") and _identity(folder) not in seen:
-                outer = self.for_explicit_repo(str(folder), _seen=seen)
-                if outer.entry.classification == "client_derived":
-                    return True
-                unsure = unsure or outer.rule == "none"
-        return False
+        if entry.classification not in PEER_CLASSIFICATIONS:
+            return entry
+        owner = _data_owner(repo)
+        if owner == repo:
+            return entry
+        listed = _listed(self.repos, str(owner)) if owner is not None else None
+        if listed is None or listed.classification not in PEER_CLASSIFICATIONS:
+            return replace(entry, classification="client_derived")
+        return replace(entry, classification=max(
+            entry.classification, listed.classification, key=_RESTRICTION.index))
 
     def _folder_entry(self, project: Path, seen: frozenset[Any]) -> RepoPolicy | None:
         """The nearest folder rule, limited by any checkout between it and ``project``.
@@ -611,6 +598,32 @@ def _verified_explicit_checkout(repo: Path, main: Path) -> bool:
         return _same(top, repo) and _same(repo / git_common, common)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return False
+
+
+def _data_owner(repo: Path) -> Path | None:
+    """The project whose data ``repo`` shows: itself, another one, or None if unknown.
+
+    An ordinary checkout and a submodule are their own project. A linked
+    worktree belongs to its main checkout or to its bare repository.
+    """
+    marker = repo / ".git"
+    if absent(marker):
+        return repo
+    if not _is_link(marker) and os.path.isdir(marker):
+        # Git reads the data of the project that a ``commondir`` file names.
+        return repo if absent(marker / "commondir") else None
+    main = _main_worktree(str(repo))
+    if main is not None:
+        return Path(main)
+    if not _bound_gitfile(repo):
+        return None
+    try:
+        common = repo / _git_answer(repo, "rev-parse", "--git-common-dir")[0]
+        if _git_answer(common, "rev-parse", "--is-bare-repository") == ["true"]:
+            return Path(disk_path(str(common)))
+    except (OSError, RuntimeError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+    return repo
 
 
 def _bound_gitfile(repo: Path) -> bool:
