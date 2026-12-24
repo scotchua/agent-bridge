@@ -4488,6 +4488,11 @@ def judge_protected_files(client: str, tool_name: str, tool_input: Any, cwd: str
         extra = {"paths": sorted({os.path.realpath(path) for path in paths})[:50]}
     elif tool_name in SHELL_TOOLS[client]:
         command = _command_text(tool_input)
+        for key in ("workdir", "Cwd", "cwd", "dir_path", "directory"):
+            # The tool can be told which folder to run the command in.
+            folder = tool_input.get(key) if isinstance(tool_input, dict) else None
+            if isinstance(folder, str) and folder.strip("\0 "):
+                cwd = os.path.join(cwd, os.path.expanduser(folder.replace("\0", "")))
         hits = protected_files.shell_hits(command, cwd, protected)
         if not hits and not shell_writes(command):
             return Decision("allow", "shell_read_only_heuristic",
@@ -4509,12 +4514,13 @@ def names_protected_file(raw: str, protected: tuple[str, ...]) -> bool:
     """Whether a call that could not be judged names a protected file at all."""
     from . import protected_files
 
-    text = raw.replace("\\/", "/")
+    text = protected_files.one_spelling(raw.replace("\\/", "/"))
     if protected_files.mentioned(text, protected):
         return True
     # The whole folder, as in ``rm -rf ~/.claude``.
-    return bool(re.search(r"(?:~|\$HOME|\$\{HOME\}|" + re.escape(os.path.expanduser("~"))
-                          + r")[\\/]+\.(?:claude|codex|gemini|agent-bridge)[\\/]*(?![\w./\\-])", text))
+    home = re.escape(protected_files.one_spelling(os.path.expanduser("~")))
+    return bool(re.search(r"(?:~|\$home|\$\{home\}|" + home + r")[\\/]+\.(?:claude|codex|gemini|agent-bridge)"
+                          r"[\\/]*(?![\w./\\-])", text, re.I))
 
 
 def _paths_in_broken_config(config_path: str | None) -> list[str]:

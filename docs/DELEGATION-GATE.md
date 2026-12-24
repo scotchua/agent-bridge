@@ -42,10 +42,21 @@ runs out of time), the call goes ahead unless it names a protected file. On
 Windows, if Python cannot start, the launcher cannot look for a protected file,
 so the call goes ahead.
 
-**Limits.** A command is judged by reading its text. When it writes something
-that cannot be worked out, it is refused only if it also names a protected file.
-This stops mistakes. It does not stop a program that builds the path as it runs,
-or an agent that means to get around it. Google's hook contract runs the tool if a hook crashes or
+**The rule for commands.** A command that names a protected file, and is not
+plainly just reading it, is refused. Every other command goes ahead. A program
+the check does not know counts as writing. So does program text that changes
+any file and also mentions a protected one, even in a note.
+
+**Limits.** The check reads the command's text, so a command that changes a
+protected file *without naming it* goes ahead. A script that opens the file
+itself is the usual case: `python3 fix.py` says nothing about what `fix.py`
+does. Nothing else in the bridge stops that. To protect a file from it, lock
+the file in the operating system (on a Mac, `sudo chflags schg <file>`), which
+suits a file that rarely changes, such as the orchestration configuration. The
+databases and the state folder change all day and cannot be locked. The check
+prevents mistakes, not an agent that means to get around it.
+
+Google's hook contract runs the tool if a hook crashes or
 times out, so for Gemini a failed check protects nothing. Gemini's hook is
 installed only when asked for:
 

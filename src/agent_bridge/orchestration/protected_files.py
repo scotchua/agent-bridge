@@ -1,97 +1,344 @@
 """The short list of files an assistant may not change, and the check for it.
 
-This answers one question about a tool call: would it write one of the
-protected files? Everything else is allowed. It never asks who owns the work.
+One rule for a shell command: if it names a protected file and is not plainly
+just reading it, refuse it. Everything else goes ahead. The check never asks
+who owns the work.
 
-It reads a shell command the way a person would: split it into its simple
-commands, skip the ones that only read, and look at what the others write. A
-target it cannot work out is refused only when the command also names a
-protected file. Like any text check it can be evaded by an agent that means to.
-It stops mistakes, not attacks.
+So it has to know what reading looks like, not every way of writing. Where it
+cannot tell, a command that names a protected file is refused and any other
+command is allowed. A command that reaches a protected file without naming it,
+such as a script that opens one itself, is not stopped. It prevents mistakes,
+not an agent that means to get around it.
 """
 from __future__ import annotations
 
+import fnmatch
 import functools
 import os
 import re
-import shlex
-from dataclasses import dataclass, field
+import sys
+from dataclasses import dataclass
 
 from . import gate
 
-#: ``>/dev/null``, ``2>&1`` and their kin write nothing that lasts.
-_NULL_SINK = re.compile(r"(?:(?<!\d)\d*|&)>{1,2}\|?\s*/dev/(?:null|stderr|stdout|tty)(?=[\s;&|)]|$)|"
-                        r"(?<!\d)\d*>&(?:\d|-)")
-_HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(?:(?P<quote>['\"])(?P<word>[^'\"\n]+)(?P=quote)|"
-                      r"(?P<slash>\\?)(?P<bare>[\w.+-]+))(?P<rest>[^\n]*)\n"
-                      r"(?P<body>.*?)(?:(?<=\n)|(?<=^))[ \t]*(?:(?P=word)|(?P=bare))(?=\n|$)", re.S)
-#: A quoted string, an escaped character or a comment, whichever comes first.
-_QUOTED = re.compile(r"""\\.|"(?:\\.|[^"\\])*"|'[^']*'|(?:(?<=\s)|^)\#[^\n]*""", re.S)
-#: Stand-ins for characters that single quotes make ordinary text.
-_LITERAL = str.maketrans("$`<>", "\ue000\ue001\ue002\ue003")
-_RESTORE = str.maketrans("\ue000\ue001\ue002\ue003", "$`<>")
-_SUBSTITUTION = re.compile(r"[$<>]\(([^()]*)\)|`([^`]*)`")
-_VARIABLE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
-_ASSIGNMENT = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.S)
-_KEYWORDS = frozenset({"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}",
-                       "done", "fi", "esac"})
-#: Programs that run the command that follows them, and their options that take
-#: the next word as a value.
-_WRAPPERS = {
-    "sudo": "-u --user -g --group -h --host -p --prompt -C --close-from -T --command-timeout "
-            "-R --chroot -D --chdir",
-    "doas": "-u -C", "env": "-u --unset -C --chdir -P", "command": "", "exec": "-a", "nohup": "",
-    "nice": "-n --adjustment", "time": "-f --format -o --output",
-    "timeout": "-k --kill-after -s --signal", "gtimeout": "-k --kill-after -s --signal",
-    "caffeinate": "-t -w", "stdbuf": "-i --input -o --output -e --error",
-    "xargs": "-n --max-args -I -J -P --max-procs -L --max-lines -s --max-chars -E -d --delimiter "
-             "-a --arg-file -R -S",
-}
+#: Stands for text the shell only works out when it runs.
+UNKNOWN = "\ue000"
+_MAX_DEPTH = 25
+
+#: Programs that do not change the files they are given.
+_READERS = frozenset("""
+    : [ [[ agy alias b2sum base64 basename brew cargo case cat cd claude cksum cmp codex column comm cut date
+    declare df diff dirname do done du echo egrep env esac exit export false fgrep fi file fmt fold for gemini gh
+    gitleaks grep head hexdump hostname id jobs jq kill less local ls lsof make md5 md5sum more nl npm npx od
+    ollama open paste pgrep pip pip3 popd printf ps pushd pwd pytest read readlink readonly realpath return rev rg
+    ruff select seq set sha1sum sha256sum shasum shift sleep ssh stat strings sw_vers tac tail test tmux tr trap
+    tree true type typeset umask uname unset until uv wait wc whence which while xxd zcat""".split())
+#: Programs that run the command that follows them.
+_WRAPPERS = frozenset("""builtin caffeinate command doas env exec gtimeout nice nohup stdbuf sudo time timeout
+    xargs""".split())
+_GIT_READS = frozenset("blame branch cat-file diff grep log ls-files ls-tree remote rev-list rev-parse show status".split())
+_KEYWORDS = frozenset({"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "done", "fi", "esac"})
+_DECLARE = frozenset({"export", "local", "declare", "readonly", "typeset"})
+_COPIERS = frozenset({"cp", "ln", "install", "ditto", "rsync", "scp"})
+#: These act on everything below a folder they are given.
+_TREE = frozenset({"rm", "rmdir", "mv", "trash", "chmod", "chown", "chgrp", "chflags"})
+_KNOWN = _READERS | _COPIERS | _TREE | gate._SHELLS | frozenset(
+    "awk dd find gawk git gsed perl python python3 node ruby sed sort sqlite3 tar tee touch truncate uniq unlink".split())
 _INTERPRETER = re.compile(r"^(?:python[\d.]*|node|deno|bun|ruby|perl|php|osascript)$")
 _CODE_FLAG = re.compile(r"^(?:-[A-Za-z]*[ceE]|--eval|-p[ie]+)$")
-#: Calls that change files, as they look in a line of program text. Reading is
-#: far commoner, so each needs its call syntax, not just the word.
-_CODE_WRITES = re.compile(
-    r"open\s*\((?:[^()]|\((?:[^()]|\([^()]*\)){0,200}\)){0,400},\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+]|"
-    r"\bopen\b[^;\n]{0,200}['\"]\s*\+?>|\bfile_put_contents\s*\(|\.open\s*\(\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+]|"
-    r"(?<!stdout)(?<!stderr)\.write\w*\s*\(|\b(?:unlink|rmdir|rmtree|remove|removedirs|rename|renames|mkdir|"
-    r"makedirs|touch|chmod|chown|lchown|truncate|symlink\w*|link|hardlink\w*|copy\w*|move|dump|system|popen|"
-    r"run|call|check_call|check_output|exec\w*|spawn\w*|appendFile\w*|writeFile\w*|createWriteStream|"
-    r"unlinkSync|rmSync|rm|renameSync|copyFileSync|mkdirSync)\s*\(|\bos\.replace\s*\(|\.replace\s*\([^,()]*\)|"
-    r"\b(?:insert\s+(?:or\s+\w+\s+)?into|replace\s+into|delete\s+from|update\s+\w+\s+set|"
-    r"(?:drop|alter|create)\s+(?:table|index|view|trigger)|vacuum)\b", re.I)
-#: Reading a file yields its contents, not another name for it.
-_CODE_READS = re.compile(r"\b(?:open|loads?|read\w*|readFile\w*|getsize|stat|exists|isfile|isdir|len|print)\s*\(")
-_CODE_NAME = re.compile(r"^\s*(?:(?:const|let|var|my|for|with)\s+)?[$@]?([A-Za-z_]\w*)\s*(?:=(?!=)|in\b)\s*(.*)$", re.S)
-_CODE_FUNCTION = re.compile(r"^([ \t]*)def\s+(\w+)\s*\(.*?(?=^\1\S|\Z)", re.S | re.M)
-_CODE_PATH = re.compile(r"['\"]([\w.~][^'\"\s]*)['\"]")
-_CODE_ARGUMENTS = re.compile(r"\bargv\b|\bARGV\b")
-_SQL_WRITES = re.compile(r"\b(?:insert|update|delete|drop|alter|create|replace|vacuum|attach)\b|\.(?:restore|import)",
-                         re.I)
+_SQL_WRITES = re.compile(
+    r"\b(?:insert\s+(?:or\s+\w+\s+)?into|replace\s+into|delete\s+from|update\s+\S+\s+set|vacuum|attach|reindex|"
+    r"(?:drop|alter|create)\s+(?:\w+\s+)?(?:table|index|view|trigger)|pragma\s+[\w.]+\s*=)", re.I)
+_SQL_COMMANDS = re.compile(r"(?:^|[\s'\"])\.(?:read|import|restore|open|load|system|shell)\b")
 _SQL_OUTPUT = re.compile(r"\.(?:backup|save|output|once|clone)\s+(?:-\S+\s+|main\s+)*['\"]?([^'\"\s]+)")
-_AWK_WRITES = re.compile(r"\bprintf?\b[^;}]*?>>?\s*(?:\"([^\"]*)\"|[$\w(])|\bsystem\s*\(|\binplace\b")
-_SED_WRITES = re.compile(r"(?:^|[/;\s\d}])w\s*(\S+)")
+#: Calls that change files, as they look in program text.
+_CODE_WRITES = re.compile(
+    r"[,(]\s*(?:mode\s*=\s*)?['\"](?:[wax][b+]{0,2}|b[wax]\+?|wt\+?|r\+b?|rb\+)['\"]\s*[,)]|\bopen\b[^;\n]{0,200}['\"]\s*\+?>|"
+    r"(?<!stdout)(?<!stderr)\.write\w*\s*\(|\bfile_put_contents\s*\(|"
+    r"\bcopy(?:2|file|fileobj|mode|stat|tree|File|FileSync)?\s*\(\s*[^)\s]|(?<!\.)\bexec\s*\(|\bexec(?:Sync|File\w*)\s*\(|"
+    r"\b(?:unlink\w*|rmdir\w*|rmtree|rmSync|rm|remove|removedirs|rename\w*|mkdir\w*|makedirs|touch|l?chmod|l?chown|"
+    r"truncate\w*|symlink\w*|link|hardlink\w*|move|dump|system|popen|Popen|run|call|check_call|check_output|spawn\w*|"
+    r"appendFile\w*|createWriteStream)\s*\(|\bos\.replace\s*\(|"
+    r"\.replace\s*\((?!\s*\w+\s*=)(?:[^(),]|\([^()]{0,200}\)){1,200}\)", re.A)
+#: A file opened only for reading, and program text that takes a path from outside.
+_CODE_READS = re.compile(
+    r"\b(?:open|(Path))\s*\(\s*(?:(?:os\.path\.)?expanduser\s*\(\s*)?[rbf]{0,2}(?:'[^'\n]*'|\"[^\"\n]*\")\s*\)?\s*"
+    r"(?:,\s*(?:(?:mode\s*=\s*)?['\"]rb?t?['\"]|(?:encoding|errors)\s*=\s*['\"][\w-]+['\"])\s*){0,3}\)"
+    r"(?:\.expanduser\(\))?(?:\.(?:read\w*|exists|stat|is_file|is_dir|iterdir|r?glob)\b|(?(1)(?!)|(?=\s*(?:[),:\n]|as\b|$))))")
+_CODE_OUTSIDE = re.compile(r"\b(?:argv|ARGV|environ|getenv|ENV|stdin|input)\b")
+_CODE_STRING = re.compile(r"['\"]([^'\"\n]{1,300})['\"]")
+_AWK_WRITES = re.compile(r">>?\s*\"([^\"]+)\"|\bprintf?\b[^;}\n()>]*>\s*[$\w(]|\bsystem\s*\(|\binplace\b|\|\s*\"")
+_SED_WRITES = re.compile(r"(?:^|[/;\s\d}$gp])w\s*([^\s;}]+)")
 #: Signs that program text works out the home folder for itself.
 _HOME_SIGN = re.compile(r"~|\bhome|HOME|USERPROFILE|expanduser", re.I)
-_MAX_DEPTH = 6
-_MAX_SEGMENTS = 2000
+_ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)\+?=(.*)$", re.S)
+_PLAIN = re.compile(r"[^\s'\"\\$`;&|<>()#]+")
+_REDIRECT = re.compile(r"[<>]&[ \t]*(?:\d+|-)|<<<|<<-?|<>|>>|>\||>&|<|>")
+_DELIMITER = re.compile(r"[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|(\\?)([^\s;&|<>()]+))")
+_NAME = re.compile(r"\{(\w+)\}|([A-Za-z_]\w*)")
 
+
+# --- Reading a command -------------------------------------------------------
 
 @dataclass
-class _Scan:
-    """What a command would write: paths it names, and whether some are unknown."""
-    protected: tuple[str, ...]
-    hits: list[tuple[str, str]] = field(default_factory=list)
-    unknown: bool = False
-    segments: int = 0
-    variables: dict[str, list[str]] = field(default_factory=dict)
-
-    def target(self, path: str, tree: bool = False) -> None:
-        self.hits.extend((path, root) for root in self.protected
-                         if gate._reaches(path, root, through_ancestors=tree))
+class _Command:
+    words: list[str]
+    #: Where it runs, or None when that cannot be told.
+    cwd: str | None
+    #: Files its output is sent to.
+    outputs: list[str]
+    #: The text it is fed: empty for none, None when that cannot be told.
+    fed: str | None
 
 
-def _one_spelling(text: str) -> str:
+class _Shell:
+    """Splits shell text into its simple commands, in one pass."""
+
+    def __init__(self, text: str, cwd: str | None, depth: int = 0):
+        self.text, self.cwd, self.depth = text, cwd, depth
+        self.commands: list[_Command] = []
+        self.variables: dict[str, str] = {}
+        self.fed: str | None = ""
+        self.after_bodies: int | None = None    # where the line after the here-documents starts
+        self.unreadable = False
+
+    def inner(self, text: str) -> _Shell:
+        shell = _Shell(text, self.cwd, self.depth + 1)
+        shell.commands, shell.variables = self.commands, self.variables
+        return shell
+
+    def nested(self, start: int) -> int:
+        """Read commands up to the closing bracket. They keep their own folder."""
+        kept = self.cwd, self.fed
+        self.depth += 1
+        end = self.read(start, ")") if self.depth <= _MAX_DEPTH else self.give_up()
+        self.depth -= 1
+        self.cwd, self.fed = kept
+        return end
+
+    def give_up(self) -> int:
+        self.unreadable = True
+        return len(self.text)
+
+    def dollar(self, at: int) -> tuple[str, int]:
+        text = self.text
+        if text.startswith("$((", at):
+            end = text.find("))", at)
+            return UNKNOWN, end + 2 if end >= 0 else self.give_up()
+        if text.startswith("$(", at):
+            made = text.startswith("$(mktemp", at)
+            end = self.nested(at + 2)
+            return ("/tmp/new-from-mktemp" if made else UNKNOWN), end
+        found = _NAME.match(text, at + 1)
+        if found:
+            name = found[1] or found[2]
+            known = {"HOME": os.path.expanduser("~"), "PWD": self.cwd or UNKNOWN}
+            return self.variables.get(name, known.get(name, UNKNOWN)), found.end()
+        if text.startswith("${", at):
+            end = text.find("}", at)
+            return UNKNOWN, end + 1 if end >= 0 else self.give_up()
+        if at + 1 < len(text) and text[at + 1] in "@*#?$!-0123456789":
+            return UNKNOWN, at + 2
+        return ("", at + 1) if text.startswith("$'", at) else ("$", at + 1)
+
+    def backtick(self, at: int) -> tuple[str, int]:
+        end = at + 1
+        while end < len(self.text) and self.text[end] != "`":
+            end += 2 if self.text[end] == "\\" else 1
+        if end >= len(self.text) or self.depth >= _MAX_DEPTH:
+            return UNKNOWN, self.give_up()
+        shell = self.inner(self.text[at + 1:end].replace("\\`", "`"))
+        shell.read()
+        self.unreadable |= shell.unreadable
+        return UNKNOWN, end + 1
+
+    def quoted(self, at: int, end: str = "") -> tuple[str, int]:
+        """Text in double quotes, or a whole here-document when ``end`` is empty."""
+        parts: list[str] = []
+        special = re.compile(r"[\\$`" + end + "]")
+        while True:
+            found = special.search(self.text, at)
+            if found is None:
+                parts.append(self.text[at:])
+                return "".join(parts), self.give_up() if end else len(self.text)
+            parts.append(self.text[at:found.start()])
+            at = found.start()
+            if found[0] == end:
+                return "".join(parts), at + 1
+            if found[0] == "\\":
+                following = self.text[at + 1:at + 2]
+                parts.append("" if following == "\n" else following if following and following in "\\$`\"" else
+                             "\\" + following)
+                at += 2
+            else:
+                value, at = self.dollar(at) if found[0] == "$" else self.backtick(at)
+                parts.append(value)
+
+    def here_document(self, at: int) -> tuple[str, int]:
+        found = _DELIMITER.match(self.text, at)
+        if found is None:
+            return "", at
+        word = next(part for part in (found[1], found[2], found[4]) if part is not None)
+        start = self.after_bodies
+        if start is None:
+            line = self.text.find("\n", found.end())
+            start = line + 1 if line >= 0 else len(self.text)
+        close = re.compile(r"^[ \t]*" + re.escape(word) + r"[ \t]*(?:\n|\Z)", re.M).search(self.text, start)
+        body = self.text[start:close.start() if close else len(self.text)]
+        self.after_bodies = close.end() if close else len(self.text)
+        if found[4] is not None and not found[3] and self.depth < _MAX_DEPTH:
+            shell = self.inner(body)            # the shell fills in an unquoted one
+            body, _ = shell.quoted(0)
+            self.unreadable |= shell.unreadable
+        return body, found.end()
+
+    def read(self, at: int = 0, until: str = "") -> int:
+        text, size = self.text, len(self.text)
+        words: list[str] = []
+        outputs: list[str] = []
+        parts: list[str] | None = None
+        pending = ""
+        body: str | None = ""
+        fed_here = False
+
+        def add(value: str) -> None:
+            nonlocal parts
+            parts = parts if parts is not None else []
+            parts.append(value)
+
+        def end_word() -> None:
+            nonlocal parts, pending, body, fed_here
+            if parts is None:
+                return
+            word, parts = "".join(parts), None
+            if pending == "<<<":
+                body, fed_here = word, True
+            elif pending == "<":
+                body, fed_here = None, True
+            elif pending:
+                outputs.append(word)
+            else:
+                words.append(word)
+            pending = ""
+
+        def end_command(piped: bool = False) -> None:
+            nonlocal words, outputs, body, fed_here, pending
+            end_word()
+            sent: str | None = None
+            if words or outputs:
+                sent = self.finish(words, outputs, body if fed_here else self.fed)
+            self.fed = sent if piped else ""
+            words, outputs, body, fed_here, pending = [], [], "", False, ""
+
+        while at < size:
+            char = text[at]
+            if char in " \t\r":
+                end_word()
+                at += 1
+            elif char == "\n":
+                end_command()
+                at, self.after_bodies = self.after_bodies or at + 1, None
+            elif char == "#" and parts is None:
+                line = text.find("\n", at)
+                at = line if line >= 0 else size
+            elif char == "\\":
+                following = text[at + 1:at + 2]
+                if following != "\n":
+                    plain = os.name == "nt" and (following.isalnum() or following in "._-")
+                    add("\\" + following if plain else following)
+                at += 2
+            elif char == "'":
+                end = text.find("'", at + 1)
+                add(text[at + 1:end if end >= 0 else size])
+                at = end + 1 if end >= 0 else self.give_up()
+            elif char == '"':
+                value, at = self.quoted(at + 1, '"')
+                add(value)
+            elif char in "$`":
+                value, at = self.dollar(at) if char == "$" else self.backtick(at)
+                add(value)
+            elif text.startswith(("<(", ">("), at):
+                at = self.nested(at + 2)
+                add(UNKNOWN)
+            elif char in "<>":
+                if parts is not None and "".join(parts).isdigit():
+                    parts = None                # a stream number, not a word
+                end_word()
+                sign = _REDIRECT.match(text, at)
+                at = sign.end()
+                if sign[0] in {"<<", "<<-"}:
+                    body, at = self.here_document(at)
+                    fed_here = True
+                elif sign[0][-1] not in "-0123456789" or sign[0] == "<<-":
+                    pending = "<" if sign[0] == "<" else sign[0]
+            elif text.startswith("&>", at):
+                end_word()
+                pending = ">"
+                at += 3 if text.startswith("&>>", at) else 2
+            elif char in ";&|":
+                end = at + 1
+                while end < size and text[end] in ";&|" and not text.startswith("&>", end):
+                    end += 1
+                end_command(text[at:end] in {"|", "|&"})
+                at = end
+            elif char == "(":
+                if text.startswith("((", at) and parts is None and not words:
+                    end = text.find("))", at)
+                    at = end + 2 if end >= 0 else self.give_up()
+                    continue
+                at = self.nested(at + 1)
+                if parts is not None:
+                    add(UNKNOWN)                # a list, or the name of a function
+            elif char == ")":
+                if until:
+                    end_command()
+                    return at + 1
+                parts, words = None, []         # a pattern in a case statement
+                at += 1
+            else:
+                found = _PLAIN.match(text, at)
+                add(found[0] if found else char)
+                at = found.end() if found else at + 1
+        end_command()
+        if until:
+            self.unreadable = True
+        return size
+
+    def finish(self, words: list[str], outputs: list[str], fed: str | None) -> str | None:
+        """Keep one simple command. Returns the text it prints, when that is known."""
+        while words:
+            assigned = _ASSIGNMENT.match(words[0])
+            if assigned:
+                self.variables[assigned[1]] = assigned[2]
+            elif words[0] not in _KEYWORDS:
+                break
+            words = words[1:]
+        self.commands.append(_Command(words, self.cwd, outputs, fed))
+        name = words[0] if words else ""
+        if name in _DECLARE:
+            for word in words[1:]:
+                if assigned := _ASSIGNMENT.match(word):
+                    self.variables[assigned[1]] = assigned[2]
+        elif name in {"for", "select", "read"}:
+            for word in words[1:2] if name != "read" else words[1:]:
+                self.variables[word] = UNKNOWN
+        elif name in {"cd", "pushd", "popd"}:
+            to = [word for word in words[1:] if word == "-" or not word.startswith("-")]
+            if name == "popd" or len(to) > 1 or (to and (UNKNOWN in to[0] or to[0] == "-")):
+                self.cwd = None
+            else:
+                folder = os.path.expanduser(to[0] if to else "~")
+                self.cwd = (os.path.normpath(os.path.join(self.cwd or os.sep, folder))
+                            if self.cwd or os.path.isabs(folder) else None)
+        elif name in {"echo", "printf"} and not outputs:
+            printed = " ".join(words[1:])
+            return None if UNKNOWN in printed else printed
+        return None
+
+
+# --- Which protected file a path or a text names -----------------------------
+
+def one_spelling(text: str) -> str:
     """Windows accepts either separator and any letter case. Make them one."""
     return text.replace("\\\\", "/").replace("\\", "/").casefold() if os.name == "nt" else text
 
@@ -107,411 +354,361 @@ def _spellings(root: str, home: str) -> tuple[re.Pattern, re.Pattern | None]:
     return whole, re.compile(r"(?:^|['\"\s(=}~])[\\/]?" + r"[\\/'\",\s+]+".join(parts) + end)
 
 
-def mentioned(text: str, protected: tuple[str, ...], context: str | None = None) -> list[str]:
+def mentioned(text: str, protected: tuple[str, ...], context: str = "") -> list[str]:
     """Protected files that ``text`` names, however the path is written.
 
     ``context`` is the program ``text`` came from, which may find the home
-    folder on another line.
+    folder in another part.
     """
     home = os.path.expanduser("~")
-    spelled = _one_spelling(text.replace("${HOME}", home).replace("$HOME", home).replace("~/", home + "/"))
+    spelled = one_spelling(text.replace("${HOME}", home).replace("$HOME", home).replace("~/", home + "/"))
     own_home = bool(_HOME_SIGN.search(context or text))
     found = []
     for root in protected:
-        whole, parts = _spellings(_one_spelling(root), _one_spelling(home))
+        whole, parts = _spellings(one_spelling(root), one_spelling(home))
         if whole.search(spelled) or (own_home and parts and parts.search(spelled)):
             found.append(root)
     return found
 
 
-def _names_protected(text: str, protected: tuple[str, ...], cwd: str) -> list[tuple[str, str]]:
-    """Protected files named anywhere in ``text``."""
-    home = os.path.expanduser("~")
-    spelled = text.replace("${HOME}", home).replace("$HOME", home).replace("~/", home + "/")
-    found = [(path, root) for path in gate._command_paths(spelled, cwd) for root in protected
-             if gate._under(path, root)]
-    # A path inside program text has no shell word of its own.
-    return found or [(root, root) for root in mentioned(text, protected)]
-
-
-def _expand(word: str, variables: dict[str, list[str]]) -> tuple[list[str], bool]:
-    """Every literal value ``word`` may have, and whether any part is unknown."""
-    values = [word.replace("${HOME}", os.path.expanduser("~")).replace("$HOME", os.path.expanduser("~"))]
-    for _ in range(4):
-        following: list[str] = []
-        changed = False
-        for value in values:
-            match = next((m for m in _VARIABLE.finditer(value) if (m[1] or m[2]) in variables), None)
-            if match is None:
-                following.append(value)
-                continue
-            changed = True
-            following.extend(value[:match.start()] + known + value[match.end():]
-                             for known in variables[match[1] or match[2]])
-        values, dropped = following[:512], len(following) > 512
-        if dropped or not changed:
-            break
-    unknown = dropped or any("$" in value or "`" in value for value in values)
-    return [value.translate(_RESTORE) for value in values], unknown
-
-
-def _statements(code: str) -> list[str]:
-    """Lines of program text, plus each call that is spread over several lines."""
-    lines = [line for line in re.split(r"[\n;]", code) if line.strip()]
-    joined: list[str] = []
-    held: list[str] = []
-    depth = 0
-    for line in lines:
-        bare = re.sub(r"'[^']*'|\"[^\"]*\"", "", line)
-        depth += sum(bare.count(c) for c in "([") - sum(bare.count(c) for c in ")]")
-        held.append(line)
-        if depth <= 0 or len(held) > 20:
-            if len(held) > 1:
-                joined.append(" ".join(held))
-            held, depth = [], 0
-    return lines + joined + ([" ".join(held)] if len(held) > 1 else [])
-
-
-def _code_writes(scan: _Scan, code: str, cwd: str, arguments: list[str]) -> None:
-    """Record protected files that program text both names and changes.
-
-    Read line by line: a line counts when it makes a changing call and names a
-    protected file, directly or through a variable that holds its path.
-    """
-    if not _CODE_WRITES.search(code):
-        return
-    names: dict[str, str] = {}
-    # A relative path can only reach a protected file from in or above it.
-    near = any(gate._under(cwd, root) or gate._under(root, cwd) for root in scan.protected)
-    given = [root for path in arguments for root in scan.protected if gate._under(path, root)]
-    writers = [match[2] for match in _CODE_FUNCTION.finditer(code) if _CODE_WRITES.search(match[0])]
-    writer = re.compile(r"\b(?:" + "|".join(map(re.escape, writers)) + r")\s*\(") if writers else None
-
-    def named(text: str) -> str | None:
-        if found := mentioned(text, scan.protected, code):
-            return found[0]
-        for word in _CODE_PATH.findall(text) if near else ():
-            if not re.search(r"[./]", word[1:]):
-                continue
-            for root in scan.protected:
-                if gate._under(os.path.join(cwd, word), root):
-                    return root
-        if given and _CODE_ARGUMENTS.search(text):
-            return given[0]
-        return next((root for name, root in names.items()
-                     if re.search(rf"(?<![\w.]){re.escape(name)}\b", text)), None)
-
-    lines = _statements(code)
-    for line in lines * 2:                      # twice, so order does not matter
-        assigned = _CODE_NAME.match(line)
-        if assigned and "mode=ro" not in line and not _CODE_READS.search(assigned[2]):
-            if root := named(assigned[2]):
-                names[assigned[1]] = root
-    for line in lines:
-        if _CODE_WRITES.search(line) or (writer and writer.search(line)):
-            if root := named(line):
-                scan.hits.append((root, root))
-
-
-def _reads_only(name: str, words: list[str]) -> bool | None:
-    """True or False where the older write test is wrong or silent, else None."""
-    args = words[1:]
-    if name == "find":
-        return not any(a in {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"}
-                       for a in args)
-    return None
-
-
-def _written_by_reader(name: str, args: list[str], sql: str | None) -> tuple[list[str], bool] | None:
-    """What a program that mostly reads would write: its paths, and whether
-    there may be more. None for a program this does not know."""
-    operands = [a for a in args if not a.startswith("-")]
-    if name == "sort":
-        found = [a[2:] if a[:2] == "-o" else a.partition("=")[2] for a in args
-                 if a.startswith("--output=") or (a.startswith("-o") and a != "-o")]
-        return found + [args[i + 1] for i, a in enumerate(args[:-1]) if a in {"-o", "--output"}], False
-    if name == "uniq":
-        return operands[1:2], False
-    if name in {"sed", "gsed"}:
-        if any(re.match(r"-[a-zA-Z]*i|--in-place", a) for a in args):
-            return operands, False
-        return [found for a in operands for found in _SED_WRITES.findall(a)], False
-    if name in {"awk", "gawk"}:
-        writes = [match for a in args for match in _AWK_WRITES.finditer(a)]
-        return [match[1] for match in writes if match[1]], any(not match[1] for match in writes)
-    if name == "sqlite3":
-        text = " ".join([*args, sql or ""])
-        written = _SQL_OUTPUT.findall(text)
-        if sql is None or _SQL_WRITES.search(text):
-            return written + operands[:1], bool(re.search(r"\battach\b", text, re.I))
-        return written, False
-    return None
-
-
-def _git_targets(words: list[str], cwd: str) -> list[tuple[str, bool]]:
-    """Files named to the git commands that delete, move or replace them."""
-    base, rest = cwd, words[1:]
-    while rest and rest[0].startswith("-"):
-        if rest[0] in {"-C", "-c", "--git-dir", "--work-tree"} and len(rest) > 1:
-            if rest[0] == "-C":
-                base = os.path.join(base, os.path.expanduser(rest[1]))
-            rest = rest[1:]
-        rest = rest[1:]
-    if not rest or rest[0] not in {"rm", "mv", "restore", "clean"}:
-        return []
-    operands = [word for word in rest[1:] if not word.startswith("-")]
-    if rest[0] == "clean" and not operands:
-        operands = ["."]
-    return [(path, True) for word in operands for path in gate._command_paths(shlex.quote(word), base)]
-
-
-def _known_target(name: str, words: list[str]) -> str | None:
-    """The one path written by a program that otherwise reads its operands."""
-    args = words[1:]
-    if name == "rsync" and not any(a.startswith(("--remove-source", "--log-file")) for a in args):
-        operands = [a for a in args if not a.startswith("-")]
-        return operands[-1] if len(operands) > 1 else None
-    if name in {"tar", "bsdtar"} and args and re.match(r"^-?[a-zA-Z]*c[a-zA-Z]*$", args[0]) \
-            and "--remove-files" not in args:
-        # Creating an archive writes the archive and reads the rest.
-        if args[0].endswith("f") and len(args) > 1:
-            return args[1]
-        if args[0].lstrip("-").find("f") < 0 and "-f" in args[:-1]:
-            return args[args.index("-f") + 1]
-    return None
-
-
-def _judge_segment(scan: _Scan, words: list[str], redirects: list[tuple[str, str]],
-                   cwd: str | None, body: str | None, depth: int, fed: str | None = "") -> str | None:
-    """Record what one simple command writes. Returns the directory after it.
-
-    ``fed`` is the text piped in: empty for none, None when it is not known.
-    """
-    here = cwd or os.path.sep
-    for operator, target in redirects:
-        if operator.startswith("<") and operator != "<>":
-            fed = None
-            continue
-        values, unknown = _expand(target, scan.variables)
-        scan.unknown |= unknown or (cwd is None and not os.path.isabs(os.path.expanduser(values[0])))
-        for value in values:
-            for path in gate._command_paths(shlex.quote(value), here):
-                scan.target(path)
-    while words:
-        assigned = _ASSIGNMENT.match(words[0])
-        if words[0] in _KEYWORDS:
-            words = words[1:]
-        elif assigned:
-            values, _ = _expand(assigned[2], scan.variables)
-            scan.variables[assigned[1]] = [os.path.expanduser(value) for value in values]
-            words = words[1:]
+def _braces(word: str) -> list[str]:
+    """``a{b,c}`` as ``ab`` and ``ac``. Past 64 results the rest is left as a wildcard."""
+    done: list[str] = []
+    waiting = [word]
+    while waiting:
+        value = waiting.pop()
+        found = re.search(r"\{([^{}]*,[^{}]*)\}", value)
+        if found is None:
+            done.append(value)
+        elif len(done) + len(waiting) > 64:
+            done.append(value[:found.start()] + "*" + value[found.end():])
         else:
-            break
-    if not words:
-        return cwd
-    if words[0] == "for" and len(words) > 3 and words[2] == "in":
-        scan.variables[words[1]] = [os.path.expanduser(v) for w in words[3:] for v in _expand(w, scan.variables)[0]]
-        return cwd
-    name = gate._program_name(words[0]).lower()
-    if name in {"export", "local", "declare", "readonly"}:
-        for word in words[1:]:
-            if assigned := _ASSIGNMENT.match(word):
-                scan.variables[assigned[1]] = _expand(assigned[2], scan.variables)[0]
-        return cwd
-    piped = False
-    while name in _WRAPPERS and len(words) > 1:
-        piped |= name == "xargs"
-        rest = words[1:]
-        valued = _WRAPPERS[name].split()
-        while rest and (rest[0].startswith("-") or _ASSIGNMENT.match(rest[0])):
-            option, rest = rest[0], rest[1:]
-            if option == "--":
-                break
-            if option in valued and rest:
-                if (name, option) in {("env", "-C"), ("env", "--chdir"), ("sudo", "-D"), ("sudo", "--chdir")}:
-                    values, unresolved = _expand(rest[0], scan.variables)
-                    here = gate._literal_directory(values[0], here) or here
-                    piped |= unresolved
-                rest = rest[1:]
-        if name in {"timeout", "gtimeout"}:
-            rest = rest[1:]                     # how long
-        words = rest
-        if not words:
-            return cwd
-        name = gate._program_name(words[0]).lower()
-    expanded = []
-    unknown = piped
-    for word in words:
-        values, unresolved = _expand(word, scan.variables)
-        unknown |= unresolved
-        expanded.extend(values)
-    if name in {"cd", "pushd"}:
-        operands = [word for word in expanded[1:] if word not in {"--", "-P", "-L"}]
-        return gate._literal_directory(operands[0], cwd) if len(operands) == 1 and not unknown else None
-    if name in gate._SHELLS or name == "eval":
-        text = (" ".join(expanded[1:]) if name == "eval" else
-                next((expanded[i + 1] for i, word in enumerate(expanded[:-1])
-                      if i and gate._SHELL_COMMAND_FLAGS.match(word)), body))
-        if text is not None:
-            _scan_text(scan, text, here, depth + 1)
-        return cwd
-    if _INTERPRETER.match(name):
-        code = [expanded[i + 1] for i, word in enumerate(expanded[:-1])
-                if i and (_CODE_FLAG.match(word) or (name == "php" and word == "-r"))]
-        if body is not None:
-            code.append(body)
-        arguments = gate._command_paths(shlex.join([w for w in expanded[1:] if w not in code]), here)
-        for text in code:
-            _code_writes(scan, text, here, arguments)
-        if any(re.match(r"-[a-z]*i", word) for word in expanded[1:]) and name in {"perl", "ruby"}:
-            # Edits the files it is given, in place.
-            for path in gate._command_paths(shlex.join(expanded[1:]), here):
-                scan.target(path)
-        if code:
-            return cwd
-    if name == "apply_patch":
-        for path in gate.patch_paths(body or " ".join(expanded)):
-            scan.target(path if os.path.isabs(path) else os.path.join(here, path))
-        return cwd
-    known = _written_by_reader(name, expanded[1:], body if body is not None else fed)
-    if known is not None:
-        written, unclear = known
-        for value in written:
-            for path in gate._command_paths(shlex.quote(value), here):
-                scan.target(path)
-        scan.unknown |= unclear or bool(written and (unknown or cwd is None))
-        return cwd
-    reads_only = _reads_only(name, expanded)
-    if reads_only is None:
-        reads_only = not gate._simple_shell_writes(expanded)
-    if reads_only:
-        return cwd
-    scan.unknown |= unknown or cwd is None
-    command = shlex.join(expanded)
-    if (written := _known_target(name, expanded)) is not None:
-        for path in gate._command_paths(shlex.quote(written), here):
-            scan.target(path, name == "rsync")
-        return cwd
-    if name == "git":
-        for path, tree in _git_targets(expanded, here):
-            scan.target(path, tree)
-    targets = None if name == "find" else gate._shell_write_targets(command, here)
-    if targets is None:
-        # The program writes, but which operand it writes is unclear.
-        tree = bool(gate._TREE_VERBS.search(command))
-        targets = [(path, tree) for path in gate._command_paths(command, here)]
-    for path, tree in targets:
-        scan.target(path, tree)
-    return cwd
+            waiting.extend(value[:found.start()] + part + value[found.end():] for part in found[1].split(","))
+    return done
 
 
-def _scan_text(scan: _Scan, text: str, cwd: str, depth: int = 0) -> None:
-    if depth > _MAX_DEPTH:
-        scan.unknown = True
-        return
-    bodies: list[str] = []
+class _Places:
+    """The protected files, and the questions asked about them."""
 
-    def keep_body(match: re.Match) -> str:
-        body = match["body"]
-        if not match["quote"] and not match["slash"]:
-            # An unquoted body runs its own substitutions.
-            for inner in _SUBSTITUTION.finditer(match["body"]):
-                _scan_text(scan, inner[1] or inner[2] or "", cwd, depth + 1)
-            for name, value in re.findall(r"(?m)(?:^|[;&]\s*)([A-Za-z_]\w*)=([^\s;&$`]+)", text[:match.start()]):
-                # The shell fills in its variables before the program reads this.
-                body = re.sub(rf"\$(?:{name}\b|\{{{name}\}})", lambda _: value.strip("'\""), body)
-        bodies.append(body)
-        return f" <<< {len(bodies) - 1} {match['rest']}"
+    def __init__(self, protected: tuple[str, ...]):
+        self.home = os.path.expanduser("~")
+        self.roots = {self.real(root): root for root in protected}
+        self.folders = {os.path.dirname(real): root for real, root in self.roots.items()}
+        own = self.real(self.home).rstrip("/") + "/."
+        for real, root in self.roots.items():
+            if real.startswith(own):
+                self.folders.setdefault(own + real[len(own):].split("/")[0], root)
 
-    def keep_quotes(match: re.Match) -> str:
-        found = match[0]
-        if found[0] == "'":
-            return found.translate(_LITERAL)
-        if found[0] == '"':
-            return re.sub(r"\\([$`])", lambda escaped: escaped[1].translate(_LITERAL), found)
+    @staticmethod
+    def real(path: str) -> str:
+        path = os.path.realpath(path).replace("\\", "/") if os.name == "nt" else os.path.realpath(path)
+        return path.casefold() if os.name == "nt" or sys.platform == "darwin" else path
+
+    def full(self, word: str, cwd: str | None) -> list[str]:
+        """The paths ``word`` may stand for: itself, or an option's value."""
+        values = [] if word.startswith("-") else [word]
+        if "=" in word:
+            values.append(word.partition("=")[2])
+        if re.match(r"-\w.", word):
+            values.append(word[2:])
+        found = []
+        for value in values:
+            for path in _braces(value):
+                path = self.home + path[1:] if path == "~" or path.startswith(("~/", "~\\")) else path
+                if path and not path.startswith(UNKNOWN) and (cwd or os.path.isabs(path)):
+                    found.append(os.path.join(cwd or os.sep, path))
         return found
 
-    text = _QUOTED.sub(keep_quotes, _HEREDOC.sub(keep_body, text.replace("\\\n", " ")))
-    for _ in range(_MAX_DEPTH):
-        inner = [match[1] or match[2] or "" for match in _SUBSTITUTION.finditer(text)]
-        if not inner:
-            break
-        for command in inner:
-            _scan_text(scan, command, cwd, depth + 1)
-        text = _SUBSTITUTION.sub("$_", text)
-    text = _NULL_SINK.sub(" ", text)
-    words: list[str] = []
-    redirects: list[tuple[str, str]] = []
-    pending = ""
-    body: str | None = None
-    current: str | None = os.path.realpath(cwd)
-    fed: str | None = ""
+    def match(self, path: str, tree: bool) -> str | None:
+        """The protected file that ``path`` is, is inside or, for ``tree``, holds."""
+        if not re.search(r"[*?\[" + UNKNOWN + "]", path):
+            real = self.real(path)
+            for root in self.roots:
+                if real == root or real.startswith(root + "/") or (tree and root.startswith(real.rstrip("/") + "/")):
+                    return self.roots[root]
+            return None
+        parts = os.path.normpath(path).replace("\\", "/").split("/")
+        first = next((n for n, part in enumerate(parts) if re.search(r"[*?\[" + UNKNOWN + "]", part)), len(parts))
+        start = self.real("/".join(parts[:first]) or "/").rstrip("/").split("/")
+        wanted = start + [part.replace(UNKNOWN, "*").casefold() for part in parts[first:]]
+        for root in self.roots:
+            names = root.split("/")
+            if (tree or len(wanted) >= len(names)) and all(
+                    fnmatch.fnmatchcase(name.casefold(), part) for name, part in zip(names, wanted)):
+                return self.roots[root]
+        return None
 
-    def finish(pipe: bool = False) -> None:
-        nonlocal words, redirects, pending, body, current, fed
-        printed = " ".join(words[1:]).translate(_RESTORE) if words and words[0] in {"echo", "printf"} else None
-        if words or redirects:
-            scan.segments += 1
-            if scan.segments > _MAX_SEGMENTS:
-                scan.unknown = True
-            else:
-                current = _judge_segment(scan, words, redirects, current, body, depth, fed)
-        words, redirects, pending, body = [], [], "", None
-        fed = (None if printed is None or "$" in printed or "`" in printed else printed) if pipe else ""
+    def named(self, word: str, cwd: str | None, tree: bool = False) -> str | None:
+        return next((root for path in self.full(word, cwd) if (root := self.match(path, tree))), None)
 
-    end = 0
-    comment = False
-    for match in gate._SHELL_TOKEN.finditer(text):
-        gap = text[end:match.start()]
-        end = match.end()
-        raw = match.group()
-        if gap.strip():
-            # An unbalanced quote. What follows cannot be read as commands.
-            scan.unknown = True
-        if raw == "\n":
-            comment = False
-            finish()
-        elif comment:
-            continue
-        elif raw.startswith("#") and (gap or not words):
-            comment = True
-        elif re.fullmatch(r"[;&|<>()]+", raw):
-            if raw == "<<<":
-                pending = "<<<"
-            elif "<" in raw or ">" in raw:
-                if words and words[-1].isdigit() and not gap:
-                    words.pop()
-                pending = raw.strip("();|&") or raw
-            else:
-                finish(raw in {"|", "|&"})
-        else:
-            decoded = gate._shell_words(raw)
-            if len(decoded) != 1:
-                scan.unknown = True
+    def beside(self, word: str, cwd: str | None) -> str | None:
+        """The protected file in the folder ``word`` names."""
+        return next((self.folders[real] for path in self.full(word, cwd)
+                     if (real := self.real(path)) in self.folders), None)
+
+
+# --- The rule ----------------------------------------------------------------
+
+class _Judge:
+    def __init__(self, text: str, cwd: str, protected: tuple[str, ...], depth: int = 0):
+        self.places, self.protected = _Places(protected), protected
+        self.text, self.depth = text, depth
+        self.shell = _Shell(text, cwd, depth)
+        self.shell.read()
+        self.unsure = self.shell.unreadable
+
+    def verdict(self) -> str | None:
+        """The protected file the command may change, if any."""
+        for command in self.shell.commands:
+            if root := self.changed(command):
+                return root
+        return self.anywhere() if self.unsure else None
+
+    def anywhere(self) -> str | None:
+        """A protected file, or the folder it is in, named anywhere in the command."""
+        if found := mentioned(self.text, self.protected):
+            return found[0]
+        for command in self.shell.commands:
+            if command.cwd and (root := self.places.beside(".", command.cwd) or self.places.named(".", command.cwd)):
+                return root
+            for word in [*command.words, *command.outputs][:5000]:
+                if root := self.places.named(word, command.cwd) or self.places.beside(word, command.cwd):
+                    return root
+        return None
+
+    def any_named(self, words: list[str], cwd: str | None, tree: bool = False) -> str | None:
+        """The first protected file among ``words``. Notes a word that cannot be read."""
+        self.unsure |= any(word.startswith(UNKNOWN) or (cwd is None and not word.startswith("-")) for word in words)
+        return next((root for word in words if (root := self.places.named(word, cwd, tree))), None)
+
+    def inside(self, text: str, cwd: str | None) -> str | None:
+        """Judge shell text that a command runs."""
+        if self.depth > 5:
+            self.unsure = True
+            return None
+        judge = _Judge(text, cwd or os.sep, self.protected, self.depth + 1)
+        found = judge.verdict()
+        self.unsure |= judge.unsure or cwd is None
+        return found
+
+    def changed(self, command: _Command) -> str | None:
+        cwd, words, fed = command.cwd, command.words, command.fed
+        outputs = [word for word in command.outputs if not word.startswith("/dev/")]
+        if root := self.any_named(outputs, cwd):
+            return root
+        if not words:
+            return None
+        name = gate._program_name(words[0]).lower()
+        while name in _WRAPPERS and len(words) > 1:
+            self.piped = name == "xargs"
+            rest = [word for word in words[1:] if not word.startswith("-") and not _ASSIGNMENT.match(word)
+                    and not re.fullmatch(r"[\d.]+[smhd]?|\{\}", word)]
+            if not rest:
+                return None
+            # An option's value may come first, so look for a program by name.
+            program = next((word for word in rest if gate._program_name(word).lower() in _KNOWN | _WRAPPERS
+                            or _INTERPRETER.match(gate._program_name(word).lower())), rest[0])
+            before = words[1:words.index(program)]
+            words = words[words.index(program):]
+            if program_folder := next((word for word in before if self.places.beside(word, cwd)
+                                       or self.places.named(word, cwd)), None):
+                cwd = (self.places.full(program_folder, cwd) or [cwd])[-1]
+            if name == "xargs":
+                words = [*words, UNKNOWN]
+            name = gate._program_name(words[0]).lower()
+        args = words[1:]
+        operands = [word for word in args if not word.startswith("-") or word == "-"]
+        if name in gate._SHELLS or name in {"eval", "source", "."}:
+            return self.runs_shell(name, args, operands, fed, cwd)
+        if _INTERPRETER.match(name):
+            return self.runs_code(name, args, operands, fed, cwd)
+        special = getattr(self, "_" + {"gawk": "awk", "gsed": "sed", "bsdtar": "tar"}.get(name, name), None)
+        if special is not None:
+            return special(args, operands, fed, cwd)
+        if name == "apply_patch":
+            return self.any_named(gate.patch_paths(fed or " ".join(args)), cwd)
+        if name in _READERS or "/" in words[0] or "\\" in words[0] or name.startswith("agent-bridge"):
+            return None                         # a script may do anything; see the module's note
+        if name in _COPIERS:
+            return self.copies(name, args, operands, cwd)
+        # It changes files, or is not known to only read.
+        folders = [cwd, *(path for word in args[:200] if self.places.named(word, cwd, True)
+                          for path in self.places.full(word, cwd))] if name not in _TREE else [cwd]
+        for folder in folders[:20]:
+            if root := self.any_named(args, folder, name in _TREE):
+                return root
+        return self.lands_in(operands, cwd) if name == "mv" else None
+
+    def runs_shell(self, name: str, args: list[str], operands: list[str], fed: str | None,
+                   cwd: str | None) -> str | None:
+        if name in {"source", "."}:
+            return None
+        text = " ".join(args) if name == "eval" else next(
+            (args[n + 1] for n, word in enumerate(args[:-1]) if gate._SHELL_COMMAND_FLAGS.match(word)), None)
+        if text is None:
+            if [word for word in operands if word != "-"]:
+                return None                     # it runs a script
+            text = fed
+        if text is None:
+            self.unsure = True
+            return None
+        self.unsure |= UNKNOWN in text
+        return self.inside(text, cwd)
+
+    def runs_code(self, name: str, args: list[str], operands: list[str], fed: str | None,
+                  cwd: str | None) -> str | None:
+        if name in {"perl", "ruby"} and any(re.match(r"-[a-z]*i", word) for word in args):
+            return self.any_named(args, cwd)    # edits the files it is given
+        code = [args[n + 1] for n, word in enumerate(args[:-1])
+                if _CODE_FLAG.match(word) or (name == "php" and word == "-r")]
+        if not code:
+            if "-m" in args or [word for word in operands if word != "-"]:
+                return None                     # it runs a script
+            if fed is None:
+                self.unsure = True
+                return None
+            code = [fed]
+        for text in code:
+            if not _CODE_WRITES.search(text) and not _SQL_WRITES.search(text):
                 continue
-            if pending == "<<<":
-                index = int(decoded[0]) if re.fullmatch(r"[0-9]{1,9}", decoded[0]) else len(bodies)
-                body = bodies[index] if index < len(bodies) else decoded[0].translate(_RESTORE)
-            elif pending:
-                redirects.append((pending, decoded[0]))
-            else:
-                words.append(decoded[0])
-            pending = ""
-    if text[end:].strip():
-        scan.unknown = True
-    finish()
+            # It changes something. What it only opens for reading is not that.
+            left = _CODE_READS.sub("", text)
+            if found := mentioned(left, self.protected, text):
+                return found[0]
+            for value in _CODE_STRING.findall(left)[:2000]:
+                if root := self.places.named(value, cwd):
+                    return root
+            self.unsure |= UNKNOWN in text or cwd is None or bool(_CODE_OUTSIDE.search(text))
+        return None
+
+    def lands_in(self, operands: list[str], cwd: str | None) -> str | None:
+        """A copy or move into a folder writes a file with the source's name."""
+        for source in operands[:-1]:
+            base = os.path.basename(source.rstrip("/")) if not source.endswith(("/", "/.")) else "*"
+            for folder in self.places.full(operands[-1], cwd):
+                if root := self.places.match(os.path.join(folder, "*" if base in {"", "."} else base), False):
+                    return root
+        return None
+
+    def copies(self, name: str, args: list[str], operands: list[str], cwd: str | None) -> str | None:
+        for n, word in enumerate(args):
+            if word in {"-t", "--target-directory"} and n + 1 < len(args):
+                operands = [other for other in operands if other != args[n + 1]] + [args[n + 1]]
+            elif word.startswith("--target-directory="):
+                operands = [*operands, word.partition("=")[2]]
+        if any(word.startswith("--remove-source") for word in args):
+            return self.any_named(args, cwd)
+        logs = [word for word in args if word.startswith("--log-file")]
+        clears = any(word.startswith("--del") for word in args)
+        return self.any_named([*operands[-1:], *logs], cwd, clears) or self.lands_in(operands, cwd)
+
+    # One method for each program that reads or writes depending on its options.
+
+    def _git(self, args: list[str], operands: list[str], fed: str | None, cwd: str | None) -> str | None:
+        while args and args[0].startswith("-"):
+            if args[0] in {"-C", "-c", "--git-dir", "--work-tree"} and len(args) > 1:
+                if args[0] == "-C":
+                    cwd = (self.places.full(args[1], cwd) or [None])[0]
+                args = args[1:]
+            elif args[0].startswith("-C"):
+                cwd = (self.places.full(args[0][2:], cwd) or [None])[0]
+            args = args[1:]
+        if args and args[0] not in _GIT_READS and (root := self.any_named(["."], cwd)):
+            return root                         # a repository inside a protected folder
+        if not args or args[0] not in {"rm", "mv", "restore", "clean", "checkout", "init", "clone", "worktree"}:
+            return None
+        named = [word for word in args[1:] if not word.startswith("-")]
+        if args[0] == "checkout":
+            named = args[args.index("--") + 1:] if "--" in args else []
+        return self.any_named(named or (["."] if args[0] == "clean" else []), cwd, True)
+
+    def _find(self, args: list[str], operands: list[str], fed: str | None, cwd: str | None) -> str | None:
+        first = next((n for n, word in enumerate(args) if word.startswith("-") and len(word) > 2), len(args))
+        places = [word for word in args[:first] if not word.startswith("-")] or ["."]
+        changes = "-delete" in args
+        for n, word in enumerate(args[:-1]):
+            if word in {"-exec", "-execdir", "-ok", "-okdir"}:
+                changes |= gate._program_name(args[n + 1]).lower() not in _READERS
+            elif word in {"-fprint", "-fprintf", "-fls"} and (root := self.any_named([args[n + 1]], cwd)):
+                return root
+        return self.any_named(places, cwd, True) if changes else None
+
+    def _sed(self, args: list[str], operands: list[str], fed: str | None, cwd: str | None) -> str | None:
+        if any(re.match(r"-[a-zA-Z]*i|--in-place", word) for word in args):
+            return self.any_named(operands, cwd)
+        scripts = [re.sub(r"^(?:-n?e|--expression=)", "", word) for word in args]
+        return self.any_named([path for text in scripts for path in _SED_WRITES.findall(text)], cwd)
+
+    def _awk(self, args: list[str], operands: list[str], fed: str | None, cwd: str | None) -> str | None:
+        writes = [found for word in args for found in _AWK_WRITES.finditer(word)]
+        self.unsure |= any(not found[1] for found in writes)
+        return self.any_named([found[1] for found in writes if found[1]], cwd)
+
+    def _sort(self, args: list[str], operands: list[str], fed: str | None, cwd: str | None) -> str | None:
+        files = [args[n + 1] for n, word in enumerate(args[:-1]) if word in {"-o", "--output"}]
+        return self.any_named(files + [word for word in args if re.match(r"-o.|--output=", word)], cwd)
+
+    def _uniq(self, args: list[str], operands: list[str], fed: str | None, cwd: str | None) -> str | None:
+        return self.any_named(operands[1:], cwd)
+
+    def _patch(self, args: list[str], operands: list[str], fed: str | None, cwd: str | None) -> str | None:
+        # The file after -i is only read. It changes files in the folder after -d.
+        kept = [word for n, word in enumerate(args) if not n or args[n - 1] not in {"-i", "--input"}]
+        into = [word for n, word in enumerate(args) if n and args[n - 1] in {"-d", "--directory"}]
+        return self.any_named([*kept, *(into or ["."])], cwd)
+
+    def _plutil(self, args: list[str], operands: list[str], fed: str | None, cwd: str | None) -> str | None:
+        return None if {"-p", "-lint", "-extract"} & set(args) else self.any_named(args, cwd)
+
+    def _dd(self, args: list[str], operands: list[str], fed: str | None, cwd: str | None) -> str | None:
+        return self.any_named([word for word in args if not word.startswith("if=")], cwd)
+
+    def _sqlite3(self, args: list[str], operands: list[str], fed: str | None, cwd: str | None) -> str | None:
+        text = " ".join(args)
+        if root := self.any_named(_SQL_OUTPUT.findall(text + " " + (fed or "")), cwd):
+            return root
+        if "-readonly" in args or "mode=ro" in text:
+            return None
+        files = [word for word in args if not re.search(r"\s", word) or self.places.named(word, cwd)]
+        whole = text + "\n" + (fed or "")
+        if ("-init" in args or (fed is None and len(operands) < 2) or _SQL_WRITES.search(whole)
+                or _SQL_COMMANDS.search(whole)):
+            return self.any_named(files, cwd)
+        return None
+
+    def _tar(self, args: list[str], operands: list[str], fed: str | None, cwd: str | None) -> str | None:
+        mode = "".join(word.lstrip("-") for word in args[:1]) if args and not args[0].startswith("--") else ""
+        if "--list" in args or "t" in mode:
+            return None
+        if "--remove-files" in args:
+            return self.any_named(args, cwd)
+        if "--create" in args or "c" in mode:
+            archive = [args[n + 1] for n, word in enumerate(args[:-1])
+                       if word == "--file" or (not n and "f" in mode) or re.fullmatch(r"-\w*f", word)]
+            return self.any_named(archive[:1] + [word for word in args if word.startswith("--file=")], cwd)
+        return self.unpacks(args, cwd)
+
+    def _zip(self, args: list[str], operands: list[str], fed: str | None, cwd: str | None) -> str | None:
+        moves = any(re.match(r"-[a-zA-Z]*m|--move", word) for word in args)
+        return self.any_named(args if moves else operands[:1], cwd, moves)
+
+    def _unzip(self, args: list[str], operands: list[str], fed: str | None, cwd: str | None) -> str | None:
+        return None if {"-l", "-t", "-p", "-Z"} & set(args) else self.unpacks(args, cwd)
+
+    def unpacks(self, args: list[str], cwd: str | None) -> str | None:
+        """An archive may hold any name, so its folder is what counts."""
+        into = [args[n + 1] for n, word in enumerate(args[:-1]) if word in {"-C", "-d", "--directory"}]
+        into += [word for word in args if word.startswith("--directory=")]
+        for folder in into or ["."]:
+            if root := self.any_named([folder], cwd) or self.places.beside(folder, cwd):
+                return root
+        return None
 
 
 def shell_hits(command: str, cwd: str, protected: tuple[str, ...]) -> list[tuple[str, str]]:
-    """``(path, protected file)`` for each protected file ``command`` would write."""
-    scan = _Scan(protected)
-    command = command.replace("\0", "")
-    _scan_text(scan, command, cwd)
-    if not scan.hits and scan.unknown:
-        # Something is written that cannot be worked out. Refuse only if a
-        # protected file is named in the same command.
-        return _names_protected(command, protected, cwd)
-    return scan.hits
+    """The protected file ``command`` names and does not plainly just read."""
+    root = _Judge(command.replace("\0", ""), cwd, protected).verdict()
+    return [(root, root)] if root else []
 
 
 def edit_hits(paths: list[str], protected: tuple[str, ...]) -> list[tuple[str, str]]:
@@ -522,4 +719,4 @@ def edit_hits(paths: list[str], protected: tuple[str, ...]) -> list[tuple[str, s
 def as_written(path: str, cwd: str) -> str:
     """An edit tool's path as the tool may read it: ``~`` or a stray space first."""
     tail = path[len(cwd):].lstrip("/\\").strip() if path.startswith(cwd) else path.strip()
-    return os.path.expanduser(tail) if tail.startswith("~") or os.path.isabs(tail) else path
+    return os.path.join(cwd, os.path.expanduser(tail))

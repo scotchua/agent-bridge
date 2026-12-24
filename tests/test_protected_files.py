@@ -166,6 +166,61 @@ class Commands(Case):
             with self.subTest(command=command[:120]):
                 self.assertEqual(self.shell(command).code, "gate_state_protected")
 
+    def test_writes_an_outside_review_found_a_way_past(self):
+        state, home, base = self.state.as_posix(), self.home.as_posix(), self.base.as_posix()
+        settings, database = f"{home}/.claude/settings.json", f"{base}/capacity.sqlite3"
+        for command in (
+                f"# don't stop\nrm {settings}\n# it's done", f"echo a # don't\nrm {settings} # can't",
+                "rm -f ~/.claude/*.json", f"rm -f {database}*", "rm ~/.codex/{hooks.json,config.toml}",
+                f"rm {home}/.claude/settings.jso?", f"rm {home}/.cl*/settings.json", f"rm -rf {base}/sta*",
+                f"sqlite3 -cmd '.timeout 5' {database} 'delete from stages'",
+                f"sqlite3 -separator , {database} 'delete from stages'",
+                f"sqlite3 -init fix.sql {database} 'select 1'", f"sqlite3 {database} '.read fix.sql'",
+                f"echo 'rm {settings}' | sh", f"cat x.sh | bash; ls {settings}",
+                f"echo {settings} | xargs python3 -c \"import sys; open(sys.argv[1], 'w')\"",
+                f"python3 -c \"from pathlib import Path; Path('x').replace(Path('{settings}'))\"",
+                f"python3 -c \"from pathlib import Path; Path('x').replace(Path.home() / '.claude' / 'settings.json')\"",
+                "cd && rm .claude/settings.json", "cd ~ && rm .claude/settings.json", f"(cd /tmp); cd {state} && rm a",
+                f"sed -e'w {settings}' in.txt", f"sed --expression='w {settings}' in.txt",
+                f"sed -n '$w {settings}' in.txt", f"sed 's/a/b/gw {settings}' in.txt",
+                f"sed -i 's:a:b:' {settings}", f"git -C{home} rm .claude/settings.json",
+                f"env --chdir={state} rm a", f"env -C{state} rm a", f"git -C {state} init", f"git init {state}/x",
+                f"cp settings.json {home}/.claude/", f"mv settings.json {home}/.claude", f"cp -t {home}/.claude settings.json",
+                f"cat <<EOF > {settings}\nit's $(date)\nEOF", f"cat <<'A' <<'B' > {settings}\n1\nA\n2\nB",
+                f"case x in x) rm {settings};; esac", f"f() {{ rm {settings}; }}; f", f"x=(a b); rm {settings}",
+                f"echo $((1+2)); rm {settings}", f"if [[ -f {settings} ]]; then rm {settings}; fi",
+                f"diff <(rm {settings}) b", f"rm \\\n  {settings}", f"unzip x.zip -d {home}/.claude",
+                f"patch {settings} < fix.patch", f"some-new-tool {settings}", f"zip -rm b.zip {state}"):
+            with self.subTest(command=command):
+                self.assertEqual(self.shell(command).code, "gate_state_protected")
+
+    def test_reads_an_outside_review_found_refused(self):
+        state, home, base = self.state.as_posix(), self.home.as_posix(), self.base.as_posix()
+        settings, database = f"{home}/.claude/settings.json", f"{base}/capacity.sqlite3"
+        for command in (
+                f"cat {settings} # not $(rm {settings})", f"# rm {settings}\nls",
+                f"python3 -c \"import sqlite3; sqlite3.connect('{database}').execute('select 1')\"",
+                f"awk '{{print ($1 > 5)}}' {state}/a", f"awk '{{if ($1 > 5) print $2}}' {state}/a",
+                f"find {state} -name '*.json' -exec grep -l x {{}} +", f"find {state} -type f | head",
+                f"ls ~/.claude/*.json", f"cp ~/.claude/*.json backup/", f"cat {state}/a; X=$(mktemp -d); touch $X/a",
+                f"du -sh {state}", f"patch -d src -p1 -i {state}/changes.patch", f"wc -l < {settings}",
+                f"python3 -c \"print(open('{settings}').read())\" > out.txt", f"diff <(cat {settings}) b.json",
+                f"python3 - <<'PY'\nwith open('{settings}', encoding='utf-8') as f:\n    d = f.read()\n"
+                "open('copy.json', 'w').write(d)\nPY",
+                f"cd {state} && ls && cat a", f"(cd {state} && cat a) && rm b", f"jq -r .a {settings} | tee out.txt",
+                f"sqlite3 -readonly {database} 'select * from stages'", f"tar -tf {state}/a.tar", f"zip -r b.zip {state}"):
+            for client in gate.CLIENTS:
+                with self.subTest(client=client, command=command):
+                    self.assertTrue(self.shell(command, client).allowed)
+
+    def test_the_folder_a_tool_is_told_to_use_counts(self):
+        for client, key in (("codex", "workdir"), ("gemini", "Cwd"), ("gemini", "dir_path")):
+            tool, field = SHELL[client]
+            for folder, allowed in ((str(self.home / ".claude"), False), (str(self.repo), True)):
+                decision = gate.judge_protected_files(
+                    client, tool, {field: "rm settings.json", key: folder}, str(self.repo), self.protected)
+                self.assertEqual(decision.allowed, allowed, (client, key, folder))
+
     def test_commands_that_only_mention_a_protected_file(self):
         settings, database = (path.as_posix() for path in (self.home / ".claude" / "settings.json",
                                                           self.base / "capacity.sqlite3"))
@@ -223,7 +278,14 @@ class Commands(Case):
         self.shell("echo " + "0" * 100_000)
         self.shell("python3 -c 'x = \"" + "a/" * 40_000 + " \"; open(\"out\", \"w\")'", cwd=self.home)
         self.shell("python3 - <<'PY'\n" + "open(" * 5_000 + "\nPY")
-        self.assertLess(time.monotonic() - start, 6)
+        self.shell("python3 - <<'PY'\n" + "p = home + 'x'\nopen(p, 'w').write('y')\n" * 20_000 + "PY")
+        for text in ("cat << x " * 10_000, "$(" * 5_000, "`" * 9_999, "(" * 5_000, "a{b,c}" * 2_000, "rm " + "x* " * 5_000,
+                     "'" + "\"" * 9_999, "sed s/a/" + "w " * 20_000, "awk 'print " + "(" * 20_000, "x=y " * 20_000):
+            with self.subTest(text=text[:20]):
+                begun = time.monotonic()
+                self.shell(text)
+                self.assertLess(time.monotonic() - begun, 2)
+        self.assertLess(time.monotonic() - start, 15)
 
 
 class TheHook(Case):
