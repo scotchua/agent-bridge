@@ -24,8 +24,8 @@ SECURITY_BIN = '/usr/bin/security'
 def check_shared_folders(folders):
     """The operator's list of folders a Claude wake may read and share."""
     if not isinstance(folders, (list, tuple)) or not all(
-            isinstance(f, str) and os.path.isabs(f) and f != '/' and os.path.normpath(f) == f
-            and not any(c in f for c in '\\"\n\r\x00') for f in folders):
+            isinstance(f, str) and os.path.isabs(f) and os.path.dirname(f) != f and os.path.normpath(f) == f
+            and not any(c in f for c in ('"\n\r\x00' if os.sep == '\\' else '\\"\n\r\x00')) for f in folders):
         raise ValueError('Shared folders must be a list of absolute folder paths')
     for folder in folders:
         if os.path.exists(folder) and (os.path.realpath(folder) != folder or not os.path.isdir(folder)):

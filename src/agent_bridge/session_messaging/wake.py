@@ -185,7 +185,7 @@ class WakeCoordinator:
         resources = ExitStack()
         prepared = None
         size = None
-        stamp, requeued, counted = None, False, False
+        stamp, requeued, counted, unasked = None, False, False, False
         handle = None  # a started process that wait() does not own yet
         watch_done, watcher = threading.Event(), None
         try:
@@ -358,7 +358,11 @@ class WakeCoordinator:
                 for usage in usages:
                     self.ledger.record_call(wake_id, target.provider, usage)
             elif not self.ledger.has_calls(wake_id):
-                self.ledger.record_call(wake_id, target.provider, None)
+                # The filter is the only way to a model and has closed. If no
+                # call ever reached its last step, no model got the message:
+                # Claude's sign-in may have expired, which a wake cannot renew.
+                unasked = adapter_outcome != 'reply_posted' and wake_id not in self.ledger.asked
+                self.ledger.record_call(wake_id, target.provider, (0, 0) if unasked else None)
             run_started = False
             with self._wake_lock(wake_id):
                 # S1R-3 (new approach): the single reply gate, after usage is
@@ -375,6 +379,10 @@ class WakeCoordinator:
                         reply_id, outcome = result, 'reply_posted'
                 elif adapter_outcome in ('reply_failed', 'cancelled', 'timed_out', 'tool_denied'):
                     outcome = adapter_outcome
+                unasked = unasked and outcome in ('reply_failed', 'timed_out')
+                if unasked:
+                    requeued = self.messages.unmark(message_id, target_session_id, stamp)
+                    self.audit.append('wake_refuse', hashlib.sha256(wake_id.encode()).hexdigest(), 'no_model_call')
         except TimeoutError:
             outcome = 'timed_out'
         except Exception:
@@ -400,8 +408,9 @@ class WakeCoordinator:
             except Exception:
                 pass
             try:
-                # Only a start uses up a wake; a failed launch is retried.
-                if counted and not self.lifecycle.was_started(wake_id):
+                # Only a start uses up a wake; a failed launch is retried, and
+                # so is a run that never asked for a model call.
+                if counted and (unasked or not self.lifecycle.was_started(wake_id)):
                     self.caps.release(thread_id, target_session_id)
             except Exception:
                 pass
@@ -409,6 +418,7 @@ class WakeCoordinator:
                 # U5-1: the run did not return, so its usage is unknown.
                 self.ledger.record_call(wake_id, target.provider, None)
             self.ledger.finish_wake(wake_id, target_session_id)
+            self.ledger.asked.discard(wake_id)
             try:
                 # Last, since missing usage may just have stopped the session.
                 self._hold_if_stopped(message_id, target_session_id)

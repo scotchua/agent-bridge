@@ -1,14 +1,19 @@
 """Persistent operator switches; only trusted callers inject approval verification."""
 import hashlib
-import sqlite3
 from pathlib import Path
+
+from . import database
 
 
 class Switches:
     def __init__(self, path, audit, *, approval_verifier=lambda reference: False):
         self.path, self.audit, self.approval_verifier = Path(path), audit, approval_verifier
+        # callable(session) -> whether the operator's folder list lets a session
+        # be woken, or None when the list says nothing about it and only its own
+        # switch counts. A session shut off stays off either way.
+        self.folder_rule = lambda session: None
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             db.execute("CREATE TABLE IF NOT EXISTS switches (scope TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(typeof(enabled) = 'integer' AND enabled IN (0, 1)))")
 
     def _set(self, scope, enabled, approval_reference):
@@ -16,7 +21,7 @@ class Switches:
             raise ValueError('Expected boolean')
         if enabled and (not approval_reference or not self.approval_verifier(approval_reference)):
             raise ValueError('Verified approval required')
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
             old = db.execute('SELECT enabled FROM switches WHERE scope=?', (scope,)).fetchone()
             changed = (old is None or type(old[0]) is not int or old[0] not in (0, 1) or bool(old[0]) != enabled)
@@ -34,13 +39,18 @@ class Switches:
         self._set('session:' + session, enabled, approval_reference)
 
     def global_enabled(self):
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             row = db.execute("SELECT enabled FROM switches WHERE scope='global'").fetchone()
         return bool(row and type(row[0]) is int and row[0] == 1)
 
     def is_enabled(self, session):
         if not isinstance(session, str) or not session:
             return False
-        with sqlite3.connect(self.path) as db:
+        with database.connect(self.path) as db:
             rows = dict(db.execute('SELECT scope, enabled FROM switches WHERE scope IN (?, ?)', ('global', 'session:' + session)))
-        return all(type(rows.get(key)) is int and rows[key] == 1 for key in ('global', 'session:' + session))
+        on = lambda key: type(rows.get(key)) is int and rows[key] == 1
+        own = 'session:' + session
+        if not on('global') or (own in rows and not on(own)):
+            return False
+        ruling = self.folder_rule(session)
+        return on(own) if ruling is None else ruling is True

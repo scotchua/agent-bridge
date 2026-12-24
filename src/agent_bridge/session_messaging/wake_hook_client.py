@@ -4,6 +4,7 @@ import os
 import re
 import socket
 import sys
+import time
 
 
 HOOKS = ('delegation_gate', 'approval_receipt')
@@ -11,7 +12,33 @@ CLAUDE_READ_TOOLS = frozenset({'Read', 'Grep', 'Glob'})
 MAX_INPUT = 1024 * 1024
 
 
+def _pipe(path):
+    """Windows: a file object for the private pipe, open for both directions.
+    Claude's own time limit ends a call that waits too long."""
+    import _winapi
+    import msvcrt
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            # Read and write only; the other end may never act as us.
+            handle = _winapi.CreateFile(path, 0x0012019B, 0, 0, _winapi.OPEN_EXISTING, 0x00110000, 0)
+            return open(msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY), 'r+b', buffering=0)
+        except OSError as exc:
+            if exc.winerror != 231 or time.monotonic() >= deadline:  # busy
+                raise
+        time.sleep(0.01)
+
+
 def report(path, message):
+    if sys.platform == 'win32':
+        with _pipe(path) as conn:
+            conn.write(json.dumps(message, separators=(',', ':')).encode('ascii') + b'\n')
+            answer = b''
+            while chunk := conn.read(32 - len(answer)):
+                answer += chunk
+                if answer.endswith(b'\n'):
+                    break
+            return answer == b'{"ok":true}\n'
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(0.5)
         conn.connect(path)
@@ -23,15 +50,38 @@ def report(path, message):
 def _shared(value, cwd, shared):
     if not isinstance(value, str) or not value or not isinstance(cwd, str) or not os.path.isabs(cwd):
         return False
-    path = os.path.realpath(os.path.join(cwd, value))
+    path = _real(os.path.join(cwd, value))
     # A file that has taken a shared folder's place is not the folder.
-    return any((path == folder or path.startswith(folder + '/')) and os.path.isdir(folder) for folder in shared)
+    return path is not None and any(
+        (path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)) and os.path.isdir(folder)
+        for folder in map(os.path.normcase, shared))
+
+
+def _real(path):
+    """Where a path really leads, or None when that cannot be told."""
+    if sys.platform != 'win32':
+        return os.path.realpath(path)
+    # Not strict, Windows would hand back a path whose link it may not follow.
+    path, missing = os.path.abspath(path), []
+    while True:
+        try:
+            return os.path.normcase(os.path.join(os.path.realpath(path, strict=True), *reversed(missing)))
+        except FileNotFoundError:
+            above, name = os.path.split(path)
+            if not name or os.path.lexists(path):  # a link to nowhere
+                return None
+            missing.append(name)
+            path = above
+        except OSError:
+            return None
 
 
 def _confined(pattern):
     # Escapes, braces, brackets and groups can hide an absolute path or a
     # parent folder, and so can wildcards next to a leading dot: refuse all.
+    # A colon names a drive on Windows.
     return (isinstance(pattern, str) and not pattern.startswith(('/', '~'))
+            and not (sys.platform == 'win32' and ':' in pattern)
             and not re.search(r'[\\{\[(]|(?:^|/)[.?][.?*]+(?:/|$)', pattern))
 
 

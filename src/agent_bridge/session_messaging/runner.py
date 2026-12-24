@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import pwd
 import shutil
 import signal
 import sys
@@ -13,13 +12,13 @@ import sysconfig
 from types import MappingProxyType
 import time
 
-from . import tracker
+from . import account, tracker
 from .adapters import launch_env
 from .branches import private_directory
-from .claude_config import verify_real_config
+from .claude_config import signin_files, verify_real_config
 from .egress import PROXY_USER
 from .profile import SECURITY_BIN, SYSTEM_READ_DIRS, sandbox_command, shared_folders
-from .spawn import NotStarted, reap, spawn_wake
+from .spawn import NotStarted, reap, release, spawn_wake
 from .usage import cli_event, parse_cli_stream
 from .wake_hooks import HookReports, hook_socket
 
@@ -80,6 +79,11 @@ class PreparedWake:
     tool_checks: object
     proxy: object
     transcript: Path | None  # Codex's staged history; a Claude wake has none
+    sandbox: object = None  # Windows: the identity the wake runs as; Linux: True
+
+    @property
+    def windows(self):
+        return self.sandbox is not None and sys.platform == 'win32'
 
 
 class UnreportedTool(ValueError):
@@ -153,12 +157,52 @@ class ToolChecks:
                 raise UnreportedTool
 
 
+def identity(system_transport, filter_accounts_usage, policy_identity):
+    """The code, interpreter and filter settings that evidence covers."""
+    digest = hashlib.sha256()
+    digest.update(f'{sys.platform}:{system_transport}'.encode('utf-8'))
+    digest.update(str(filter_accounts_usage).encode('ascii'))
+    digest.update(policy_identity.encode('utf-8'))
+    for name in ('runner.py', 'adapters.py', 'spawn.py', 'tracker.py', 'usage.py', 'profile.py',
+                 'branches.py', 'claude_config.py', 'egress.py', 'wake_hooks.py',
+                 'wake_hook_client.py', 'launcher.py', 'wake.py', 'messages.py',
+                 'screen.py', 'secrets.py', 'broker.py', 'lifecycle.py', 'provenance.py',
+                 'session_store.py', 'providers.py', 'registry.py',
+                 'claude_egress.py', 'install_paths.py', 'safety_check.py', 'check_result.py',
+                 'check_script.py', 'check_probe.py', 'win_process.py', 'win_files.py',
+                 'win_sandbox.py', 'win_inside.py', 'win_pipe.py', 'account.py', 'file_lock.py',
+                 'linux_sandbox.py', 'linux_inside.py','../schema_validate.py'):
+        with (Path(__file__).parent / name).open('rb') as source:
+            digest.update(hashlib.file_digest(source, 'sha256').digest())
+    # The hook's own interpreter decides whether a tool call is checked.
+    with open(account.python(), 'rb') as source:
+        digest.update(hashlib.file_digest(source, 'sha256').digest())
+    return digest.hexdigest()
+
+
+# Telemetry and error reporting are not model calls; the egress filter refuses
+# them, so the wake does not send them at all. An @path in a message would load
+# that file with no tool call, so no hook would see it.
+CLAUDE_QUIET = {'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1', 'DISABLE_TELEMETRY': '1',
+                'DISABLE_ERROR_REPORTING': '1', 'CLAUDE_CODE_DISABLE_ATTACHMENTS': '1'}
+
+
+def _read(fd, size):
+    """BlockingIOError when there is nothing to read yet."""
+    if sys.platform == 'win32':
+        from .win_sandbox import read_available
+        return read_available(fd, size)
+    return os.read(fd, size)
+
+
 class ProcessRunner:
     def __init__(self, tree, *, spawn=spawn_wake, reap=reap, clock=time.monotonic,
                  branches, transcripts, executables, egress, home,
                  hooks=hook_socket, sleep=time.sleep, filter_accounts_usage=False, policy_identity='', audit=None,
-                 kill=os.kill, shared=()):
+                 kill=os.kill, shared=(), grants=None):
         self.kill = kill
+        # Windows: where the lasting read rules on folders are recorded.
+        self.grants = grants
         self.shared = shared  # folders a Claude wake may read and share
         # Set by the launcher: records, right before a process is created,
         # that one may exist from now on.
@@ -175,11 +219,15 @@ class ProcessRunner:
 
     def _protected_paths(self):
         return tuple(self.home / name for name in (
-            '.codex', '.claude', '.claude.json', 'Library/Keychains', '.ssh', '.config'))
+            '.codex', '.claude', '.claude.json', 'Library/Keychains', '.ssh', '.config',
+            'Library/Application Support/Claude', 'AppData/Roaming/Claude'))
 
     def provider_executable(self, launch):
         executable = self.executables.get(launch.provider)
-        resolved = shutil.which(launch.argv[0], path=launch.env.get('PATH', ''))
+        # A Claude wake runs the pinned program itself: a service's PATH does
+        # not name it. Codex's name must still lead to the pinned program.
+        resolved = (executable if launch.provider == 'claude'
+                    else shutil.which(launch.argv[0], path=launch.env.get('PATH', '')))
         if not isinstance(executable, str) or not Path(executable).is_absolute() or not resolved:
             raise ValueError('Wake executable must be pinned')
         executable = Path(executable).resolve(strict=True)
@@ -191,23 +239,9 @@ class ProcessRunner:
         return executable
 
     def provenance_identity(self):
-        digest = hashlib.sha256()
-        system_transport = (self.spawn is spawn_wake and self.reap is reap
-                            and type(self.tree) is tracker.WakeProcessTree)
-        digest.update(f'{sys.platform}:{system_transport}'.encode('utf-8'))
-        digest.update(str(self.filter_accounts_usage).encode('ascii'))
-        digest.update(self.policy_identity.encode('utf-8'))
-        for name in ('runner.py', 'adapters.py', 'spawn.py', 'tracker.py', 'usage.py', 'profile.py',
-                     'branches.py', 'claude_config.py', 'egress.py', 'wake_hooks.py',
-                     'wake_hook_client.py', 'launcher.py', 'wake.py', 'messages.py',
-                     'screen.py', 'secrets.py', 'broker.py', 'lifecycle.py', 'provenance.py',
-                     '../schema_validate.py'):
-            with (Path(__file__).parent / name).open('rb') as source:
-                digest.update(hashlib.file_digest(source, 'sha256').digest())
-        # The hook's own interpreter decides whether a tool call is checked.
-        with open(os.path.realpath(sys.executable), 'rb') as source:
-            digest.update(hashlib.file_digest(source, 'sha256').digest())
-        return digest.hexdigest()
+        return identity(system_transport=(self.spawn is spawn_wake and self.reap is reap
+                                          and type(self.tree) is tracker.WakeProcessTree),
+                        filter_accounts_usage=self.filter_accounts_usage, policy_identity=self.policy_identity)
 
     @contextmanager
     def prepare(self, launch, wake_id):
@@ -227,7 +261,10 @@ class ProcessRunner:
                for path in (*excluded, *(path.resolve() for path in excluded))):
             raise ValueError('Wake session overlaps protected state')
         executable = self.provider_executable(launch)
-        if Path(session.launch_path).resolve() != executable:
+        # A Claude wake is a new process of the pinned program with no resume,
+        # so where the session itself was started is judged at registration
+        # (verified launch paths) and changes nothing about what runs here.
+        if provider == 'codex' and Path(session.launch_path).resolve() != executable:
             raise ValueError('Wake executable does not match the pinned provider')
         transcript = None
         if provider == 'codex':
@@ -254,24 +291,32 @@ class ProcessRunner:
             # Claude otherwise writes under a fixed /tmp/claude-<uid> path,
             # which the sandbox denies. Keep its scratch files in the wake.
             env['CLAUDE_CODE_TMPDIR'] = str(temp.resolve())
-            # Telemetry and error reporting are not model calls; the egress
-            # filter refuses them, so the wake does not send them at all.
-            env['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'] = '1'
-            env['DISABLE_TELEMETRY'] = '1'
-            env['DISABLE_ERROR_REPORTING'] = '1'
-            # An @path in a message would load that file with no tool call,
-            # so no hook would see it.
-            env['CLAUDE_CODE_DISABLE_ATTACHMENTS'] = '1'
-            # Claude finds its keychain login by account name; without it a
-            # wake reads "Not logged in".
-            account = pwd.getpwuid(os.geteuid()).pw_name
-            env.update(USER=account, LOGNAME=account)
+            env.update(CLAUDE_QUIET)
+            if sys.platform != 'win32':
+                # Claude finds its keychain login by account name; without it a
+                # wake reads "Not logged in".
+                name = account.name()
+                env.update(USER=name, LOGNAME=name)
             shared = shared_folders(self.shared, cwd)
             stdin = _claude_prompt(stdin, shared)
             launch = replace(launch, shared=shared)
             exec_files.append(SECURITY_BIN)
         with ExitStack() as resources:
             checks = ToolChecks(self.tree, wake_id, provider)
+            if sys.platform != 'darwin':
+                if provider != 'claude':
+                    raise ValueError('Unsupported wake provider on this system')
+                launch = replace(launch, stdin=stdin)
+                if sys.platform == 'win32':
+                    prepared = self._contained(resources, launch, wake_id, directory, executable, checks)
+                else:
+                    prepared = self._linux(resources, launch, wake_id, directory, executable, checks, env)
+                self._prepared.add(prepared)
+                try:
+                    yield prepared
+                finally:
+                    self._prepared.discard(prepared)
+                return
             hook_path, hook_args = resources.enter_context(self.hooks(launch, directory, checks.reports))
             proxy = resources.enter_context(self.egress(provider, wake_id, directory))
             endpoint = f'http://{PROXY_USER}:{proxy.token}@127.0.0.1:{proxy.port}'
@@ -308,6 +353,54 @@ class ProcessRunner:
             finally:
                 self._prepared.discard(prepared)
 
+    def _contained(self, resources, launch, wake_id, directory, executable, checks):
+        """The same wake in a Windows sandbox. It is told nothing it could not
+        find out and can open only what is named here."""
+        from . import win_inside, win_sandbox
+        branch, temp = directory / 'branch', directory / 'tmp'
+        sandbox = resources.enter_context(win_sandbox.create(
+            self.grants or self.branches.root.parent / 'grants', signin_files(self.home)))
+        _, hook_args = resources.enter_context(
+            self.hooks(launch, directory, checks.reports, container=sandbox.sid))
+        proxy = resources.enter_context(self.egress(launch.provider, wake_id, directory, container=sandbox.sid))
+        starter = branch / 'win_inside.py'
+        starter.write_bytes(Path(win_inside.__file__).read_bytes())
+        python = sandbox.allow_python()
+        sandbox.allow(executable, win_sandbox.RUN_FILE)
+        for folder in launch.shared:
+            sandbox.allow(folder, win_sandbox.READ_TREE)
+            sandbox.allow_way(folder, self.home)
+        sandbox.allow_way(directory, self.home)
+        sandbox.own(directory, win_sandbox.SEE_FOLDER)
+        sandbox.own(branch, win_sandbox.READ_TREE)
+        sandbox.own(temp, win_sandbox.WRITE_TREE)
+        env = {**win_sandbox.environment(self.home, temp), **CLAUDE_QUIET, 'TMPDIR': str(temp),
+               'CLAUDE_CODE_TMPDIR': str(temp), win_inside.PIPE_VAR: proxy.pipe, win_inside.TOKEN_VAR: proxy.token}
+        argv = (python, '-I', '-S', str(starter), str(executable), *hook_args, *launch.argv[1:])
+        sandbox.open_signin()  # last: until the wake ends
+        return PreparedWake(wake_id, launch.provider, directory / 'capture', argv, MappingProxyType(env), branch,
+                            launch.stdin, checks, proxy, None, sandbox)
+
+    def _linux(self, resources, launch, wake_id, directory, executable, checks, env):
+        """The same wake in a Linux sandbox: what it was not given is not there,
+        and its one way out is the filter's private socket."""
+        from . import linux_inside, linux_sandbox
+        directory = directory.resolve()
+        branch, temp = directory / 'branch', directory / 'tmp'
+        hook_path, hook_args = resources.enter_context(self.hooks(launch, directory, checks.reports))
+        proxy = resources.enter_context(self.egress(launch.provider, wake_id, directory, container=True))
+        starter = branch / 'linux_inside.py'
+        starter.write_bytes(Path(linux_inside.__file__).read_bytes())
+        python = account.python()
+        env = {**env, linux_inside.SOCKET_VAR: proxy.pipe, linux_inside.TOKEN_VAR: proxy.token}
+        # Claude's sign-in is a file here. Claude reads it; its tools may not.
+        argv = linux_sandbox.command(
+            (python, '-I', '-S', str(starter), str(executable), *hook_args, *launch.argv[1:]), python=python,
+            read=(executable, branch, *signin_files(self.home), hook_path, proxy.pipe, *launch.shared),
+            write=(temp,), cwd=branch)
+        return PreparedWake(wake_id, launch.provider, directory / 'capture', argv, MappingProxyType(env), branch,
+                            launch.stdin, checks, proxy, None, True)
+
     def start(self, launch, wake_id):
         with ExitStack() as resources:
             prepared = resources.enter_context(self.prepare(launch, wake_id))
@@ -323,8 +416,12 @@ class ProcessRunner:
                 prompt = prepared.stdin.encode('utf-8')
                 source, writer = os.pipe()
                 child_fds.callback(os.close, source)
-                stdin = resources.enter_context(os.fdopen(writer, 'wb', buffering=0))
-                os.set_blocking(writer, False)
+                if not prepared.windows:
+                    stdin = resources.enter_context(os.fdopen(writer, 'wb', buffering=0))
+                    os.set_blocking(writer, False)
+                else:
+                    from .win_sandbox import Feed
+                    stdin = resources.enter_context(Feed(writer))
                 streams, writers = [], []
                 # Pipes let the parent enforce a hard bound on the capture files
                 # without changing the provider's sandbox or resource limits.
@@ -333,13 +430,16 @@ class ProcessRunner:
                     reader, writer = os.pipe()
                     resources.callback(os.close, reader)
                     child_fds.callback(os.close, writer)
-                    os.set_blocking(reader, False)
+                    if not prepared.windows:
+                        os.set_blocking(reader, False)
                     streams.append((reader, output))
                     writers.append(writer)
                 if self.spawning is not None:
                     self.spawning(wake_id)
                 pid = self.spawn(prepared.argv, dict(prepared.env), os.fspath(prepared.cwd), stdin=source,
-                                 stdout=writers[0], stderr=writers[1])
+                                 stdout=writers[0], stderr=writers[1],
+                                 **({} if prepared.sandbox is None else {'sandbox': prepared.sandbox}))
+                resources.callback(release, pid)
             except Exception as exc:
                 raise NotStarted('Wake process was not created') from exc
             try:
@@ -355,6 +455,9 @@ class ProcessRunner:
                               prepared.tool_checks, prepared.proxy, stdin, prompt)
 
     def _end_child(self, pid):
+        if sys.platform == 'win32':
+            release(pid)  # ends its whole job
+            return
         # Only for our own unreaped child: its pid cannot belong to anything else.
         try:
             self.kill(pid, signal.SIGKILL)
@@ -409,7 +512,7 @@ class ProcessRunner:
                             handle.stdin.close()
                     for reader, output in tuple(streams.items()):
                         try:
-                            chunk = os.read(reader, min(65536, MAX_OUTPUT_BYTES - output.tell() + 1))
+                            chunk = _read(reader, min(65536, MAX_OUTPUT_BYTES - output.tell() + 1))
                         except BlockingIOError:
                             continue
                         if output.tell() + len(chunk) > MAX_OUTPUT_BYTES:

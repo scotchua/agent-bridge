@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 
+from . import account
 from .broker import PeerCredentials
 from .branches import private_directory
 from .wake_hook_client import HOOKS
@@ -38,7 +39,7 @@ class HookReports:
         self._completed = set()
 
     def dispatch(self, pid, uid, report):
-        if uid != os.geteuid() or not isinstance(report, dict):
+        if uid != account.current() or not isinstance(report, dict):
             return False
         if set(report) != {'hook', 'call', 'tool', 'decision'}:
             return False
@@ -95,40 +96,45 @@ class HookReports:
 
 
 @contextmanager
+def _receive(listener, reports, peers):
+    stopped = threading.Event()
+    listener.settimeout(0.2)
+
+    def accept_reports():
+        try:
+            while not stopped.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                reports.serve(conn, peers)
+        except Exception:
+            reports.failed.set()
+
+    thread = threading.Thread(target=accept_reports, daemon=True)
+    thread.start()
+    try:
+        if reports.failed.is_set() or not thread.is_alive():
+            raise RuntimeError('Wake hook receiver failed to start')
+        yield
+    finally:
+        stopped.set()
+        thread.join()
+        if reports.failed.is_set():
+            raise RuntimeError('Wake hook receiver failed')
+
+
+@contextmanager
 def listen(path, reports, *, peers=None):
     path = Path(path)
     private_directory(path.parent)
-    peers = peers or PeerCredentials()
-    stopped = threading.Event()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(os.fspath(path))
         try:
             path.chmod(0o600)
             listener.listen(4)
-            listener.settimeout(0.2)
-
-            def accept_reports():
-                try:
-                    while not stopped.is_set():
-                        try:
-                            conn, _ = listener.accept()
-                        except TimeoutError:
-                            continue
-                        reports.serve(conn, peers)
-                except Exception:
-                    reports.failed.set()
-
-            thread = threading.Thread(target=accept_reports, daemon=True)
-            thread.start()
-            try:
-                if reports.failed.is_set() or not thread.is_alive():
-                    raise RuntimeError('Wake hook receiver failed to start')
+            with _receive(listener, reports, peers or PeerCredentials()):
                 yield path
-            finally:
-                stopped.set()
-                thread.join()
-                if reports.failed.is_set():
-                    raise RuntimeError('Wake hook receiver failed')
         finally:
             path.unlink(missing_ok=True)
 
@@ -136,9 +142,13 @@ def listen(path, reports, *, peers=None):
 def install(provider, branch, path, shared=()):
     branch = private_directory(branch)
     script = branch / 'wake-hook.py'
-    command = shlex.join((str(Path(sys.executable).resolve()), '-I', '-S', str(script), provider, str(path),
-                          json.dumps(list(shared))))
-    hook = {'type': 'command', 'command': command, 'timeout': 5}
+    arguments = ['-I', '-S', str(script), provider, str(path), json.dumps(list(shared))]
+    if sys.platform != 'darwin':
+        # Started directly, so no shell reads the line.
+        hook = {'type': 'command', 'command': account.python(), 'args': arguments, 'timeout': 5}
+    else:
+        hook = {'type': 'command', 'command': shlex.join((str(Path(sys.executable).resolve()), *arguments)),
+                'timeout': 5}
     if provider == 'claude':
         # A hook that cannot start, crashes or times out must block the read.
         # Claude ignores this before 2.1.295, so the launcher refuses those.
@@ -156,8 +166,13 @@ def install(provider, branch, path, shared=()):
 
 
 @contextmanager
-def hook_socket(launch, directory, reports):
+def hook_socket(launch, directory, reports, *, container=None):
     require_hook_trust(launch.provider)
+    if container is not None:  # the Windows sandbox this wake runs in
+        from .win_pipe import Listener
+        with Listener(directory / 'hook', container) as listener, _receive(listener, reports, PeerCredentials()):
+            yield listener.name, install(launch.provider, directory / 'branch', listener.name, launch.shared)
+        return
     # Keep the AF_UNIX path short even when the state root is deeply nested.
     with tempfile.TemporaryDirectory(prefix='bridge-hook-', dir='/tmp') as temp:
         with listen(Path(temp).resolve() / 'h', reports) as path:

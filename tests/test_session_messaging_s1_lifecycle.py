@@ -4,6 +4,7 @@ from pathlib import Path
 from agent_bridge.session_messaging.audit import Audit
 from agent_bridge.session_messaging.lifecycle import Lifecycle
 from agent_bridge.session_messaging.switches import Switches
+from agent_bridge.session_messaging.tracker import MarkerUnavailable
 from agent_bridge.session_messaging.usage import UsageLedger
 
 
@@ -80,6 +81,74 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn('terminate', self.log)
         self.assertNotIn('delete', self.log)
         self.assertEqual(self.l.active_wakes('s'), ['w'])
+
+    def test_a_launch_cut_off_by_a_restart_of_the_computer_is_over(self):
+        """The process was about to start, or had, and was never recorded."""
+        def find(wake):
+            raise MarkerUnavailable('synthetic')
+        self.p.find = find
+        # Without a stored run, as after an upgrade, nothing tells of a restart.
+        for runs, released in ((('one', 'one'), False), (('one', 'two'), True), (('one', 'two', 'two'), True),
+                               (('one', 'two', 'three'), True), ((None, 'one'), False), ((None, None), False),
+                               (('one', None, 'two'), False)):
+            with self.subTest(runs=runs):
+                used = []
+                def again(run):
+                    self.l.close()
+                    self.l = Lifecycle(self.path/f'db {runs}', self.audit, self.p, self.b, run=run)
+                    self.addCleanup(self.l.close)
+                again(runs[0])
+                self.assertTrue(self.l.acquire('s', 'w'))
+                self.l.running('w')
+                self.assertTrue(self.l.launching('w', 'claude', True))
+                self.l.spawning('w')
+                for run in runs[1:]:  # each but the last is cut short
+                    again(run)
+                self.l.accounting_recover = lambda *a: used.append(a)
+                self.l.recover()
+                self.assertEqual(self.l.active_wakes('s'), [] if released else ['w'])
+                self.assertEqual(used, [])  # it never got the message
+                self.assertEqual(self.l.acquire('s', 'next'), released)
+
+    def test_a_wake_of_an_unnamed_run_is_not_an_earlier_runs(self):
+        """The run could not be told once, after an earlier one was stored."""
+        self.p.survives = True
+        for run in ('one', None, 'two'):
+            self.l.close()
+            self.l = Lifecycle(self.path/'unnamed', self.audit, self.p, self.b, run=run)
+            self.addCleanup(self.l.close)
+            if run is None:
+                self.assertTrue(self.l.acquire('s', 'w'))
+                self.l.running('w')
+                self.assertTrue(self.l.launching('w', 'claude', True))
+                self.l.spawning('w')
+                self.l.launched('w')
+        self.assertEqual(self.l.active_wakes('s'), ['w'])
+        self.assertFalse(self.l.acquire('s', 'next'))
+
+    def test_what_has_the_numbers_after_a_restart_is_not_the_wake(self):
+        self.p.survives = True
+        for messaged in (True, False):
+            with self.subTest(messaged=messaged):
+                used = []
+                def again(run):
+                    self.l.close()
+                    self.l = Lifecycle(self.path/f'db {messaged}', self.audit, self.p, self.b, run=run)
+                    self.addCleanup(self.l.close)
+                again('one')
+                self.assertTrue(self.l.acquire('s', 'w'))
+                self.l.running('w')
+                self.assertTrue(self.l.launching('w', 'claude', True))
+                self.l.spawning('w')
+                if messaged:
+                    self.l.launched('w')
+                self.log.clear()
+                again('two')
+                self.l.accounting_recover = lambda *a: used.append(a)
+                self.l.recover()
+                self.assertEqual(self.l.active_wakes('s'), [])
+                self.assertEqual(self.log, ['delete', 'verify'])
+                self.assertEqual(used, [('w', 's', 'claude')] if messaged else [])
 
     def test_recovery_failure(self):
         self.l.acquire('s', 'w'); self.p.survives = True

@@ -64,6 +64,13 @@ class CodexAdapter:
         return outcome, reply, [None]
 
 
+# A Claude wake's starting environment, fixed so it does not depend on what
+# started the delivery process (a service has almost none) and so the safety
+# check's evidence matches. The runner adds the account's home and user names
+# and the wake's temporary folder.
+CLAUDE_ENV = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'en_US.UTF-8', 'SHELL': '/bin/sh'}
+
+
 # Spec r11 R11-1 (Scott 2026-12-17): Claude wakes run on the real Claude
 # configuration and login. No CLAUDE_CONFIG_DIR override, no copied or second
 # login. Files the wake profile must deny reading; the build adds any other
@@ -93,7 +100,7 @@ class ClaudeAdapter:
                        '--disallowedTools', 'Bash,Edit,Write,NotebookEdit,Agent,Task',
                        *(('--model', self.model) if self.model is not None else ()),
                        '--output-format', 'stream-json', '--verbose'),
-                      launch_env(allowed_overrides=()), self.wake_dir, prompt, 'claude', session_record)
+                      dict(CLAUDE_ENV), self.wake_dir, prompt, 'claude', session_record)
 
     def start(self, wake_id, session_record, prompt, ceiling):
         launch = self.build(session_record, prompt, ceiling)
