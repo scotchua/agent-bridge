@@ -410,7 +410,9 @@ def execute(job_dir: str) -> int:
                 if request.get("model_choice"):
                     from . import model_rejection_memory
                     model_rejection_memory.record(rejection, cfg.state_root)
-                    if resume:
+                    # Claude and Gemini can use another model next time, so
+                    # only a Codex conversation has to end here.
+                    if resume and peer == "codex":
                         category = ErrorCategory.MODEL_RETIRED_START_NEW
                 elif peer == "codex" and (resume or not request.get("job_time_reresolved")):
                     try:

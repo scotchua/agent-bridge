@@ -206,6 +206,38 @@ class NamedRiskTests(unittest.TestCase):
         self.assertEqual(self.used(follow["job_id"], "claude"), ("opus", "high"))
         self.assertIn("opus", follow["note"])
 
+    def test_a_saved_choice_that_is_no_longer_allowed_is_dropped(self):
+        started, _, _ = self.sb.run_to_completion("codex", named_risk=RISK)
+        real, saved = registry.claim_conversation_slot, {"model": "sonnet", "effort": "high", "tier": "standard"}
+
+        def claim(cfg, conversation_id, *args, **kwargs):
+            registry.update_conversation(cfg, conversation_id, model_choice=saved)
+            self.reserve("opus", "sonnet")
+            return real(cfg, conversation_id, *args, **kwargs)
+        with mock.patch.object(registry, "claim_conversation_slot", side_effect=claim):
+            follow = self.follow_up("codex", "claude", started["conversation_id"])
+        self.assertEqual(self.used(follow["job_id"], "claude"), ("sonnet", "medium"))
+        self.assertIn("used the configured model", follow["note"])
+
+    def test_a_rejected_follow_up_ends_only_a_codex_conversation(self):
+        for caller, peer, model, closed in (("codex", "claude", "opus", False),
+                                            ("claude", "codex", "gpt-7.1-astra", True)):
+            with self.subTest(peer=peer):
+                started, _, _ = self.sb.run_to_completion(caller, named_risk=RISK)
+                conversation = started["conversation_id"]
+                follow = self.follow_up(caller, peer, conversation)
+                rejection = {"provider": peer, "model": model, "code": "model_not_found"}
+                outcome = PeerOutcome(category=ErrorCategory.PEER_MODEL_UNAVAILABLE,
+                                      notes={"model_rejection": rejection})
+                with mock.patch.object(worker, "_run_peer", return_value=outcome):
+                    self.assertEqual(self.run_worker(follow["job_id"]), 1)
+                self.assertEqual(registry.read_status(self.sb.cfg, follow["job_id"])["error_category"],
+                                 "model_retired_start_new" if closed else "peer_model_unavailable")
+                self.assertEqual(registry.load_conversation(self.sb.cfg, conversation)["closed"], closed)
+                if not closed:  # It goes on with the next model.
+                    again = self.follow_up(caller, peer, conversation)
+                    self.assertEqual(self.used(again["job_id"], peer), ("sonnet", "high"))
+
     def test_reserved_models_are_never_picked(self):
         self.reserve("astra", "opus")
         self.assertEqual(consultation_model.choose(self.sb.cfg, "codex")["model"], "gpt-7-sol")

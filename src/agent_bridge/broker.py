@@ -819,8 +819,12 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | Non
             latest = claimed.get("model_choice")
             if latest and latest != stored:
                 named_risk = True
-                if consultation_model.still_allowed(cfg, peer, latest):
-                    choice = latest
+                allowed = consultation_model.still_allowed(cfg, peer, latest)
+                if not allowed and peer == "codex":
+                    raise BrokerError(ErrorCategory.MODEL_RETIRED_START_NEW)
+                # Choosing again could read a model list while the gate is
+                # held, so this one question uses the configured model.
+                choice = latest if allowed else None
             _prepare_job(cfg, caller, peer, conversation_id, job_id, args, resume=True,
                          budget_started=budget_started, client_info=client_info, choice=choice)
             if failure and failure.get("hold"):
