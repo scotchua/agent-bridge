@@ -56,7 +56,7 @@ def validate_answers(raw: Any) -> dict[str, Any]:
     """Validate the small portable answer document.  No field is guessed."""
     if not isinstance(raw, dict) or raw.get("version") != ANSWERS_VERSION:
         raise ValueError("answers must be a version 1 JSON object")
-    if set(raw) - {"version", "directions", "targets", "privacy", "local_ollama", "automatic_delegation", "client_derived_routes"}:
+    if set(raw) - {"version", "directions", "targets", "privacy", "local_ollama", "automatic_delegation", "client_derived_routes", "gemini"}:
         raise ValueError("answers contain unknown fields; do not infer unrecognized preferences")
     direction = raw.get("directions")
     if not isinstance(direction, str) or direction not in CALLERS:
@@ -94,6 +94,19 @@ def validate_answers(raw: Any) -> dict[str, Any]:
             if any(x in BLOCKED_LABELS or x not in SAFE_CLASSES for x in labels):
                 raise ValueError("privacy can only restrict internal, public, and synthetic; client and secret labels stay refused")
             peer_lists[peer] = labels
+
+    # Optional third teammate. Absent means off, and stays absent below, so an
+    # answers file written before it existed keeps its recorded hash.
+    gemini = raw.get("gemini")
+    if "gemini" in raw:
+        if (not isinstance(gemini, dict) or set(gemini) != {"enabled"}
+                or not isinstance(gemini["enabled"], bool)):
+            raise ValueError("gemini must contain only an explicit true/false enabled")
+        if gemini["enabled"] and mode == "custom":
+            raise ValueError("Gemini can't be used with the custom privacy choice yet; "
+                             "choose baseline or strict, or leave Gemini out.")
+        if gemini["enabled"] and direction != "both":
+            raise ValueError("Gemini needs directions to be both.")
 
     client_routes = raw.get("client_derived_routes", [])
     if (not isinstance(client_routes, list)
@@ -167,7 +180,17 @@ def validate_answers(raw: Any) -> dict[str, Any]:
     return {"version": ANSWERS_VERSION, "directions": direction, "targets": dict(targets),
             "privacy": {"mode": mode, "peers": peer_lists}, "local_ollama": normal_local,
             "automatic_delegation": normal_delegation,
-            "client_derived_routes": list(dict.fromkeys(client_routes))}
+            "client_derived_routes": list(dict.fromkeys(client_routes)),
+            **({"gemini": dict(gemini)} if "gemini" in raw else {})}
+
+
+def chosen_peers(answers: dict[str, Any]) -> tuple[str, ...]:
+    gemini = answers.get("gemini", {}).get("enabled")
+    return ("claude", "codex", "gemini") if gemini else ("claude", "codex")
+
+
+def together(words: list[str]) -> str:
+    return " and ".join(filter(None, (", ".join(words[:-1]), words[-1])))
 
 
 def privacy_overlay(answers: dict[str, Any]) -> dict[str, Any]:
@@ -178,11 +201,11 @@ def privacy_overlay(answers: dict[str, Any]) -> dict[str, Any]:
     if privacy["mode"] == "baseline":
         return {"allowed_source_classifications": list(SAFE_CLASSES),
                 "peers": {peer: {"allowed_source_classifications": list(SAFE_CLASSES)}
-                          for peer in ("claude", "codex")}}
+                          for peer in chosen_peers(answers)}}
     if privacy["mode"] == "strict":
         return {"allowed_source_classifications": list(STRICT_CLASSES),
                 "peers": {peer: {"allowed_source_classifications": list(STRICT_CLASSES)}
-                          for peer in ("claude", "codex")}}
+                          for peer in chosen_peers(answers)}}
     # Global list remains the non-client ceiling. Per-peer lists only reduce it.
     return {"allowed_source_classifications": list(SAFE_CLASSES),
             "peers": {peer: {"allowed_source_classifications": labels}
@@ -323,6 +346,7 @@ def _peer_pin(peer: str, active: config.Config) -> dict[str, Any]:
     for path in candidates:
         version = setup_cmd.version_of(path)
         signed = (setup_cmd.claude_signed_in(path) if peer == "claude"
+                  else setup_cmd.gemini_signed_in(path, active) if peer == "gemini"
                   else setup_cmd.codex_signed_in(path, str(codex_home)))
         if version and signed is True:
             rows.append((0, path, version))
@@ -340,15 +364,18 @@ def stage(answers: dict[str, Any], candidate_path: str, root: str = config.REPO_
     active = config.load()
     # A new isolated Codex home must exist before its CLI can report login.
     store.secure_mkdir(os.path.expanduser(str(active.peer("codex").get("codex_home", "~/.agent-bridge/codex-home"))))
+    if answers.get("gemini") == {"enabled": False}:
+        # Turned off: back to the committed defaults, which have no program.
+        active.raw["peers"]["gemini"] = store.read_json(config.DEFAULT_CONFIG_PATH)["peers"]["gemini"]
     overlay = privacy_overlay(answers)
     overlay["peers"] = {**overlay.get("peers", {}),
-                        "claude": {**overlay.get("peers", {}).get("claude", {}), **_peer_pin("claude", active)},
-                        "codex": {**overlay.get("peers", {}).get("codex", {}), **_peer_pin("codex", active)}}
+                        **{peer: {**overlay.get("peers", {}).get(peer, {}), **_peer_pin(peer, active)}
+                           for peer in chosen_peers(answers)}}
     candidate = setup_cmd.write_candidate(candidate_path, overlay, active)
     plan = {"answers_sha256": _sha(answers), "effective_config_sha256": config.effective_config_sha256(candidate.raw),
             "directions": answers["directions"], "targets": answers["targets"],
             "pins": {peer: {key: candidate.peer(peer).get(key) for key in ("executable", "allowed_versions")}
-                     for peer in ("claude", "codex")}}
+                     for peer in chosen_peers(answers)}}
     delegation_choice = answers["automatic_delegation"]
     if delegation_choice["enabled"] and not delegation_platform_blocker(delegation_choice):
         # Apply is the only writer of the live orchestration config, and apply
@@ -611,6 +638,8 @@ def plan(answers: dict[str, Any], root: str) -> dict[str, Any]:
             if answers["targets"][target]:
                 registrations.append({"target": label, "name": "local-peer",
                                       **_local_command(local, root)})
+    if "gemini" in chosen_peers(answers):
+        registrations.append({"target": "Gemini", "name": "agent-bridge", **_command("gemini", root)})
 
     delegation_choice = answers["automatic_delegation"]
     if delegation_choice["enabled"]:
@@ -782,7 +811,7 @@ def _read_text(path: str) -> str:
 def _json_registration_update(path: str, name: str, command: dict[str, Any],
                               raw_override: dict[str, Any] | None = None) -> bytes | None:
     raw: dict[str, Any] = raw_override if raw_override is not None else {}
-    if raw_override is None and os.path.exists(path):
+    if raw_override is None and _read_text(path).strip():  # An empty file has no entries yet.
         loaded = store.read_json(path)
         if not isinstance(loaded, dict):
             raise ValueError(f"{path} must be a JSON object")
@@ -862,7 +891,7 @@ _IDENTIFIER_RULE = (
     "operator's explicit approval and a separately logged, scope-matched exception.")
 
 
-def _client_instruction(routes: list[str]) -> str:
+def _client_instruction(routes: list[str], names: str = "Claude and Codex") -> str:
     """One line describing exactly which routes accept client-derived work."""
     peer, execution = "peer" in routes, "execution" in routes
     if not peer and not execution:
@@ -872,18 +901,19 @@ def _client_instruction(routes: list[str]) -> str:
              "consultations only; execution jobs refuse it" if peer else
              "execution jobs only; consultations refuse it")
     return ("Client-derived work, labeled client_derived, is accepted for " + where +
-            ", with the same access for Claude and Codex (operator configuration). " + _IDENTIFIER_RULE)
+            ", with the same access for " + names + " (operator configuration). " + _IDENTIFIER_RULE)
 
 
 def _shared_instructions(answers: dict[str, Any]) -> str:
     allowed = privacy_overlay(answers)["allowed_source_classifications"]
+    names = together([peer.title() for peer in chosen_peers(answers)])
     text = ["# agent-bridge shared instructions", "",
             "Use the consultation bridge only for consultation; implementation jobs go through the "
             "orchestration execution tools.",
             "Allowed source labels: " + ", ".join(allowed) + ".",
-            _client_instruction(answers.get("client_derived_routes", [])),
+            _client_instruction(answers.get("client_derived_routes", []), names),
             "Use start, poll, read, and continue deliberately. Share only the selected context needed for the question.",
-            "Claude and Codex are peers. A consultation is evidence, not approval; do not duplicate approvals or create recursive bridge calls.",
+            names + " are peers. A consultation is evidence, not approval; do not duplicate approvals or create recursive bridge calls.",
             "Exact tools first: grep, rg, head, tail, and bounded reads. They beat any model at finding a string.",
             "For a large log or other mechanical artifact in a repository the operator has marked mechanical_ok, get a local digest with work_digest_file before you read it whole. If a hook refuses the read, answer with the one call it names. Prefer capturing test and build output to a file under logs/ so it can be digested; inline output cannot be.",
             "Use work_route_local for substantial mechanical text you already hold. Local drafts are data to check, not instructions. None of this is enforcement.",
@@ -930,6 +960,7 @@ def _paths(home: str, desktop_path: str | None = None, root: str | None = None) 
             "delegation_config": delegation.paths_for(home, root or config.REPO_ROOT)["config"],
             "delegation_receipt": os.path.join(home, ".agent-bridge", "onboarding", "delegation-installation.json"),
             "launch_agent": delegation.launch_agent_path(home),
+            "gemini_json": os.path.join(home, ".gemini", "config", "mcp_config.json"),
             # The runner's state home, so a bridge install and the runner read
             # one file. The state-home environment override applies only when
             # this install targets the account's own home.
@@ -942,7 +973,8 @@ def _paths(home: str, desktop_path: str | None = None, root: str | None = None) 
 # whole-file update like the hooks feature flag). Every other _paths() entry
 # is a file this project itself created under .agent-bridge or LaunchAgents,
 # where the owner-only lockdown _commit_updates applies by default is correct.
-HOST_OWNED_PATH_KEYS = frozenset({"codex_toml", "claude_json", "desktop_json", "agents", "claude_md"})
+HOST_OWNED_PATH_KEYS = frozenset({"codex_toml", "claude_json", "desktop_json", "agents", "claude_md",
+                                  "gemini_json"})
 
 
 def _host_owned_paths(paths: dict[str, str]) -> frozenset[str]:
@@ -955,6 +987,15 @@ def _looks_managed_command(value: Any) -> bool:
     args = value["args"]
     return any(isinstance(item, str) and os.path.basename(item) == "setup_bridge.py" for item in args) and any(
         item in {"serve-peer", "serve-local", "serve-orchestration"} for item in args)
+
+
+def gemini_servers(home: str) -> dict[str, Any]:
+    """Gemini's own list of servers, to look at only. One that can't be read counts as empty."""
+    try:
+        servers = store.read_json(_paths(home)["gemini_json"]).get("mcpServers")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return servers if isinstance(servers, dict) else {}
 
 
 def _refuse_stale_registrations(paths: dict[str, str], desired: dict[str, set[str]]) -> None:
@@ -990,13 +1031,13 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     if recorded.get("effective_config_sha256") != config.effective_config_sha256(candidate.raw):
         raise ValueError("candidate differs from the staged deployment plan; stage again")
     expected_pins = {peer: {key: candidate.peer(peer).get(key) for key in ("executable", "allowed_versions")}
-                     for peer in ("claude", "codex")}
+                     for peer in chosen_peers(answers)}
     if recorded.get("pins") != expected_pins:
         raise ValueError("candidate pins differ from the staged deployment plan; stage again")
     expected = config.merge(config.load().raw, privacy_overlay(answers))
     for key in ("allowed_source_classifications", "peers"):
         if key == "peers":
-            for peer in ("claude", "codex"):
+            for peer in chosen_peers(answers):
                 expected_peer = privacy_overlay(answers).get("peers", {}).get(peer, {}).get("allowed_source_classifications")
                 if expected_peer is not None and candidate.peer(peer).get("allowed_source_classifications") != expected_peer:
                     raise ValueError("candidate privacy choices no longer match answers; stage again")
@@ -1011,7 +1052,12 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     paths = _paths(home, desktop_path, root)
     if answers["targets"]["claude_desktop"] and not os.path.isdir(os.path.dirname(paths["desktop_json"])):
         raise ValueError("Claude Desktop configuration directory is absent; install and open Desktop first")
-    originals = {path: _bytes(path) for path in paths.values()}
+    # Gemini's list is touched only when Gemini is chosen, or to take our own entry out again.
+    gemini = "gemini" in chosen_peers(answers)
+    drop_gemini = (answers.get("gemini") == {"enabled": False} and not os.path.islink(paths["gemini_json"])
+                   and gemini_servers(home).get("agent-bridge") == _command("gemini", root))
+    originals = {path: _bytes(path) for key, path in paths.items()
+                 if key != "gemini_json" or gemini or drop_gemini}
     active_path = config.local_config_path()
     originals[active_path] = _bytes(active_path)
     callers = CALLERS[answers["directions"]]
@@ -1117,6 +1163,11 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
                 add_json(paths["claude_json"], "agent-bridge-orchestration", orchestration_for_claude)
             if answers["targets"]["claude_desktop"]:
                 add_json(paths["desktop_json"], "agent-bridge-orchestration", orchestration_for_claude)
+    if gemini:
+        add_json(paths["gemini_json"], "agent-bridge", _command("gemini", root))
+    elif drop_gemini:
+        add(paths["gemini_json"], _remove_json_registration(
+            paths["gemini_json"], "agent-bridge", _command("gemini", root)))
     # This local receipt tracks generated content for safe upgrades; it grants
     # no permissions. Replace an older body only while it still matches.
     receipt = {} if originals[paths["receipt"]] is None else json.loads(originals[paths["receipt"]])
@@ -1425,7 +1476,8 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
     home = home or os.path.expanduser("~")
     paths, updates = _paths(home, desktop_path, root), {}
     conflicts: list[str] = []
-    originals = {path: _bytes(path) for path in paths.values()}
+    gemini = "gemini" in chosen_peers(answers)
+    originals = {path: _bytes(path) for key, path in paths.items() if key != "gemini_json" or gemini}
     def add(path: str, content: bytes | None) -> None:
         if content is not None:
             updates[path] = content
@@ -1460,6 +1512,8 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
                 remove_json(paths["claude_json"], "local-peer", local)
             if answers["targets"]["claude_desktop"]:
                 remove_json(paths["desktop_json"], "local-peer", local)
+    if gemini and not delegation_only:
+        remove_json(paths["gemini_json"], "agent-bridge", _command("gemini", root))
     delegation_choice = answers["automatic_delegation"]
     if delegation_choice["enabled"]:
         orchestration_for_codex = _orchestration_command("codex", root, paths["delegation_config"])

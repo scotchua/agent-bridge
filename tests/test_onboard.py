@@ -330,6 +330,26 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(names, {"local_worker_info", "local_worker_process"})
 
 
+class GeminiAnswerTests(unittest.TestCase):
+    def test_answers_without_gemini_are_unchanged_and_keep_their_hash(self):
+        normal = onboard.validate_answers(answers())
+        self.assertNotIn("gemini", normal)
+        # Recorded from the code before the Gemini choice existed.
+        self.assertEqual(onboard._sha(normal), "5907de86302c664ee3daef99dd8c3329864fbd831a82fb304cd280e64ed58e19")
+        self.assertEqual(onboard.chosen_peers(normal), ("claude", "codex"))
+        self.assertEqual(set(onboard.privacy_overlay(normal)["peers"]), {"claude", "codex"})
+
+    def test_gemini_is_an_explicit_choice_that_custom_privacy_refuses(self):
+        on = onboard.validate_answers(answers(gemini={"enabled": True}))
+        self.assertEqual(onboard.chosen_peers(on), ("claude", "codex", "gemini"))
+        for bad in (True, {}, {"enabled": "yes"}, {"enabled": True, "model": "x"}):
+            with self.assertRaisesRegex(ValueError, "gemini must contain"):
+                onboard.validate_answers(answers(gemini=bad))
+        custom = {"mode": "custom", "peers": {name: ["synthetic"] for name in ("claude", "codex")}}
+        with self.assertRaisesRegex(ValueError, "Gemini can't be used with the custom privacy choice"):
+            onboard.validate_answers(answers(gemini={"enabled": True}, privacy=custom))
+
+
 class ReadTextBomTests(unittest.TestCase):
     # A BOM-prefixed hooks.json/config.toml (Windows editor, PowerShell
     # default encoding) must not surface as U+FEFF inside the text handed to
