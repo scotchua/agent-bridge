@@ -13,7 +13,9 @@ where winget >nul 2>nul || goto nopython
 set /p "OK=Install it now with Windows' own installer? [Y/n] "
 if /i "%OK%"=="n" goto end
 if /i "%OK%"=="no" goto end
-winget install --id Python.Python.3.13 --exact --source winget --scope user
+echo If it seems stuck, look for a permission box in the taskbar.
+rem Without the shared launcher, Windows asks for no permission and an older Python is no obstacle.
+winget install --id Python.Python.3.13 --exact --source winget --scope user --custom "Include_launcher=0"
 call :find
 if defined PY goto run
 :nopython
