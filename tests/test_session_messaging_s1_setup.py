@@ -656,6 +656,18 @@ class RetryTests(HostCase):
         self.assertEqual(said, ['broker listening', 'switched off; not listening', 'broker listening'])
         self.assertEqual(stop.waits, [5.0, 5.0])
 
+    def test_the_broker_looks_at_the_apps_copies_as_it_starts(self):
+        for accepts in (True, False):
+            cfg, stop, looked = {**self.config(), 'claude_installed_paths': accepts}, Stop(), threading.Event()
+            launcher._state(cfg)[2].approval_verifier = lambda ref: True
+            def serve(*args):
+                self.assertEqual(looked.wait(5 if accepts else 0.1), accepts)
+                stop.set()
+            with patch.object(install_paths, 'look_ahead', side_effect=looked.set), \
+                    patch.object(launcher, 'serve_broker', side_effect=serve) as served:
+                self.assertEqual(services.run_broker(stop, lambda: (cfg, 8000), lambda line: None), 0)
+            self.assertEqual(served.call_count, 1)
+
     def test_the_broker_removes_only_its_own_socket(self):
         path = self.root / 'b.sock'
         for replaced in (False, True):
@@ -952,6 +964,44 @@ class InstallPathTests(HostCase):
         self.assertEqual((found, run.call_count), ([True] * 4, 1))
         self.assertLess(install_paths.SIGNATURE_SECONDS, launcher.SIGN_UP_SECONDS)
         self.assertLess(0.5 + launcher.SIGN_UP_SECONDS, 5)  # the hook's own limit
+
+    def test_a_look_longer_than_the_wait_still_counts_for_the_next_session(self):
+        path = str(self.desktop('a', folder=install_paths.APP_FOLDER))
+        go = threading.Event()
+        def slow(*args, **options):
+            if not go.wait(min(options['timeout'], 10)):
+                raise subprocess.TimeoutExpired('codesign', options['timeout'])
+            return subprocess.CompletedProcess((), 0)
+        with patch.object(install_paths.subprocess, 'run', side_effect=slow) as run, \
+                patch.object(install_paths, 'SIGNATURE_SECONDS', 0.05):
+            self.assertFalse(install_paths._signed(path))
+            self.assertFalse(install_paths._signed(path))
+            go.set()
+            look = install_paths._looks[path]
+            look.join(5)
+            self.assertFalse(look.is_alive())
+            self.assertTrue(install_paths._known_signed(path))
+            self.assertEqual(run.call_count, 1)
+        self.assertGreater(install_paths.LOOK_SECONDS, 10 * install_paths.SIGNATURE_SECONDS)
+
+    def test_a_file_changed_during_the_look_does_not_count(self):
+        path = str(self.desktop('a', folder=install_paths.APP_FOLDER))
+        def change(*args, **options):
+            Path(path).write_text('changed during the look')
+            return subprocess.CompletedProcess((), 0)
+        with patch.object(install_paths.subprocess, 'run', side_effect=change):
+            self.assertFalse(install_paths._signed(path))
+
+    def test_the_apps_copies_are_asked_about_before_a_session_needs_them(self):
+        moved = str(self.desktop('new-folder', 'a', folder=install_paths.APP_FOLDER))
+        self.desktop('a', folder=('elsewhere',))
+        with patch.object(install_paths.sys, 'platform', 'darwin'), \
+                patch.object(install_paths, '_signed', return_value=True) as signed:
+            install_paths.look_ahead(self.home)
+        self.assertEqual([call.args[0] for call in signed.call_args_list], [moved])
+        with patch.object(install_paths.sys, 'platform', 'linux'), patch.object(install_paths, 'accepted') as asked:
+            install_paths.look_ahead(self.home)
+            asked.assert_not_called()
 
     @unittest.skipUnless(sys.platform == 'darwin', 'codesign is part of macOS')
     def test_macos_refuses_programs_anthropic_did_not_sign(self):
