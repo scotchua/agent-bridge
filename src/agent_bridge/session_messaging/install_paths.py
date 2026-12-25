@@ -173,6 +173,9 @@ def look_ahead(home=None):
         for depth in ('*', '*/*'):
             for path in sorted(folder.glob('/'.join((depth, *_BUNDLE)))):
                 accepted(str(path), home)
+                look = _looks.get(str(path))
+                if look is not None:
+                    look.join()  # one at a time, to leave room for a session's own
     except OSError:
         pass
 

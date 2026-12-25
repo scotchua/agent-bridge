@@ -658,12 +658,18 @@ class RetryTests(HostCase):
 
     def test_the_broker_looks_at_the_apps_copies_as_it_starts(self):
         for accepts in (True, False):
-            cfg, stop, looked = {**self.config(), 'claude_installed_paths': accepts}, Stop(), threading.Event()
+            cfg, stop = {**self.config(), 'claude_installed_paths': accepts}, Stop()
+            looked, serving = threading.Event(), threading.Event()
+            def look():
+                # A slow look must not hold the broker back.
+                if serving.wait(5):
+                    looked.set()
             launcher._state(cfg)[2].approval_verifier = lambda ref: True
             def serve(*args):
-                self.assertEqual(looked.wait(5 if accepts else 0.1), accepts)
+                serving.set()
+                self.assertEqual(looked.wait(2 if accepts else 0.1), accepts)
                 stop.set()
-            with patch.object(install_paths, 'look_ahead', side_effect=looked.set), \
+            with patch.object(install_paths, 'look_ahead', side_effect=look), \
                     patch.object(launcher, 'serve_broker', side_effect=serve) as served:
                 self.assertEqual(services.run_broker(stop, lambda: (cfg, 8000), lambda line: None), 0)
             self.assertEqual(served.call_count, 1)
@@ -1002,6 +1008,22 @@ class InstallPathTests(HostCase):
         with patch.object(install_paths.sys, 'platform', 'linux'), patch.object(install_paths, 'accepted') as asked:
             install_paths.look_ahead(self.home)
             asked.assert_not_called()
+
+    def test_looks_ahead_are_made_one_at_a_time(self):
+        for name in ('a', 'b', 'c'):
+            self.desktop('new-folder', name, folder=install_paths.APP_FOLDER)
+        now, most = [], []
+        def slow(*args, **options):
+            now.append(1)
+            most.append(len(now))
+            time.sleep(0.1)
+            now.pop()
+            return subprocess.CompletedProcess((), 0)
+        with patch.object(install_paths.sys, 'platform', 'darwin'), \
+                patch.object(install_paths, 'SIGNATURE_SECONDS', 0.01), \
+                patch.object(install_paths.subprocess, 'run', side_effect=slow):
+            install_paths.look_ahead(self.home)
+        self.assertEqual(most, [1, 1, 1])
 
     @unittest.skipUnless(sys.platform == 'darwin', 'codesign is part of macOS')
     def test_macos_refuses_programs_anthropic_did_not_sign(self):
