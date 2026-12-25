@@ -179,7 +179,7 @@ class ScratchWake:
         self.attestations[pid, '2'] = sid
         self.test.assertEqual(self.broker.dispatch(pid + 1, {'action': 'start_hook', 'session_id': sid}),
                               {'ok': True})
-        self.test.assertEqual(self.broker.dispatch(pid + 1, {'action': 'register_session'}), {'ok': True})
+        self.test.assertEqual(self.broker.dispatch(pid + 1, {'action': 'register_session'}), {'ok': True, 'session_id': sid})
 
     def send(self, body=READ_SAMPLE, thread='wake'):
         with self.fixture_caller():

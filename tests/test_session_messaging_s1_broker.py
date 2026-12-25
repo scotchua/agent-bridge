@@ -278,7 +278,8 @@ class BrokerTests(unittest.TestCase):
         self.assertTrue(self.broker.start_hook(2, 'one'))
         self.broker.messages = MagicMock()
         self.assertEqual(self.broker.dispatch(3, {'action': 'read_session_thread',
-                         'arguments': {'thread': 'thread1', 'message_id': True}}), {'ok': False})
+                         'arguments': {'thread': 'thread1', 'message_id': True}}),
+                         {'ok': False, 'error': 'message_id has the wrong type'})
         self.broker.messages.thread.assert_not_called()
 
     def test_first_wins_and_body_identity(self):
@@ -301,7 +302,8 @@ class BrokerTests(unittest.TestCase):
         self.broker.verified = {}
         self.assertIn('/provider', sign_up()['error'])
         self.assertIs(sign_up()['ok'], False)
-        self.assertEqual(self.broker.dispatch(3, {'action': 'read_session_inbox'}), {'ok': False})
+        self.assertIn('call register_session', self.broker.dispatch(3, {'action': 'read_session_inbox'})['error'])
+        self.assertEqual(self.broker.dispatch(3, {'action': 'identity'}), {'ok': False})
 
     def test_a_slow_look_is_taken_before_the_lock(self):
         looks = []

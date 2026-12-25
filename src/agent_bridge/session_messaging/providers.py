@@ -1,14 +1,33 @@
 """Default provider configuration; launch paths remain unverified until measured."""
 from pathlib import Path
+import os
 import re
 import sys
 from .broker import Provider, ProcessTable
-from . import session_store
+from . import install_paths, session_store
 from .session_store import claude_session
 
 SHELLS = frozenset(('sh', 'bash', 'zsh', 'fish', 'dash', 'ksh'))
 WINDOWS_SHELLS = frozenset(('cmd.exe', 'powershell.exe', 'pwsh.exe', 'bash.exe'))
 _VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
+
+
+_WINDOW_FOLDER = re.compile(r'claude_[0-9.]+_[a-z0-9]+__' + install_paths.WINDOWS_PACKAGE)
+
+
+def app_window(path):
+    """Whether this is the Windows desktop app itself. Its program is also named
+    claude.exe, but it only starts sessions and never is one. Only Windows can
+    put a program in this folder."""
+    if sys.platform != 'win32':
+        return False
+    # A 32-bit program sees another folder under ProgramFiles.
+    programs = os.environ.get('ProgramW6432') or os.environ.get('ProgramFiles') or r'C:\Program Files'
+    folder = Path(programs) / 'WindowsApps'
+    above, parts = (tuple(part.lower() for part in Path(p).parts) for p in (folder, path))
+    rest = parts[len(above):]
+    return (parts[:len(above)] == above and len(rest) == 3 and rest[1:] == ('app', 'claude.exe')
+            and _WINDOW_FOLDER.fullmatch(rest[0]) is not None)
 
 
 def executable_matches(path, executable):
@@ -17,6 +36,8 @@ def executable_matches(path, executable):
     The kernel reports the resolved file, not the link. Claude's native
     installer links ``claude`` to ``.../claude/versions/<x.y.z>``, so that
     layout counts as ``claude`` too."""
+    if app_window(path):
+        return False
     parts = Path(path).parts
     if sys.platform == 'win32':  # names there ignore case
         parts = tuple(part.lower() for part in parts)
@@ -46,7 +67,11 @@ def _classify(process, ancestors, *, provider, headless, resume, is_provider):
 
 
 def claude_modes(process, ancestors, *, is_provider=lambda p: False):
-    return _classify(process, ancestors, provider='claude', headless=lambda a: '-p' in a or '--print' in a, resume=lambda a: '-r' in a or '--resume' in a, is_provider=is_provider)
+    modes = _classify(process, ancestors, provider='claude', headless=lambda a: '-p' in a or '--print' in a, resume=lambda a: '-r' in a or '--resume' in a, is_provider=is_provider)
+    if any(app_window(p.executable) for p in ancestors):
+        modes = modes - {'tui'} | {'desktop'}
+    # Reopening a chat in the app is still the app's session.
+    return {'desktop'} if modes == {'desktop', 'resume'} else modes
 
 
 def codex_modes(process, ancestors, *, is_provider=lambda p: False):

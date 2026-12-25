@@ -57,6 +57,18 @@ class StatusTests(HostCase):
         self.assertIn('none recorded', lines['last blocked wake'])
         self.assertNotIn('secret-session-id', out)
 
+    def test_only_sessions_that_could_be_woken_need_the_check(self):
+        root = self.root / 'state-of-folders'
+        root.mkdir()
+        with sqlite3.connect(root / 'registry.db') as db:
+            db.execute('CREATE TABLE sessions (provider TEXT, cwd TEXT, opted_in INTEGER)')
+            db.executemany('INSERT INTO sessions VALUES (?,?,?)', [
+                ('claude', str(self.project / 'in'), 1), ('claude', str(self.project / 'not-signed-up'), 0),
+                ('claude', str(self.root / 'elsewhere'), 1), ('claude', str(self.project) + '-beside', 1)])
+        db.close()
+        self.assertEqual(status._session_folders(str(root), [str(self.project)]),
+                         [os.path.realpath(self.project / 'in')])
+
     def test_an_app_folder_that_cannot_sign_up_is_named(self):
         self.assertNotIn('desktop app', self.run_status()[1])
         self.app_copies.return_value = ['/moved/claude.app/Contents/MacOS/claude']

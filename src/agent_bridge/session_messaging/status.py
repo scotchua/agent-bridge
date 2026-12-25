@@ -110,8 +110,8 @@ def _folders(host, block):
 
 
 def _app_copies():
-    """The programs this account's desktop app is running Claude from, on a Mac."""
-    if sys.platform != 'darwin':
+    """The programs this account's desktop app is running Claude from."""
+    if sys.platform not in ('darwin', 'win32'):
         return []
     from .tracker import enumerate_pids
     table = ProcessTable()
@@ -163,7 +163,8 @@ def _cause(host, block):
         return ('the Claude settings folder, ~/.claude.json or the sign-in file ~/.claude/.credentials.json is '
                 'missing or not as expected; sign in to Claude first')
     result = check_result.read(root)
-    folders = {*check_result.allowed_folders(block), *_session_folders(root)}
+    allowed = check_result.allowed_folders(block)
+    folders = {*allowed, *_session_folders(root, allowed)}
     uncovered = [f for f in folders if os.path.isdir(f) and not check_result.covered(result, f)]
     if uncovered:
         return (f'passed for Claude {result["claude_version"]}, but not yet for {len(uncovered)} folder(s); '
@@ -171,9 +172,17 @@ def _cause(host, block):
     return None
 
 
-def _session_folders(state_dir):
-    from .safety_check import session_folders
-    return session_folders(os.path.realpath(state_dir))
+def _session_folders(state_dir, allowed):
+    """The folders of the sessions that could be woken: signed up, and inside an
+    allowed folder. The others are never woken, so need no check."""
+    path = Path(os.path.realpath(state_dir)) / 'registry.db'
+    if not path.exists():
+        return []
+    with database.connect(path.as_uri() + '?mode=ro', uri=True) as db:
+        found = {os.path.realpath(row[0]) for row in
+                 db.execute("SELECT cwd FROM sessions WHERE provider='claude' AND opted_in=1")}
+    roots = [os.path.realpath(folder) for folder in allowed]
+    return [cwd for cwd in found if any(cwd == root or cwd.startswith(root + os.sep) for root in roots)]
 
 
 def _safety_check(host, block):
