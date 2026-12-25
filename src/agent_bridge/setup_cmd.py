@@ -11,8 +11,10 @@ only the machine-local overlay after version-bound canary evidence passes.
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -91,6 +93,14 @@ def find_all(peer: str) -> list[str]:
         add(on_path)
     for candidate in EXTRA_LOOKUP.get(peer, []):
         add(os.path.expanduser(candidate))
+    # winget unpacks Codex as codex-<cpu>-pc-windows-msvc.exe, and an ordinary
+    # Windows account gets no "codex" command for it.
+    local = os.environ.get("LOCALAPPDATA")
+    if peer == "codex" and local:
+        for candidate in sorted(glob.glob(os.path.join(
+                glob.escape(local), "Microsoft", "WinGet", "Packages", "OpenAI.Codex_*",
+                "codex-*-pc-windows-msvc.exe"))):
+            add(candidate)
     # nvm installs are easy to miss and are often where a working CLI lives.
     nvm = os.path.expanduser("~/.nvm/versions/node")
     if os.path.isdir(nvm):
@@ -98,6 +108,38 @@ def find_all(peer: str) -> list[str]:
             add(os.path.join(nvm, version, "bin",
                              preflight.DEFAULT_EXECUTABLE_NAMES[peer]))
     return found
+
+
+#: One command that installs each CLI, from the vendor's own Windows package.
+WINGET_IDS = {"claude": "Anthropic.ClaudeCode", "codex": "OpenAI.Codex"}
+INSTALL_PAGES = {"claude": "https://code.claude.com/docs/en/setup",
+                 "codex": "https://developers.openai.com/codex/cli",
+                 "gemini": "https://antigravity.google/download"}
+
+
+def install_help(peer: str, windows: bool) -> list[str]:
+    """What to type when a CLI is missing."""
+    if not windows or peer not in WINGET_IDS:
+        return [f"NOT FOUND. Install it from {INSTALL_PAGES[peer]}, then run this again."]
+    return ["NOT FOUND. To install it, run:",
+            f"  winget install --id {WINGET_IDS[peer]} --exact",
+            "If that seems stuck, look for a permission box waiting in the taskbar.",
+            "Then open a new terminal window and run this again."]
+
+
+def login_help(peer: str, path: str, codex_home: str, windows: bool) -> list[str]:
+    """The sign-in command for the shell people use on this system."""
+    words = {"claude": "auth login"}.get(peer, "login")
+    if windows:
+        def quote(text: str) -> str:
+            return "'" + text.replace("'", "''") + "'"
+        command = f"& {quote(path)} {words}"
+        if peer != "codex":
+            return [command]
+        return [f"$env:CODEX_HOME = {quote(os.path.normpath(codex_home))}", command,
+                "Remove-Item Env:CODEX_HOME"]
+    command = f"{shlex.quote(path)} {words}"
+    return [f"CODEX_HOME={shlex.quote(codex_home)} {command}" if peer == "codex" else command]
 
 
 def version_of(path: str) -> str:
@@ -391,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
     store.secure_mkdir(codex_home)
     chosen: dict[str, dict[str, Any]] = {}
     problems: list[str] = []
+    logins: list[str] = []
+    windows = sys.platform == "win32"
 
     print("agent-bridge setup\n" + "=" * 60)
 
@@ -412,7 +456,8 @@ def main(argv: list[str] | None = None) -> int:
         candidates = [os.path.expanduser(forced)] if forced else find_all(peer)
         print(f"\n{peer}:")
         if not candidates:
-            print(f"  NOT FOUND. Install the {peer} CLI, then re-run this.")
+            for line in install_help(peer, windows):
+                print(f"  {line}")
             problems.append(f"{peer} CLI not found")
             continue
 
@@ -445,6 +490,7 @@ def main(argv: list[str] | None = None) -> int:
             problems.append(
                 f"{peer}: no install is confirmed signed in "
                 f"(picked {preferred[0]})")
+            logins.append(peer)
         if len(rows) > 1:
             print(f"  -> {len(rows)} installs found; pinning {preferred[0]}")
         if not is_durable(preferred[0]):
@@ -472,10 +518,10 @@ def main(argv: list[str] | None = None) -> int:
         print("\nBefore this will work:")
         for item in problems:
             print(f"  - {item}")
-        print("\n  claude:  <path> auth login")
-        print(f"  codex:   CODEX_HOME={codex_home} <path> login")
-        if active.peer_enabled("gemini"):
-            print("  gemini: <path> login")
+        for peer in logins:
+            print(f"\nTo sign {peer} in, run:")
+            for line in login_help(peer, chosen[peer]["executable"], codex_home, windows):
+                print(f"  {line}")
 
     if args.candidate and not problems:
         try:

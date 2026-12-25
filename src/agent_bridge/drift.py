@@ -1476,6 +1476,13 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
         to_check.discard("codex")
     if prequalified_codex:
         to_check.discard("codex")
+    # Nothing below can pass without the program, so say only that it is missing.
+    absent = {name for name in ("claude", "codex")
+              if not (current["executables"][name].get("path") or current["executables"][name].get("sha256"))}
+    for name in sorted(absent):
+        needs.append(f"{name.capitalize()} was not found on this computer. Run setup to see how to install it.")
+        checked[name] = {"ok": False, "reason": "executable_missing"}
+    to_check -= absent
     bridge = _bridge() if bridge is None else bridge
     peer = (lambda name: bridge.peer(name) if bridge else {})
     codex_spec = peer("codex")
@@ -1485,7 +1492,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     checked["codex_flags"] = _help_has_flags(current["executables"]["codex"].get("path"), runner)
     checked["claude_flags"] = _claude_help_has_flags(current["executables"]["claude"].get("path"), runner)
     for label, result in (("Codex", checked["codex_flags"]), ("Claude", checked["claude_flags"])):
-        for flag in result.get("missing", []):
+        for flag in result.get("missing", []) if label.lower() not in absent else []:
             needs.append(f"{label} no longer lists required flag {flag}; update the bridge before using this CLI.")
     checked["codex_models"] = _model_check(current["executables"]["codex"].get("path"),
                                              configured_model=codex_spec.get("model"),
