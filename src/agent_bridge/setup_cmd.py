@@ -180,13 +180,16 @@ def codex_signed_in(path: str, codex_home: str) -> bool | None:
     return {"signed_in": True, "not_signed_in": False}.get(state)
 
 
-def pays_per_use(peer: str, path: str, codex_home: str) -> bool:
-    """Whether the CLI reports a sign-in that bills each question, not a plan."""
+def uses_plan(peer: str, path: str, codex_home: str) -> bool:
+    """Whether the CLI reports a plan sign-in. Anything unclear is not a plan."""
     from .health import auth_status
     from .runner import scrubbed_env
     extra = {"CODEX_HOME": os.path.expanduser(codex_home)} if peer == "codex" else None
     status = auth_status(peer, path, scrubbed_env(extra))
-    return status.get("authMethod") == "api_key" or status.get("apiProvider", "firstParty") != "firstParty"
+    if peer == "codex":
+        return status.get("authMethod") == "chatgpt"
+    return status.get("credential_source") == "setup_token" or (
+        status.get("authMethod") == "claude.ai" and "subscriptionType" in status)
 
 
 def gemini_signed_in(path: str, cfg: config.Config) -> bool | None:
@@ -381,6 +384,15 @@ def validate_canary_evidence(results: dict[str, Any], *, peers: tuple[str, ...] 
         raise ValueError("canary counts disagree with the underlying evidence")
 
 
+def candidate_overlay(candidate: config.Config) -> dict[str, Any]:
+    """The local settings that activating this candidate writes."""
+    base = store.read_json(config.DEFAULT_CONFIG_PATH)
+    overlay = _overlay_from_effective(base, candidate.raw)
+    if config.merge(base, overlay) != candidate.raw:
+        raise ValueError("candidate cannot be represented by a local overlay")
+    return overlay
+
+
 def promote_candidate(candidate_path: str, results_path: str,
                       destination: str | None = None) -> dict[str, Any]:
     """Atomically activate only the overlay from a version-bound candidate."""
@@ -392,10 +404,7 @@ def promote_candidate(candidate_path: str, results_path: str,
         raise ValueError("canary results must be an object")
     validate_promotion(candidate, results)
 
-    base = store.read_json(config.DEFAULT_CONFIG_PATH)
-    overlay = _overlay_from_effective(base, candidate.raw)
-    if config.merge(base, overlay) != candidate.raw:
-        raise ValueError("candidate cannot be represented by a local overlay")
+    overlay = candidate_overlay(candidate)
     store.atomic_write_json(destination or config.local_config_path(), overlay)
     return overlay
 

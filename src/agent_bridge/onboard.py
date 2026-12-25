@@ -306,7 +306,14 @@ def questionnaire(ask: Callable[[str], str] = input) -> dict[str, Any]:
 
 
 def load_answers(path: str) -> dict[str, Any]:
-    return validate_answers(store.read_json(path))
+    raw = store.read_json(path)
+    if isinstance(raw, dict) and set(raw) == {"answers", "folder", "python", "settings"}:
+        raw = raw["answers"]  # The guided setup's own notes.
+    return validate_answers(raw)
+
+
+def settings_bytes(overlay: dict[str, Any]) -> bytes:
+    return (json.dumps(overlay, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
 def _peer_pin(peer: str, active: config.Config) -> dict[str, Any]:
@@ -1193,7 +1200,7 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     finally:
         if os.path.exists(scratch):
             os.unlink(scratch)
-    active_bytes = (json.dumps(overlay, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    active_bytes = settings_bytes(overlay)
     if originals[active_path] != active_bytes:
         updates[active_path] = active_bytes
     backups = _commit_updates(updates, originals, shared_paths=_host_owned_paths(paths))

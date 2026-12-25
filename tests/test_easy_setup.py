@@ -20,8 +20,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from agent_bridge import (config, easy_setup, onboard, operator_settings, python_runtime,  # noqa: E402
-                          setup_cmd, store)
+from agent_bridge import (config, easy_setup, onboard, operator_settings, packaged,  # noqa: E402
+                          python_runtime, setup_cmd, store)
 
 DIRECTIONS = ("claude->codex", "codex->claude")
 
@@ -57,6 +57,7 @@ class Computer:
         os.makedirs(self.home)
         self.programs, self.signed, self.paid = set(programs), set(signed), set()
         self.version, self.installs, self.check_passes, self.durable = "1.0", True, True, True
+        self.plan_works = True
         self.ran, self.asked = [], []
         env = {"HOME": self.home, "USERPROFILE": self.home, "APPDATA": os.path.join(self.home, "roaming"),
                "OPENAI_API_KEY": "made-up", "ANTHROPIC_API_KEY": "made-up"}
@@ -71,7 +72,7 @@ class Computer:
             mock.patch.object(setup_cmd, "version_of", side_effect=lambda path: self.version),
             mock.patch.object(setup_cmd, "claude_signed_in", side_effect=lambda path: "claude" in self.signed),
             mock.patch.object(setup_cmd, "codex_signed_in", side_effect=lambda path, home: "codex" in self.signed),
-            mock.patch.object(setup_cmd, "pays_per_use", side_effect=lambda peer, *_: peer in self.paid),
+            mock.patch.object(setup_cmd, "uses_plan", side_effect=lambda peer, *_: peer not in self.paid),
             mock.patch.object(config, "local_config_path", return_value=self.local),
         ):
             patch.start()
@@ -84,7 +85,9 @@ class Computer:
         if "install" in command and self.installs:
             self.programs.add("claude" if "Anthropic.ClaudeCode" in command else "codex")
         if command[-1] == "login":
-            self.signed.add("claude" if "auth" in command else "codex")
+            peer = "claude" if "auth" in command else "codex"
+            self.signed.add(peer)
+            self.paid.discard(peer) if self.plan_works else None
         if "--out" in command and self.check_passes:
             candidate = config.load_effective(command[command.index("--config") + 1])
             assert command[command.index("--direction") + 1] == "both" and len(command) == 8, command
@@ -153,18 +156,24 @@ class FirstRunTests(unittest.TestCase):
         for env in (claude, codex):
             self.assertFalse(easy_setup.PAID_KEYS & set(env))
 
-    def test_a_sign_in_that_charges_for_each_question_stops_first(self):
+    def test_a_sign_in_that_may_charge_for_each_question_is_replaced_or_stops(self):
         for peer in ("claude", "codex"):
             pc = Computer(self)
             pc.paid.add(peer)
-            with self.assertRaisesRegex(easy_setup.Stop, "charges for each question"):
+            pc.go()
+            self.assertEqual(pc.kinds(), ["login", "check"])
+            self.assertIn("could cost extra", pc.asked[0])
+            pc = Computer(self)
+            pc.paid.add(peer)
+            pc.plan_works = False
+            with self.assertRaisesRegex(easy_setup.Stop, "with a plan yet"):
                 pc.go()
-            self.assertEqual(pc.ran, [])
+            self.assertEqual(pc.kinds(), ["login"])
 
     def test_every_no_stops_there(self):
         cases = (({"programs": (), "windows": True}, ["n"], "Nothing was installed"),
                  ({"signed": ()}, ["n"], "not signed in"),
-                 ({}, ["y", "n"], "not on yet"))
+                 ({}, ["y", "n"], "not finished yet"))
         for start, replies, message in cases:
             with self.subTest(message):
                 pc = Computer(self, **start)
@@ -189,7 +198,7 @@ class FirstRunTests(unittest.TestCase):
     def test_failed_live_check_leaves_it_off_and_can_be_tried_again(self):
         pc = Computer(self)
         pc.check_passes = False
-        with self.assertRaisesRegex(easy_setup.Stop, "not on yet"):
+        with self.assertRaisesRegex(easy_setup.Stop, "not finished yet"):
             pc.go()
         self.assertEqual(pc.codex_settings(), {})
         pc.check_passes = True
@@ -228,11 +237,57 @@ class SecondRunTests(unittest.TestCase):
         self.assertEqual(self.pc.ran, [])
         self.assertEqual(len(self.pc.asked), 1)
 
-    def test_privacy_choice_can_be_changed(self):
+    def allowed(self):
+        return json.loads(Path(self.pc.local).read_text())["allowed_source_classifications"]
+
+    def test_changing_the_privacy_choice_asks_the_whole_question_again(self):
+        self.pc.go("n", "n")
+        self.assertEqual(self.allowed(), ["public", "synthetic"])
+        self.pc.go("n", "n")  # Someone who means "no sharing" keeps no sharing.
+        self.assertEqual(self.allowed(), ["public", "synthetic"])
+        self.assertIn("two companies", self.pc.asked[1])
         self.pc.go("n", "y")
-        self.assertEqual(self.pc.kinds(), ["check"])
-        self.assertEqual(json.loads(Path(self.pc.local).read_text())["allowed_source_classifications"],
-                         ["public", "synthetic"])
+        self.assertEqual(self.allowed(), ["internal", "public", "synthetic"])
+
+    def test_a_new_copy_in_the_same_folder_gets_its_settings_back(self):
+        self.pc.go("n", "n")
+        os.unlink(self.pc.local)
+        self.pc.version = "2.0"
+        with self.assertRaisesRegex(easy_setup.Stop, "not finished yet"):
+            self.pc.go("y", "n")
+        self.assertIn("Done.", self.pc.go())
+        self.assertEqual(self.allowed(), ["public", "synthetic"])
+
+    def test_a_window_closed_during_the_last_step_can_be_continued(self):
+        real = onboard.apply
+        for done_first in (True, False):
+            self.pc.version += "1"
+
+            def closed(*args, **kwargs):
+                if done_first:
+                    real(*args, **kwargs)
+                raise KeyboardInterrupt
+
+            with mock.patch.object(onboard, "apply", closed), self.assertRaises(KeyboardInterrupt):
+                self.pc.go()
+            self.assertIn("Done.", self.pc.go())
+
+    def test_a_failed_last_step_keeps_the_earlier_notes(self):
+        before = easy_setup.load_record(self.pc.home)
+        self.pc.version = "2.0"
+        with mock.patch.object(onboard, "apply", side_effect=ValueError("no")), self.assertRaises(ValueError):
+            self.pc.go()
+        self.assertEqual(easy_setup.load_record(self.pc.home), before)
+
+    def test_cut_off_notes_say_which_file_to_delete(self):
+        Path(easy_setup.record_path(self.pc.home)).write_text('{"answers')
+        self.refused("Delete this file")
+
+    def test_it_can_be_removed_with_its_own_notes(self):
+        answers = onboard.load_answers(easy_setup.record_path(self.pc.home))
+        report = onboard.uninstall(answers, config.REPO_ROOT, home=self.pc.home, apply_changes=True)
+        self.assertFalse(report.get("conflicts"), report)
+        self.assertNotIn("claude-peer", self.pc.codex_settings().get("mcp_servers", {}))
 
     def test_after_an_update_a_no_or_a_failure_does_not_say_it_is_off(self):
         before = Path(self.pc.local).read_bytes()
@@ -251,7 +306,7 @@ class SecondRunTests(unittest.TestCase):
     def test_a_moved_folder_says_where_to_put_it_back(self):
         record = easy_setup.load_record(self.pc.home)
         store.atomic_write_json(easy_setup.record_path(self.pc.home), {**record, "folder": "/gone/agent-bridge"})
-        self.refused("Put it back here")
+        self.refused("Put it, or a new copy, here")
 
     def test_settings_changed_by_hand_are_left_alone(self):
         Path(self.pc.local).write_text("{}")
@@ -264,6 +319,10 @@ class SecondRunTests(unittest.TestCase):
             self.pc.go()
             self.assertEqual(self.pc.kinds(), ["restart"])
             self.assertEqual(self.pc.ran[0][0][0], first.name)
+            with mock.patch.dict(os.environ, {easy_setup.RESTARTED: self.pc.ran[0][1]["env"][easy_setup.RESTARTED]}):
+                self.pc.go()
+            self.assertNotIn("restart", self.pc.kinds())
+            store.atomic_write_json(easy_setup.record_path(self.pc.home), {**record, "python": first.name})
         self.refused("is gone")
 
 
@@ -287,6 +346,9 @@ class OtherSetupTests(unittest.TestCase):
             Path(pc.local).write_text("{}")
         self.check(prepare)
 
+    def test_the_claude_plugin(self):
+        self.check(lambda pc: store.atomic_write_json(packaged.config_path(pc.home), {}))
+
     def test_a_connection_in_claude(self):
         self.check(lambda pc: Path(pc.home, ".claude.json").write_text('{"mcpServers": {"codex-peer": {}}}'))
 
@@ -298,13 +360,18 @@ class OtherSetupTests(unittest.TestCase):
         self.check(prepare)
 
 
-class PaidSignInTests(unittest.TestCase):
-    def test_only_a_plan_counts_as_a_plan(self):
-        for status, paid in (({"authMethod": "claude.ai", "apiProvider": "firstParty"}, False),
-                             ({"authMethod": "chatgpt"}, False), ({"authMethod": "api_key"}, True),
-                             ({"authMethod": "none", "apiProvider": "bedrock"}, True)):
+class PlanTests(unittest.TestCase):
+    def test_only_a_reported_plan_counts(self):
+        for peer, status, plan in (
+                ("claude", {"authMethod": "claude.ai", "subscriptionType": "pro"}, True),
+                ("claude", {"credential_source": "setup_token"}, True),
+                ("claude", {"authMethod": "claude.ai"}, False), ("claude", {}, False),
+                ("claude", {"authMethod": "api_key"}, False),
+                ("claude", {"authMethod": "none", "apiProvider": "bedrock"}, False),
+                ("codex", {"authMethod": "chatgpt"}, True), ("codex", {"authMethod": "api_key"}, False),
+                ("codex", {}, False)):
             with mock.patch("agent_bridge.health.auth_status", return_value=status):
-                self.assertEqual(setup_cmd.pays_per_use("codex", "/x", "/h"), paid, status)
+                self.assertEqual(setup_cmd.uses_plan(peer, "/x", "/h"), plan, (peer, status))
 
 
 class DoubleClickTests(unittest.TestCase):

@@ -17,7 +17,7 @@ import sys
 import tomllib
 from typing import Any, Callable
 
-from . import config, onboard, packaged_setup, python_runtime, setup_cmd, store
+from . import config, onboard, packaged, packaged_setup, python_runtime, setup_cmd, store
 
 NAMES = {"claude": "Claude Code", "codex": "Codex"}
 #: With one of these set, a sign-in could use a paid key instead of the plan.
@@ -46,10 +46,13 @@ def installed(peer: str) -> list[str]:
     return [path for path in setup_cmd.find_all(peer) if setup_cmd.is_durable(path)]
 
 
-def signed_in(peer: str, path: str, codex_home: str) -> bool:
-    state = (setup_cmd.claude_signed_in(path) if peer == "claude"
-             else setup_cmd.codex_signed_in(path, codex_home))
-    return state is True
+def on_a_plan(peer: str, codex_home: str) -> tuple[str | None, bool]:
+    """The signed-in program the bridge would use, and whether it uses a plan."""
+    try:
+        path = onboard._peer_pin(peer, config.load())["executable"]
+    except ValueError:
+        return None, False
+    return path, setup_cmd.uses_plan(peer, path, codex_home)
 
 
 def record_path(home: str) -> str:
@@ -62,33 +65,39 @@ def load_record(home: str) -> dict[str, Any]:
         record = store.read_json(record_path(home))
     except FileNotFoundError:
         return {}
+    except ValueError:
+        record = None
     if not isinstance(record, dict):
         raise Stop(f"Agent Bridge's notes are damaged, so nothing was changed. Delete this file, "
                    f"then run this again: {record_path(home)}")
     return record
 
 
-def settings_sha() -> str:
-    with open(config.local_config_path(), "rb") as source:
-        return hashlib.sha256(source.read()).hexdigest()
+def settings_now() -> str | None:
+    """A fingerprint of the bridge's settings, or None when it has none."""
+    try:
+        with open(config.local_config_path(), "rb") as source:
+            return hashlib.sha256(source.read()).hexdigest()
+    except FileNotFoundError:
+        return None
 
 
 def refuse_existing_setup(home: str, record: dict[str, Any]) -> None:
     """Stop before any cost when another setup already owns this computer."""
-    if record.get("settings_sha256"):
+    if record.get("settings"):
         folder = str(record.get("folder"))
         if os.path.realpath(folder) != os.path.realpath(config.REPO_ROOT):
             if os.path.isfile(os.path.join(folder, "setup_bridge.py")):
                 raise Stop(f"Agent Bridge is already set up from another folder, so nothing was changed. "
                            f'Open "{SETUP_FILE}" in: {folder}')
-            raise Stop("The Agent Bridge folder was moved, so Claude and Codex can't find it. Nothing was "
-                       f'changed. Put it back here, then open "{SETUP_FILE}" in it: {folder}')
-        if os.path.isfile(config.local_config_path()) and settings_sha() == record["settings_sha256"]:
-            return
+            raise Stop("The Agent Bridge folder was moved or deleted, so Claude and Codex can't find it. "
+                       f'Nothing was changed. Put it, or a new copy, here, then open "{SETUP_FILE}" in it: {folder}')
+        if settings_now() in {None, *record["settings"]}:
+            return  # None: a new copy took the folder's place, so its settings must be made again.
         raise Stop("Agent Bridge is already set up, and its settings have changed since. Nothing was "
                    "changed now. If something is wrong, ask Claude or Codex to check Agent Bridge.")
     codex_toml = onboard._read_text(onboard._paths(home)["codex_toml"])
-    if (os.path.isfile(config.local_config_path()) or packaged_setup.find_competing_registration(home)
+    if (settings_now() or os.path.exists(packaged.config_path(home)) or packaged_setup.find_competing_registration(home)
             or "claude-peer" in tomllib.loads(codex_toml).get("mcp_servers", {})):
         raise Stop("Agent Bridge is already set up another way on this computer, so nothing was changed. "
                    "If something is wrong, ask Claude or Codex to check Agent Bridge.")
@@ -97,7 +106,7 @@ def refuse_existing_setup(home: str, record: dict[str, Any]) -> None:
 def restart_with_its_python(record: dict[str, Any], run: Callable[..., Any]) -> int | None:
     """Keep using the Python that Claude and Codex were told to start."""
     python = record.get("python")
-    if not record.get("settings_sha256") or python == onboard._portable_python() or RESTARTED in os.environ:
+    if not record.get("settings") or python == onboard._portable_python() or RESTARTED in os.environ:
         return None
     if not os.path.isfile(str(python)):
         raise Stop(f"The Python that Agent Bridge uses is gone: {python}\nInstall that version of Python "
@@ -130,43 +139,38 @@ def install_missing(ask: Callable[[str], str], run: Callable[..., Any]) -> None:
 def sign_in(codex_home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> None:
     store.secure_mkdir(codex_home)
     for peer, name in NAMES.items():
-        paths = installed(peer)
-        if not any(signed_in(peer, path, codex_home) for path in paths):
+        path, plan = on_a_plan(peer, codex_home)
+        if not plan:
             extra = (" The bridge keeps its own Codex sign-in, so this is needed even if you already use Codex."
                      if peer == "codex" else "")
+            if path:
+                extra = (" It is signed in now, but not clearly with a plan, so questions could cost extra. "
+                         "This replaces that sign-in.")
             if not yes(f"\nNext, sign in to {name} with your plan. A web page will open.{extra} Open it now?", ask):
-                raise Stop(f"{name} is not signed in yet. Run this again when you are ready.")
+                raise Stop(f"{name} is not signed in with a plan yet. Run this again when you are ready.")
             env = {key: value for key, value in os.environ.items() if key not in PAID_KEYS}
             words = ["auth", "login"]
             if peer == "codex":
                 env["CODEX_HOME"] = codex_home
                 words = ["login"]
-            run([paths[0], *words], check=False, env=env)
-            if not signed_in(peer, paths[0], codex_home):
-                raise Stop(f"{name} is not signed in yet. Run this again to retry.")
-        for path in paths:
-            if signed_in(peer, path, codex_home) and setup_cmd.pays_per_use(peer, path, codex_home):
-                lines = "\n".join("  " + line for line in setup_cmd.login_help(
-                    peer, path, codex_home, sys.platform == "win32"))
-                raise Stop(f"{name} is signed in with a key that charges for each question, so setup stopped. "
-                           f"Sign in with your plan instead, then run this again:\n{lines}")
+            run([path or installed(peer)[0], *words], check=False, env=env)
+            if not on_a_plan(peer, codex_home)[1]:
+                raise Stop(f"{name} is not signed in with a plan yet. Run this again to retry.")
         print(f"{name}: signed in.")
 
 
 def choices(home: str, record: dict[str, Any], ask: Callable[[str], str]) -> dict[str, Any]:
     saved = onboard.validate_answers(record["answers"]) if record.get("answers") else None
     if saved:
-        share = saved["privacy"]["mode"] == "baseline"
-        if yes(f"\nLast time you said {'yes' if share else 'no'} to Claude and Codex sharing your own work. "
-               "Keep that?", ask):
+        last = ("Claude and Codex may share your own work" if saved["privacy"]["mode"] == "baseline"
+                else "the bridge refuses anything marked as your own work")
+        if yes(f"\nYour choice last time: {last}. Keep that choice?", ask):
             return saved
-        share = not share
-    else:
-        share = yes("\nClaude and Codex belong to two companies, Anthropic and OpenAI. When one asks the "
-                    "other, both see the question, and Codex may be able to read other files on this computer.\n"
-                    "The bridge can't tell what is private, so never ask about client data or passwords.\n"
-                    "May they share your own work? If not, the bridge refuses anything marked as your work, "
-                    "but it goes by that mark, not by what the text says.", ask)
+    share = yes("\nClaude and Codex belong to two companies, Anthropic and OpenAI. When one asks the "
+                "other, both see the question, and Codex may be able to read other files on this computer.\n"
+                "The bridge can't tell what is private, so never ask about client data or passwords.\n"
+                "May they share your own work? If not, the bridge refuses anything marked as your work, "
+                "but it goes by that mark, not by what the text says.", ask)
     desktop = (saved["targets"]["claude_desktop"] if saved
                else os.path.isdir(os.path.dirname(onboard._paths(home)["desktop_json"])))
     return onboard.validate_answers({
@@ -180,7 +184,7 @@ def choices(home: str, record: dict[str, Any], ask: Callable[[str], str]) -> dic
 def live_check(candidate_path: str, results_path: str, already_on: bool, ask: Callable[[str], str],
                run: Callable[..., Any]) -> None:
     candidate = config.load_effective(candidate_path)
-    state = "Your earlier setup was not changed." if already_on else "The bridge is not on yet."
+    state = "Your earlier setup was not changed." if already_on else "Setup is not finished yet."
 
     def passed() -> bool:
         try:
@@ -212,23 +216,31 @@ def setup(home: str, ask: Callable[[str], str] = input, run: Callable[..., Any] 
     restarted = restart_with_its_python(record, run)
     if restarted is not None:
         return restarted
-    already_on = bool(record.get("settings_sha256"))
+    already_on = bool(record.get("settings")) and settings_now() is not None
     python_runtime.record(home=home)
     install_missing(ask, run)
     codex_home = os.path.expanduser(str(config.load().peer("codex").get("codex_home", "~/.agent-bridge/codex-home")))
     sign_in(codex_home, ask, run)
     answers = choices(home, record, ask)
     if not already_on:
-        store.atomic_write_json(record_path(home), {"answers": answers})
+        record = {**record, "answers": answers}
+        store.atomic_write_json(record_path(home), record)
     onboard.stage(answers, candidate_path, home=home)
     # Everything that could refuse at the end is asked now, before the live check is paid for.
     onboard.check_apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home)
     live_check(candidate_path, results_path, already_on, ask, run)
-    with contextlib.redirect_stdout(io.StringIO()):  # its report is for the manual route
-        onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home)
-    store.atomic_write_json(record_path(home), {
-        "answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python(),
-        "settings_sha256": settings_sha()})
+    planned = onboard.settings_bytes(setup_cmd.candidate_overlay(config.load_effective(candidate_path)))
+    notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
+    # Written first, with both fingerprints, so a window closed halfway can still be continued.
+    store.atomic_write_json(record_path(home), {**notes, "settings": [
+        sha for sha in (settings_now(), hashlib.sha256(planned).hexdigest()) if sha]})
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):  # its report is for the manual route
+            onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home)
+    except Exception:
+        store.atomic_write_json(record_path(home), record)
+        raise
+    store.atomic_write_json(record_path(home), {**notes, "settings": [settings_now()]})
     print("\nDone. Quit and reopen Claude and Codex, then ask Claude:\n"
           '  "Ask Codex what it thinks of this plan."\n'
           f"Keep this folder where it is: {config.REPO_ROOT}")
