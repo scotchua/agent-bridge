@@ -201,6 +201,7 @@ jobs:
         # validators and constants those files also cover still run there.
         run: |
           python3 -m unittest discover -s tests -p "test_setup_first_run.py"
+          python3 -m unittest discover -s tests -p "test_easy_setup.py"
           python3 -m unittest discover -s tests -p "test_windows_wsl.py"
           python3 -m unittest discover -s tests -p "test_windows_preflight.py"
           python3 -m unittest discover -s tests -p "test_windows_wsl_runtime.py"

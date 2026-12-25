@@ -46,6 +46,11 @@ EXTRA_LOOKUP = {
 #: Directories whose contents are periodically cleaned by the OS, or created
 #: fresh per session by tooling. A CLI found here works right now and may not
 #: exist tomorrow.
+#: Where winget leaves each program, below its Packages folder.
+WINGET_FILES = {"claude": ("Anthropic.ClaudeCode_*", "claude.exe"),
+                "codex": ("OpenAI.Codex_*", "codex-*-pc-windows-msvc.exe")}
+
+
 def _ephemeral_roots() -> list[str]:
     roots = {tempfile.gettempdir(), "/tmp", "/var/tmp", "/private/tmp",
              "/var/folders", "/private/var/folders"}
@@ -96,10 +101,11 @@ def find_all(peer: str) -> list[str]:
     # winget unpacks Codex as codex-<cpu>-pc-windows-msvc.exe, and an ordinary
     # Windows account gets no "codex" command for it.
     local = os.environ.get("LOCALAPPDATA")
-    if peer == "codex" and local:
+    if peer in WINGET_FILES and local:
+        # Claude is here too, because a window opened before the install does
+        # not see its command yet.
         for candidate in sorted(glob.glob(os.path.join(
-                glob.escape(local), "Microsoft", "WinGet", "Packages", "OpenAI.Codex_*",
-                "codex-*-pc-windows-msvc.exe"))):
+                glob.escape(local), "Microsoft", "WinGet", "Packages", *WINGET_FILES[peer]))):
             add(candidate)
     # nvm installs are easy to miss and are often where a working CLI lives.
     nvm = os.path.expanduser("~/.nvm/versions/node")
