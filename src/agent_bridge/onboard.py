@@ -969,14 +969,14 @@ def _refuse_stale_registrations(paths: dict[str, str], desired: dict[str, set[st
 
 def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,
           home: str | None = None, desktop_path: str | None = None,
-          delegation_results: str | None = None) -> None:
+          delegation_results: str | None = None, *, check_only: bool = False) -> None:
     if os.path.realpath(root) != os.path.realpath(config.REPO_ROOT):
         raise ValueError("apply must use the checkout whose setup_bridge.py is running")
     root = os.path.realpath(root)
     plan_path = candidate_path + ".onboarding-plan.json"
     recorded = store.read_json(plan_path)
     candidate = config.load_effective(candidate_path)
-    results = store.read_json(results_path)
+    results = None if check_only else store.read_json(results_path)
     if not isinstance(recorded, dict) or recorded.get("answers_sha256") != _sha(answers):
         raise ValueError("answers differ from the staged deployment plan; stage a new candidate")
     if recorded.get("effective_config_sha256") != config.effective_config_sha256(candidate.raw):
@@ -994,9 +994,10 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
                     raise ValueError("candidate privacy choices no longer match answers; stage again")
         elif candidate.raw.get(key) != expected.get(key):
             raise ValueError("candidate privacy choices no longer match answers; stage again")
-    if not isinstance(results, dict):
-        raise ValueError("canary results must be a JSON object")
-    setup_cmd.validate_promotion(candidate, results)
+    if not check_only:
+        if not isinstance(results, dict):
+            raise ValueError("canary results must be a JSON object")
+        setup_cmd.validate_promotion(candidate, results)
 
     home = home or os.path.expanduser("~")
     paths = _paths(home, desktop_path, root)
@@ -1181,6 +1182,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     if originals[paths["operator_settings"]] != operator_bytes:
         updates[paths["operator_settings"]] = operator_bytes
 
+    if check_only:
+        return
     # Ask the existing promotion gate to produce the exact overlay in a
     # temporary destination; live activation is part of the guarded write set.
     fd, scratch = tempfile.mkstemp(prefix="promotion-", suffix=".json")
@@ -1355,6 +1358,12 @@ def apply(answers: dict[str, Any], candidate_path: str, results_path: str, root:
     lock = os.path.join(home or os.path.expanduser("~"), ".agent-bridge", "onboarding", "install.lock")
     with store.file_lock(lock):
         _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results)
+
+
+def check_apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,
+                home: str | None = None) -> None:
+    """Raise what apply would refuse, before a live check is paid for. Writes nothing."""
+    _apply(answers, candidate_path, results_path, root, home, check_only=True)
 
 
 def _remove_json_registration(path: str, name: str, command: dict[str, Any],

@@ -14,6 +14,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -43,14 +44,16 @@ EXTRA_LOOKUP = {
 }
 
 
+#: Where winget leaves each program, below its Packages folder. The Codex
+#: package holds helper programs too, so only the exact names count.
+WINGET_FILES = {"claude": [("Anthropic.ClaudeCode_*", "claude.exe")],
+                "codex": [("OpenAI.Codex_*", f"codex-{cpu}-pc-windows-msvc.exe")
+                          for cpu in ("x86_64", "aarch64")]}
+
+
 #: Directories whose contents are periodically cleaned by the OS, or created
 #: fresh per session by tooling. A CLI found here works right now and may not
 #: exist tomorrow.
-#: Where winget leaves each program, below its Packages folder.
-WINGET_FILES = {"claude": ("Anthropic.ClaudeCode_*", "claude.exe"),
-                "codex": ("OpenAI.Codex_*", "codex-*-pc-windows-msvc.exe")}
-
-
 def _ephemeral_roots() -> list[str]:
     roots = {tempfile.gettempdir(), "/tmp", "/var/tmp", "/private/tmp",
              "/var/folders", "/private/var/folders"}
@@ -101,12 +104,13 @@ def find_all(peer: str) -> list[str]:
     # winget unpacks Codex as codex-<cpu>-pc-windows-msvc.exe, and an ordinary
     # Windows account gets no "codex" command for it.
     local = os.environ.get("LOCALAPPDATA")
-    if peer in WINGET_FILES and local:
+    if local:
         # Claude is here too, because a window opened before the install does
         # not see its command yet.
-        for candidate in sorted(glob.glob(os.path.join(
-                glob.escape(local), "Microsoft", "WinGet", "Packages", *WINGET_FILES[peer]))):
-            add(candidate)
+        for pattern in WINGET_FILES.get(peer, []):
+            for candidate in sorted(glob.glob(os.path.join(
+                    glob.escape(local), "Microsoft", "WinGet", "Packages", *pattern))):
+                add(candidate)
     # nvm installs are easy to miss and are often where a working CLI lives.
     nvm = os.path.expanduser("~/.nvm/versions/node")
     if os.path.isdir(nvm):
@@ -138,7 +142,8 @@ def login_help(peer: str, path: str, codex_home: str, windows: bool) -> list[str
     words = {"claude": "auth login"}.get(peer, "login")
     if windows:
         def quote(text: str) -> str:
-            return "'" + text.replace("'", "''") + "'"
+            # PowerShell ends the text at a curly quote as well.
+            return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", text) + "'"
         command = f"& {quote(path)} {words}"
         if peer != "codex":
             return [command]
@@ -173,6 +178,15 @@ def codex_signed_in(path: str, codex_home: str) -> bool | None:
     state = auth_status("codex", path, scrubbed_env(
         {"CODEX_HOME": os.path.expanduser(codex_home)}))["state"]
     return {"signed_in": True, "not_signed_in": False}.get(state)
+
+
+def pays_per_use(peer: str, path: str, codex_home: str) -> bool:
+    """Whether the CLI reports a sign-in that bills each question, not a plan."""
+    from .health import auth_status
+    from .runner import scrubbed_env
+    extra = {"CODEX_HOME": os.path.expanduser(codex_home)} if peer == "codex" else None
+    status = auth_status(peer, path, scrubbed_env(extra))
+    return status.get("authMethod") == "api_key" or status.get("apiProvider", "firstParty") != "firstParty"
 
 
 def gemini_signed_in(path: str, cfg: config.Config) -> bool | None:

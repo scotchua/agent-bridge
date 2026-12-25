@@ -43,15 +43,15 @@ class WingetCodexTests(unittest.TestCase):
             package = Path(local, "Microsoft", "WinGet", "Packages", "OpenAI.Codex_Source_x")
             package.mkdir(parents=True)
             program = package / "codex-aarch64-pc-windows-msvc.exe"
-            for name in (program.name, "codex-command-runner.exe"):
+            helpers = ("codex-command-runner.exe", "codex-command-runner-x86_64-pc-windows-msvc.exe")
+            for name in (program.name, *helpers):
                 (package / name).write_bytes(b"")
                 (package / name).chmod(0o755)
             with mock.patch.dict(os.environ, {"LOCALAPPDATA": local}), \
                     mock.patch.object(setup_cmd.shutil, "which", return_value=None), \
                     mock.patch.object(setup_cmd, "EXTRA_LOOKUP", {}):
                 self.assertIn(str(program), setup_cmd.find_all("codex"))
-                self.assertFalse([path for path in setup_cmd.find_all("codex")
-                                  if path.endswith("codex-command-runner.exe")])
+                self.assertFalse([path for path in setup_cmd.find_all("codex") if "runner" in path])
                 self.assertNotIn(str(program), setup_cmd.find_all("claude"))
 
 
@@ -61,6 +61,7 @@ class HelpTextTests(unittest.TestCase):
             setup_cmd.login_help("codex", r"C:\Pat's\codex.exe", r"C:\Pat's\home", True),
             [r"$env:CODEX_HOME = 'C:\Pat''s\home'", r"& 'C:\Pat''s\codex.exe' login",
              "Remove-Item Env:CODEX_HOME"])
+        self.assertIn("Pat\u2019\u2019s", setup_cmd.login_help("claude", "C:\\Pat\u2019s\\claude.exe", "", True)[0])
         self.assertEqual(setup_cmd.login_help("claude", r"C:\claude.exe", "unused", True),
                          [r"& 'C:\claude.exe' auth login"])
 

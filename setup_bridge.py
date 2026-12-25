@@ -23,7 +23,7 @@ def main(argv: list[str] | None = None) -> int:
     # These commands are the durable setup and maintenance paths.  Preserve
     # their working interpreter for desktop-launched hooks and MCP servers,
     # whose PATH is often much smaller than an interactive shell's.
-    if command in {"start", "onboard", "upgrade"}:
+    if command in {"onboard", "upgrade"}:
         from agent_bridge import python_runtime
         home = os.path.abspath(os.path.expanduser(os.environ.get("HOME", "~")))
         if python_runtime.record(home=home) is None:
