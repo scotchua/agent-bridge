@@ -399,8 +399,10 @@ def main(argv: list[str] | None = None) -> int:
     from .errors import BrokerError, hint as error_hint
     try:
         perms = preflight.assert_state_root_secure(active)
-        print(f"\nstate root: {perms['state_root']}  "
-              f"(dir {perms['directory_mode']}, files {perms['file_mode']})")
+        # Windows reports an access-list check, not the mode bits of Mac and Linux.
+        kept = (f"dir {perms['directory_mode']}, files {perms['file_mode']}"
+                if "directory_mode" in perms else "readable only by you and this PC's administrators")
+        print(f"\nstate root: {perms['state_root']}  ({kept})")
     except BrokerError as exc:
         print(f"\nSTATE ROOT PROBLEM\n  {error_hint(exc.category)}")
         problems.append("state root does not keep owner-only permissions")
