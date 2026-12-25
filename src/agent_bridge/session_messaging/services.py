@@ -10,6 +10,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from xml.sax.saxutils import escape
 
@@ -404,6 +405,9 @@ def run_broker(stop, load, say, *, poll=5.0):
         last = 'listening'
         _set_state(state_dir, 'broker', last)
         say('broker listening')
+        if cfg.get('claude_installed_paths') is True:
+            from . import install_paths
+            threading.Thread(target=install_paths.look_ahead, daemon=True, name='look-ahead').start()
         # Asked about five times a second, so the files are read less often.
         launcher.serve_broker(broker, cfg, _Until(stop, _at_most_every(
             1.0, lambda: load()[0] != cfg or not broker.switches.global_enabled())))
