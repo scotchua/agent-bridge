@@ -90,7 +90,7 @@ class Computer:
             self.paid.discard(peer) if self.plan_works else None
         if "--out" in command and self.check_passes:
             candidate = config.load_effective(command[command.index("--config") + 1])
-            assert command[command.index("--direction") + 1] == "both" and len(command) == 8, command
+            assert command[4:7] == ["--direction", "both", "--short"] and len(command) == 9, command
             store.atomic_write_json(command[command.index("--out") + 1], evidence(candidate))
         return mock.Mock(returncode=0)
 
@@ -231,6 +231,16 @@ class SecondRunTests(unittest.TestCase):
             self.pc.go()
         self.assertEqual((self.pc.ran, self.pc.asked), ([], []))
         self.assertEqual(self.pc.files(), before)
+
+    def test_the_manual_route_still_needs_the_full_live_check(self):
+        folder = os.path.join(self.pc.home, ".agent-bridge")
+        candidate = os.path.join(folder, "candidates", "effective.json")
+        results = os.path.join(folder, "canary-results", "latest.json")
+        with self.assertRaisesRegex(ValueError, "verification profile"):
+            onboard.apply(easy_setup.load_record(self.pc.home)["answers"], candidate, results,
+                          config.REPO_ROOT, home=self.pc.home)
+        with self.assertRaisesRegex(ValueError, "verification profile"):
+            setup_cmd.promote_candidate(candidate, results, destination=self.pc.local)
 
     def test_same_again_does_not_pay_again(self):
         self.assertIn("Done.", self.pc.go())

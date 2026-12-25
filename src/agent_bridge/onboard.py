@@ -1197,7 +1197,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     fd, scratch = tempfile.mkstemp(prefix="promotion-", suffix=".json")
     os.close(fd)
     try:
-        overlay = setup_cmd.promote_candidate(candidate_path, results_path, destination=scratch)
+        overlay = setup_cmd.promote_candidate(candidate_path, results_path, destination=scratch,
+                                              accept_short=accept_short)
     finally:
         if os.path.exists(scratch):
             os.unlink(scratch)

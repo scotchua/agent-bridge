@@ -288,6 +288,7 @@ SHORT_CANARY_PROFILE = "short-setup-v1"
 #: Fewest separate questions and three-question conversations per direction.
 CANARY_REPEATS = {CANARY_VERIFICATION_PROFILE: (10, 3), SHORT_CANARY_PROFILE: (1, 1)}
 
+
 def canary_minimums(profile: str, directions: int) -> dict[str, int]:
     one_turn, three_turn = CANARY_REPEATS[profile]
     per_direction = {
@@ -406,7 +407,8 @@ def candidate_overlay(candidate: config.Config) -> dict[str, Any]:
 
 
 def promote_candidate(candidate_path: str, results_path: str,
-                      destination: str | None = None) -> dict[str, Any]:
+                      destination: str | None = None, *,
+                      accept_short: bool = False) -> dict[str, Any]:
     """Atomically activate only the overlay from a version-bound candidate."""
     if not is_durable(results_path):
         raise ValueError("canary results must be stored outside temporary directories")
@@ -414,7 +416,7 @@ def promote_candidate(candidate_path: str, results_path: str,
     results = store.read_json(results_path)
     if not isinstance(results, dict):
         raise ValueError("canary results must be an object")
-    validate_promotion(candidate, results)
+    validate_promotion(candidate, results, accept_short=accept_short)
 
     overlay = candidate_overlay(candidate)
     store.atomic_write_json(destination or config.local_config_path(), overlay)
