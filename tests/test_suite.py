@@ -4080,7 +4080,7 @@ def test_candidate_verification_path() -> None:
                     "session_id_as_intended": True,
                 })
         args = argparse.Namespace(
-            direction="both", one_turn=10, three_turn=3, job_timeout=30.0,
+            direction="both", short=False, one_turn=10, three_turn=3, job_timeout=30.0,
             skip_timeout_canary=False)
         timeouts = [
             {"direction": "codex->claude", "status": "timed_out", "orphans": 0},
