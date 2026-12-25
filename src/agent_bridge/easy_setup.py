@@ -188,7 +188,7 @@ def live_check(candidate_path: str, results_path: str, already_on: bool, ask: Ca
 
     def passed() -> bool:
         try:
-            setup_cmd.validate_promotion(candidate, store.read_json(results_path))
+            setup_cmd.validate_promotion(candidate, store.read_json(results_path), accept_short=True)
         except (OSError, ValueError):
             return False
         return True
@@ -196,11 +196,11 @@ def live_check(candidate_path: str, results_path: str, already_on: bool, ask: Ca
     if passed():
         print("The live check already passed.")
         return
-    if not yes("\nLast step: a live check with about 40 short made-up questions. It uses your Claude and "
-               "Codex plans and can take a while.\nRun it, then turn the bridge on?", ask):
+    if not yes("\nLast step: a live check with 12 short made-up questions. It uses your Claude and "
+               "Codex plans and takes a few minutes.\nRun it, then turn the bridge on?", ask):
         raise Stop(f"{state} Run this again to finish.")
     run([sys.executable, os.path.join(config.REPO_ROOT, "canaries", "run_canaries.py"),
-         "--config", candidate_path, "--direction", "both", "--out", results_path], check=False)
+         "--config", candidate_path, "--direction", "both", "--short", "--out", results_path], check=False)
     if not passed():
         raise Stop(f"The live check did not pass. {state} The lines above say why. Run this again to retry.")
 
@@ -236,7 +236,8 @@ def setup(home: str, ask: Callable[[str], str] = input, run: Callable[..., Any] 
         sha for sha in (settings_now(), hashlib.sha256(planned).hexdigest()) if sha]})
     try:
         with contextlib.redirect_stdout(io.StringIO()):  # its report is for the manual route
-            onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home)
+            onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home,
+                          accept_short=True)
     except Exception:
         store.atomic_write_json(record_path(home), record)
         raise

@@ -98,6 +98,67 @@ class CanarySecurityTests(unittest.TestCase):
             with self.subTest(i=i), self.assertRaises(ValueError):
                 setup_cmd.validate_canary_evidence(candidate)
 
+    def short(self):
+        result = evidence()
+        result['rows'] = [r for r in result['rows'] if r['kind'] in
+                          {'one-turn 1', '3-turn 1 t1', '3-turn 1 t2', '3-turn 1 t3', 'schema-pressure'}]
+        counts = setup_cmd.canary_minimums(setup_cmd.SHORT_CANARY_PROFILE, 2)
+        result.update(verification_profile=setup_cmd.SHORT_CANARY_PROFILE,
+                      controls_requested=counts, controls_executed=dict(counts))
+        return result
+
+    def test_short_check_is_twelve_live_questions(self):
+        counts = setup_cmd.canary_minimums(setup_cmd.SHORT_CANARY_PROFILE, 2)
+        self.assertEqual(sum(counts[name] for name in (
+            'reachability_probes', 'one_turn_calls', 'three_turn_calls', 'schema_pressure_calls')), 12)
+
+    def test_short_check_counts_only_where_it_is_accepted(self):
+        setup_cmd.validate_canary_evidence(self.short(), accept_short=True)
+        with self.assertRaises(ValueError):
+            setup_cmd.validate_canary_evidence(self.short())
+        # A short run cannot be passed off as the full one.
+        relabelled = {**self.short(), 'verification_profile': setup_cmd.CANARY_VERIFICATION_PROFILE}
+        for accept in (False, True):
+            with self.assertRaises(ValueError):
+                setup_cmd.validate_canary_evidence(relabelled, accept_short=accept)
+        setup_cmd.validate_canary_evidence(evidence(), accept_short=True)
+
+    def test_short_check_keeps_every_kind_of_control(self):
+        for index in range(len(self.short()['rows'])):
+            broken = self.short()
+            del broken['rows'][index]
+            with self.subTest(removed=index), self.assertRaises(ValueError):
+                setup_cmd.validate_canary_evidence(broken, accept_short=True)
+        changes = [
+            lambda d: d['rows'][0].update(status='timed_out'),
+            lambda d: d['rows'][2].update(peer_session_id='other'),
+            lambda d: d['rows'][2].update(session_id_as_intended=False),
+            lambda d: d['rows'][4].update(acceptable=False),
+            lambda d: d['timeouts'][0].update(orphans=1),
+            lambda d: d['timeouts'].pop(),
+            lambda d: d.update(skipped_controls=['timeout_canary']),
+            lambda d: d.update(blocked={'codex->claude': 'peer_auth_failure'}),
+        ]
+        for index, change in enumerate(changes):
+            broken = self.short()
+            change(broken)
+            with self.subTest(change=index), self.assertRaises(ValueError):
+                setup_cmd.validate_canary_evidence(broken, accept_short=True)
+
+    def test_short_runner_result_is_marked_short(self):
+        cfg = SimpleNamespace(raw={}, peer_enabled=lambda _: False,
+                              peer=lambda _: {'allowed_versions': ['1.0']})
+        args = SimpleNamespace(short=True, one_turn=1, three_turn=1, skip_timeout_canary=False,
+                               direction='both', job_timeout=600.0)
+        result = self.short()
+        rows = [{**row, 'peer_observed_version': '1.0'} for row in result['rows']]
+        record = canaries.result_record(cfg, args, ['claude', 'codex'], rows, result['timeouts'], {}, 2, 0)
+        self.assertEqual((record['verdict'], record['verification_profile']),
+                         ('PASS', setup_cmd.SHORT_CANARY_PROFILE))
+        args.short = False
+        record = canaries.result_record(cfg, args, ['claude', 'codex'], rows, result['timeouts'], {}, 2, 0)
+        self.assertEqual(record['verdict'], 'INCOMPLETE')
+
     def test_abbreviated_run_is_not_promotion_pass(self):
         counts = canaries.requested_controls(['codex', 'claude'], 1, 0)
         self.assertEqual(canaries.result_verdict(0, False, counts, counts), 'INCOMPLETE')

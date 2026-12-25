@@ -976,7 +976,8 @@ def _refuse_stale_registrations(paths: dict[str, str], desired: dict[str, set[st
 
 def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,
           home: str | None = None, desktop_path: str | None = None,
-          delegation_results: str | None = None, *, check_only: bool = False) -> None:
+          delegation_results: str | None = None, *, check_only: bool = False,
+          accept_short: bool = False) -> None:
     if os.path.realpath(root) != os.path.realpath(config.REPO_ROOT):
         raise ValueError("apply must use the checkout whose setup_bridge.py is running")
     root = os.path.realpath(root)
@@ -1004,7 +1005,7 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     if not check_only:
         if not isinstance(results, dict):
             raise ValueError("canary results must be a JSON object")
-        setup_cmd.validate_promotion(candidate, results)
+        setup_cmd.validate_promotion(candidate, results, accept_short=accept_short)
 
     home = home or os.path.expanduser("~")
     paths = _paths(home, desktop_path, root)
@@ -1361,10 +1362,11 @@ def _install_gate(home: str, root: str, config_path: str,
 
 def apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,
           home: str | None = None, desktop_path: str | None = None,
-          delegation_results: str | None = None) -> None:
+          delegation_results: str | None = None, *, accept_short: bool = False) -> None:
     lock = os.path.join(home or os.path.expanduser("~"), ".agent-bridge", "onboarding", "install.lock")
     with store.file_lock(lock):
-        _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results)
+        _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results,
+               accept_short=accept_short)
 
 
 def check_apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,

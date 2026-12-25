@@ -31,15 +31,15 @@ def evidence(candidate):
     rows, timeouts = [], []
     for direction in DIRECTIONS:
         good = {"direction": direction, "status": "complete", "contract_valid": True}
-        rows += [{**good, "kind": f"one-turn {n}"} for n in range(1, 11)]
-        for n in range(1, 4):
+        rows += [{**good, "kind": "one-turn 1"}]
+        for n in range(1, 2):
             rows += [{**good, "kind": f"3-turn {n} t{turn}", "peer_session_id": f"{direction}{n}",
                       "session_id_as_intended": True} for turn in (1, 2, 3)]
         rows.append({**good, "kind": "schema-pressure", "acceptable": True})
         timeouts.append({"direction": direction, "status": "timed_out", "orphans": 0})
-    counts = dict(setup_cmd.MINIMUM_CANARY_CONTROLS)
+    counts = setup_cmd.canary_minimums(setup_cmd.SHORT_CANARY_PROFILE, len(DIRECTIONS))
     versions = {peer: candidate.peer(peer)["allowed_versions"] for peer in ("claude", "codex")}
-    return {"verdict": "PASS", "verification_profile": setup_cmd.CANARY_VERIFICATION_PROFILE,
+    return {"verdict": "PASS", "verification_profile": setup_cmd.SHORT_CANARY_PROFILE,
             "effective_config_sha256": config.effective_config_sha256(candidate.raw),
             "configured_versions": versions, "observed_versions": versions,
             "controls_requested": counts, "controls_executed": counts, "rows": rows, "timeouts": timeouts,
