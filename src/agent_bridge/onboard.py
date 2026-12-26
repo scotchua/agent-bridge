@@ -360,6 +360,13 @@ def _peer_pin(peer: str, active: config.Config) -> dict[str, Any]:
     return {"executable": executable, "allowed_versions": [version]}
 
 
+def refuse_unmentioned_gemini(answers: dict[str, Any], active: config.Config) -> None:
+    """Answers written before Gemini was turned on must not turn it half off."""
+    if "gemini" not in answers and active.peer_enabled("gemini"):
+        raise ValueError("Gemini is on in the active settings, but these answers do not mention it. Add "
+                         '"gemini": {"enabled": true} to keep it, or false to turn it off, then stage again')
+
+
 def stage(answers: dict[str, Any], candidate_path: str, root: str = config.REPO_ROOT,
           *, home: str | None = None) -> dict[str, Any]:
     if answers["privacy"]["mode"] == "custom" and any(
@@ -367,9 +374,7 @@ def stage(answers: dict[str, Any], candidate_path: str, root: str = config.REPO_
         raise ValueError("custom privacy excluding synthetic cannot complete the required full canaries; change the explicit choice before staging")
     refuse_gemini_on_windows(answers)
     active = config.load()
-    if "gemini" not in answers and active.peer_enabled("gemini"):
-        raise ValueError("Gemini is on in the active settings, but these answers do not mention it. Add "
-                         '"gemini": {"enabled": true} to keep it, or false to turn it off, then stage again')
+    refuse_unmentioned_gemini(answers, active)
     # A new isolated Codex home must exist before its CLI can report login.
     store.secure_mkdir(os.path.expanduser(str(active.peer("codex").get("codex_home", "~/.agent-bridge/codex-home"))))
     if answers.get("gemini") == {"enabled": False}:
@@ -1012,7 +1017,8 @@ def _looks_managed_command(value: Any) -> bool:
 
 #: The programs that start a bridge connection, in any copy of this project.
 _BRIDGE_PROGRAM = re.compile(r"(^|[\\/\s\"'])agent-bridge-(plugin-)?(mcp|orchestration)(\.cmd)?($|[\s\"'])"
-                             r"|\bagent_bridge(\.\w+)*\.(\w*mcp\w*|server)\b", re.IGNORECASE)
+                             r"|\bagent_bridge(\.\w+)*\.(\w*mcp\w*|server)\b"
+                             r"|\bsetup_bridge\.py\b.*\bserve-(peer|local|orchestration)\b", re.IGNORECASE | re.DOTALL)
 
 
 def looks_like_a_bridge(value: Any) -> bool:
@@ -1023,18 +1029,33 @@ def looks_like_a_bridge(value: Any) -> bool:
         return False
     args = value.get("args")
     words = [value.get("command"), *(args if isinstance(args, list) else [])]
-    return any(isinstance(word, str) and _BRIDGE_PROGRAM.search(word) for word in words)
+    # A folder is something to work on, such as one a file server shows, not a program.
+    return any(isinstance(word, str) and _BRIDGE_PROGRAM.search(word)
+               and not os.path.isdir(os.path.expanduser(word)) for word in words)
+
+
+def _paths_in(value: Any, root: str) -> list[str]:
+    """Every path into this folder in an entry of a client's own list, wherever it is written."""
+    if isinstance(value, (dict, list)):
+        items = value.values() if isinstance(value, dict) else value
+        return [path for item in items for path in _paths_in(item, root)]
+    if not isinstance(value, str):
+        return []
+    real = os.path.realpath(root)
+    value = os.path.expandvars(value)
+    # The whole text, and each word of it: a shell command holds the path inside a longer text.
+    words = [os.path.expanduser(word) for word in (value, *re.split(r"[\s\"'=:;&|()]+", value))]
+    found = [path for word in words if os.path.isabs(word)
+             for path in [os.path.realpath(word)] if path == real or path.startswith(real + os.sep)]
+    # Splitting misses a folder with a space in its name. What is there can't be told, so the text itself counts.
+    spelled = any(re.search(re.escape(folder) + r"(?![\w.-])", os.path.expanduser(value)) for folder in {root, real})
+    return found or ([value] if spelled else [])
 
 
 def _starts_this_bridge(value: Any, root: str) -> bool:
-    """Whether an entry in a client's own list runs a program from this folder, however it is written."""
-    if not isinstance(value, dict):
-        return False
-    args = value.get("args")
-    words = [value.get("command"), *(args if isinstance(args, list) else [])]
-    inside = os.path.realpath(root) + os.sep
-    paths = [os.path.expanduser(word) for word in words if isinstance(word, str)]
-    return any(os.path.isabs(path) and os.path.realpath(path).startswith(inside) for path in paths)
+    """Whether an entry in a client's own list can start a program from this folder."""
+    paths = _paths_in(value, root)
+    return bool(paths) and (looks_like_a_bridge(value) or not all(map(os.path.isdir, paths)))
 
 
 def _gemini_list(home: str) -> bytes | None:
@@ -1131,6 +1152,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
                  if key != "gemini_json" or gemini}
     active_path = config.local_config_path()
     originals[active_path] = _bytes(active_path)
+    # Looked at again here, because Gemini may have been turned on since these answers were staged.
+    refuse_unmentioned_gemini(answers, config.load())
     callers = CALLERS[answers["directions"]]
 
     delegation_choice = answers["automatic_delegation"]
@@ -1373,11 +1396,15 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
         # gate reads the file the commit just wrote.
         delegation_report["gate"] = _install_gate(
             home, root, paths["delegation_config"], delegation_cfg)
+    # Gemini can save its list at any moment, so what counts is what is there now.
+    if no_gemini and any(_starts_this_bridge(value, root) for value in gemini_servers(home).values()):
+        raise ValueError("The settings were saved, but Gemini added a connection to Agent Bridge meanwhile. Quit "
+                         f"Gemini, remove that connection from this file, then run this again: {paths['gemini_json']}")
     print(json.dumps({"backups": backups, "installed_files": sorted(updates),
                       "restore_note": "Inspect backups before restoring; whole-file restore may erase later edits.",
                       "host_loading_verified": False,
-                      **({"gemini_note": "Quit any open Gemini; it keeps its old connection until then."}
-                         if drop_gemini else {}),
+                      **({"gemini_note": "If Gemini is open, quit it. Until then it can still use a connection it had."}
+                         if no_gemini else {}),
                       "operator_settings": {
                           "path": paths["operator_settings"],
                           "client_derived_routes": sorted(set(answers["client_derived_routes"]))},
@@ -1588,10 +1615,6 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
                 remove_json(paths["desktop_json"], "local-peer", local)
     if gemini and not delegation_only:
         remove_json(paths["gemini_json"], "agent-bridge", _command("gemini", root))
-    if not delegation_only:
-        for name, value in gemini_servers(home).items():
-            if not (gemini and name == "agent-bridge") and _starts_this_bridge(value, root):
-                conflicts.append(f"{paths['gemini_json']}: {name} still starts Agent Bridge")
     delegation_choice = answers["automatic_delegation"]
     if delegation_choice["enabled"]:
         orchestration_for_codex = _orchestration_command("codex", root, paths["delegation_config"])
@@ -1632,6 +1655,13 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
                     os.unlink(paths["launch_agent"])
                 except OSError:
                     pass
+    if not delegation_only:
+        # Read last, so it is what is there now. Our own entry is removed or reported above.
+        for name, value in gemini_servers(home).items():
+            ours = gemini and name == "agent-bridge" and not (apply_changes and value == _command("gemini", root))
+            if not ours and (looks_like_a_bridge(value) or _paths_in(value, root)):
+                conflicts.append(f"{paths['gemini_json']}: {name} mentions Agent Bridge or its folder; "
+                                 "remove it if it starts Agent Bridge")
     return {"would_change": sorted(updates) + ([paths["launch_agent"]] if remove_launch_agent else []),
             "applied": apply_changes,
             "preserved_conflicts": conflicts,
