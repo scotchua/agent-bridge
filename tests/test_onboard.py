@@ -93,7 +93,7 @@ class OnboardingTests(unittest.TestCase):
             now = onboard.load_answers(path)
             before = {**now, "automatic_delegation": {"enabled": True, **paths}}
             self.assertNotEqual(onboard._sha(before), onboard._sha(now))
-            self.assertEqual(onboard._sha_with_retired_paths(path), onboard._sha(before))
+            self.assertEqual(onboard._sha_with_retired_paths(store.read_json(path), onboard.load_answers(path)), onboard._sha(before))
             candidate = os.path.join(tmp, "candidate.json")
             for name in (candidate, os.path.join(tmp, "results.json")):
                 store.atomic_write_json(name, {})
@@ -112,7 +112,22 @@ class OnboardingTests(unittest.TestCase):
             for choice in ({"enabled": True}, {"enabled": False, **paths},
                            {"enabled": True, "windows_wsl_manifest_path": "C:\\a"}, None):
                 store.atomic_write_json(path, answers(**({"automatic_delegation": choice} if choice else {})))
-                self.assertIsNone(onboard._sha_with_retired_paths(path))
+                self.assertIsNone(onboard._sha_with_retired_paths(store.read_json(path), onboard.load_answers(path)))
+
+    def test_apply_reads_the_answers_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "answers.json")
+            store.atomic_write_json(path, answers())
+            real, reads = store.read_json, []
+
+            def read(name, *args, **kwargs):
+                reads.append(name)
+                return real(name, *args, **kwargs)
+
+            with mock.patch.object(onboard.store, "read_json", read), mock.patch.object(onboard, "apply"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                onboard.main(["apply", "--answers", path, "--candidate", "c", "--results", "r"])
+            self.assertEqual(reads, [path])
 
     def test_apply_merges_named_configs_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:

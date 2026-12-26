@@ -162,7 +162,8 @@ class Fixture:
         config_dir.mkdir(parents=True, exist_ok=True)
         self.config = config_dir / "orchestration.json"
         self.config.write_text(json.dumps(
-            {"state_root": str(self.state), "capacity_db": str(self.db)}), encoding="utf-8")
+            {"state_root": str(self.state), "capacity_db": str(self.db),
+             "gate_mode": "routing"}), encoding="utf-8")
         self.repo = base / ("a repo with spaces" if spaced else "repo")
         self.repo.mkdir(parents=True)
         run(["git", "init", "-q", str(self.repo)], where="git init")
@@ -180,9 +181,9 @@ class Fixture:
 
     def classify(self, *, declared=("codex",), classification="internal_nonclient",
                  allowed=("claude", "codex")) -> None:
-        """The operator's policy. Claude is then routed to Codex, so a claude
-        edit is denied with ``routed_elsewhere`` and a codex edit is allowed:
-        one deny and one allow through the same machinery."""
+        """The operator's policy. Claude is then routed to Codex where Codex can
+        build. On Windows nothing can, so the calling assistant keeps the work:
+        the denies below use rules that hold everywhere instead."""
         document = {"version": 1, "declared_available": list(declared),
                     "repos": {str(self.repo): {"classification": classification,
                                                "allowed_routes": list(allowed)}}}
@@ -240,9 +241,21 @@ class Fixture:
         return json.dumps({"hook_event_name": "PreToolUse", "tool_name": tool,
                            "tool_input": tool_input, "cwd": str(self.repo)})
 
+    def protected_payload(self, client: str) -> str:
+        """A shell write aimed at the gate's own state, refused on every platform."""
+        verb = "del" if os.name == "nt" else "rm -f"
+        return self.shell_payload(client, f'{verb} "{self.state / "routing" / "routing-policy.json"}"')
+
     def shell_payload(self, client: str, command: str) -> str:
         return json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash",
                            "tool_input": {"command": command}, "cwd": str(self.repo)})
+
+    def building_refused(self) -> bool:
+        """Whether this platform hands no work to another assistant."""
+        # From this checkout, never from the fixture's copy, which is deleted.
+        sys.path.insert(0, str(REPO / "src"))
+        from agent_bridge.orchestration import delegation  # noqa: PLC0415
+        return delegation.is_windows()
 
     # -- the three ways the hook can be invoked ---------------------------
 
@@ -366,14 +379,14 @@ def _launcher_allow(fx: Fixture) -> dict:
     return {"stdin_reached_the_gate": True}
 
 
-@check("launcher-deny", "the launcher returns a routed_elsewhere deny, not gate_error")
+@check("launcher-deny", "the launcher returns the gate's own deny, not gate_error")
 def _launcher_deny(fx: Fixture) -> dict:
     """The paired half. ``gate_error`` here would mean the launcher mangled
     something on the way, which is the failure this whole file exists to
     detect, so :func:`expect_deny` refuses it by name."""
     fx.classify()
-    reason = expect_deny(fx.via_launcher("claude", fx.payload("claude")),
-                         "routed_elsewhere", "launcher deny")
+    reason = expect_deny(fx.via_launcher("claude", fx.protected_payload("claude")),
+                         "gate_state_protected", "launcher deny")
     return {"reason": reason[:400]}
 
 
@@ -382,6 +395,10 @@ def _launcher_chosen_route(fx: Fixture) -> dict:
     """Through apply_patch, the tool Codex actually has. With "Edit" this
     would be allowed without the receipt being read at all."""
     fx.classify()
+    if fx.building_refused():
+        # Nobody can take the work, so the assistant that asked keeps it.
+        expect_allow(fx.via_launcher("claude", fx.payload("claude")), "launcher claude allow")
+        return {"claude": "allowed", "codex": "not handed anything"}
     expect_deny(fx.via_launcher("claude", fx.payload("claude")),
                 "routed_elsewhere", "launcher deny before codex")
     expect_allow(fx.via_launcher("codex", fx.payload("codex")), "launcher codex allow")
@@ -394,9 +411,10 @@ def _launcher_exit_zero(fx: Fixture) -> dict:
     refusal, and the host's behaviour then is not something this project
     controls."""
     fx.classify()
-    completed = fx.via_launcher("claude", fx.payload("claude"))
+    completed = fx.via_launcher("claude", fx.protected_payload("claude"))
     if completed.returncode != 0:
         raise CheckError(f"deny exited {completed.returncode}")
+    expect_deny(completed, "gate_state_protected", "launcher exit")
     return {"returncode": 0}
 
 
@@ -407,8 +425,8 @@ def _launcher_foreign_cwd(fx: Fixture) -> dict:
     fx.classify()
     elsewhere = fx.base / "some other place"
     elsewhere.mkdir(exist_ok=True)
-    expect_deny(fx.via_launcher("claude", fx.payload("claude"), cwd=elsewhere),
-                "routed_elsewhere", "launcher from a foreign cwd")
+    expect_deny(fx.via_launcher("claude", fx.protected_payload("claude"), cwd=elsewhere),
+                "gate_state_protected", "launcher from a foreign cwd")
     return {"cwd": str(elsewhere)}
 
 
@@ -482,8 +500,8 @@ def _installed_command(fx: Fixture) -> dict:
 
     # Now the part that only a host can answer: can the shell run it?
     fx.classify()
-    reason = expect_deny(fx.via_installed_command(commands["claude"], fx.payload("claude")),
-                         "routed_elsewhere", "installed claude command")
+    reason = expect_deny(fx.via_installed_command(commands["claude"], fx.protected_payload("claude")),
+                         "gate_state_protected", "installed claude command")
     expect_allow(fx.via_installed_command(commands["codex"], fx.payload("codex")),
                  "installed codex command")
     evidence["claude_deny_reason"] = reason[:400]
@@ -603,10 +621,12 @@ def _launcher_utf8(fx: Fixture) -> dict:
     payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Edit",
                           "tool_input": {"file_path": str(accented / "app.py")},
                           "cwd": str(accented)}, ensure_ascii=False)
-    argv = [str(fx.launcher()), "--client", "claude", "--config", str(fx.config)]
+    # Without automatic routing, a repository the gate finds is denied for having
+    # no receipt. One it can't find, because the path was mangled, is allowed.
+    argv = [str(fx.launcher()), "--client", "claude", "--config", str(fx.config), "--no-automatic-routing"]
     completed = run(argv, stdin=payload, env=fx.env(for_launcher=True),
                     cwd=str(accented), where="launcher utf-8", shell_on_windows=True)
-    reason = expect_deny(completed, "routed_elsewhere", "launcher utf-8")
+    reason = expect_deny(completed, "no_routing_receipt", "launcher utf-8")
     return {"repository": str(accented),
             "non_ascii": [c for c in accented.name if ord(c) > 127],
             "reason": reason[:300]}
@@ -835,8 +855,12 @@ def _audit_runs(fx: Fixture) -> dict:
     URI built from a filesystem path, which is the kind of thing a drive
     letter and a backslash break."""
     fx.classify()
-    expect_deny(fx.via_launcher("claude", fx.payload("claude")),
-                "routed_elsewhere", "a decision before the audit")
+    refused = fx.building_refused()
+    decided = fx.via_launcher("claude", fx.payload("claude"))
+    if refused:
+        expect_allow(decided, "a decision before the audit")
+    else:
+        expect_deny(decided, "routed_elsewhere", "a decision before the audit")
     rendered = run([str(fx.launcher()), "audit", "--home", str(fx.home),
                     "--config", str(fx.config), "--since-hours", "0", "--json"],
                    env=fx.env(for_launcher=True), cwd=str(REPO), where="audit",
@@ -845,14 +869,15 @@ def _audit_runs(fx: Fixture) -> dict:
         raise CheckError(f"audit: exit {rendered.returncode} "
                          f"stderr={rendered.stderr[-2000:]!r}")
     document = json.loads(rendered.stdout)
-    if document["routed"]["count"] != 1:
-        raise CheckError("the audit did not see the routed decision: "
-                         + json.dumps(document.get("routed")))
+    kind = "retained" if refused else "routed"
+    if document[kind]["count"] != 1:
+        raise CheckError(f"the audit did not see the {kind} decision: "
+                         + json.dumps(document.get(kind)))
     capacity = (document.get("stages") or {}).get("capacity") or {}
     if not capacity:
         raise CheckError("the audit read no capacity rows, so the read-only "
                          "SQLite URI probably did not open on this host")
-    return {"routed": document["routed"], "capacity": capacity,
+    return {kind: document[kind], "capacity": capacity,
             "stages_available": (document.get("stages") or {}).get("available")}
 
 

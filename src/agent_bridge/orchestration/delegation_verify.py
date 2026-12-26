@@ -570,6 +570,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--callers must name codex, claude, or both")
     if not setup_cmd.is_durable(args.out):
         parser.error("--out must be outside temporary directories")
+    if delegation.is_windows():
+        print(delegation.BUILD_UNAVAILABLE_ON_WINDOWS, file=sys.stderr)
+        return 1
     try:
         results = run(args.config, callers=callers)
     except Exception as exc:  # noqa: BLE001 - always leave a durable, honest record

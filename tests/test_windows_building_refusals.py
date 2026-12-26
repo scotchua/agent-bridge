@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge.capacity_router import CapacityObservation, StageRouter  # noqa: E402
-from agent_bridge.orchestration import autodecide, autoroute, delegation, execution_worker  # noqa: E402
+from agent_bridge.orchestration import (autodecide, autoroute, delegation, delegation_verify,  # noqa: E402
+                                        execution_worker)
 from git_fixture import make_git_repo  # noqa: E402
 
 SENTENCE = "Building isn't available on Windows, but asking another model works."
@@ -86,6 +87,16 @@ class RefusalTests(unittest.TestCase):
                     client="claude", repo=str(repo), state_root=str(state), capacity_db=database)
                 self.assertEqual(outcome.receipt["owner_route"], route)
                 self.assertEqual(outcome.intent is None, windows)
+
+    def test_the_live_check_does_nothing_and_writes_nothing(self):
+        out, said = self.root / "evidence.json", io.StringIO()
+        with mock.patch.object(delegation_verify.setup_cmd, "is_durable", return_value=True), \
+                mock.patch.object(delegation_verify, "run") as run, contextlib.redirect_stderr(said):
+            self.assertEqual(delegation_verify.main(
+                ["--config", "c", "--callers", "codex,claude", "--out", str(out)]), 1)
+        run.assert_not_called()
+        self.assertFalse(out.exists())
+        self.assertIn(SENTENCE, said.getvalue())
 
 
 if __name__ == "__main__":

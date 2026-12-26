@@ -14,6 +14,7 @@ from agent_bridge.capacity_router import CapacityObservation, StageRouter
 from agent_bridge.localq.spool import FakeBackend, LocalQueue, ResourceSnapshot
 from agent_bridge.mcp_server import build_tools as build_consultation_tools
 from agent_bridge import revision, schema_validate
+from agent_bridge.orchestration import delegation
 from agent_bridge.orchestration.config import OrchestrationConfigError, load
 from agent_bridge.orchestration.server import Server
 from sqlite_teardown import cleanup_temporary_directory
@@ -49,6 +50,18 @@ class OrchestrationServerTests(unittest.TestCase):
         reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                "params": {"name": name, "arguments": arguments}})
         return reply["result"]["structuredContent"]
+
+    def test_a_build_asked_for_by_name_on_windows_gets_the_reason(self):
+        server = Server("claude", self.service, self.router, interval=0.01)
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "review_dispatch"}}
+        for windows in (True, False):
+            with self.subTest(windows=windows), mock.patch.object(delegation, "is_windows", return_value=windows):
+                reply = server.handle(call)
+                if windows:
+                    self.assertEqual(reply["result"]["structuredContent"],
+                                     {"ok": False, "error": delegation.BUILD_UNAVAILABLE_ON_WINDOWS})
+                else:
+                    self.assertEqual(reply["error"]["message"], "unknown tool")
 
     def test_both_caller_modes_get_same_tools_and_bound_provenance(self):
         names = None

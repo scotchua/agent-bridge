@@ -710,8 +710,9 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
             continue
         handoff_signal = autoroute.Signal(client=original, repo=repo_root, task_type=task_type,
                                          is_review=is_review, author_route=author_route)
-        if held.get("owner_route") not in autoroute.eligible_handoff_peers(handoff_signal, policy):
-            continue
+        if (delegation.is_windows()
+                or held.get("owner_route") not in autoroute.eligible_handoff_peers(handoff_signal, policy)):
+            continue  # On Windows a handoff an earlier version made has nobody to build it.
         prior = (previous if previous and previous.get("item_id") == item_id
                  and previous.get("stage") == candidate
                  and previous.get("code") == "routed_peer_client_over_ceiling" else {})

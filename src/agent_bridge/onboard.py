@@ -195,12 +195,12 @@ def delegation_platform_blocker(*, platform_name: str | None = None) -> str:
     return DELEGATION_PLATFORM_REFUSAL
 
 
-def _sha_with_retired_paths(path: str) -> str | None:
+def _sha_with_retired_paths(raw: dict[str, Any], answers: dict[str, Any]) -> str | None:
     """How a version that still kept the two retired Windows paths recorded these answers.
 
-    A plan staged by that version stays usable after an update.
+    A plan staged by that version stays usable after an update. ``answers`` are
+    the validated form of the same ``raw`` read, never of a second one.
     """
-    raw, answers = store.read_json(path), load_answers(path)
     choice = raw.get("automatic_delegation") or {}
     kept = {key: choice.get(key) for key in ("windows_wsl_manifest_path", "windows_wsl_rootfs_path")}
     if not answers["automatic_delegation"]["enabled"] or not all(isinstance(value, str) for value in kept.values()):
@@ -1230,9 +1230,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "stage":
             print(json.dumps(stage(load_answers(args.answers), args.candidate, args.root, home=args.home), indent=2))
         elif args.command == "apply":
-            apply(load_answers(args.answers), args.candidate, args.results, args.root,
+            raw = store.read_json(args.answers)
+            answers = validate_answers(raw)
+            apply(answers, args.candidate, args.results, args.root,
                   home=args.home, delegation_results=args.delegation_results,
-                  earlier_sha=_sha_with_retired_paths(args.answers))
+                  earlier_sha=_sha_with_retired_paths(raw, answers))
             print("Applied version-bound candidate and selected personal registrations.")
         elif args.command == "activate-launch-agent":
             home = args.home or os.path.expanduser("~")
