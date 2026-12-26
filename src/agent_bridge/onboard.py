@@ -13,7 +13,6 @@ import os
 import re
 import sys
 import time
-import tempfile
 import tomllib
 from typing import Any, Callable
 
@@ -743,7 +742,7 @@ def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None
                 raise ValueError(f"configuration changed during installation: {path}")
             store.atomic_write_bytes(path, content, owner_only=path not in shared_paths)
             written.append(path)
-    except (OSError, ValueError):
+    except BaseException:  # Ctrl-C included
         for path in reversed(written):
             if _bytes(path) == updates[path]:
                 if originals[path] is None:
@@ -790,10 +789,9 @@ def _json_registration_update(path: str, name: str, command: dict[str, Any],
     servers = raw.get("mcpServers", {})
     if not isinstance(servers, dict):
         raise ValueError(f"{path} has a non-object mcpServers setting")
-    existing = servers.get(name)
-    if existing is not None and existing != command:
-        raise ValueError(f"{path} already has an unmanaged mcpServers.{name}; refusing to overwrite it")
-    if existing == command:
+    if name in servers:  # Even an empty entry is someone's choice.
+        if servers[name] != command:
+            raise ValueError(f"{path} already has an unmanaged mcpServers.{name}; refusing to overwrite it")
         return None
     raw["mcpServers"] = {**servers, name: command}
     return (json.dumps(raw, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
@@ -1191,18 +1189,15 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
 
     if check_only:
         return
-    # Ask the existing promotion gate to produce the exact overlay in a
-    # temporary destination; live activation is part of the guarded write set.
-    fd, scratch = tempfile.mkstemp(prefix="promotion-", suffix=".json")
-    os.close(fd)
-    try:
-        overlay = setup_cmd.promote_candidate(candidate_path, results_path, destination=scratch)
-    finally:
-        if os.path.exists(scratch):
-            os.unlink(scratch)
-    active_bytes = settings_bytes(overlay)
+    # From the candidate checked above, never read again: another setup may
+    # have replaced the file since.
+    active_bytes = settings_bytes(setup_cmd.candidate_overlay(candidate))
     if originals[active_path] != active_bytes:
         updates[active_path] = active_bytes
+    # The privacy choices go in before anything that can start the bridge, so
+    # stopping halfway never leaves it running with the shipped defaults.
+    first = [path for path in (active_path, paths["operator_settings"]) if path in updates]
+    updates = {path: updates[path] for path in [*first, *(p for p in updates if p not in first)]}
     backups = _commit_updates(updates, originals, shared_paths=_host_owned_paths(paths))
     delegation_report = None
     if delegation_choice["enabled"]:

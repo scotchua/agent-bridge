@@ -20,7 +20,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from agent_bridge import (config, easy_setup, onboard, operator_settings, packaged,  # noqa: E402
+from agent_bridge.errors import BrokerError, ErrorCategory  # noqa: E402
+from agent_bridge import (config, easy_setup, onboard, operator_settings, packaged, preflight,  # noqa: E402
                           python_runtime, setup_cmd, store)
 
 DIRECTIONS = ("claude->codex", "codex->claude")
@@ -77,17 +78,19 @@ class Computer:
         ):
             patch.start()
             test.addCleanup(patch.stop)
-        for name in ("CODEX_HOME", "CODEX_JOB_RUNNER_STATE", easy_setup.RESTARTED):
+        for name in ("CODEX_HOME", "CODEX_JOB_RUNNER_STATE", "AGENT_BRIDGE_CONFIG", easy_setup.RESTARTED):
             os.environ.pop(name, None)
 
     def run(self, command, **kwargs):
         self.ran.append((command, kwargs))
         if "install" in command and self.installs:
             self.programs.add("claude" if "Anthropic.ClaudeCode" in command else "codex")
-        if command[-1] == "login":
+        if "login" in command:
             peer = "claude" if "auth" in command else "codex"
             self.signed.add(peer)
             self.paid.discard(peer) if self.plan_works else None
+        if "--out" in command and not self.check_passes:  # The real check starts by replacing the last result.
+            store.atomic_write_json(command[command.index("--out") + 1], {"verdict": "INCOMPLETE"})
         if "--out" in command and self.check_passes:
             candidate = config.load_effective(command[command.index("--config") + 1])
             assert command[command.index("--direction") + 1] == "both" and len(command) == 8, command
@@ -107,7 +110,7 @@ class Computer:
         return shown.getvalue()
 
     def kinds(self):
-        return ["install" if "install" in command else "login" if command[-1] == "login"
+        return ["install" if "install" in command else "login" if "login" in command
                 else "check" if "--out" in command else "restart" for command, _ in self.ran]
 
     def codex_settings(self):
@@ -149,12 +152,17 @@ class FirstRunTests(unittest.TestCase):
 
     def test_sign_in_uses_the_bridge_home_and_no_paid_key(self):
         pc = Computer(self, signed=())
-        pc.go()
-        claude, codex = (kwargs["env"] for command, kwargs in pc.ran if command[-1] == "login")
+        elsewhere = {"CLAUDE_CONFIG_DIR": "/other", "CLAUDE_CODE_USE_BEDROCK": "1", "AWS_ACCESS_KEY_ID": "made-up",
+                     "AWS_SECRET_ACCESS_KEY": "made-up", "ANTHROPIC_BASE_URL": "https://example.invalid"}
+        with mock.patch.dict(os.environ, elsewhere):
+            pc.go()
+        self.assertEqual(pc.ran[0][0][1:], ["auth", "login", "--claudeai"])
+        claude, codex = (kwargs["env"] for command, kwargs in pc.ran if "login" in command)
         self.assertEqual(Path(codex["CODEX_HOME"]).name, "codex-home")
         self.assertNotIn("CODEX_HOME", claude)
         for env in (claude, codex):
-            self.assertFalse(easy_setup.PAID_KEYS & set(env))
+            self.assertFalse({*elsewhere, "OPENAI_API_KEY", "ANTHROPIC_API_KEY"} & set(env))
+            self.assertEqual(env["HOME"], pc.home)
 
     def test_a_sign_in_that_may_charge_for_each_question_is_replaced_or_stops(self):
         for peer in ("claude", "codex"):
@@ -203,6 +211,88 @@ class FirstRunTests(unittest.TestCase):
         self.assertEqual(pc.codex_settings(), {})
         pc.check_passes = True
         self.assertIn("Done.", pc.go())
+
+    def test_a_folder_others_can_read_stops_before_any_sign_in(self):
+        for name in ("state", "codex-home"):
+            pc = Computer(self, signed=())
+
+            def check(folder):
+                if (Path(folder).name == "codex-home") == (name == "codex-home"):
+                    raise BrokerError(ErrorCategory.STATE_ROOT_INSECURE)
+
+            with mock.patch.object(preflight, "assert_folder_secure", side_effect=check), \
+                    self.assertRaisesRegex(easy_setup.Stop, "nothing was signed in"):
+                pc.go()
+            self.assertEqual(pc.ran, [])
+
+    def test_privacy_choices_are_saved_before_anything_can_start_the_bridge(self):
+        pc = Computer(self)
+        written, real = [], store.atomic_write_bytes
+
+        def cut_off(path, *args, **kwargs):
+            if path in (onboard._paths(pc.home)["codex_toml"], onboard._paths(pc.home)["claude_json"]):
+                raise KeyboardInterrupt
+            written.append(path)
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(store, "atomic_write_bytes", cut_off), self.assertRaises(KeyboardInterrupt):
+            pc.go("n", "y")
+        self.assertIn(pc.local, written)
+        self.assertFalse(os.path.exists(pc.local), "Ctrl-C puts everything back")
+        with mock.patch.object(store, "atomic_write_bytes", cut_off), \
+                mock.patch.object(onboard.os, "unlink"), self.assertRaises(KeyboardInterrupt):
+            pc.go("y", "y")  # A closed window puts nothing back.
+        self.assertEqual(json.loads(Path(pc.local).read_text())["allowed_source_classifications"],
+                         ["public", "synthetic"])
+        self.assertIn("Done.", pc.go())
+        self.assertIn("claude-peer", pc.codex_settings()["mcp_servers"])
+
+    def test_another_window_cannot_swap_the_settings_during_the_last_step(self):
+        pc = Computer(self)
+        real, candidate = setup_cmd.validate_promotion, Path(pc.home, ".agent-bridge", "candidates", "guided.json")
+
+        def swapped(checked, results):
+            real(checked, results)
+            other = json.loads(candidate.read_text())
+            other["allowed_source_classifications"] = ["internal", "public", "synthetic"]
+            candidate.write_text(json.dumps(other))
+
+        original = onboard.apply
+
+        def apply(*args, **kwargs):
+            with mock.patch.object(setup_cmd, "validate_promotion", swapped):
+                original(*args, **kwargs)
+
+        with mock.patch.object(onboard, "apply", apply):
+            pc.go("n", "y")
+        self.assertEqual(json.loads(Path(pc.local).read_text())["allowed_source_classifications"],
+                         ["public", "synthetic"])
+
+    def test_a_second_window_stops_while_the_first_is_open(self):
+        pc = Computer(self)
+        with easy_setup.only_window(pc.home), self.assertRaisesRegex(easy_setup.Stop, "Another .* window"):
+            pc.go()
+        self.assertEqual((pc.ran, pc.asked), ([], []))
+        self.assertIn("Done.", pc.go())
+
+    def test_an_empty_entry_with_the_same_name_is_left_alone(self):
+        pc = Computer(self)
+        entry = Path(pc.home, ".claude.json")
+        entry.write_text('{"mcpServers": {"codex-peer": null}}')
+        with self.assertRaises((easy_setup.Stop, ValueError)):
+            pc.go()
+        self.assertEqual(entry.read_text(), '{"mcpServers": {"codex-peer": null}}')
+
+    def test_a_stale_result_of_the_wrong_kind_only_means_checking_again(self):
+        pc = Computer(self)
+        real = store.read_json
+
+        def stale(path):
+            return None if "canary-results" in path and not pc.ran else real(path)
+
+        with mock.patch.object(store, "read_json", side_effect=stale):
+            self.assertIn("Done.", pc.go())
+        self.assertEqual(pc.kinds(), ["check"])
 
     def test_a_temporary_folder_is_refused(self):
         pc = Computer(self)
@@ -279,9 +369,23 @@ class SecondRunTests(unittest.TestCase):
             self.pc.go()
         self.assertEqual(easy_setup.load_record(self.pc.home), before)
 
-    def test_cut_off_notes_say_which_file_to_delete(self):
-        Path(easy_setup.record_path(self.pc.home)).write_text('{"answers')
-        self.refused("Delete this file")
+    def test_damaged_notes_are_read_from_their_copy(self):
+        notes = Path(easy_setup.record_path(self.pc.home))
+        notes.write_text('{"answers')
+        self.assertIn("Done.", self.pc.go())
+        self.assertEqual(self.pc.ran, [])
+        self.assertIsInstance(json.loads(notes.read_text()), dict)
+        notes.write_text("[]")
+        Path(str(notes) + ".copy").write_text("")
+        self.refused("Restore this file from a backup")
+
+    def test_trying_other_settings_keeps_the_first_pass(self):
+        self.pc.check_passes = False
+        with self.assertRaisesRegex(easy_setup.Stop, "earlier setup was not changed"):
+            self.pc.go("n", "n", "y")
+        self.assertEqual(self.pc.kinds(), ["check"])
+        self.assertIn("Done.", self.pc.go("y"))
+        self.assertEqual(self.pc.ran, [])
 
     def test_it_can_be_removed_with_its_own_notes(self):
         answers = onboard.load_answers(easy_setup.record_path(self.pc.home))
@@ -339,6 +443,9 @@ class OtherSetupTests(unittest.TestCase):
     def test_settings_made_by_hand(self):
         self.check(lambda pc: Path(pc.local).write_text("{}"))
 
+    def test_settings_kept_in_another_file(self):
+        self.check(lambda pc: os.environ.update(AGENT_BRIDGE_CONFIG="/other/config.json"))
+
     def test_manual_answers_with_client_work_on_are_never_reused(self):
         def prepare(pc):
             store.atomic_write_json(onboard.default_answers_path(pc.home),
@@ -362,12 +469,17 @@ class OtherSetupTests(unittest.TestCase):
 
 class PlanTests(unittest.TestCase):
     def test_only_a_reported_plan_counts(self):
+        known = {"state": "signed_in", "apiProvider": "firstParty"}
+        token = {**known, "credential_source": "setup_token"}
         for peer, status, plan in (
-                ("claude", {"authMethod": "claude.ai", "subscriptionType": "pro"}, True),
-                ("claude", {"credential_source": "setup_token"}, True),
-                ("claude", {"authMethod": "claude.ai"}, False), ("claude", {}, False),
-                ("claude", {"authMethod": "api_key"}, False),
-                ("claude", {"authMethod": "none", "apiProvider": "bedrock"}, False),
+                ("claude", {**known, "authMethod": "claude.ai", "subscriptionType": "pro"}, True),
+                ("claude", token, True), ("claude", {}, False),
+                ("claude", {**known, "authMethod": "claude.ai"}, False),
+                ("claude", {**known, "authMethod": "api_key"}, False),
+                ("claude", {**token, "authMethod": "api_key"}, False),
+                ("claude", {**token, "apiProvider": "bedrock"}, False),
+                ("claude", {**token, "state": "unknown"}, False),
+                ("claude", {"state": "signed_in", "credential_source": "setup_token"}, False),
                 ("codex", {"authMethod": "chatgpt"}, True), ("codex", {"authMethod": "api_key"}, False),
                 ("codex", {}, False)):
             with mock.patch("agent_bridge.health.auth_status", return_value=status):
@@ -401,6 +513,25 @@ class DoubleClickTests(unittest.TestCase):
                                       capture_output=True, text=True, timeout=60, check=False)
                 self.assertIn("needs Python", done.stdout)
                 self.assertEqual("ASKED-WINGET" in done.stdout, installs, (reply, done.stdout, done.stderr))
+
+    @unittest.skipUnless(os.name == "nt", "runs the Windows file")
+    def test_neither_an_answer_nor_the_current_folder_can_start_a_program(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, planted = Path(tmp, "bridge"), Path(tmp, "planted")
+            folder.mkdir(), planted.mkdir()
+            (folder / "start.cmd").write_bytes(self.windows)
+            (folder / "setup_bridge.py").write_text("")
+            Path(tmp, "winget.cmd").write_text("@echo ASKED-WINGET\r\n")
+            for name in ("py", "python", "winget"):
+                (planted / (name + ".cmd")).write_text("@echo ran>ran.txt\r\n")
+            env = {**os.environ, "LOCALAPPDATA": tmp,
+                   "PATH": tmp + ";" + os.path.join(os.environ["SystemRoot"], "System32")}
+            for reply in ('n" & echo ran>ran.txt & rem "', 'x"=="x" echo ran>ran.txt & rem ', "%OS%", "!OS!", "y"):
+                done = subprocess.run(["cmd", "/c", str(folder / "start.cmd")], cwd=planted, env=env,
+                                      input=reply + "\r\n\r\n", capture_output=True, text=True, timeout=60,
+                                      check=False)
+                self.assertFalse((planted / "ran.txt").exists(), (reply, done.stdout, done.stderr))
+                self.assertEqual("ASKED-WINGET" in done.stdout, reply == "y", (reply, done.stdout, done.stderr))
 
     @unittest.skipIf(os.name == "nt", "file modes")
     def test_mac_file_can_be_opened(self):

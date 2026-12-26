@@ -6,8 +6,8 @@ for name in "$AGENT_BRIDGE_PYTHON" /opt/homebrew/bin/python3 /usr/local/bin/pyth
   python=$(command -v "$name" 2>/dev/null) || continue
   # Apple's own python3 is too old, and on a new Mac it opens an installer.
   [ "$(uname)" = Darwin ] && [ "$python" = /usr/bin/python3 ] && continue
-  if "$python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1; then
-    exec "$python" -P setup_bridge.py start
+  if "$python" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1; then
+    exec "$python" -I setup_bridge.py start
   fi
 done
 echo "Agent Bridge needs Python 3.11 or newer."

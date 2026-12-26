@@ -188,6 +188,9 @@ def uses_plan(peer: str, path: str, codex_home: str) -> bool:
     status = auth_status(peer, path, scrubbed_env(extra))
     if peer == "codex":
         return status.get("authMethod") == "chatgpt"
+    if (status.get("state") != "signed_in" or status.get("apiProvider") != "firstParty"
+            or status.get("authMethod") == "api_key"):
+        return False  # A stored plan token does not help while Claude itself reports a paid route.
     return status.get("credential_source") == "setup_token" or (
         status.get("authMethod") == "claude.ai" and "subscriptionType" in status)
 
@@ -252,6 +255,8 @@ def _configured_versions(cfg: config.Config) -> dict[str, list[str]]:
 
 def validate_promotion(candidate: config.Config, results: dict[str, Any]) -> None:
     """Refuse evidence that is not a complete, version-bound PASS."""
+    if not isinstance(results, dict):
+        raise ValueError("canary results must be an object")
     if results.get("verdict") != "PASS":
         raise ValueError("canary results verdict is not PASS")
     expected_hash = config.effective_config_sha256(candidate.raw)
