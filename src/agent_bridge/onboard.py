@@ -772,20 +772,26 @@ def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None
         if _bytes(path) != originals[path]:
             raise ValueError(f"configuration changed during planning: {path}; rerun preview")
     backups = [saved for path in updates if (saved := _backup(path))]
-    written = []
+    started = []
     try:
         for path, content in updates.items():
             if _bytes(path) != originals[path]:
                 raise ValueError(f"configuration changed during installation: {path}")
+            started.append(path)  # Before the write: Ctrl-C can arrive once the file is in place.
             store.atomic_write_bytes(path, content, owner_only=path not in shared_paths)
-            written.append(path)
     except BaseException:  # Ctrl-C included
-        for path in reversed(written):
-            if _bytes(path) == updates[path]:
-                if originals[path] is None:
-                    os.unlink(path)
-                else:
-                    store.atomic_write_bytes(path, originals[path], owner_only=path not in shared_paths)
+        for path in reversed(started):
+            current = _bytes(path)
+            if current == originals[path]:
+                continue
+            if current != updates[path]:
+                # Another program changed it since, so it stays. So does everything
+                # written before it, such as the privacy choices it runs under.
+                break
+            if originals[path] is None:
+                os.unlink(path)
+            else:
+                store.atomic_write_bytes(path, originals[path], owner_only=path not in shared_paths)
         raise
     return backups
 

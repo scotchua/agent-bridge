@@ -289,7 +289,7 @@ CANARY_VERIFICATION_PROFILE = "full-both-peers-v1"
 #: Every kind of control in the full check, each once per direction. It proves
 #: each service answers, keeps a conversation, and is stopped when it hangs. It
 #: does not measure how often a service gives an unusable answer.
-SHORT_CANARY_PROFILE = "short-setup-v1"
+SHORT_CANARY_PROFILE = "short-setup-v2"  # v1 let an unanswered first question pass.
 #: Fewest separate questions and three-question conversations per direction.
 CANARY_REPEATS = {CANARY_VERIFICATION_PROFILE: (10, 3), SHORT_CANARY_PROFILE: (1, 1)}
 

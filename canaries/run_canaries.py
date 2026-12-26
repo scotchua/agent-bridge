@@ -328,6 +328,10 @@ def reachability_probe(cfg: config.Config, caller: str, timeout: float,
         time.sleep(0.5)
     category = status.get("error_category")
     if status.get("status") == "complete":
+        reply = (registry.read_result(cfg, started["job_id"]) or {}).get("response") if must_answer else None
+        if must_answer and (not isinstance(reply, dict) or reply.get("status") != "answer"):
+            print("NO ANSWER (it declined or asked for more)")
+            return "no_answer"
         print("ok")
         return None
     if category in ENVIRONMENT_FAILURES:
@@ -391,8 +395,8 @@ def report(rows: list[dict[str, Any]], timeouts: list[dict[str, Any]],
         if continuations and not all(c["session_id_as_intended"] for c in continuations):
             exit_code = 1
     for direction, reason in sorted((blocked or {}).items()):
-        print(f"\nBLOCKED {direction}: {reason}. No live calls were made in this "
-              "direction, so nothing about it is verified.")
+        print(f"\nBLOCKED {direction}: {reason}. The check stopped at its first "
+              "question in this direction, so nothing about it is verified.")
         exit_code = 1
     for row in timeouts:
         ok = row["status"] == "timed_out" and row["orphans"] == 0

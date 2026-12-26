@@ -101,7 +101,8 @@ class Computer:
             store.atomic_write_json(command[command.index("--out") + 1], {"verdict": "INCOMPLETE"})
         if "--out" in command and self.check_passes:
             candidate = config.load_effective(command[command.index("--config") + 1])
-            assert command[4:7] == ["--direction", "both", "--short"] and len(command) == 9, command
+            assert command[5:8] == ["--direction", "both", "--short"] and len(command) == 10, command
+            assert command[1] == "-I", command  # Nothing left in PYTHONPATH can load.
             store.atomic_write_json(command[command.index("--out") + 1], evidence(candidate))
         return mock.Mock(returncode=0)
 
@@ -281,6 +282,42 @@ class FirstRunTests(unittest.TestCase):
         self.assertIn("Done.", pc.go())
         self.assertIn("claude-peer", pc.codex_settings()["mcp_servers"])
 
+    def test_stopping_right_after_a_file_is_replaced_still_undoes_it(self):
+        for name in ("codex_toml", "claude_json"):
+            pc = Computer(self)
+            target, real = onboard._paths(pc.home)[name], store.atomic_write_bytes
+
+            def cut_off(path, *args, **kwargs):
+                real(path, *args, **kwargs)
+                if path == target:
+                    raise KeyboardInterrupt
+
+            with self.subTest(name), mock.patch.object(store, "atomic_write_bytes", cut_off):
+                with self.assertRaises(KeyboardInterrupt):
+                    pc.go("n", "y")
+                self.assertFalse(os.path.exists(target))
+                self.assertFalse(os.path.exists(pc.local))
+
+    def test_a_connection_that_cannot_be_undone_keeps_its_privacy_choices(self):
+        for failure in (OSError("full"), KeyboardInterrupt()):
+            pc = Computer(self)
+            paths, real = onboard._paths(pc.home), store.atomic_write_bytes
+
+            def fail(path, *args, **kwargs):
+                if path == paths["claude_json"]:
+                    with open(paths["codex_toml"], "ab") as other_program:
+                        other_program.write(b"# its own note\n")
+                    raise failure
+                return real(path, *args, **kwargs)
+
+            with self.subTest(type(failure).__name__):
+                with mock.patch.object(store, "atomic_write_bytes", fail), self.assertRaises(type(failure)):
+                    pc.go("n", "y")
+                self.assertIn("claude-peer", pc.codex_settings()["mcp_servers"])
+                self.assertEqual(json.loads(Path(pc.local).read_text())["allowed_source_classifications"],
+                                 ["public", "synthetic"])
+                self.assertIn("Done.", pc.go())
+
     def test_another_window_cannot_swap_the_settings_during_the_last_step(self):
         pc = Computer(self)
         real, candidate = setup_cmd.validate_promotion, Path(pc.home, ".agent-bridge", "candidates", "guided.json")
@@ -419,6 +456,18 @@ class SecondRunTests(unittest.TestCase):
         self.assertIn("Done.", self.pc.go())
         self.assertEqual(self.pc.ran, [])
         self.assertIsInstance(json.loads(notes.read_text()), dict)
+        notes.write_text("{}")
+        self.assertIn("Done.", self.pc.go())
+        self.assertIn("answers", json.loads(notes.read_text()))
+        real = store.read_json
+
+        def locked(path):
+            if path == str(notes):
+                raise PermissionError(path)
+            return real(path)
+
+        with mock.patch.object(store, "read_json", locked):
+            self.assertIn("answers", easy_setup.load_record(self.pc.home))
         notes.write_text("[]")
         Path(str(notes) + ".copy").write_text("")
         self.refused("Restore this file from a backup")

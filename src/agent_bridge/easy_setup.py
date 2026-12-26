@@ -80,13 +80,13 @@ def load_record(home: str) -> dict[str, Any]:
             record = store.read_json(path)
         except FileNotFoundError:
             continue
-        except ValueError:
+        except (OSError, ValueError):
             record = None
-        if isinstance(record, dict):
+        if isinstance(record, dict) and isinstance(record.get("answers"), dict):  # All notes hold these.
             return record
         damaged = True
     if damaged:
-        raise Stop("Agent Bridge's setup notes are damaged, so nothing was changed. If it was already on, it "
+        raise Stop("Agent Bridge's setup notes can't be read, so nothing was changed. If it was already on, it "
                    f"still is. Restore this file from a backup, then run this again: {record_path(home)}")
     return {}
 
@@ -267,7 +267,7 @@ def live_check(candidate_path: str, results_path: str, already_on: bool,
     if not yes(f"\nLast step: a live check with {questions} short made-up questions. It uses {uses}.\n"
                "Run it, then turn the bridge on?", ask):
         raise Stop(f"{state} Run this again to finish.")
-    run([sys.executable, os.path.join(config.REPO_ROOT, "canaries", "run_canaries.py"),
+    run([sys.executable, "-I", os.path.join(config.REPO_ROOT, "canaries", "run_canaries.py"),
          "--config", candidate_path, "--direction", "both", "--short", "--out", results_path], check=False)
     if not passed():
         raise Stop(f"The live check did not pass. {state} The lines above say why. Run this again to retry.")
@@ -327,15 +327,17 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     live_check(candidate_path, results_path, already_on, ask, run)
     planned = onboard.settings_bytes(setup_cmd.candidate_overlay(config.load_effective(candidate_path)))
     notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
+    before = settings_now()
     # Written first, with both fingerprints, so a window closed halfway can still be continued.
     save_record(home, {**notes, "settings": [
-        sha for sha in (settings_now(), hashlib.sha256(planned).hexdigest()) if sha]})
+        sha for sha in (before, hashlib.sha256(planned).hexdigest()) if sha]})
     try:
         with contextlib.redirect_stdout(io.StringIO()):  # its report is for the manual route
             onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home,
                           accept_short=True)
     except Exception:
-        save_record(home, record)
+        if settings_now() == before:  # Else it could not all be undone, and running this again finishes it.
+            save_record(home, record)
         raise
     save_record(home, {**notes, "settings": [settings_now()]})
     apps = together([peer.title() for peer in peers])
