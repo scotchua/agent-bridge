@@ -17,7 +17,7 @@ from .adapters import launch_env
 from .branches import private_directory
 from .claude_config import signin_files, verify_real_config
 from .egress import PROXY_USER
-from .profile import PRIVATE_FOLDERS, SECURITY_BIN, SYSTEM_READ_DIRS, sandbox_command, shared_folders
+from .profile import PRIVATE_FOLDERS, SECURITY_BIN, SYSTEM_READ_DIRS, overlaps, sandbox_command, shared_folders
 from .spawn import NotStarted, reap, release, spawn_wake
 from .usage import cli_event, parse_cli_stream
 from .wake_hooks import HookReports, hook_socket
@@ -259,8 +259,7 @@ class ProcessRunner:
         if not cwd.is_absolute() or not cwd.is_dir():
             raise ValueError('Wake session needs an absolute directory')
         cwd = cwd.resolve()
-        if any(cwd == path or cwd in path.parents or path in cwd.parents
-               for path in (*excluded, *(path.resolve() for path in excluded))):
+        if any(overlaps(cwd, path) for path in excluded):
             raise ValueError('Wake session overlaps protected state')
         executable = self.provider_executable(launch)
         # A Claude wake is a new process of the pinned program with no resume,

@@ -156,6 +156,18 @@ class WakeTests(unittest.TestCase):
         self.assertEqual((result.outcome, result.reply_id, waited), ('refused', None, []))
         self.assertFalse(self.delivered())  # it goes back in the queue
 
+    def test_off_during_the_start_keeps_the_message_from_the_provider(self):
+        launched, waited = self.lifecycle.launched, []
+
+        def off(wake):  # the switch is off, and no cancel is written yet
+            launched(wake)
+            self.switches.set_global(False)
+        self.lifecycle.launched = off
+        self.adapter.wait = lambda handle, timeout: (waited.append(1), ('reply_posted', 'late', [None]))[1]
+        result = self.deliver()
+        self.assertEqual((result.outcome, result.reply_id, waited), ('refused', None, []))
+        self.assertFalse(self.delivered())
+
     def test_a_reply_and_a_takeover_never_cross(self):
         """A takeover is either seen by the reply gate, or written after the reply."""
         from agent_bridge.session_messaging.lifecycle import request_cancel

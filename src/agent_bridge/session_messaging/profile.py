@@ -36,6 +36,23 @@ def private_paths(home, repo, state, socket):
     return (*(Path(home) / name for name in PRIVATE_FOLDERS), Path(repo) / 'config', Path(state), Path(socket).parent)
 
 
+def overlaps(folder, private):
+    """Whether one holds the other. Asks the file system, since one folder can
+    have several names: a link, or other capitals on macOS and Windows."""
+    def same(a, b):
+        try:
+            return a == b or os.path.samefile(a, b)
+        except OSError:
+            return False
+
+    folder = Path(folder)
+    # Also where a link leads: the data is as private there.
+    return any(same(above, target) for target in {Path(private), Path(os.path.realpath(private))}
+               for above in (folder, *folder.parents)) or any(
+        same(folder, above) for target in {Path(private), Path(os.path.realpath(private))}
+        for above in target.parents)
+
+
 def check_shared_folders(folders):
     """The operator's list of folders a Claude wake may read and share."""
     if not isinstance(folders, (list, tuple)) or not all(

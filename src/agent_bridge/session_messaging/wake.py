@@ -110,9 +110,15 @@ class WakeCoordinator:
         except Exception:
             return decide(True)  # fail closed
 
+    def _switched_on(self, target):
+        try:
+            return self.switches.is_enabled(target.session_id) is True
+        except Exception:
+            return False
+
     def _stopped(self, target):
         """Switched off, or open again: a request may still be on its way."""
-        if not self.switches.is_enabled(target.session_id):
+        if not self._switched_on(target):
             return True
         try:
             return self.ownership(target) == 'open'
@@ -375,7 +381,8 @@ class WakeCoordinator:
                         self.lifecycle.hold_unconfirmed(wake_id)
                     raise
             with self._wake_lock(wake_id):
-                if self._cancel_pending(target_session_id, wake_id):
+                # "Off" flips the switch first and asks for the cancel later.
+                if self._cancel_pending(target_session_id, wake_id) or not self._switched_on(target):
                     self._cancelled.add(wake_id)
                 if wake_id in self._cancelled:
                     # The provider gets its input only in wait(), so it never

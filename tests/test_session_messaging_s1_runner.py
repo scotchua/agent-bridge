@@ -225,6 +225,24 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(child.launches, [])
                 WakeBranchStore(self.root / 'state' / 'wakes').delete('synthetic-wake')
 
+    def test_a_private_folder_is_known_by_any_of_its_names(self):
+        own = self.project / 'agent-bridge' / 'config'
+        own.mkdir(parents=True)
+        named = [Path(str(self.project).upper()) / 'agent-bridge' / 'config']
+        link = self.root / 'link'
+        link.symlink_to(own)
+        named.append(link)
+        for private in named:
+            if not private.exists():
+                continue  # this disk tells capitals apart
+            with self.subTest(str(private)):
+                self.private = (private,)
+                child = FakeChild(fixture('claude'))
+                with self.assertRaisesRegex(ValueError, 'overlaps protected state'):
+                    self.launch('claude', child)
+                self.assertEqual(child.launches, [])
+                WakeBranchStore(self.root / 'state' / 'wakes').delete('synthetic-wake')
+
     def test_a_prompt_larger_than_the_pipe_arrives_whole(self):
         child = FakeChild(fixture('codex'))
         adapter, handle = self.launch('codex', child, prompt='x' * 1_000_000)
