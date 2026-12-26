@@ -111,11 +111,9 @@ def refuse_existing_setup(home: str, record: dict[str, Any]) -> None:
             return  # None: a new copy took the folder's place, so its settings must be made again.
         raise Stop("Agent Bridge is already set up, and its settings have changed since. Nothing was "
                    "changed now. If something is wrong, ask Claude or Codex to check Agent Bridge.")
-    gemini = {} if sys.platform == "win32" else onboard.gemini_servers(home)
     codex = tomllib.loads(onboard._read_text(onboard._paths(home)["codex_toml"])).get("mcp_servers", {})
     if (settings_now() or os.path.exists(packaged.config_path(home)) or packaged_setup.find_competing_registration(home)
-            or "claude-peer" in codex
-            or any(map(onboard.looks_like_a_bridge, [*codex.values(), *gemini.values()]))):
+            or "claude-peer" in codex or any(map(onboard.looks_like_a_bridge, codex.values()))):
         raise Stop("Agent Bridge is already set up another way on this computer, so nothing was changed. "
                    "If something is wrong, ask Claude or Codex to check Agent Bridge.")
 
@@ -143,12 +141,14 @@ def wants_gemini(record: dict[str, Any], ask: Callable[[str], str]) -> bool | No
                last["enabled"] if last else bool(installed("gemini")))
 
 
-def refuse_other_gemini_entry(home: str) -> None:
-    servers = onboard.gemini_servers(home)
-    if "agent-bridge" in servers and servers["agent-bridge"] != onboard._command("gemini", config.REPO_ROOT):
-        raise Stop("Gemini already has a different connection named agent-bridge, so nothing was changed. Run this "
-                   "again and answer no to Gemini, or first remove that connection from this file: "
-                   + onboard._paths(home)["gemini_json"])
+def refuse_other_gemini_entry(home: str, first_time: bool) -> None:
+    """Only after a yes to Gemini. Its own list is of no concern to anyone who doesn't use it."""
+    for name, value in onboard.gemini_servers(home).items():
+        if ((name == "agent-bridge" or first_time and onboard.looks_like_a_bridge(value))
+                and value != onboard._command("gemini", config.REPO_ROOT)):
+            raise Stop(f"Gemini already has a different connection named {name}, so nothing was changed. Run this "
+                       "again and answer no to Gemini, or first remove that connection from this file: "
+                       + onboard._paths(home)["gemini_json"])
 
 
 def install_missing(peers: tuple[str, ...], ask: Callable[[str], str], run: Callable[..., Any]) -> None:
@@ -302,7 +302,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     python_runtime.record(home=home)
     gemini = wants_gemini(record, ask)
     if gemini:
-        refuse_other_gemini_entry(home)
+        refuse_other_gemini_entry(home, first_time=not record.get("settings"))
     peers = onboard.chosen_peers({"gemini": {"enabled": bool(gemini)}})
     install_missing(peers, ask, run)
     codex_home = os.path.expanduser(str(config.load().peer("codex").get("codex_home", "~/.agent-bridge/codex-home")))

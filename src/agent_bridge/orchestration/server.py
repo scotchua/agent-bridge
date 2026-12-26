@@ -224,6 +224,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--caller", required=True, choices=["claude", "codex", "gemini"])
     parser.add_argument("--config", required=True)
     args = parser.parse_args(argv)
+    if args.caller == "gemini":
+        from ..config import load as load_bridge_settings
+        if refusal := load_bridge_settings().refuses_caller("gemini"):
+            print(refusal, file=sys.stderr)
+            return 2
     cfg = load(args.config)
     cfg.state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     # The local backend (gemma_certified or the existing private worker) is

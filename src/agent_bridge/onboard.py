@@ -411,8 +411,8 @@ def stage(answers: dict[str, Any], candidate_path: str, root: str = config.REPO_
     overlay["peers"] = {**overlay.get("peers", {}),
                         **{peer: {**overlay.get("peers", {}).get(peer, {}), **_peer_pin(peer, active)}
                            for peer in chosen_peers(answers)}}
-    if "gemini" in chosen_peers(answers):
-        overlay["peers"]["gemini"]["enabled"] = True
+    if "gemini" in answers:  # A no is written down too: the bridge itself turns Gemini away then.
+        overlay["peers"].setdefault("gemini", {})["enabled"] = answers["gemini"]["enabled"]
     candidate = setup_cmd.write_candidate(candidate_path, overlay, active)
     plan = {"answers_sha256": _sha(answers), "effective_config_sha256": config.effective_config_sha256(candidate.raw),
             "directions": answers["directions"], "targets": answers["targets"],
@@ -1085,12 +1085,6 @@ def _paths_in(value: Any, root: str) -> list[str]:
     return found or ([value] if spelled else [])
 
 
-def _starts_this_bridge(value: Any, root: str) -> bool:
-    """Whether an entry in a client's own list can start a program from this folder."""
-    paths = _paths_in(value, root)
-    return bool(paths) and (looks_like_a_bridge(value) or not all(map(os.path.isdir, paths)))
-
-
 def _gemini_list(home: str) -> bytes | None:
     """Gemini's own list of servers as it is now, or None when there is none to read."""
     try:
@@ -1159,7 +1153,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
                     raise ValueError("candidate privacy choices no longer match answers; stage again")
         elif candidate.raw.get(key) != expected.get(key):
             raise ValueError("candidate privacy choices no longer match answers; stage again")
-    if candidate.peer_enabled("gemini") != ("gemini" in chosen_peers(answers)):
+    if candidate.peer_enabled("gemini") != ("gemini" in chosen_peers(answers)) or (
+            answers.get("gemini") == {"enabled": False} and not candidate.refuses_caller("gemini")):
         raise ValueError("candidate Gemini setting no longer matches answers; stage again")
     if not check_only:
         if not isinstance(results, dict):
@@ -1170,17 +1165,14 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     paths = _paths(home, desktop_path, root)
     if answers["targets"]["claude_desktop"] and not os.path.isdir(os.path.dirname(paths["desktop_json"])):
         raise ValueError("Claude Desktop configuration directory is absent; install and open Desktop first")
-    # Gemini's list is touched only when Gemini is chosen, or to take our own entry out again.
+    # Gemini's list is looked at only when Gemini is chosen, or was until now: then our own entry is taken out.
     gemini = "gemini" in chosen_peers(answers)
     no_gemini = answers.get("gemini") == {"enabled": False}
-    gemini_list = _gemini_list(home)  # Read once, so what is checked is what is changed.
-    gemini_entries = _servers_in(gemini_list)
+    # Read once, so what is checked is what is changed. Only tidying: any entry
+    # left there no longer works, see Config.refuses_caller.
+    gemini_list = _gemini_list(home) if no_gemini and config.load().peer_enabled("gemini") else None
     drop_gemini = (no_gemini and not os.path.islink(paths["gemini_json"])
-                   and gemini_entries.get("agent-bridge") == _command("gemini", root))
-    if no_gemini and any(_starts_this_bridge(value, root) for name, value in gemini_entries.items()
-                         if not (drop_gemini and name == "agent-bridge")):
-        raise ValueError("Gemini can still start Agent Bridge, and its list was changed or moved, so it can't be "
-                         f"taken out safely. Remove Agent Bridge from this file first: {paths['gemini_json']}")
+                   and _servers_in(gemini_list).get("agent-bridge") == _command("gemini", root))
     originals = {path: _bytes(path) for key, path in paths.items()
                  if key != "gemini_json" or gemini}
     active_path = config.local_config_path()
@@ -1373,8 +1365,6 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
 
     if check_only:
         return
-    if no_gemini and _gemini_list(home) != gemini_list:
-        raise ValueError(f"Gemini's list changed during setup, so nothing was changed; run it again: {paths['gemini_json']}")
     # From the candidate checked above, never read again: another setup may
     # have replaced the file since.
     active_bytes = settings_bytes(setup_cmd.candidate_overlay(candidate))
@@ -1429,10 +1419,6 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
         # gate reads the file the commit just wrote.
         delegation_report["gate"] = _install_gate(
             home, root, paths["delegation_config"], delegation_cfg)
-    # Gemini can save its list at any moment, so what counts is what is there now.
-    if no_gemini and any(_starts_this_bridge(value, root) for value in gemini_servers(home).values()):
-        raise ValueError("The settings were saved, but Gemini added a connection to Agent Bridge meanwhile. Quit "
-                         f"Gemini, remove that connection from this file, then run this again: {paths['gemini_json']}")
     print(json.dumps({"backups": backups, "installed_files": sorted(updates),
                       "restore_note": "Inspect backups before restoring; whole-file restore may erase later edits.",
                       "host_loading_verified": False,
@@ -1689,10 +1675,11 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
                 except OSError:
                     pass
     if not delegation_only:
-        # Read last, so it is what is there now. Our own entry is removed or reported above.
+        # Read last, so it is what is there now, whatever was removed or reported above.
         for name, value in gemini_servers(home).items():
-            ours = gemini and name == "agent-bridge" and not (apply_changes and value == _command("gemini", root))
-            if not ours and (looks_like_a_bridge(value) or _paths_in(value, root)):
+            leaving = gemini and not apply_changes and name == "agent-bridge" and value == _command("gemini", root)
+            reported = any(line.startswith(f"{paths['gemini_json']}: {name} ") for line in conflicts)
+            if not leaving and not reported and (looks_like_a_bridge(value) or _paths_in(value, root)):
                 conflicts.append(f"{paths['gemini_json']}: {name} mentions Agent Bridge or its folder; "
                                  "remove it if it starts Agent Bridge")
     return {"would_change": sorted(updates) + ([paths["launch_agent"]] if remove_launch_agent else []),

@@ -21,9 +21,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge.errors import BrokerError, ErrorCategory  # noqa: E402
-from agent_bridge import (config, easy_setup, onboard, operator_settings, packaged, preflight,  # noqa: E402
-                          python_runtime, setup_cmd, store)
+from agent_bridge import (config, easy_setup, mcp_server, onboard, operator_settings, packaged,  # noqa: E402
+                          preflight, python_runtime, setup_cmd, store)
 from agent_bridge.backends import gemini_backend  # noqa: E402
+from agent_bridge.orchestration import server as orchestration_server  # noqa: E402
 
 QUESTION = "Do you also want to use Google's Gemini?"
 
@@ -583,13 +584,14 @@ class GeminiTests(unittest.TestCase):
         self.assertEqual(pc.settings()["peers"]["gemini"]["allowed_source_classifications"],
                          ["public", "synthetic"])
 
-    def test_not_chosen_changes_nothing(self):
+    def test_not_chosen_leaves_gemini_alone(self):
         pc = Computer(self)
-        shown = pc.go()
+        with mock.patch.object(onboard, "_gemini_list", side_effect=AssertionError("nobody asked for Gemini")):
+            shown = pc.go()
+            self.assertIn("Done.", pc.go())
         self.assertIn("[y/N]", pc.gemini_asked[0])
-        self.assertIn("12 short made-up questions", pc.asked[-1])
         self.assertNotIn("Gemini", shown + "".join(pc.asked))
-        self.assertNotIn("gemini", json.dumps(pc.settings()))
+        self.assertEqual(pc.settings()["peers"]["gemini"], {"enabled": False})
         self.assertFalse(pc.gemini_file().parent.exists())
         self.assertNotIn("Gemini", Path(onboard._paths(pc.home)["shared"]).read_text())
 
@@ -662,7 +664,7 @@ class GeminiTests(unittest.TestCase):
         self.assertEqual((pc.gemini_file().read_bytes(), Path(pc.local).read_bytes()), before)
 
     @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
-    def test_turning_gemini_off_never_leaves_it_able_to_start_the_bridge(self):
+    def test_after_a_no_the_bridge_turns_gemini_away_whatever_its_list_says(self):
         def moved(file):
             real = file.with_name("synced.json")
             file.rename(real)
@@ -675,45 +677,33 @@ class GeminiTests(unittest.TestCase):
         for change in (moved, rewritten):
             pc = with_gemini(self)
             pc.go()
+            self.assertIsNone(config.load(pc.local).refuses_caller("gemini"))
             change(pc.gemini_file())
-            before = pc.settings()
+            before = pc.gemini_file().read_bytes()
             pc.gemini_reply = "n"
-            with self.assertRaisesRegex(ValueError, "Gemini can still start Agent Bridge"):
-                pc.go()
-            self.assertEqual((pc.ran, pc.settings()), ([], before))
-            pc.gemini_file().write_text('{"mcpServers": {}}')
             self.assertIn("Done.", pc.go())
-            self.assertNotIn("gemini", json.dumps(pc.settings()))
-
-    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
-    def test_a_list_edited_while_gemini_is_turned_off_is_noticed(self):
-        """Another program saves the list right after setup looked at it."""
-        for own_entry in (True, False):
-            pc = with_gemini(self)
+            self.assertEqual(pc.gemini_file().read_bytes(), before)
+            for server, options in ((mcp_server, ["--config", pc.local]),
+                                    (orchestration_server, ["--config", "/not/read"])):
+                said, real = io.StringIO(), config.load
+                with self.subTest(server=server.__name__), contextlib.redirect_stderr(said), \
+                        mock.patch.object(config, "load", lambda *args: real(*(args or (pc.local,)))):
+                    self.assertEqual(server.main(["--caller", "gemini", *options]), 2)
+                self.assertIn("Gemini is turned off in Agent Bridge", said.getvalue())
+            for caller in ("claude", "codex"):
+                self.assertIsNone(config.load(pc.local).refuses_caller(caller))
+            pc.gemini_file().unlink()
+            pc.gemini_reply = "y"
             pc.go()
-            entry = pc.gemini_servers()["agent-bridge"]
-            if not own_entry:
-                pc.gemini_file().write_text('{"mcpServers": {}}')
-            before, real = pc.settings(), onboard._gemini_list
-            edited = json.dumps({"mcpServers": {"mine": {**entry, "env": {}}}})
-            applying = []
+            self.assertIsNone(config.load(pc.local).refuses_caller("gemini"))
 
-            def list_now(home):
-                content = real(home)
-                if applying:
-                    pc.gemini_file().write_text(edited)
-                return content
-
-            def apply(*args, **kwargs):
-                applying.append(1)
-                return real_apply(*args, **kwargs)
-
-            real_apply, pc.gemini_reply = onboard.apply, "n"
-            with self.subTest(own_entry=own_entry), mock.patch.object(onboard, "_gemini_list", list_now), \
-                    mock.patch.object(onboard, "apply", apply), self.assertRaisesRegex(ValueError, "changed during"):
-                pc.go()
-            self.assertEqual(pc.settings(), before)
-            self.assertEqual(pc.gemini_file().read_text(), edited)
+    def test_settings_that_say_nothing_about_gemini_do_not_turn_it_away(self):
+        for gemini in (None, {}, {"executable": "/programs/agy"}):
+            raw = config.load(config.DEFAULT_CONFIG_PATH).raw
+            raw["peers"].pop("gemini", None)
+            if gemini is not None:
+                raw["peers"]["gemini"] = gemini
+            self.assertIsNone(config.Config(raw, "x").refuses_caller("gemini"))
 
     def test_older_answers_that_do_not_mention_gemini_never_keep_it_on(self):
         pc = with_gemini(self)
@@ -796,44 +786,27 @@ class GeminiTests(unittest.TestCase):
                         "remove it if it starts Agent Bridge"])
             self.assertEqual(sorted(pc.gemini_servers()), ["mine", "other"])
 
-    def test_only_a_program_from_the_folder_counts_as_starting_the_bridge(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            for name in ("bridge", "my bridge"):
-                root = os.path.join(tmp, name)
-                os.makedirs(os.path.join(root, "docs"))
-                run = os.path.join(root, "bin", "agent-bridge-mcp")
-                for starts, entry in (
-                        (True, {"command": run}),
-                        (True, {"command": "sh", "args": ["-c", f"exec '{run}' --caller gemini"]}),
-                        (True, {"command": "sh", "args": ["-c", f"cd '{root}' && python3 setup_bridge.py serve-peer"]}),
-                        (False, {"command": "npx", "args": ["files-server", os.path.join(root, "docs"), root]}),
-                        (False, {"command": "npx", "args": ["files-server", root + "-other/x"]}),
-                        (False, {"command": "/elsewhere/bin/agent-bridge-mcp"}), (False, None)):
-                    with self.subTest(entry):
-                        self.assertIs(onboard._starts_this_bridge(entry, root), starts)
-
     @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
-    def test_a_connection_saved_while_the_files_are_written_is_noticed(self):
-        for own_entry in (True, False):
+    def test_removing_names_an_entry_that_comes_back_once(self):
+        for extra in ({}, {"env": {}}):
             pc = with_gemini(self)
             pc.go()
-            entry = pc.gemini_servers()["agent-bridge"]
-            if not own_entry:
-                pc.gemini_file().write_text('{"mcpServers": {}}')
-            real, pc.gemini_reply = onboard._commit_updates, "n"
+            answers = onboard.load_answers(easy_setup.record_path(pc.home))
+            back = json.dumps({"mcpServers": {"agent-bridge": {**pc.gemini_servers()["agent-bridge"], **extra}}})
+            real = onboard._commit_updates
 
-            def commit(updates, *args, **kwargs):
-                backups = real(updates, *args, **kwargs)
-                pc.gemini_file().write_text(json.dumps({"mcpServers": {"agent-bridge": entry}}))
-                return backups
+            def commit(*args, **kwargs):
+                done = real(*args, **kwargs)
+                pc.gemini_file().write_text(back)
+                return done
 
-            with self.subTest(own_entry=own_entry):
-                with mock.patch.object(onboard, "_commit_updates", commit), \
-                        self.assertRaisesRegex(ValueError, "The settings were saved, but Gemini added"):
-                    pc.go()
-                self.assertIn("quit it too", pc.go())  # Running it again takes the entry out.
-                self.assertEqual(pc.gemini_servers(), {})
-                self.assertNotIn("gemini", json.dumps(pc.settings()))
+            with self.subTest(extra), mock.patch.object(onboard, "_commit_updates", commit):
+                report = onboard.uninstall(answers, config.REPO_ROOT, home=pc.home, apply_changes=True)
+                self.assertEqual(len(report["preserved_conflicts"]), 1, report)
+                self.assertIn("agent-bridge mentions Agent Bridge", report["preserved_conflicts"][0])
+            pc.gemini_file().write_text(json.dumps({"mcpServers": {"agent-bridge": {"command": "agent-bridge-mcp"}}}))
+            report = onboard.uninstall(answers, config.REPO_ROOT, home=pc.home, apply_changes=True)
+            self.assertEqual(sum("mcp_config.json" in line for line in report["preserved_conflicts"]), 1, report)
 
     @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
     def test_answers_staged_before_gemini_was_turned_on_are_refused(self):
@@ -905,8 +878,13 @@ class OtherSetupTests(unittest.TestCase):
                       {"command": "/x/bin/agent-bridge-orchestration"},
                       {"command": "python3", "args": ["-P", "-m", "agent_bridge.mcp_server", *gemini]}):
             with self.subTest(entry):
-                self.check(lambda pc: store.atomic_write_json(
-                    str(pc.gemini_file()), {"mcpServers": {"mine": entry}}))
+                pc = with_gemini(self)
+                store.atomic_write_json(str(pc.gemini_file()), {"mcpServers": {"mine": entry}})
+                with self.assertRaisesRegex(easy_setup.Stop, "different connection named mine"):
+                    pc.go()
+                self.assertEqual((pc.ran, pc.asked, os.path.exists(pc.local)), ([], [], False))
+                pc.gemini_reply = "n"  # Of no concern to someone who doesn't use Gemini.
+                self.assertIn("Done.", pc.go())
 
     def test_a_direct_connection_in_codex(self):
         def prepare(pc):
