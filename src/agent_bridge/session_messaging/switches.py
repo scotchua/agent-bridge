@@ -43,14 +43,24 @@ class Switches:
             row = db.execute("SELECT enabled FROM switches WHERE scope='global'").fetchone()
         return bool(row and type(row[0]) is int and row[0] == 1)
 
+    def _own_switch(self, session):
+        """False when switched off, else the session's own switch: True or None."""
+        own = 'session:' + session
+        with database.connect(self.path) as db:
+            rows = dict(db.execute('SELECT scope, enabled FROM switches WHERE scope IN (?, ?)', ('global', own)))
+        on = lambda key: type(rows.get(key)) is int and rows[key] == 1
+        if not on('global') or (own in rows and not on(own)):
+            return False
+        return True if own in rows else None
+
     def is_enabled(self, session):
         if not isinstance(session, str) or not session:
             return False
-        with database.connect(self.path) as db:
-            rows = dict(db.execute('SELECT scope, enabled FROM switches WHERE scope IN (?, ?)', ('global', 'session:' + session)))
-        on = lambda key: type(rows.get(key)) is int and rows[key] == 1
-        own = 'session:' + session
-        if not on('global') or (own in rows and not on(own)):
+        if self._own_switch(session) is False:
             return False
         ruling = self.folder_rule(session)
-        return on(own) if ruling is None else ruling is True
+        # Read last: "off" may have come while the folder rule was looked up.
+        own = self._own_switch(session)
+        if own is False:
+            return False
+        return own is True if ruling is None else ruling is True

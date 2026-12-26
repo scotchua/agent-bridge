@@ -19,6 +19,38 @@ def _path(value):
 
 
 SECURITY_BIN = '/usr/bin/security'
+# In the home folder: what may never be shared, nor hold a session that a wake
+# answers for. The wake sandbox itself denies only some of them again.
+PRIVATE_FOLDERS = (
+    '.claude', '.codex', '.gemini', '.ssh', '.config', '.agent-bridge', 'Library/Keychains',
+    '.aws', '.azure', '.gnupg', '.kube', '.docker', '.netrc', '.local/share/claude',
+    '.git-credentials', '.npmrc', '.pypirc', 'Library/Application Support/Claude',
+    'Library/Cookies', 'AppData/Roaming', 'AppData/Local/Microsoft',
+    'AppData/Local/Claude-Data', 'AppData/Local/Claude', 'AppData/Local/Packages',
+    '.local/share/keyrings', '.mozilla', '.pki', '.password-store', 'snap', '.var/app')
+
+
+def private_paths(home, repo, state, socket):
+    """All that setup never shares and a wake never opens."""
+    # The checkout's config folder holds the settings these checks protect.
+    return (*(Path(home) / name for name in PRIVATE_FOLDERS), Path(repo) / 'config', Path(state), Path(socket).parent)
+
+
+def overlaps(folder, private):
+    """Whether one holds the other. Asks the file system, since one folder can
+    have several names: a link, or other capitals on macOS and Windows."""
+    def same(a, b):
+        try:
+            return a == b or os.path.samefile(a, b)
+        except OSError:
+            return False
+
+    folder = Path(folder)
+    # Also where a link leads: the data is as private there.
+    return any(same(above, target) for target in {Path(private), Path(os.path.realpath(private))}
+               for above in (folder, *folder.parents)) or any(
+        same(folder, above) for target in {Path(private), Path(os.path.realpath(private))}
+        for above in target.parents)
 
 
 def check_shared_folders(folders):

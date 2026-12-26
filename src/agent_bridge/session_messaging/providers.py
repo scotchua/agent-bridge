@@ -114,10 +114,16 @@ def claude_store(processes):
     def store(session_id, record):
         if not isinstance(session_id, str) or not session_id or record is None:
             return False
+        def verified(process):
+            return (process is not None and process.pid == record.provider_pid
+                    and process.start == record.provider_start
+                    # Linux marks a program that an update removed.
+                    and process.executable.removesuffix(' (deleted)') == record.launch_path)
+
         process = processes.get(record.provider_pid)
-        return (process is not None and process.pid == record.provider_pid
-                and process.start == record.provider_start
-                and claude_session(process) == session_id)
+        # Again after its file is read: it may have become another program.
+        return (verified(process) and claude_session(process) == session_id
+                and verified(processes.get(record.provider_pid)))
     return store
 
 

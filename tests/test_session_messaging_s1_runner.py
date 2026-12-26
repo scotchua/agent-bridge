@@ -131,7 +131,7 @@ class RunnerTests(unittest.TestCase):
         branches.create('synthetic-wake')
         self.addCleanup(branches.delete, 'synthetic-wake')
         process_runner = child.runner(branches=branches, home=self.home, transcripts=self.transcripts,
-                                      executables=self.executables)
+                                      executables=self.executables, private=getattr(self, 'private', ()))
         if provider == 'codex':
             adapter = CodexAdapter(self.root / 'branch', 'synthetic-model', runner=process_runner)
             ceiling = 'read-only'
@@ -195,6 +195,53 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual(argv[4:6], ('--settings', str(Path(cwd) / 'settings.json')))
                 adapter.runner.branches.delete(handle.wake_id)
                 self.assertFalse(handle.directory.exists())
+
+    def test_a_wake_never_runs_for_the_desktop_apps_own_folders(self):
+        # A folder may have been shared before setup refused these.
+        for name in ('Claude-Data', 'Claude', 'Packages', 'Microsoft'):
+            with self.subTest(name):
+                self.project = self.home / 'AppData' / 'Local' / name / 'work'
+                self.project.mkdir(parents=True)
+                child = FakeChild(fixture('claude'))
+                with self.assertRaisesRegex(ValueError, 'overlaps protected state'):
+                    self.launch('claude', child)
+                self.assertEqual(child.launches, [])
+                WakeBranchStore(self.root / 'state' / 'wakes').delete('synthetic-wake')
+
+    def test_a_wake_never_runs_where_the_bridge_keeps_its_own(self):
+        # The checkout may have moved into a folder that was shared before.
+        from agent_bridge.session_messaging.profile import private_paths
+        own = self.project / 'agent-bridge'
+        for name in ('config', 'state', 'socket'):
+            with self.subTest(name):
+                (own / name).mkdir(parents=True, exist_ok=True)
+                places = {key: self.root / 'elsewhere' / key for key in ('repo', 'state', 'socket')}
+                places.update({'config': {'repo': own}, 'state': {'state': own / 'state'},
+                               'socket': {'socket': own / 'socket' / 'broker.sock'}}[name])
+                self.private = private_paths(self.home, **places)
+                child = FakeChild(fixture('claude'))
+                with self.assertRaisesRegex(ValueError, 'overlaps protected state'):
+                    self.launch('claude', child)
+                self.assertEqual(child.launches, [])
+                WakeBranchStore(self.root / 'state' / 'wakes').delete('synthetic-wake')
+
+    def test_a_private_folder_is_known_by_any_of_its_names(self):
+        own = self.project / 'agent-bridge' / 'config'
+        own.mkdir(parents=True)
+        named = [Path(str(self.project).upper()) / 'agent-bridge' / 'config']
+        link = self.root / 'link'
+        link.symlink_to(own)
+        named.append(link)
+        for private in named:
+            if not private.exists():
+                continue  # this disk tells capitals apart
+            with self.subTest(str(private)):
+                self.private = (private,)
+                child = FakeChild(fixture('claude'))
+                with self.assertRaisesRegex(ValueError, 'overlaps protected state'):
+                    self.launch('claude', child)
+                self.assertEqual(child.launches, [])
+                WakeBranchStore(self.root / 'state' / 'wakes').delete('synthetic-wake')
 
     def test_a_prompt_larger_than_the_pipe_arrives_whole(self):
         child = FakeChild(fixture('codex'))
