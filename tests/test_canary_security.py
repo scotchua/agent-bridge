@@ -120,6 +120,8 @@ class CanarySecurityTests(unittest.TestCase):
                 (done, {"response": {"status": "refusal"}}, "no_answer"),
                 (done, {"response": {"status": "needs_context"}}, "no_answer"),
                 (done, None, "no_answer"),
+                (done, ["answer"], "no_answer"),
+                (done, {"response": "answer"}, "no_answer"),
                 ({"status": "failed", "error_category": "peer_timeout"}, None, "peer_timeout"),
                 ({"status": "running"}, None, "no_answer")):
             with mock.patch.object(canaries.broker, "resolve_peer", return_value="codex"), \
