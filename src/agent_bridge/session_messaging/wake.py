@@ -1,6 +1,7 @@
 """Reply-only wake coordination."""
 from contextlib import ExitStack
 from dataclasses import dataclass
+import contextlib
 import hashlib
 import uuid
 import threading
@@ -17,6 +18,10 @@ class Adapter(Protocol):
     def start(self, wake_id, session_record, prompt, ceiling): ...
     def wait(self, handle, timeout) -> tuple[str, str, list[tuple[int, int] | None]]: ...
     def abandon(self, handle) -> None: ...  # end a started wake that wait() never took
+
+
+class _TakenOver(Exception):
+    """A person opened the session before the wake got its message."""
 
 
 class FakeAdapter:
@@ -105,15 +110,54 @@ class WakeCoordinator:
         except Exception:
             return decide(True)  # fail closed
 
+    def _switched_on(self, target):
+        try:
+            return self.switches.is_enabled(target.session_id) is True
+        except Exception:
+            return False
+
+    def _stopped(self, target):
+        """Switched off, or open again: a request may still be on its way."""
+        if not self._switched_on(target):
+            return True
+        try:
+            return self.ownership(target) == 'open'
+        except Exception:
+            return False  # as for 'unknown': nobody is known to have it open
+
+    def _reply_gate(self, session, wake, post):
+        """Post the reply under the cancel store's write lock, unless a person
+        has taken over. A request is either seen here or comes after the reply.
+        Returns whether it was cancelled."""
+        if self.cancel_path is None:
+            post()
+            return False
+        from .lifecycle import CancelGate
+        try:
+            gate = CancelGate(self.cancel_path, session, wake, self.lifecycle.created(wake))
+            requested = gate.__enter__()
+        except Exception:
+            return True  # fail closed, as in _cancel_pending
+        try:
+            if not requested:
+                post()
+        finally:
+            with contextlib.suppress(Exception):  # what was posted stays posted
+                gate.__exit__(None, None, None)
+        return requested
+
     def _watch_cancel(self, wake_id, session, done):
         # S1R-3: a human start reported by the broker cancels the running wake.
         # S1R-42: interrupt the run only. The delivery thread records the
         # run's usage and then finishes the wake, so valid counts are never
         # pre-empted by missing-usage recovery.
         while True:  # first check at once, then every poll
-            if self._cancel_pending(session, wake_id):
-                with self._wake_lock(wake_id):
+            # Consumed and noted in one step, so whoever has the lock sees it.
+            with self._wake_lock(wake_id):
+                pending = self._cancel_pending(session, wake_id)
+                if pending:
                     self._cancelled.add(wake_id)
+            if pending:
                 try:
                     processes = self.lifecycle.processes
                     processes.terminate(wake_id, processes.find(wake_id))
@@ -336,6 +380,18 @@ class WakeCoordinator:
                         unbound = True
                         self.lifecycle.hold_unconfirmed(wake_id)
                     raise
+            with self._wake_lock(wake_id):
+                # "Off" flips the switch first and asks for the cancel later.
+                if self._cancel_pending(target_session_id, wake_id) or not self._switched_on(target):
+                    self._cancelled.add(wake_id)
+                if wake_id in self._cancelled:
+                    # The provider gets its input only in wait(), so it never
+                    # had the message and no call was made.
+                    unasked = True
+                    requeued = self.messages.unmark(message_id, target_session_id, stamp)
+                    self.ledger.record_call(wake_id, target.provider, (0, 0))
+                    run_started = False
+                    raise _TakenOver
             try:
                 child, handle = handle, None
                 adapter_outcome, reply, usages = self.adapter.wait(child, self.timeout)
@@ -372,17 +428,28 @@ class WakeCoordinator:
                 if wake_id in self._cancelled:
                     adapter_outcome = 'cancelled'
                 if adapter_outcome == 'reply_posted':
-                    result = self.messages.submit(target, sender, reply, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
-                    if result == WITHHELD:
-                        result = self.messages.submit(target, sender, WITHHELD, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
-                    if isinstance(result, int):
-                        reply_id, outcome = result, 'reply_posted'
+                    def post():
+                        nonlocal reply_id, outcome
+                        if self._stopped(target):
+                            self._cancelled.add(wake_id)
+                            outcome = 'cancelled'
+                            return
+                        result = self.messages.submit(target, sender, reply, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
+                        if result == WITHHELD:
+                            result = self.messages.submit(target, sender, WITHHELD, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
+                        if isinstance(result, int):
+                            reply_id, outcome = result, 'reply_posted'
+                    if self._reply_gate(target_session_id, wake_id, post):
+                        self._cancelled.add(wake_id)
+                        outcome = 'cancelled'
                 elif adapter_outcome in ('reply_failed', 'cancelled', 'timed_out', 'tool_denied'):
                     outcome = adapter_outcome
                 unasked = unasked and outcome in ('reply_failed', 'timed_out')
                 if unasked:
                     requeued = self.messages.unmark(message_id, target_session_id, stamp)
                     self.audit.append('wake_refuse', hashlib.sha256(wake_id.encode()).hexdigest(), 'no_model_call')
+        except _TakenOver:
+            outcome = 'cancelled'
         except TimeoutError:
             outcome = 'timed_out'
         except Exception:

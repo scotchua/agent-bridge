@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from . import account, install_paths, linux_sandbox, safe_edit
-from .profile import check_shared_folders
+from .profile import check_shared_folders, overlaps, private_paths
 
 # Set by the assistant programs in the shells they run.
 AGENT_ENV = ('CLAUDECODE', 'CODEX_SANDBOX', 'GEMINI_CLI')
@@ -198,24 +198,11 @@ class Host:
 
         if any(same(folder, above) for above in (self.home, *self.home.parents)):
             raise safe_edit.Refused(f'{folder} is your home folder or above it')
-        # Neither profile.check_shared_folders nor home-folder refusal covers
-        # these. The wake sandbox denies only some of them again (.claude,
-        # .codex, .ssh, .config, the keychains), so this is often the only check.
-        protected = [self.home / name for name in
-                     ('.claude', '.codex', '.gemini', '.ssh', '.config', '.agent-bridge', 'Library/Keychains',
-                      '.aws', '.azure', '.gnupg', '.kube', '.docker', '.netrc', '.local/share/claude',
-                      '.git-credentials', '.npmrc', '.pypirc', 'Library/Application Support/Claude',
-                      'Library/Cookies', 'AppData/Roaming', 'AppData/Local/Microsoft',
-                      'AppData/Local/Claude-Data', 'AppData/Local/Claude', 'AppData/Local/Packages',
-                      '.local/share/keyrings', '.mozilla', '.pki', '.password-store', 'snap', '.var/app')]
-        # The checkout's config folder holds the settings this check protects.
-        protected += [self.repo / 'config', self.state_dir(block), self.socket(block).parent]
+        # The home-folder refusal does not cover these.
+        protected = private_paths(self.home, self.repo, self.state_dir(block), self.socket(block))
         for private in protected:
-            # Also where a link leads: the data is as private there.
-            for target in {Path(private), Path(os.path.realpath(private))}:
-                if (any(same(above, target) for above in (Path(folder), *Path(folder).parents))
-                        or any(same(folder, above) for above in target.parents)):
-                    raise safe_edit.Refused(f'{folder} overlaps {private}, which holds private data')
+            if overlaps(folder, private):
+                raise safe_edit.Refused(f'{folder} overlaps {private}, which holds private data')
         return folder
 
 

@@ -245,8 +245,8 @@ class BrokerTests(unittest.TestCase):
         broker = build_broker({'state_dir': str(Path(self.tmp.name) / 'state')}, local_first_min_bytes=2048)
         for n in range(50):
             self.assertFalse(broker.wake_lease('s%d' % n))
-        cells = [c.cell_contents for c in broker.wake_lease.__closure__ if isinstance(c.cell_contents, dict)]
-        self.assertEqual(cells, [{}])
+        cells = [c.cell_contents for c in broker.wake_lease.__closure__ if isinstance(c.cell_contents, threading.local)]
+        self.assertEqual([vars(cell).keys() for cell in cells], [{'found'}])  # only ever the last one
 
     def test_hook_client_surfaces_wake_running(self):
         """S1R-3: the hook prints a notice the session shows when a wake was running."""

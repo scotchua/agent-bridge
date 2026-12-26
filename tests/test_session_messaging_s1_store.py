@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -196,6 +197,22 @@ class SessionStoreTests(TemporaryHome):
         self.assertFalse(store('one', SessionRecord('claude', 'one', 50, 51, '/bin/claude', '/work', START)))
         self.assertFalse(store('one', SessionRecord('claude', 'one', 50, 51, '/bin/claude', '/work', later.start)))
 
+    def test_another_program_in_the_same_process_is_not_the_verified_one(self):
+        self.write()
+        table = {50: process()}
+        store, record = claude_store(table), SessionRecord('claude', 'one', 50, 51, '/bin/claude', '/work', START)
+        self.assertTrue(store('one', record))
+        table[50] = dataclasses.replace(process(), executable='/bin/claude (deleted)')  # Linux, after an update
+        self.assertTrue(store('one', record))
+        table[50] = dataclasses.replace(process(), executable='/tmp/claude')
+        self.assertFalse(store('one', record))
+
+    def test_a_program_that_changes_during_the_check_is_refused(self):
+        self.write()
+        seen = iter((process(), dataclasses.replace(process(), executable='/tmp/other')))
+        store = claude_store(SimpleNamespace(get=lambda pid: next(seen)))
+        self.assertFalse(store('one', SessionRecord('claude', 'one', 50, 51, '/bin/claude', '/work', START)))
+
     def test_no_session_id_never_matches(self):
         store = claude_store({50: process()})
         record = SessionRecord('claude', 'one', 50, 51, '/bin/claude', '/work', START)
@@ -205,7 +222,7 @@ class SessionStoreTests(TemporaryHome):
     def test_only_claude_gets_the_builtin_check(self):
         self.write()
         providers, _, _ = configured_providers(PROVIDER_CONFIG, {}, {50: process()})
-        record = SessionRecord('codex', 'one', 50, 51, '/bin/codex', '/work', START)
+        record = SessionRecord('codex', 'one', 50, 51, '/bin/claude', '/work', START)
         self.assertFalse(providers['codex'].store('one', record))
         self.assertIsNone(providers['codex'].session_of)
         self.assertTrue(providers['claude'].store('one', record))
@@ -282,7 +299,7 @@ class BuiltBrokerTests(TemporaryHome):
         cancelled = []
         self.broker.wake_lease, self.broker.cancel_sink = lambda session: True, cancelled.append
         self.assertEqual(sign_up(), {'ok': True, 'session_id': 'target'})
-        self.assertEqual(cancelled, ['target'])  # a person's open session ends its wake
+        self.assertEqual(set(cancelled), {'target'})  # a person's open session ends its wake
         self.assertTrue(self.broker.registry.is_opted_in('target'))
         # Cleared without a hook: the row follows the program's own record.
         self.write(10, 'after')
@@ -317,6 +334,259 @@ class BuiltBrokerTests(TemporaryHome):
                 self.assertFalse(self.hook(10, 'target'))
                 self.assertIsNone(self.broker.registry.lookup_session('target'))
 
+    def test_a_late_sign_up_is_for_who_asked_before_the_slow_look(self):
+        def reused():  # both numbers now belong to another open session
+            self.host[10] = dataclasses.replace(process(10), start=f'{SECONDS + 60}.000001')
+            self.write(10, 'other', procStart=ctime(SECONDS + 60))
+        for name, change in (('session replaced', reused),
+                             ('caller replaced', lambda: self.host.update({11: dataclasses.replace(self.host[11], start='9')})),
+                             ('caller gone', lambda: self.host.pop(11)),
+                             ('folder changed', lambda: self.host.update({10: dataclasses.replace(self.host[10], cwd='/elsewhere')}))):
+            with self.subTest(name):
+                self.claude(10, 'target')
+                self.broker.look_first = lambda path: change()
+                answer = self.broker.dispatch(11, {'action': 'register_session'})
+                self.assertFalse(answer['ok'])
+                self.assertIn('Try once more', answer['error'])
+                for session in ('target', 'other'):
+                    self.assertIsNone(self.broker.registry.lookup_session(session))
+
+    def test_a_late_sign_up_is_never_for_who_has_the_number_next(self):
+        """The caller's number passes to another session right after each step."""
+        for step in ('_look_first', 'identity', '_sign_up_late'):
+            with self.subTest(step):
+                self.broker.registry.remove_stale_pid(10, START)
+                self.claude(10, 'target')
+                self.claude(20, 'other')
+                original = getattr(self.broker, step)
+
+                def then_reused(*args, **kwargs):
+                    if step == '_sign_up_late':
+                        self.host[11] = dataclasses.replace(self.host[11], ppid=20, start='9')
+                    result = original(*args, **kwargs)
+                    self.host[11] = dataclasses.replace(self.host[11], ppid=20, start='9')
+                    return result
+                with patch.object(self.broker, step, then_reused):
+                    self.assertFalse(self.broker.dispatch(11, {'action': 'register_session'}).get('session_id') == 'other')
+                self.assertIsNone(self.broker.registry.lookup_session('other'))
+
+    def test_a_late_sign_up_is_never_for_the_chat_switched_to(self):
+        """The same Claude moves on to another chat before or after each step."""
+        request = {'action': 'register_session', 'arguments': {'label': 'first'}}
+        for hooked in (False, True):
+            for step in ('lock', '_look', '_look_first', 'identity', '_sign_up_late'):
+                with self.subTest(step, hooked=hooked):
+                    with contextlib.closing(sqlite3.connect(self.broker.registry.path)) as db, db:
+                        db.execute('DELETE FROM sessions')
+                    self.claude(10, 'target')
+                    broker, moved = self.broker, []
+
+                    def move():
+                        if not moved:
+                            moved.append(1)
+                            self.write(10, 'other')
+                            if hooked:
+                                self.assertTrue(broker.start_hook(11, 'other'))
+
+                    class Waits:
+                        def __enter__(_):
+                            broker.lock = lock
+                            move()
+                            return lock.__enter__()
+
+                        def __exit__(_, *args):
+                            return lock.__exit__(*args)
+                    lock = broker.lock
+                    if step == 'lock':
+                        broker.lock = Waits()
+                        answer = broker.dispatch(11, request)
+                    else:
+                        original = getattr(broker, step)
+
+                        def then_moves(*args, **kwargs):
+                            result = original(*args, **kwargs)
+                            move()
+                            return result
+                        with patch.object(broker, step, then_moves):
+                            answer = broker.dispatch(11, request)
+                    self.assertTrue(moved)
+                    self.assertNotEqual(answer.get('session_id'), 'other')
+                    self.assertFalse(broker.registry.is_opted_in('other'))
+
+    def test_a_session_that_closed_meanwhile_cancels_nothing(self):
+        self.claude(10, 'target')
+        cancelled, broker = [], self.broker
+        broker.wake_lease, broker.cancel_sink = lambda session: True, cancelled.append
+        lock = broker.lock
+
+        class Waits:  # Claude ends while the request waits; its file stays
+            def __enter__(_):
+                if self.host.pop(10, None):
+                    cancelled.clear()  # what was asked for while it was open
+                return lock.__enter__()
+
+            def __exit__(_, *args):
+                return lock.__exit__(*args)
+        broker.lock = Waits()
+        self.assertFalse(broker.dispatch(11, {'action': 'register_session'})['ok'])
+        self.assertEqual(cancelled, [])
+
+    def test_a_wake_gives_way_while_another_session_holds_the_lock(self):
+        for request in ({'action': 'start_hook', 'session_id': 'target'}, {'action': 'register_session'}):
+            with self.subTest(request['action']):
+                self.claude(10, 'target')
+                gave_way = threading.Event()
+                self.broker.wake_lease = lambda session: True
+                self.broker.cancel_sink = lambda session: gave_way.set()
+                asks = threading.Thread(target=self.broker.dispatch, args=(11, request))
+                with self.broker.lock:
+                    asks.start()
+                    self.assertTrue(gave_way.wait(5))
+                asks.join()
+
+    def test_the_person_hears_of_the_wake_although_signing_up_waits(self):
+        self.claude(10, 'target')
+        self.broker.wake_lease = lambda session: True
+        self.broker.cancel_sink = lambda session: None
+        answers, held = [], threading.Event()
+        ask = threading.Thread(target=lambda: (answers.append(
+            self.broker.dispatch(11, {'action': 'start_hook', 'session_id': 'target'})), held.set()))
+        with patch.object(broker_module, 'NOTICE_SECONDS', 0.2), self.broker.lock:
+            ask.start()
+            self.assertTrue(held.wait(5))
+        ask.join()
+        for thread in threading.enumerate():  # it goes on after the answer
+            if thread.name == 'session-start':
+                thread.join()
+        self.assertEqual(answers, [{'ok': False, 'wake_running': True}])
+
+    def test_a_wake_found_late_is_still_told_in_time(self):
+        self.claude(10, 'target')
+        self.broker.cancel_sink = lambda session: None
+        slow, held, answers = threading.Event(), threading.Event(), []
+        self.broker.wake_lease = lambda session: slow.wait(5)
+        ask = threading.Thread(target=lambda: (answers.append(
+            self.broker.dispatch(11, {'action': 'start_hook', 'session_id': 'target'})), held.set()))
+        with patch.object(broker_module, 'NOTICE_SECONDS', 0.1), self.broker.lock:
+            ask.start()
+            self.assertFalse(held.wait(0.3))
+            slow.set()
+            self.assertTrue(held.wait(2))
+        ask.join()
+        for thread in threading.enumerate():
+            if thread.name == 'session-start':
+                thread.join()
+        self.assertEqual(answers, [{'ok': False, 'wake_running': True}])
+
+    def test_a_chat_that_is_signed_out_reads_nothing(self):
+        self.claude(10, 'mine')
+        self.claude(20, 'sender')
+        ask = lambda pid, action, **args: self.broker.dispatch(pid, {'action': action, 'arguments': args})
+        for pid in (11, 21):
+            self.assertTrue(ask(pid, 'register_session')['ok'])
+        target = self.broker.registry.lookup_session('mine')
+        self.broker.switches = None  # not off
+        with patch.object(self.broker, '_open_now', lambda session: 'closed'):
+            sent = ask(21, 'send_session_message', target='mine', body='hello', classification='internal',
+                       thread='t', kind='notice')
+        self.assertTrue(ask(11, 'read_session_inbox')['messages'])
+        self.broker.registry.opt_out(target)
+        self.assertFalse(ask(11, 'read_session_inbox')['ok'])
+        self.assertFalse(ask(11, 'read_session_thread', thread='t', message_id=sent['message_id'])['ok'])
+        self.assertTrue(ask(11, 'register_session')['ok'])
+        self.assertIn('hello', ask(11, 'read_session_thread', thread='t', message_id=sent['message_id'])['message'])
+
+    def test_the_cancel_is_written_before_the_hook_is_answered(self):
+        broker, state = self.broker, Path(self.cfg['state_dir'])
+        self.claude(10, 'target')
+        with patch('agent_bridge.session_messaging.lifecycle.probe_active_wake', return_value='wake-1'):
+            broker = launcher.build_broker(self.cfg, 8000)
+            broker.processes.get = self.host.get
+            self.assertTrue(broker.dispatch(11, {'action': 'start_hook', 'session_id': 'target'})['wake_running'])
+        with contextlib.closing(sqlite3.connect(state / 'cancel.db')) as db:
+            self.assertEqual(set(db.execute('SELECT session, wake FROM cancel_requests_v2')), {('target', 'wake-1')})
+
+    def test_a_request_is_only_for_the_chat_that_asked(self):
+        self.claude(10, 'target')
+        self.assertTrue(self.broker.dispatch(11, {'action': 'register_session'})['ok'])
+        lock, broker = self.broker.lock, self.broker
+
+        class Waits:  # the same Claude moves on to another chat meanwhile
+            def __enter__(_):
+                broker.lock = lock
+                self.write(10, 'other')
+                broker.start_hook(11, 'other')
+                return lock.__enter__()
+
+            def __exit__(_, *args):
+                return lock.__exit__(*args)
+        broker.lock = Waits()
+        self.assertFalse(broker.dispatch(11, {'action': 'read_session_inbox', 'arguments': {}})['ok'])
+        self.assertEqual(broker.registry.lookup_session_by_pid(10).session_id, 'other')
+
+    def test_a_chat_whose_program_an_update_removed_still_ends_a_wake(self):
+        self.claude(10, 'target')
+        self.host[10] = dataclasses.replace(self.host[10], executable='/bin/claude (deleted)')
+        cancelled = []
+        self.broker.wake_lease, self.broker.cancel_sink = lambda session: True, cancelled.append
+        self.assertEqual(self.broker.dispatch(11, {'action': 'start_hook', 'session_id': 'target'}),
+                         {'ok': False, 'wake_running': True})  # not verified, so not signed up
+        self.assertEqual(set(cancelled), {'target'})
+
+    def test_a_program_that_changed_does_not_read_as_an_open_chat(self):
+        self.claude(10, 'mine')
+        self.assertTrue(self.broker.start_hook(11, 'mine'))
+        self.assertEqual(self.broker._open_now('mine'), 'open')
+        self.host[10] = dataclasses.replace(self.host[10], executable='/bin/zsh')
+        with patch('agent_bridge.session_messaging.tracker.enumerate_pids', lambda: []):
+            self.assertNotEqual(self.broker._open_now('mine'), 'open')
+        target = self.register_closed_target()
+        self.claude(30, 'target')
+        self.assertTrue(self.broker._held_open(target, lambda: [30]))
+        self.host[30] = dataclasses.replace(process(30), executable='/bin/zsh')
+        self.broker.processes.executable = lambda pid: '/bin/claude'  # read just before
+        self.assertFalse(self.broker._held_open(target, lambda: [30]))
+
+    def test_a_late_sign_up_ends_the_wake_before_the_slow_look(self):
+        self.claude(10, 'target')
+        cancelled, seen = [], []
+        self.broker.wake_lease, self.broker.cancel_sink = lambda session: True, cancelled.append
+        self.broker.look_first = lambda path: seen.extend(cancelled)
+        self.assertTrue(self.broker.dispatch(11, {'action': 'register_session'})['ok'])
+        self.assertEqual(seen, ['target'])
+
+    def test_a_hook_does_not_report_another_sessions_wake(self):
+        self.claude(10, 'mine')
+        self.claude(20, 'other')
+        self.broker.wake_lease = lambda session: session == 'other'
+
+        def look(path):
+            # Its hook has noted its wake, and is still looking itself.
+            hook = threading.Thread(target=self.broker._start, args=(21, 'other'))
+            self.broker.look_first = None
+            hook.start()
+            hook.join()
+            del self.host[10]
+        self.broker.look_first = look
+        self.assertEqual(self.broker.dispatch(11, {'action': 'start_hook', 'session_id': 'mine'}), {'ok': False})
+
+    def test_a_process_nobody_knows_does_not_hide_an_open_chat(self):
+        target = self.register_closed_target()
+        self.claude(5)  # judged first, and holds no session of its own
+        self.claude(30)
+        order = lambda: sorted(self.host)
+        with patch('agent_bridge.session_messaging.tracker.enumerate_pids', order):
+            self.assertEqual(self.broker._open_now('target'), 'unknown')
+            self.write(30, 'target')  # reopened, and its hook is not here yet
+            self.assertEqual(self.broker._ownership(target, order), 'unknown')
+            self.assertEqual(self.broker.session_ownership(target, order), 'open')
+            self.assertEqual(self.broker._open_now('target'), 'open')
+            # Also when an update removed its program, which Linux reports so.
+            self.host[30] = dataclasses.replace(self.host[30], executable='/bin/claude (deleted)')
+            paths = self.broker.processes.executable
+            self.broker.processes.executable = lambda pid: None if pid == 30 else paths(pid)
+            self.assertEqual(self.broker._open_now('target'), 'open')
+
     def test_a_resume_is_announced_before_the_slow_look(self):
         seen = []
         self.claude(10, 'before')
@@ -339,6 +609,7 @@ class BuiltBrokerTests(TemporaryHome):
             answer = send()
             self.assertFalse(answer['ok'])
             self.assertIn('SendMessage', answer['error'])
+            del self.host[30], self.host[31]
             with patch.object(self.broker, 'session_ownership', return_value='unknown'):
                 self.assertIn('could not be told', send()['delivery'])
         self.assertEqual(len(self.broker.messages.pending_wakes()), 2)
@@ -784,7 +1055,7 @@ class ResumeAnnouncementTests(TemporaryHome):
     def test_announces_cancels_and_reads_open_elsewhere_then_confirms(self):
         self.assertEqual(self.ownership(), 'closed')
         self.assertEqual(self.resume(), {'ok': False, 'wake_running': True})
-        self.assertEqual(self.sunk, ['target'])
+        self.assertEqual(set(self.sunk), {'target'})
         self.assertEqual(self.ownership(), 'open')
         self.assertEqual(self.broker.registry.lookup_session('before').provider_pid, 20)
         self.write(20, 'target')
@@ -816,6 +1087,68 @@ class ResumeAnnouncementTests(TemporaryHome):
         self.assertEqual(self.broker.identity(21).session_id, 'target')
         self.assertEqual(self.broker.registry.announcements(), [])
 
+    def test_the_wake_gives_way_before_the_note_is_written(self):
+        announce, seen = self.broker.registry.announce, []
+
+        def slow(note):
+            seen.extend(self.sunk)
+            return announce(note)
+        with patch.object(self.broker.registry, 'announce', slow):
+            self.resume()
+        self.assertEqual(set(seen), {'target'})
+
+    def test_a_wake_that_starts_while_the_note_is_written_gives_way(self):
+        announce, running = self.broker.registry.announce, []
+        self.broker.wake_lease = lambda session: bool(running)
+        with patch.object(self.broker.registry, 'announce', lambda note: (running.append(1), announce(note))):
+            self.assertEqual(self.resume(), {'ok': False, 'wake_running': True})
+        self.assertEqual(self.sunk, ['target'])
+
+    def test_a_wake_that_follows_another_while_the_note_is_written_gives_way(self):
+        announce, running, stopped = self.broker.registry.announce, ['first'], []
+        self.broker.wake_lease = lambda session: bool(running)
+        self.broker.cancel_sink = lambda session: stopped.append(running[0])
+        with patch.object(self.broker.registry, 'announce', lambda note: (running.__setitem__(0, 'second'), announce(note))):
+            self.assertEqual(self.resume(), {'ok': False, 'wake_running': True})
+        self.assertEqual((set(stopped), stopped[-1]), ({'first', 'second'}, 'second'))
+
+    def test_a_later_wake_stays_when_whoever_opened_the_chat_has_left(self):
+        announce = self.broker.registry.announce
+        for name, leave in (('ended', lambda: self.host.pop(20)),
+                            ('another program', lambda: self.host.update({20: dataclasses.replace(self.host[20], executable='/bin/zsh')}))):
+            with self.subTest(name):
+                self.claude(20, 'before')
+                running, stopped = ['first'], []
+                self.broker.wake_lease = lambda session: bool(running)
+                self.broker.cancel_sink = lambda session: stopped.append(running[0])
+
+                def slow(note):
+                    running[0] = 'second'
+                    leave()
+                    return announce(note)
+                with patch.object(self.broker.registry, 'announce', slow):
+                    self.assertFalse(self.hook(20, 'target'))
+                self.assertNotIn('second', stopped)
+                self.assertIn('first', stopped)
+
+    def test_a_note_ends_when_another_program_runs_in_its_process(self):
+        self.resume()
+        self.assertEqual(self.ownership(), 'open')
+        self.host[20] = dataclasses.replace(self.host[20], executable='/bin/zsh')
+        self.ownership()
+        self.assertEqual(self.broker.registry.announcements(), [])
+
+    def test_a_refused_sign_up_leaves_the_registered_chat_alone(self):
+        def look(path):
+            self.broker.look_first = None
+            self.resume()
+            self.write(20, 'target')
+        self.broker.look_first = look
+        self.assertFalse(self.broker.dispatch(21, {'action': 'register_session'})['ok'])
+        self.assertTrue(self.broker.registry.is_opted_in('before'))
+        # The chat now open is confirmed by its own next request.
+        self.assertEqual(self.broker.identity(21).session_id, 'target')
+
     def test_repeated_hook_confirms(self):
         self.resume()
         self.write(20, 'target')
@@ -826,11 +1159,13 @@ class ResumeAnnouncementTests(TemporaryHome):
     def test_resume_back_to_the_registered_id_is_announced(self):
         self.write(20, 'elsewhere')  # switched away without reaching the broker
         self.assertFalse(self.hook(20, 'before'))
-        self.assertEqual(self.sunk, ['before'])
+        self.assertEqual(set(self.sunk), {'before'})
         self.assertEqual([note.session_id for note in self.broker.registry.announcements()], ['before'])
         self.write(20, 'before')
+        self.assertTrue(self.broker.registry.is_opted_in('before'))
         self.assertEqual(self.broker.identity(21).session_id, 'before')
         self.assertEqual(self.broker.registry.announcements(), [])
+        self.assertFalse(self.broker.registry.is_opted_in('before'))  # reopened
 
     def test_new_process_resuming_is_announced(self):
         self.claude(30)
@@ -906,7 +1241,7 @@ class ResumeAnnouncementTests(TemporaryHome):
                     self.write(30, record)
                     response = self.broker.dispatch(31, {'action': 'start_hook', 'session_id': 'target'})
                     self.assertEqual(response, {'ok': False, 'wake_running': True})
-                    self.assertEqual(self.sunk, ['target'])
+                    self.assertEqual(set(self.sunk), {'target'})
                     self.assertEqual(self.ownership(), 'open')
                     self.assertIsNone(self.broker.identity(31))
 
@@ -914,7 +1249,7 @@ class ResumeAnnouncementTests(TemporaryHome):
         self.write(20, 'elsewhere')  # a wake for 'before' may start now
         self.write(20, 'before')
         self.assertFalse(self.hook(20, 'before'))
-        self.assertEqual(self.sunk, ['before'])
+        self.assertEqual(set(self.sunk), {'before'})
 
     def test_session_left_by_a_live_process_can_be_resumed_elsewhere(self):
         self.claude(30, 'before')

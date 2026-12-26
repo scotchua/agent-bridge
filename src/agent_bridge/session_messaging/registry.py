@@ -118,6 +118,12 @@ class Registry:
         with database.connect(self.path) as db:
             db.execute('DELETE FROM announcements WHERE provider=? AND session_id=? AND provider_pid=? AND hook_pid=? AND provider_start=? AND announced=?', tuple(note.__dict__.values()))
 
+    def reopened(self, note, record):
+        """Remove the note, and the opt-in the session had before it was left."""
+        with database.connect(self.path) as db:
+            db.execute('UPDATE sessions SET opted_in=0 WHERE provider=? AND session_id=? AND provider_pid=? AND hook_pid=? AND launch_path=? AND cwd=? AND provider_start=?', tuple(record.__dict__.values()))
+            db.execute('DELETE FROM announcements WHERE provider=? AND session_id=? AND provider_pid=? AND hook_pid=? AND provider_start=? AND announced=?', tuple(note.__dict__.values()))
+
     def _caller(self, record):
         return isinstance(record, SessionRecord) and self.lookup_caller(record.provider_pid) == record
 

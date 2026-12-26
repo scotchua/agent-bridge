@@ -17,7 +17,7 @@ from .adapters import launch_env
 from .branches import private_directory
 from .claude_config import signin_files, verify_real_config
 from .egress import PROXY_USER
-from .profile import SECURITY_BIN, SYSTEM_READ_DIRS, sandbox_command, shared_folders
+from .profile import PRIVATE_FOLDERS, SECURITY_BIN, SYSTEM_READ_DIRS, overlaps, sandbox_command, shared_folders
 from .spawn import NotStarted, reap, release, spawn_wake
 from .usage import cli_event, parse_cli_stream
 from .wake_hooks import HookReports, hook_socket
@@ -199,10 +199,11 @@ class ProcessRunner:
     def __init__(self, tree, *, spawn=spawn_wake, reap=reap, clock=time.monotonic,
                  branches, transcripts, executables, egress, home,
                  hooks=hook_socket, sleep=time.sleep, filter_accounts_usage=False, policy_identity='', audit=None,
-                 kill=os.kill, shared=(), grants=None):
+                 kill=os.kill, shared=(), grants=None, private=()):
         self.kill = kill
         # Windows: where the lasting read rules on folders are recorded.
         self.grants = grants
+        self.private = private  # beside PRIVATE_FOLDERS: where the bridge keeps its own
         self.shared = shared  # folders a Claude wake may read and share
         # Set by the launcher: records, right before a process is created,
         # that one may exist from now on.
@@ -221,7 +222,7 @@ class ProcessRunner:
         return tuple(self.home / name for name in (
             '.codex', '.claude', '.claude.json', 'Library/Keychains', '.ssh', '.config',
             'Library/Application Support/Claude', 'AppData/Roaming/Claude',
-            'AppData/Local/Claude-Data'))
+            'AppData/Local/Claude-Data', 'AppData/Local/Claude', 'AppData/Local/Packages'))
 
     def provider_executable(self, launch):
         executable = self.executables.get(launch.provider)
@@ -254,12 +255,11 @@ class ProcessRunner:
         cwd = Path(session.cwd)
         home = self.home
         protected = self._protected_paths()
-        excluded = (*protected, self.branches.root.parent)
+        excluded = (*protected, *(home / name for name in PRIVATE_FOLDERS), *self.private, self.branches.root.parent)
         if not cwd.is_absolute() or not cwd.is_dir():
             raise ValueError('Wake session needs an absolute directory')
         cwd = cwd.resolve()
-        if any(cwd == path or cwd in path.parents or path in cwd.parents
-               for path in (*excluded, *(path.resolve() for path in excluded))):
+        if any(overlaps(cwd, path) for path in excluded):
             raise ValueError('Wake session overlaps protected state')
         executable = self.provider_executable(launch)
         # A Claude wake is a new process of the pinned program with no resume,

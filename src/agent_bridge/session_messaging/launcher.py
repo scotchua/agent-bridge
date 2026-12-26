@@ -227,19 +227,20 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
     from .lifecycle import FAILED_PROBE, cancel_probed_wake, probe_active_wake
     # S1R-3: the hook's warning comes from a fast read-only probe, and the
     # request names the wake that probe saw. The broker calls the lease and
-    # the sink in turn under its own lock, so the probed id is handed across.
-    probed = {}
+    # then the sink in one thread, so what was probed is handed across there.
+    probed = threading.local()
     def lease(session_id):
+        seen = time.time()  # before the look: one that starts meanwhile is a later one
         wake = probe_active_wake(root / 'lifecycle.db', session_id)
-        if wake is None:
-            probed.pop(session_id, None)  # no sink call follows; keep nothing
-            return False
-        probed[session_id] = wake
-        return True
+        probed.found = (session_id, wake, seen)
+        return wake is not None
     def write_cancel(session_id):
-        wake = probed.pop(session_id, FAILED_PROBE)
-        threading.Thread(target=cancel_probed_wake, args=(root / 'cancel.db', root / 'lifecycle.db', session_id, wake),
-                         daemon=True, name='session-cancel-write').start()
+        probe, probed.found = getattr(probed, 'found', None), None
+        wake, seen = probe[1:] if probe and probe[0] == session_id else (FAILED_PROBE, time.time())
+        writer = threading.Thread(target=cancel_probed_wake, args=(root / 'cancel.db', session_id, wake, seen),
+                                  daemon=True, name='session-cancel-write')
+        writer.start()
+        writer.join(1)  # normally at once; a busy store must not hold the hook
     # Setup's opt-in: accept the installed Claude versions as they are now, so
     # an update needs no hand edit. This admits registration only; a wake still
     # needs its pinned executable and evidence for it.
@@ -293,7 +294,7 @@ def _coordinator(broker, root, cfg, enabled):
     from .claude_config import verify_real_config
     from .egress import Policy, proxy
     from .lifecycle import Lifecycle
-    from .profile import check_shared_folders
+    from .profile import check_shared_folders, private_paths
     from .provenance import ProvenanceGate
     from .runner import ProcessRunner
     from .tracker import WakeProcessTree, enumerate_pids, read_env
@@ -358,6 +359,7 @@ def _coordinator(broker, root, cfg, enabled):
                                egress=egress, home=home, filter_accounts_usage=True, audit=audit,
                                shared=check_shared_folders(
                                    enabled.get('claude', {}).get('shared_folders', [])),
+                               private=private_paths(home, config.REPO_ROOT, root, cfg.get('socket') or root / 'socket'),
                                policy_identity=json.dumps(
                                    {name: entry.get('egress') for name, entry in enabled.items()}, sort_keys=True))
         for name, entry in enabled.items():

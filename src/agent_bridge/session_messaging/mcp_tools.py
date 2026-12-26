@@ -137,6 +137,8 @@ def tools(registry=None, messages=None, resolver=unavailable_resolver, *, forwar
         return response
 
     def inbox(record, a):
+        if not registry.is_opted_in(record.session_id):
+            return {'ok': False, 'error': _REGISTER_FIRST}
         page = _page(messages.inbox(record), record, 'inbox', a)
         dropped = [] if 'cursor' in a else messages.dropped(record)
         if dropped:
@@ -144,6 +146,8 @@ def tools(registry=None, messages=None, resolver=unavailable_resolver, *, forwar
         return page
 
     def thread(record, a):
+        if not registry.is_opted_in(record.session_id):
+            return {'ok': False, 'error': _REGISTER_FIRST}
         rows = messages.thread(record, a['thread'])
         if 'message_id' in a:
             if 'limit' in a or 'cursor' in a:
