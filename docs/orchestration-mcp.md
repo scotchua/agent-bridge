@@ -268,7 +268,8 @@ Up to three jobs run at once for each of Claude, Codex and Gemini, and one for
 Aider. They all use the sign-in you already have, so there is nothing to set
 up. To allow fewer, set `execution_jobs_per_provider` in the orchestration
 configuration, for example `{"codex": 1}`, and restart the worker. Each value
-is an integer from 1 through 3. Windows runs one job in total.
+is an integer from 1 through 3. Aider always runs one. Windows runs one job in
+total.
 
 A Gemini follow-up waits while another job is using the same conversation.
 Earlier versions asked for a separate sign-in for each extra Gemini job, under

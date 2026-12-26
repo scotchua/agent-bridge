@@ -206,6 +206,7 @@ class ExecutorSelectionTests(unittest.TestCase):
         settings = {"codex": 3, "claude": 2, "gemini": 1}
         self.assertEqual(self._config(execution_jobs_per_provider=settings).execution_jobs_per_provider,
                          settings)
+        self.assertEqual(self._config(execution_jobs_per_provider={"aider": 3}).execution_jobs_per_provider["aider"], 1)
         for invalid in (1, {"unknown": 2}, {"codex": 0}, {"codex": 4},
                         {"codex": True}, {"codex": 1.0}, {"codex": "2"}):
             with self.subTest(invalid=invalid):

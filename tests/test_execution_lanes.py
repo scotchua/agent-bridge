@@ -411,6 +411,35 @@ print(json.dumps({"ok": True, "status": "complete"}))
         self.assertEqual(last.directory.name, explicit)
         self.assertEqual(self.queue.execute_claim(last)["state"], "complete")
 
+    def test_a_second_follow_up_is_queued_not_refused(self):
+        parent = self.finished_conversation()
+        with mock.patch.object(eq.gemini_sessions, "check_active_conflict", return_value=None):
+            for start in (False, True):
+                with self.subTest(running=start):
+                    first = self.submit("gemini", parent_job_id=parent, item_id=f"first-{start}",
+                                        check_active_sessions=True)
+                    if start:
+                        self.assertEqual(self.queue.claim_next("worker").receipt["state"], "running")
+                    second = self.submit("gemini", parent_job_id=parent, item_id=f"second-{start}",
+                                         check_active_sessions=True)
+                    self.assertNotEqual(second, first)
+                    self.assertEqual(self.queue.status(second)["state"], "queued")
+            with self.assertRaisesRegex(eq.ExecutionAdmissionError, "active_session_conflict"):
+                self.submit("gemini", parent_job_id=parent, item_id="second-True", check_active_sessions=True)
+
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
+    def test_follow_ups_wait_for_a_running_job_whose_request_cannot_be_read(self):
+        self.queue.jobs_per_provider = {"gemini": 3}
+        parent = self.finished_conversation()
+        running = self.submit("gemini", parent_job_id=parent)
+        self.assertEqual(self.queue.claim_next("worker").directory.name, running)
+        waiting = self.submit("gemini", resume_session_id="test-session")
+        other = self.submit("gemini")
+        (self.queue.root / running / "request.json").write_text("{damaged", encoding="utf-8")
+        self.assertEqual(self.queue.claim_next("worker").directory.name, other)
+        self.assertIsNone(self.queue.claim_next("worker"))
+        self.assertEqual(self.queue.status(waiting)["state"], "queued")
+
     @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
     def test_a_follow_up_waits_for_a_process_its_conversation_left_behind(self):
         self.queue.jobs_per_provider = {"gemini": 3}
