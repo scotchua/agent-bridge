@@ -205,22 +205,36 @@ class WakeTests(unittest.TestCase):
         self.assertTrue(self.switches.is_enabled('target'))
         self.assertIn(self.mid, [row[0] for row in self.messages.pending_wakes()])  # not held
 
+    def test_a_handover_that_failed_costs_nothing_after_a_restart(self):
+        self.adapter.wait = lambda handle, timeout: self.fail('no input was due')
+        busy = sqlite3.OperationalError('busy')  # until the worker is gone
+        with patch.object(self.lifecycle, 'handing_over', side_effect=busy), \
+                patch.object(self.lifecycle, 'accounting_done', side_effect=busy), \
+                self.assertRaises(sqlite3.OperationalError):
+            self.deliver()
+        self.lifecycle.recover()
+        self.assertTrue(self.switches.is_enabled('target'))
+        self.assertIn(self.mid, [row[0] for row in self.messages.pending_wakes()])
+
     def test_a_message_waits_for_a_reopened_chat_to_sign_up_again(self):
         from agent_bridge.session_messaging.launcher import deliver_once
         target = self.registry.lookup_session('target')
         waiting = lambda: self.mid in [row[0] for row in self.messages.pending_wakes()]
-        self.switches.folder_rule = lambda session: self.registry.is_opted_in(session)
+        self.switches.folder_rule = lambda session: self.registry.is_opted_in(session) or 'waiting'
         self.registry.opened(target.provider, 'target')
         deliver_once(self.coordinator)
         self.assertTrue(waiting())
         self.assertFalse(self.delivered())
-        self.registry.opt_in(target)
+        # Signing up just as the loop looks is not a stop either.
+        self.switches.folder_rule = lambda session: self.registry.is_opted_in(session) or (
+            self.registry.opt_in(target) or 'waiting')
+        self.assertFalse(self.coordinator.stopped_for_good('target'))
         deliver_once(self.coordinator)
         self.assertTrue(self.delivered())
 
     def test_a_message_is_held_when_a_reopened_chat_is_also_off(self):
         from agent_bridge.session_messaging.launcher import deliver_once
-        self.switches.folder_rule = lambda session: self.registry.is_opted_in(session)
+        self.switches.folder_rule = lambda session: self.registry.is_opted_in(session) or 'waiting'
         self.registry.opened('claude', 'target')
         self.switches.set_session('target', False)
         deliver_once(self.coordinator)
@@ -822,6 +836,7 @@ class WakeTests(unittest.TestCase):
         self.assertTrue(self.lifecycle.acquire('target', 'crashed'))
         self.lifecycle.running('crashed')
         self.assertTrue(self.lifecycle.launching('crashed', 'codex'))
+        self.lifecycle.handing_over('crashed')
         self.lifecycle.recover()
         self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
         self.assertEqual(self.lifecycle.active_wakes('target'), [])

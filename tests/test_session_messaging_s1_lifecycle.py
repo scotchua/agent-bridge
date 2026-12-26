@@ -53,7 +53,8 @@ class LifecycleTests(unittest.TestCase):
 
     def test_recovery(self):
         # S1R-32: only a wake that reached launching has accounting pending.
-        self.l.acquire('s', 'w'); self.l.running('w'); self.assertTrue(self.l.launching('w', 'codex')); self.log.clear()
+        self.l.acquire('s', 'w'); self.l.running('w'); self.assertTrue(self.l.launching('w', 'codex'))
+        self.l.handing_over('w'); self.log.clear()
         self.l.close()
         replacement = Lifecycle(self.path/'db', self.audit, self.p, self.b)
         self.addCleanup(replacement.close)

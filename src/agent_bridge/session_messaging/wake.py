@@ -88,8 +88,7 @@ class WakeCoordinator:
     def stopped_for_good(self, target):
         """Whether a message for the target is held. One for a chat that was
         only reopened waits until that chat signs up again."""
-        return not self.switches.is_enabled(target) and (
-            self.switches.switched_off(target) or self.registry.is_opted_in(target))
+        return self.switches.standing(target) is False
 
     def _wake_lock(self, wake):
         with self._locks_guard:

@@ -424,6 +424,11 @@ class Lifecycle:
             if unspawned:
                 # The crash came before any process: nothing ran or was billed.
                 self.not_started(wake)
+            with database.connect(self.path) as db:
+                # Its worker is gone and never gave it the message, so it used
+                # nothing. 'unknown': an older store, which cannot tell.
+                db.execute("DELETE FROM accounting_pending WHERE wake=? AND provider != 'unknown' "
+                           'AND wake NOT IN (SELECT wake FROM started_wakes)', (wake,))
             self.finish(wake)
         self.ready = True
 

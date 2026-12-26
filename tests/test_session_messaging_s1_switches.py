@@ -97,6 +97,7 @@ class SwitchTests(unittest.TestCase):
                 ('not-opted', 'claude', 'allowed'))}
             registry = SimpleNamespace(lookup_session=sessions.get, is_opted_in=lambda name: name != 'not-opted')
             rule = in_allowed_folder(registry, [str(root / 'allowed'), str(root / 'project/docs'), str(root / 'gone')])
-            self.assertEqual({name for name in (*sessions, 'unknown') if rule(name)}, {'same', 'deep'})
+            self.assertEqual({name for name in (*sessions, 'unknown') if rule(name) is True}, {'same', 'deep'})
+            self.assertEqual({name for name in sessions if rule(name) == 'waiting'}, {'not-opted'})
             self.assertEqual({name for name in (*sessions, 'unknown') if rule(name) is None}, {'codex', 'unknown'})
             self.assertFalse(in_allowed_folder(registry, [])('same'))

@@ -5,12 +5,17 @@ from pathlib import Path
 from . import database
 
 
+# What a folder rule answers for a session that is not signed up at the moment.
+WAITING = 'waiting'
+
+
 class Switches:
     def __init__(self, path, audit, *, approval_verifier=lambda reference: False):
         self.path, self.audit, self.approval_verifier = Path(path), audit, approval_verifier
         # callable(session) -> whether the operator's folder list lets a session
         # be woken, or None when the list says nothing about it and only its own
-        # switch counts. A session shut off stays off either way.
+        # switch counts. WAITING: not now, but it may sign up again. A session
+        # shut off stays off either way.
         self.folder_rule = lambda session: None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with database.connect(self.path) as db:
@@ -53,11 +58,13 @@ class Switches:
             return False
         return True if own in rows else None
 
-    def switched_off(self, session):
-        """By a switch, not by the folder rule or a missing sign-up."""
-        return self._own_switch(session) is False
-
     def is_enabled(self, session):
+        return self.standing(session) is True
+
+    def standing(self, session):
+        """True when a session may be woken, WAITING when only its sign-up is
+        missing, else False. One look, so a sign-up in between cannot be
+        mistaken for a stop."""
         if not isinstance(session, str) or not session:
             return False
         if self._own_switch(session) is False:
@@ -67,4 +74,6 @@ class Switches:
         own = self._own_switch(session)
         if own is False:
             return False
+        if ruling == WAITING:
+            return WAITING
         return own is True if ruling is None else ruling is True

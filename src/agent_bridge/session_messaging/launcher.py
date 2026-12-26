@@ -449,6 +449,7 @@ def in_allowed_folder(registry, folders):
     """The switches' folder rule: a Claude session may be woken only when it opted
     in and works inside a folder the operator allowed. None for any other."""
     from .profile import check_shared_folders
+    from .switches import WAITING
     folders = check_shared_folders(folders)
 
     def rule(session_id):
@@ -456,7 +457,7 @@ def in_allowed_folder(registry, folders):
         if record is None or record.provider != 'claude':
             return None
         if not registry.is_opted_in(session_id):
-            return False
+            return WAITING
         cwd = os.path.realpath(record.cwd)
         return any(cwd == folder or cwd.startswith(folder + os.sep) for folder in folders
                    if os.path.isdir(folder) and os.path.realpath(folder) == folder)
