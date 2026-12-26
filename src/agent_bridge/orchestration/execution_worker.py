@@ -73,21 +73,17 @@ def _provider_executable(provider: str) -> str | None:
     return executable if executable and os.path.isabs(executable) else None
 
 
-def _claude_ready(cfg: object, home: Path | None = None) -> bool:
+def _claude_ready(cfg: object) -> bool:
     """Read the isolated Claude lane's login status without changing it."""
 
     directory = getattr(cfg, "claude_config_dir", None)
-    if home is not None:
-        directory = claude_config.canonical_config_dir(home)
-    if not claude_config.is_ready(directory, home=home):
+    if not claude_config.is_ready(directory):
         return False
     executable = _provider_executable("claude")
     if executable is None:
         return False
     try:
         child_env = claude_task._env(Path(directory))
-        if home is not None:
-            child_env["HOME"] = str(home)
         report = health.auth_status("claude", executable, child_env)
     except Exception:
         # A probe exception is unknown readiness, never permission to claim.
@@ -97,13 +93,12 @@ def _claude_ready(cfg: object, home: Path | None = None) -> bool:
             and report.get("subscriptionType") in claude_task.ALLOWED_SUBSCRIPTIONS)
 
 
-def _codex_ready(cli_home: Path | None = None) -> bool:
+def _codex_ready() -> bool:
     """Read the isolated Codex lane's ChatGPT login status without changing it."""
 
     # The same isolated home the harness defaults to, so the probe can never
     # check a different login from the one the job will use.
-    home = (codex_task.DEFAULT_CODEX_HOME if cli_home is None
-            else cli_home / ".agent-bridge" / "codex-home")
+    home = codex_task.DEFAULT_CODEX_HOME
     if not home.is_dir():
         return False
     executable = _provider_executable("codex")
@@ -118,8 +113,6 @@ def _codex_ready(cli_home: Path | None = None) -> bool:
         # rejects a maintenance gate or invalid promotion record, and returns
         # the verified executable instead of a mutable PATH launcher.
         child_env = runner.env_with_script_runtime(executable, codex_task._env())
-        if cli_home is not None:
-            child_env["HOME"] = str(cli_home)
         node_bin = shutil.which("node", path=child_env["PATH"])
         with codex_promotion.admit(Path(executable), node_bin=node_bin) as admission:
             report = health.auth_status(
@@ -166,8 +159,8 @@ def readiness_holds(cfg: object, providers: set[str], *, slot: int = 1) -> dict[
         except (ValueError, OSError):
             holds[provider] = READINESS_UNAVAILABLE
             continue
-        if ((provider == "claude" and not _claude_ready(cfg, home))
-                or (provider == "codex" and not _codex_ready(home))
+        if ((provider == "claude" and not _claude_ready(cfg))
+                or (provider == "codex" and not _codex_ready())
                 or (provider == "gemini" and not _gemini_ready(home))):
             holds[provider] = READINESS_UNAVAILABLE
     return holds

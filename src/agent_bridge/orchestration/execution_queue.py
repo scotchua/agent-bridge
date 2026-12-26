@@ -560,7 +560,7 @@ class SubprocessHarnessExecutor:
             if req_harness is None or not req_harness.is_absolute() or not req_harness.is_file():
                 raise ExecutionAdmissionError("gemini_harness_unavailable")
         slot = claim.receipt["provider_slot"] if claim is not None else 1
-        if provider == "claude" and slot == 1 and not claude_config.is_ready(
+        if provider == "claude" and not claude_config.is_ready(
                 self.harnesses.claude_config_dir):
             # Checked before the platform check, on every platform. A missing
             # or wrong store is the operator's setup problem and is reported
@@ -614,8 +614,6 @@ class SubprocessHarnessExecutor:
             except (ValueError, OSError) as exc:
                 raise ExecutionAdmissionError("execution_slot_home_unavailable") from exc
         if provider == "codex":
-            if slot != 1:
-                argv += ["--codex-home", str(home / ".agent-bridge" / "codex-home")]
             if not is_review:
                 argv += ["--classification", request["classification"],
                          "--model", request["model"], "--reasoning-effort", request["effort"],
@@ -639,8 +637,7 @@ class SubprocessHarnessExecutor:
             # default store; an unisolated lane is the recurring login-loss
             # bug, and a store that is not the lane's own is not a store this
             # dispatcher may point a subscription login at.
-            directory = (self.harnesses.claude_config_dir if slot == 1
-                         else claude_config.canonical_config_dir(home))
+            directory = self.harnesses.claude_config_dir
             if not claude_config.is_ready(directory, home=home):
                 raise ExecutionAdmissionError("claude_config_dir_unavailable")
             argv += ["--classification", request["classification"],
@@ -1659,13 +1656,17 @@ class ExecutionQueue:
         return all(request.get(name) is None for name in
                    ("item_id", "stage", "owner_id", "stage_revision", "stage_assignment"))
 
+    def _too_old_to_start(self, request: Mapping[str, Any]) -> bool:
+        """Also when the request no longer says when it was sent."""
+        submitted = request.get("submitted_at")
+        return (isinstance(submitted, bool) or not isinstance(submitted, (int, float))
+                or not 0 <= self.clock() - submitted < MAX_QUEUED_JOB_AGE_SECONDS)
+
     def _require_live_stage_binding(self, request: Mapping[str, Any], *, launch: bool = False) -> None:
         """Recheck the binding, extending numbered assignments at launch."""
         if self._has_no_stage(request):
             # Nothing to own, but yesterday's request must not start by surprise.
-            submitted = request.get("submitted_at")
-            if launch and (isinstance(submitted, bool) or not isinstance(submitted, (int, float))
-                           or not 0 <= self.clock() - submitted < MAX_QUEUED_JOB_AGE_SECONDS):
+            if launch and self._too_old_to_start(request):
                 raise ExecutionAdmissionError("queued_job_expired")
             return
         if self._stage_router is None:
@@ -2150,13 +2151,7 @@ class ExecutionQueue:
                                 raise ExecutionAdmissionError("idempotency_conflict")
                             self._admission_condition.wait()
                     if provider == "gemini" and kind == "execution" and check_active_sessions:
-                        try:
-                            self._refuse_queued_gemini_conflict(str(repo_path), item_id, resume_session_id)
-                        except ExecutionAdmissionError:
-                            existing = self._live_twin(same)
-                            if existing is not None:
-                                return self.status(existing)
-                            raise
+                        self._refuse_queued_gemini_conflict(str(repo_path), item_id)
                     job_id = random_hex_id(32, prefix="/", suffix="/harness/")
                     directory = self.root / job_id
                     directory.mkdir(mode=0o700)
@@ -2223,7 +2218,7 @@ class ExecutionQueue:
             if existing is not None:
                 return self.status(existing)
             if provider == "gemini" and kind == "execution" and check_active_sessions:
-                self._refuse_queued_gemini_conflict(str(repo_path), item_id, resume_session_id)
+                self._refuse_queued_gemini_conflict(str(repo_path), item_id)
             job_id = random_hex_id(32, prefix="/", suffix="/harness/")
             directory = self.root / job_id
             directory.mkdir(mode=0o700)
@@ -2274,7 +2269,8 @@ class ExecutionQueue:
                     continue
                 request = self._receipt_for_scan(directory / "request.json")
                 if (request is not None and request.get("idempotency_key") is None
-                        and all(request.get(name) == value for name, value in identity.items())):
+                        and all(request.get(name) == value for name, value in identity.items())
+                        and (receipt["state"] == "running" or not self._too_old_to_start(request))):
                     try:
                         self.status(directory.name)
                     except (ExecutionAdmissionError, OSError, KeyError, TypeError, ValueError):
@@ -2286,7 +2282,6 @@ class ExecutionQueue:
         self,
         repo_path: str,
         item_id: str | None,
-        resume_session_id: str | None,
     ) -> None:
         repo_real = os.path.realpath(repo_path) if os.path.exists(repo_path) else repo_path
         for entry in os.scandir(self.root):
@@ -2307,9 +2302,9 @@ class ExecutionQueue:
                 continue
             req_repo = req.get("repo")
             req_repo_real = os.path.realpath(req_repo) if isinstance(req_repo, str) and os.path.exists(req_repo) else req_repo
-            same_session = resume_session_id and req.get("resume_session_id") == resume_session_id
-            same_stage = item_id is not None and req_repo_real == repo_real and req.get("item_id") == item_id
-            if same_session or same_stage:
+            # Another follow-up to the same conversation is not refused here:
+            # claim_next runs them one after the other.
+            if item_id is not None and req_repo_real == repo_real and req.get("item_id") == item_id:
                 raise ExecutionAdmissionError(
                     "active_session_conflict",
                     details={"reason": "queued_or_running_job_exists", "job_id": directory.name, "state": rec.get("state")},
@@ -2483,7 +2478,7 @@ class ExecutionQueue:
                     continue
                 dependency = dependencies.get(provider)
                 if not dependency and provider == "gemini":
-                    dependency = self.slot_holds.get((provider, self._pinned_slot(directory, receipt)))
+                    dependency = self.slot_holds.get((provider, self._pinned_slot(directory, receipt) or 1))
                 changed = False
                 if dependency:
                     if receipt.get("waiting_on_dependency") != dependency:
@@ -2646,33 +2641,64 @@ class ExecutionQueue:
             self.fail_claim(claim, error=type(exc).__name__)
             return self.status(claim.directory.name)
 
-    def _occupied_slots(self, jobs: list[tuple[Path, dict]]) -> set[tuple[str, int]]:
-        # A surviving child can still write its CLI store. Quarantine
-        # that store independently of the active job count.
-        return {(row.get("provider"), row.get("provider_slot", 1))
-                for directory, row in jobs if row.get("state") == "running" or (
-                    row.get("state") in TERMINAL and row.get("provider") != "aider"
-                    and self._has_process_record(directory)
-                    and self._process_unresolved(directory, row))}
+    def _conversation(self, directory: Path) -> str | None:
+        """The conversation a queued follow-up continues."""
+        request = self._receipt_for_scan(directory / "request.json")
+        return request.get("resume_session_id") if request is not None else None
+
+    def _busy(self, jobs: list[tuple[Path, dict]]) -> tuple[Counter[str], set[str | None]]:
+        """Jobs that may still have a process, by provider, and their conversations.
+
+        A child that outlived its job counts until it is gone, also when the
+        job's receipt can no longer be read. A job from before processes were
+        recorded shows no way to tell: it holds its conversation for a day,
+        longer than any job may run, but no place in the count.
+
+        None stands for a job whose request cannot be read: it may be using any
+        conversation, so every follow-up waits for it.
+        """
+        occupied: Counter[str] = Counter()
+        talking: set[str | None] = set()
+        recent = self.clock() - MAX_QUEUED_JOB_AGE_SECONDS
+        readable = {directory for directory, _ in jobs}
+        unreadable = [(directory, {}) for directory in self.root.iterdir() if directory not in readable]
+        for directory, row in jobs + unreadable:
+            state, recorded = row.get("state"), self._has_process_record(directory)
+            if state == "queued" or state in TERMINAL and row.get("provider") == "aider" or not row and not recorded:
+                continue
+            counts = state == "running" or recorded and self._process_unresolved(directory, row)
+            stopped = row.get("finished_at", row.get("started_at"))
+            if not counts and (type(stopped) not in (int, float) or stopped < recent
+                               or not self._process_unresolved(directory, row)):
+                continue
+            request = self._receipt_for_scan(directory / "request.json")
+            provider = row.get("provider") or (request or {}).get("provider")
+            if counts:
+                occupied[provider] += 1
+            if request is None and provider in (None, "gemini"):
+                talking.add(None)
+            harness = row.get("harness")
+            for name in ((request or {}).get("resume_session_id"),
+                         harness.get("gemini_session_id") if isinstance(harness, Mapping) else None):
+                if isinstance(name, str):
+                    talking.add(name)
+        return occupied, talking
+
+    def _has_room(self, provider: str, running: int, occupied: int) -> bool:
+        return running < self.jobs_per_provider.get(provider, 1) and occupied < 3
 
     def slots_to_probe(self, providers: set[str]) -> dict[str, set[int]]:
-        """Snapshot free stores. Login probes run outside the claim lock."""
+        """Sign-ins a queued job could use now. Login probes run outside the claim lock."""
         with self._lock:
             jobs = list(self._jobs())
-            occupied = self._occupied_slots(jobs)
-            candidates = {}
-            for provider in providers:
-                free = [n for n in range(1, 4) if (provider, n) not in occupied]
-                running = sum(row.get("provider") == provider and row.get("state") == "running"
-                              for _, row in jobs)
-                count = max(0, self.jobs_per_provider.get(provider, 1) - running)
-                limit = self.jobs_per_provider.get(provider, 1)
-                candidates[provider] = set(free[:count]) | {n for n in free if count and n <= limit}
-                if provider == "gemini":
-                    candidates[provider].update(
-                        slot for directory, row in jobs
-                        if row.get("provider") == provider and row.get("state") == "queued"
-                        and (slot := self._pinned_slot(directory, row)) in free)
+            occupied, _ = self._busy(jobs)
+            running = Counter(row.get("provider") for _, row in jobs if row.get("state") == "running")
+            candidates = {provider: {1} if self._has_room(provider, running[provider], occupied[provider])
+                          else set() for provider in providers}
+            if candidates.get("gemini"):
+                candidates["gemini"].update(
+                    self._pinned_slot(directory, row) or 1 for directory, row in jobs
+                    if row.get("provider") == "gemini" and row.get("state") == "queued")
             return candidates
 
     def _owning_slot(self, directory: Path) -> int | None:
@@ -2717,7 +2743,7 @@ class ExecutionQueue:
             jobs = list(self._jobs())
             running = Counter(row.get("provider") for _, row in jobs
                               if row.get("state") == "running" and row.get("provider") in EXECUTION_PROVIDERS)
-            occupied = self._occupied_slots(jobs)
+            occupied, talking = self._busy(jobs)
             now = self.clock()
             if os.name == "nt" and running:
                 return None
@@ -2730,20 +2756,24 @@ class ExecutionQueue:
                         and 0 < receipt.get("ledger_retries", 0) <= LEDGER_ORDERED_RETRIES):
                     in_order.add(provider)
                     continue
-                if (receipt.get("state") != "queued" or provider not in EXECUTION_PROVIDERS
-                        or receipt.get("waiting_on_dependency") or running[provider] >= self.jobs_per_provider.get(provider, 1)
+                if receipt.get("state") != "queued":
+                    continue
+                # Whatever keeps a follow-up waiting, the ones sent after it to
+                # the same conversation wait too.
+                conversation = self._conversation(selected) if provider == "gemini" else None
+                taken = conversation is not None and (conversation in talking or None in talking)
+                if conversation is not None:
+                    talking.add(conversation)
+                if (taken or provider not in EXECUTION_PROVIDERS
+                        or receipt.get("waiting_on_dependency")
+                        or not self._has_room(provider, running[provider], occupied[provider])
                         or receipt.get("retry_at", 0) > now
                         or (allowed_providers is not None and provider not in allowed_providers)):
                     continue
-                # Allocate under the same queue lock as the receipt transition.
-                # A continuation must use the store that owns its conversation,
-                # even if the operator subsequently lowers the concurrency limit.
-                pinned = self._pinned_slot(selected, receipt) if provider == "gemini" else None
-                slots = (pinned,) if pinned is not None else range(1, 4)
+                # A follow-up must use the store that owns its conversation.
+                slot = (self._pinned_slot(selected, receipt) if provider == "gemini" else None) or 1
                 ready = self.ready_slots.get(provider)
-                slot = next((n for n in slots if (provider, n) not in occupied
-                             and (ready is None or n in ready)), None)
-                if slot is None:
+                if ready is not None and slot not in ready:
                     continue
                 if (selected / "claim.lock").exists() or self._has_process_record(selected):
                     self._reconcile_interrupted(selected, receipt)
@@ -2815,7 +2845,8 @@ class ExecutionQueue:
             self._refuse_reserved_model(request.get("model"))
             self._refuse_reserved_model(request.get("model_resolved", request.get("model")))
             if request.get("stage_assignment") is None:
-                self._require_live_stage_binding(request)
+                # Before the conversation check, which can put the job back in line.
+                self._require_live_stage_binding(request, launch=self._has_no_stage(request))
             if (request.get("provider") == "gemini"
                     and request.get("kind") == "execution"
                     and request.get("check_active_sessions", True)

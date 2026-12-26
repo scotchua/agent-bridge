@@ -306,6 +306,12 @@ def load(path: str | Path) -> OrchestrationConfig:
                    or type(slots) is not int or not 1 <= slots <= 3
                    for name, slots in jobs_per_provider.items())):
         raise OrchestrationConfigError("execution_jobs_per_provider_invalid")
+    # Jobs share their provider's one sign-in, so more than one needs no setup.
+    # Aider stays at one whatever is set: a second paid job would only fail
+    # while the first holds the spending lock.
+    jobs_per_provider = {"claude": 3, "codex": 3, "gemini": 3, **jobs_per_provider}
+    if "aider" in jobs_per_provider:
+        jobs_per_provider["aider"] = 1
     execution_values = [raw.get("execution_queue_root"), raw.get("codex_task_executable"),
                         raw.get("claude_task_executable"), raw.get("python_executable")]
     if any(value is not None for value in execution_values) and not all(value is not None for value in execution_values):

@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -864,8 +865,33 @@ class NoStageTests(unittest.TestCase):
                 check.return_value = conflict
                 with self.subTest(conflict=conflict), mock.patch.object(self.queue, "_live_twin", side_effect=look):
                     self.assertEqual(self.queue.submit(**follow_up)["job_id"], first["job_id"])
-                with self.assertRaisesRegex(ExecutionAdmissionError, "active_session_conflict"):
-                    self.queue.submit(**follow_up, timeout_seconds=92)
+            # A different follow-up waits for the first; one that ran elsewhere still refuses.
+            with self.assertRaisesRegex(ExecutionAdmissionError, "active_session_conflict"):
+                self.queue.submit(**follow_up, timeout_seconds=92)
+            check.return_value = None
+            second = self.queue.submit(**follow_up, timeout_seconds=92)["job_id"]
+            self.assertNotEqual(second, first["job_id"])
+            # Held by an open conversation, it still ends after a day instead of waiting forever.
+            check.return_value = {"reason": "running"}
+            self.now[0] += 24 * 3600
+            for job_id in jobs:
+                shutil.rmtree(self.queue.root / job_id)
+            self.queue.run_once("worker")
+            status = self.queue.status(first["job_id"])
+            self.assertEqual((status["state"], status["error_detail"]), ("failed", "queued_job_expired"))
+
+    def test_a_waiting_job_that_can_no_longer_start_is_not_the_answer_to_a_new_request(self):
+        first = self.build()["job_id"]
+        self.assertEqual(self.build()["job_id"], first)
+        path = self.queue.root / first / "request.json"
+        request = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({name: value for name, value in request.items() if name != "submitted_at"}),
+                        encoding="utf-8")
+        second = self.build()["job_id"]
+        self.assertNotEqual(second, first)
+        self.now[0] += 24 * 3600
+        self.capacity(True)
+        self.assertNotIn(self.build()["job_id"], {first, second})
 
 
 class StageBindingRecheckTests(unittest.TestCase):
