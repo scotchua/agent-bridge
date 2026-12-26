@@ -237,8 +237,11 @@ class WakeTests(unittest.TestCase):
         self.adapter.wait = wait
         result = self.deliver()
         self.assertEqual(blocked, [True])     # not the fail-closed path
-        self.assertTrue(self.adapter.prompt)  # the run started; the watcher stopped it
-        self.assertEqual(result.outcome, 'cancelled')
+        self.assertTrue(self.adapter.prompt)  # the run started
+        # Seen by the watcher during the run, or just before the message was
+        # handed over: then it goes back in the queue.
+        self.assertIn(result.outcome, ('cancelled', 'refused'))
+        self.assertEqual(self.delivered(), result.outcome == 'cancelled')
         self.assertIsNone(result.reply_id)
 
     def test_released_wake_never_drains_a_successors_request(self):
