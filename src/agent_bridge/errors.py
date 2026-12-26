@@ -41,6 +41,7 @@ class ErrorCategory(str, enum.Enum):
     STATE_ROOT_INSECURE = "state_root_insecure"
     PEER_HOME_CONFIG_PRESENT = "peer_home_config_present"
     PEER_AUTH_FAILURE = "peer_auth_failure"
+    PEER_TURNED_OFF = "peer_turned_off"
 
     # Peer-side, deterministic.  One corrective retry allowed for the schema
     # case only, and only from a corrective message built entirely from this
@@ -96,6 +97,7 @@ DETERMINISTIC: frozenset[ErrorCategory] = frozenset({
     ErrorCategory.STATE_ROOT_INSECURE,
     ErrorCategory.PEER_HOME_CONFIG_PRESENT,
     ErrorCategory.PEER_AUTH_FAILURE,
+    ErrorCategory.PEER_TURNED_OFF,
     ErrorCategory.PEER_STRUCTURED_OUTPUT_EXHAUSTED,
     ErrorCategory.PEER_TIMEOUT,
     ErrorCategory.PEER_CONTRACT_VERSION_MISMATCH,
@@ -193,6 +195,10 @@ _HINTS: dict[ErrorCategory, str] = {
         "The isolated peer home contains a config.toml. That is the file "
         "`codex mcp add` writes to, so it is the one path by which this bridge "
         "could be handed back to the peer. Remove it before running."
+    ),
+    ErrorCategory.PEER_TURNED_OFF: (
+        "Gemini is turned off in Agent Bridge on this computer, or its settings can't be read. To turn it on, "
+        "run Agent Bridge's setup again and answer yes to Gemini."
     ),
     ErrorCategory.PEER_AUTH_FAILURE: (
         "Peer CLI reported a credential or token-refresh failure. Run "

@@ -417,6 +417,11 @@ def _command(caller: str, root: str) -> dict[str, Any]:
             "args": [os.path.join(root, "setup_bridge.py"), "serve-peer", "--caller", caller]}
 
 
+def started_by(command: dict[str, Any], python: str | None) -> dict[str, Any] | None:
+    """The same entry as an earlier Python started it, or None when there was no other."""
+    return {**command, "command": python} if python else None
+
+
 def _local_command(local: dict[str, Any], root: str) -> dict[str, Any]:
     args = [os.path.join(root, "setup_bridge.py"), "serve-local", "--endpoint", local["endpoint"],
             "--model", local["model"]]
@@ -605,7 +610,8 @@ def _read_text(path: str) -> str:
 
 
 def _json_registration_update(path: str, name: str, command: dict[str, Any],
-                              raw_override: dict[str, Any] | None = None) -> bytes | None:
+                              raw_override: dict[str, Any] | None = None,
+                              earlier: dict[str, Any] | None = None) -> bytes | None:
     raw: dict[str, Any] = raw_override if raw_override is not None else {}
     if raw_override is None and _read_text(path).strip():  # An empty file has no entries yet.
         loaded = store.read_json(path)
@@ -616,9 +622,10 @@ def _json_registration_update(path: str, name: str, command: dict[str, Any],
     if not isinstance(servers, dict):
         raise ValueError(f"{path} has a non-object mcpServers setting")
     if name in servers:  # Even an empty entry is someone's choice.
-        if servers[name] != command:
+        if servers[name] == command:
+            return None
+        if earlier is None or servers[name] != earlier:
             raise ValueError(f"{path} already has an unmanaged mcpServers.{name}; refusing to overwrite it")
-        return None
     raw["mcpServers"] = {**servers, name: command}
     return (json.dumps(raw, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
 
@@ -630,7 +637,8 @@ def _toml_block(name: str, command: dict[str, Any]) -> str:
 
 
 def _toml_registration_update(path: str, name: str, command: dict[str, Any],
-                              text_override: str | None = None) -> bytes | None:
+                              text_override: str | None = None,
+                              earlier: dict[str, Any] | None = None) -> bytes | None:
     text = _read_text(path) if text_override is None else text_override
     parsed = tomllib.loads(text) if text else {}
     begin, end = BEGIN.format(name=name), END.format(name=name)
@@ -639,7 +647,8 @@ def _toml_registration_update(path: str, name: str, command: dict[str, Any],
     newline = "\r\n" if "\r\n" in text else "\n"
     block = _toml_block(name, command).replace("\n", newline)
     if begin in text:
-        if parsed.get("mcp_servers", {}).get(name) != command:
+        found = parsed.get("mcp_servers", {}).get(name)
+        if found != command and (earlier is None or found != earlier):
             raise ValueError(f"{path} managed registration was edited; preserve it or uninstall with its original choices")
         before, rest = text.split(begin, 1)
         _, after = rest.split(end, 1)
@@ -868,7 +877,9 @@ def _refuse_stale_registrations(paths: dict[str, str], desired: dict[str, set[st
 def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,
           home: str | None = None, desktop_path: str | None = None,
            delegation_results: str | None = None, earlier_sha: str | None = None, *,
-           check_only: bool = False, accept_short: bool = False) -> None:
+           check_only: bool = False, accept_short: bool = False,
+           earlier_python: str | None = None) -> None:
+    """``earlier_python`` is one that is gone: entries that start the bridge with it are ours to update."""
     if os.path.realpath(root) != os.path.realpath(config.REPO_ROOT):
         raise ValueError("apply must use the checkout whose setup_bridge.py is running")
     root = os.path.realpath(root)
@@ -913,9 +924,13 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     # Read once, so what is checked is what is changed. Only tidying: any entry
     # left there no longer works, see Config.refuses_caller.
     active = config.load()
-    gemini_list = _gemini_list(home) if gemini or no_gemini and active.peer_enabled("gemini") else None
-    gemini_there = _servers_in(gemini_list).get("agent-bridge") == _command("gemini", root)
     gemini_ours = _added_gemini(paths)
+    gemini_list = _gemini_list(home) if gemini or no_gemini and (active.peer_enabled("gemini") or gemini_ours) else None
+    gemini_command = _command("gemini", root)
+    gemini_entry = _servers_in(gemini_list).get("agent-bridge")
+    # Our entry, but it starts a Python that is gone.
+    gemini_stale = gemini_entry is not None and gemini_entry == started_by(gemini_command, earlier_python)
+    gemini_there = gemini_entry == gemini_command or no_gemini and gemini_stale
     drop_gemini = no_gemini and gemini_there and gemini_ours and not os.path.islink(paths["gemini_json"])
     # With our entry already there, the list needs no change, so it may also be a link or read-only.
     originals = {path: _bytes(path) for key, path in paths.items()
@@ -973,10 +988,10 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
             updates[path] = content
     def add_json(path: str, name: str, command: dict[str, Any]) -> None:
         raw = json.loads(updates[path]) if path in updates else None
-        add(path, _json_registration_update(path, name, command, raw))
+        add(path, _json_registration_update(path, name, command, raw, started_by(command, earlier_python)))
     def add_toml(path: str, name: str, command: dict[str, Any]) -> None:
         text = updates[path].decode("utf-8") if path in updates else None
-        add(path, _toml_registration_update(path, name, command, text))
+        add(path, _toml_registration_update(path, name, command, text, started_by(command, earlier_python)))
     desired = {"codex_toml": set(), "claude_json": set(), "desktop_json": set()}
     if "codex" in callers and answers["targets"]["codex"]:
         desired["codex_toml"].add("claude-peer")
@@ -1030,7 +1045,7 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
             if answers["targets"]["claude_desktop"]:
                 add_json(paths["desktop_json"], "agent-bridge-orchestration", orchestration_for_claude)
     if gemini and not gemini_there:
-        add_json(paths["gemini_json"], "agent-bridge", _command("gemini", root))
+        add_json(paths["gemini_json"], "agent-bridge", gemini_command)
     # This local receipt tracks generated content for safe upgrades; it grants
     # no permissions. Replace an older body only while it still matches.
     receipt = {} if originals[paths["receipt"]] is None else json.loads(originals[paths["receipt"]])
@@ -1049,7 +1064,7 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     new_receipt = (json.dumps({"version": 1, "instruction_body": pointer,
                               "shared_sha256": hashlib.sha256(shared).hexdigest(),
                               **({"gemini_entry_added": True}
-                                 if gemini and not gemini_there or gemini_ours and not no_gemini else {})},
+                                 if gemini and not gemini_there and not gemini_stale or gemini_ours and not no_gemini else {})},
                              indent=2, sort_keys=True) + "\n").encode("utf-8")
     if originals[paths["receipt"]] != new_receipt:
         updates[paths["receipt"]] = new_receipt
@@ -1122,7 +1137,7 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     if drop_gemini:
         # On its own, after the no is saved: a list that can't be changed never stops the no.
         assert gemini_list is not None
-        tidied = _remove_json_registration(paths["gemini_json"], "agent-bridge", _command("gemini", root),
+        tidied = _remove_json_registration(paths["gemini_json"], "agent-bridge", gemini_entry,
                                            json.loads(gemini_list.decode("utf-8-sig")))
         assert tidied is not None
         try:
@@ -1272,17 +1287,17 @@ def _install_gate(home: str, root: str, config_path: str,
 def apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,
           home: str | None = None, desktop_path: str | None = None,
           delegation_results: str | None = None, earlier_sha: str | None = None, *,
-          accept_short: bool = False) -> None:
+          accept_short: bool = False, earlier_python: str | None = None) -> None:
     lock = os.path.join(home or os.path.expanduser("~"), ".agent-bridge", "onboarding", "install.lock")
     with store.file_lock(lock):
         _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results,
-               earlier_sha, accept_short=accept_short)
+               earlier_sha, accept_short=accept_short, earlier_python=earlier_python)
 
 
 def check_apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,
-                home: str | None = None) -> None:
+                home: str | None = None, *, earlier_python: str | None = None) -> None:
     """Raise what apply would refuse, before a live check is paid for. Writes nothing."""
-    _apply(answers, candidate_path, results_path, root, home, check_only=True)
+    _apply(answers, candidate_path, results_path, root, home, check_only=True, earlier_python=earlier_python)
 
 
 def _remove_json_registration(path: str, name: str, command: dict[str, Any],

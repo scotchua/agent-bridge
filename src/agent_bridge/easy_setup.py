@@ -17,7 +17,8 @@ import sys
 import tomllib
 from typing import Any, Callable, Iterator
 
-from . import config, onboard, packaged, packaged_setup, preflight, python_runtime, setup_cmd, store
+from . import (config, onboard, operator_settings, packaged, packaged_setup, preflight, python_runtime, runner,
+               setup_cmd, store)
 from .errors import BrokerError
 from .onboard import together
 
@@ -124,11 +125,33 @@ def restart_with_its_python(record: dict[str, Any], run: Callable[..., Any]) -> 
     if not record.get("settings") or python == onboard._portable_python() or RESTARTED in os.environ:
         return None
     if not os.path.isfile(str(python)):
-        raise Stop(f"The Python that Agent Bridge uses is gone: {python}\nInstall that version of Python "
-                   "again, then run this again. Nothing was changed.")
+        return None  # It was replaced, for example by a newer version. This one takes its place.
     done = run([python, "-I", os.path.join(config.REPO_ROOT, "setup_bridge.py"), "start"],
                check=False, env={**os.environ, RESTARTED: "1"})
     return int(done.returncode)
+
+
+def earlier_python(record: dict[str, Any]) -> str | None:
+    """The Python the apps may still be told to start, when it is gone."""
+    python = record.get("earlier_python") or record.get("python")
+    return python if record.get("settings") and isinstance(python, str) and not os.path.isfile(python) else None
+
+
+def turn_off_gemini(home: str, record: dict[str, Any]) -> dict[str, Any]:
+    """Make a no hold at once, whatever happens in the rest of setup. Returns the notes that go with it."""
+    path = config.local_config_path()
+    overlay = store.read_json(path)
+    overlay["peers"] = {**overlay.get("peers", {}), "gemini": {"enabled": False}}
+    planned = onboard.settings_bytes(overlay)
+    record = {**record, "answers": {**record["answers"], "gemini": {"enabled": False}}}
+    # Both fingerprints first, so a window closed in between can still be continued.
+    new = hashlib.sha256(planned).hexdigest()
+    save_record(home, {**record, "settings": [sha for sha in (settings_now(), new) if sha]})
+    store.atomic_write_bytes(path, planned)
+    record = {**record, "settings": [new]}
+    save_record(home, record)
+    print("Gemini is off now.")
+    return record
 
 
 def wants_gemini(record: dict[str, Any], ask: Callable[[str], str]) -> bool | None:
@@ -141,11 +164,12 @@ def wants_gemini(record: dict[str, Any], ask: Callable[[str], str]) -> bool | No
                last["enabled"] if last else bool(installed("gemini")))
 
 
-def refuse_other_gemini_entry(home: str, first_time: bool) -> None:
+def refuse_other_gemini_entry(home: str, first_time: bool, earlier: str | None = None) -> None:
     """Only after a yes to Gemini. Its own list is of no concern to anyone who doesn't use it."""
+    ours = onboard._command("gemini", config.REPO_ROOT)
     for name, value in onboard.gemini_servers(home).items():
         if ((name == "agent-bridge" or first_time and onboard.looks_like_a_bridge(value))
-                and value != onboard._command("gemini", config.REPO_ROOT)):
+                and value != ours and (earlier is None or value != onboard.started_by(ours, earlier))):
             raise Stop(f"Gemini already has a different connection named {name}, so nothing was changed. Run this "
                        "again and answer no to Gemini, or first remove that connection from this file: "
                        + onboard._paths(home)["gemini_json"])
@@ -202,7 +226,8 @@ def sign_in(peers: tuple[str, ...], codex_home: str, ask: Callable[[str], str],
             words = ["auth", "login", "--claudeai"] if peer == "claude" else ["login"]
             if peer == "codex":
                 env["CODEX_HOME"] = codex_home
-            run([path or installed(peer)[0], *words], check=False, env=env)
+            program = path or installed(peer)[0]
+            run([program, *words], check=False, env=runner.env_with_script_runtime(program, env))
             if not on_a_plan(peer, codex_home)[1]:
                 raise Stop(f"{name} is not signed in{plan_words} yet. Run this again to retry.")
         print(f"{name}: signed in.")
@@ -213,13 +238,15 @@ def choices(home: str, record: dict[str, Any], gemini: bool | None,
     saved = onboard.validate_answers(record["answers"]) if record.get("answers") else None
     # Where Gemini isn't offered, a yes from before must not stay.
     third = ({"gemini": {"enabled": bool(gemini)}} if gemini is not None or "gemini" in (saved or {}) else {})
+    # Once set up, that file belongs to the person. What they chose there stays.
+    routes = sorted(operator_settings.client_derived_routes(home)) if record.get("settings") else []
     names = together([peer.title() for peer in onboard.chosen_peers(third)])
     # Adding Gemini shows work to one more company, so the whole question is asked again.
     if saved and not (gemini and "gemini" not in onboard.chosen_peers(saved)):
         last = (f"{names} may share your own work" if saved["privacy"]["mode"] == "baseline"
                 else "the bridge refuses anything marked as your own work")
         if yes(f"\nYour choice last time: {last}. Keep that choice?", ask):
-            return {**saved, **third}
+            return {**saved, "client_derived_routes": routes, **third}
     who = ("belong to three companies, Anthropic, OpenAI and Google. They can ask each other, so "
            "count every question as seen by all three" if gemini else
            "belong to two companies, Anthropic and OpenAI. When one asks the other, both see the question")
@@ -234,13 +261,13 @@ def choices(home: str, record: dict[str, Any], gemini: bool | None,
         "targets": {"codex": True, "claude_code": True, "claude_desktop": desktop},
         "privacy": {"mode": "baseline" if share else "strict", "peers": {}},
         "local_ollama": {"enabled": False}, "automatic_delegation": {"enabled": False},
-        "client_derived_routes": [], **third})
+        "client_derived_routes": routes, **third})
 
 
 def live_check(candidate_path: str, results_path: str, already_on: bool,
                ask: Callable[[str], str], run: Callable[..., Any]) -> None:
     candidate = config.load_effective(candidate_path)
-    state = "Your earlier setup was not changed." if already_on else "Setup is not finished yet."
+    state = "Your earlier setup is still on." if already_on else "Setup is not finished yet."
 
     def passed() -> bool:
         try:
@@ -300,9 +327,12 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     refuse_existing_setup(home, record)
     already_on = bool(record.get("settings")) and settings_now() is not None
     python_runtime.record(home=home)
+    gone = earlier_python(record)
     gemini = wants_gemini(record, ask)
     if gemini:
-        refuse_other_gemini_entry(home, first_time=not record.get("settings"))
+        refuse_other_gemini_entry(home, first_time=not record.get("settings"), earlier=gone)
+    elif gemini is False and already_on and config.load().peer_enabled("gemini"):
+        record = turn_off_gemini(home, record)
     peers = onboard.chosen_peers({"gemini": {"enabled": bool(gemini)}})
     install_missing(peers, ask, run)
     codex_home = os.path.expanduser(str(config.load().peer("codex").get("codex_home", "~/.agent-bridge/codex-home")))
@@ -317,18 +347,18 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     fingerprint = config.effective_config_sha256(config.load_effective(candidate_path).raw)
     results_path = os.path.join(folder, "canary-results", f"guided-{fingerprint}.json")
     # Everything that could refuse at the end is asked now, before the live check is paid for.
-    onboard.check_apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home)
+    onboard.check_apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home, earlier_python=gone)
     live_check(candidate_path, results_path, already_on, ask, run)
     planned = onboard.settings_bytes(setup_cmd.candidate_overlay(config.load_effective(candidate_path)))
     notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
     before = settings_now()
     # Written first, with both fingerprints, so a window closed halfway can still be continued.
-    save_record(home, {**notes, "settings": [
+    save_record(home, {**notes, **({"earlier_python": gone} if gone else {}), "settings": [
         sha for sha in (before, hashlib.sha256(planned).hexdigest()) if sha]})
     try:
         with contextlib.redirect_stdout(io.StringIO()):  # its report is for the manual route
             onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home,
-                          accept_short=True)
+                          accept_short=True, earlier_python=gone)
     except Exception:
         if settings_now() == before:  # Else it could not all be undone, and running this again finishes it.
             save_record(home, record)

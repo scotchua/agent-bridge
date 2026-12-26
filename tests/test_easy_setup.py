@@ -188,6 +188,22 @@ class FirstRunTests(unittest.TestCase):
             self.assertFalse({*elsewhere, "OPENAI_API_KEY", "ANTHROPIC_API_KEY"} & set(env))
             self.assertEqual(env["HOME"], pc.home)
 
+    @unittest.skipIf(os.name == "nt", "Windows starts these programs another way")
+    def test_sign_in_finds_node_next_to_a_program_that_needs_it(self):
+        which = easy_setup.shutil.which
+        pc = Computer(self, signed=())
+        folder = Path(pc.home, "node versions", "bin")
+        folder.mkdir(parents=True)
+        for name in ("node", "claude", "codex"):
+            (folder / name).write_text("#!/usr/bin/env node\n")
+            (folder / name).chmod(0o755)
+        with mock.patch.object(setup_cmd, "find_all", side_effect=lambda peer: [str(folder / peer)]), \
+                mock.patch.object(easy_setup.shutil, "which", which), \
+                mock.patch.dict(os.environ, {"PATH": "/nothing/here"}):
+            pc.go()
+        for command, kwargs in pc.ran[:2]:
+            self.assertEqual(kwargs["env"]["PATH"], f"{folder}{os.pathsep}/nothing/here", command)
+
     def test_a_sign_in_that_may_charge_for_each_question_is_replaced_or_stops(self):
         for peer in ("claude", "codex"):
             pc = Computer(self)
@@ -484,7 +500,7 @@ class SecondRunTests(unittest.TestCase):
 
     def test_trying_other_settings_keeps_the_first_pass(self):
         self.pc.check_passes = False
-        with self.assertRaisesRegex(easy_setup.Stop, "earlier setup was not changed"):
+        with self.assertRaisesRegex(easy_setup.Stop, "earlier setup is still on"):
             self.pc.go("n", "n", "y")
         self.assertEqual(self.pc.kinds(), ["check"])
         self.assertIn("Done.", self.pc.go("y"))
@@ -515,7 +531,7 @@ class SecondRunTests(unittest.TestCase):
         before = Path(self.pc.local).read_bytes()
         self.pc.version, self.pc.check_passes = "2.0", False
         for replies in (("y", "n"), ("y", "y")):
-            with self.assertRaisesRegex(easy_setup.Stop, "earlier setup was not changed"):
+            with self.assertRaisesRegex(easy_setup.Stop, "earlier setup is still on"):
                 self.pc.go(*replies)
         self.assertEqual(Path(self.pc.local).read_bytes(), before)
         self.pc.check_passes = True
@@ -544,11 +560,53 @@ class SecondRunTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {easy_setup.RESTARTED: self.pc.ran[0][1]["env"][easy_setup.RESTARTED]}):
                 self.pc.go()
             self.assertNotIn("restart", self.pc.kinds())
-            easy_setup.save_record(self.pc.home, {**record, "python": first.name})
-        self.refused("is gone")
+        python, now = first.name, os.path.abspath(sys.executable)
+        for closed in (False, True):  # That Python was removed. The apps still name it.
+            with self.subTest(closed=closed):
+                easy_setup.save_record(self.pc.home, {**record, "python": python})
+                self.name_python(now, python)
+                if closed:
+                    with mock.patch.object(onboard, "apply", side_effect=KeyboardInterrupt), \
+                            self.assertRaises(KeyboardInterrupt):
+                        self.pc.go()
+                self.assertIn("Done.", self.pc.go())
+                self.assertEqual(self.pc.ran, [])
+                self.assertEqual(self.pythons(), {now})
+                self.assertEqual(easy_setup.load_record(self.pc.home), record)
+        # An entry that differs in any other way is still someone's own.
+        easy_setup.save_record(self.pc.home, {**record, "python": python})
+        self.name_python(now, python + "-mine")
+        with self.assertRaises(ValueError):
+            self.pc.go()
+        self.assertEqual(self.pythons(), {python + "-mine"})
+
+    def app_lists(self):
+        paths = onboard._paths(self.pc.home)
+        return [Path(paths[key]) for key in ("codex_toml", "claude_json")]
+
+    def name_python(self, old, new):
+        for path in self.app_lists():
+            text = path.read_text(encoding="utf-8")
+            self.assertIn(json.dumps(old), text)
+            path.write_text(text.replace(json.dumps(old), json.dumps(new)), encoding="utf-8")
+
+    def pythons(self):
+        servers = [self.pc.codex_settings()["mcp_servers"], json.loads(self.app_lists()[1].read_text())["mcpServers"]]
+        return {entry["command"] for entries in servers for entry in entries.values()}
+
+    def test_client_work_the_person_allowed_later_stays_allowed(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        for routes in (["peer"], ["execution", "peer"], []):
+            path.write_text(json.dumps({"version": 1, "client_derived_routes": routes}))
+            for replies in ((), ("n", "n"), ("n", "y")):
+                with self.subTest(routes=routes, replies=replies):
+                    self.assertIn("Done.", self.pc.go(*replies))
+                    self.assertEqual(json.loads(path.read_text())["client_derived_routes"], routes)
 
 
 def with_gemini(test, **kwargs):
+    if os.name == "nt" and not kwargs.get("windows"):
+        test.skipTest("Gemini isn't offered there")
     everyone = ("claude", "codex", "gemini")
     return Computer(test, **{"programs": everyone, "signed": everyone, **kwargs})
 
@@ -613,6 +671,7 @@ class GeminiTests(unittest.TestCase):
             pc.go()
         self.assertEqual(pc.ran, [])
 
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
     def test_added_later_asks_the_privacy_question_again_and_turns_off_again(self):
         pc = Computer(self)
         pc.go()
@@ -636,6 +695,76 @@ class GeminiTests(unittest.TestCase):
         self.assertIn("If Gemini is open, quit it too.", pc.go())
         self.assertEqual(pc.settings(), before)
         self.assertEqual(json.loads(pc.gemini_file().read_text()), {"theme": 1, "mcpServers": {"other": other}})
+
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
+    def test_a_no_holds_at_once_even_when_setup_stops_or_an_app_is_open(self):
+        def call(server, tool):
+            return server.call_tool({"name": tool, "arguments": {}})["structuredContent"].get("error_category")
+
+        pc = with_gemini(self)
+        pc.go()
+        servers = {caller: mcp_server.Server(caller, config.load(pc.local), pc.local)
+                   for caller in ("claude", "codex", "gemini")}
+        asks = [("claude", "gemini_start"), ("codex", "gemini_continue"), ("gemini", "codex_start"),
+                ("gemini", "claude_read")]
+        for caller, tool in asks:
+            self.assertNotEqual(call(servers[caller], tool), "peer_turned_off")
+        yes, others = pc.settings(), pc.settings()["peers"]
+        # The settings changed, so the live check is needed again, and it fails.
+        pc.gemini_reply, pc.check_passes = "n", False
+        for results in Path(pc.home, ".agent-bridge", "canary-results").glob("*.json"):
+            results.unlink()
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(config, "load", side_effect=(
+                lambda path=None, real=config.load: real(path or pc.local))):
+            with self.assertRaisesRegex(easy_setup.Stop, "earlier setup is still on"):
+                pc.go()
+            self.assertEqual(pc.settings(), {**yes, "peers": {**others, "gemini": {"enabled": False}}})
+            for caller, tool in asks:
+                self.assertEqual(call(servers[caller], tool), "peer_turned_off")
+            for caller, tool in (("claude", "gemini_read"), ("claude", "codex_start"), ("codex", "gemini_cancel")):
+                self.assertNotEqual(call(servers[caller], tool), "peer_turned_off")
+            good = Path(pc.local).read_bytes()
+            Path(pc.local).write_text("{")
+            self.assertEqual(call(servers["claude"], "gemini_start"), "peer_turned_off")
+            Path(pc.local).write_bytes(good)
+            # Finishing later still takes our entry out of Gemini's list.
+            pc.check_passes = True
+            self.assertIn("Done.", pc.go())
+            self.assertNotIn("agent-bridge", pc.gemini_servers())
+
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
+    def test_a_window_closed_while_gemini_is_turned_off_can_be_continued(self):
+        pc = with_gemini(self)
+        pc.go()
+        pc.gemini_reply = "n"
+        real = store.atomic_write_bytes
+        for done_first in (False, True):
+            def closed(path, content):
+                if done_first:
+                    real(path, content)
+                raise KeyboardInterrupt
+
+            with mock.patch.object(easy_setup.store, "atomic_write_bytes", closed), \
+                    self.assertRaises(KeyboardInterrupt):
+                pc.go()
+        self.assertIn("Done.", pc.go())
+        self.assertEqual(pc.settings()["peers"]["gemini"], {"enabled": False})
+
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
+    def test_geminis_entry_follows_a_replaced_python(self):
+        for reply in ("", "n"):
+            with self.subTest(reply=reply):
+                pc = with_gemini(self)
+                pc.go()
+                ours = pc.gemini_servers()["agent-bridge"]
+                easy_setup.save_record(pc.home, {**easy_setup.load_record(pc.home), "python": "/gone/python3"})
+                paths = onboard._paths(pc.home)
+                for key in ("codex_toml", "claude_json", "gemini_json"):
+                    path = Path(paths[key])
+                    path.write_text(path.read_text().replace(json.dumps(ours["command"]), '"/gone/python3"'))
+                pc.gemini_reply = reply
+                self.assertIn("Done.", pc.go())
+                self.assertEqual(pc.gemini_servers(), {} if reply else {"agent-bridge": ours})
 
     def test_someone_elses_entry_matters_only_with_gemini(self):
         for entry in ({"command": "x"}, None):

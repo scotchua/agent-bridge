@@ -752,6 +752,13 @@ class NoStageTests(unittest.TestCase):
         with mock.patch.object(mcp, "_trailer_authors", return_value=None):
             self.assertIn("author_provider_unknown", self.review(author_provider="claude")["error"])
 
+    def test_a_named_author_counts_even_when_the_stage_names_another(self):
+        with mock.patch.object(self.router, "require_live_execution_binding", create=True,
+                               return_value={"author_route": "claude", "state": "owned"}):
+            args = dict(item_id="item-1", stage="review", owner_id="owner", stage_revision=1)
+            self.assertEqual(self.review(author_provider="codex", **args), {
+                "ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"})
+
     def test_the_commits_decide_who_wrote_them(self):
         differs = {"ok": False, "error": "review_dispatch_refused:author_provider_differs_from_commits"}
         self.assertEqual(self.review(author_provider="local"), differs)

@@ -1077,7 +1077,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                         raise RoutingError("review_stage_binding_invalid") from None
                     raise
                 author = current.get("author_route")
-                if author == provider:
+                # A named author counts even when the stage names another one.
+                if provider in (author, args.get("author_provider")):
                     return {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
                 try:
                     policy = autoroute.load_policy(state_root)
