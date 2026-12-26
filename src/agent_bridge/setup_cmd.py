@@ -188,6 +188,9 @@ def uses_plan(peer: str, path: str, codex_home: str) -> bool:
     status = auth_status(peer, path, scrubbed_env(extra))
     if peer == "codex":
         return status.get("authMethod") == "chatgpt"
+    if (status.get("state") != "signed_in" or status.get("apiProvider") != "firstParty"
+            or status.get("authMethod") == "api_key"):
+        return False  # A stored plan token does not help while Claude itself reports a paid route.
     return status.get("credential_source") == "setup_token" or (
         status.get("authMethod") == "claude.ai" and "subscriptionType" in status)
 
@@ -256,6 +259,8 @@ def validate_promotion(candidate: config.Config, results: dict[str, Any], *,
 
     Only the guided setup accepts the short live check.
     """
+    if not isinstance(results, dict):
+        raise ValueError("canary results must be an object")
     if results.get("verdict") != "PASS":
         raise ValueError("canary results verdict is not PASS")
     expected_hash = config.effective_config_sha256(candidate.raw)
@@ -407,8 +412,7 @@ def candidate_overlay(candidate: config.Config) -> dict[str, Any]:
 
 
 def promote_candidate(candidate_path: str, results_path: str,
-                      destination: str | None = None, *,
-                      accept_short: bool = False) -> dict[str, Any]:
+                      destination: str | None = None) -> dict[str, Any]:
     """Atomically activate only the overlay from a version-bound candidate."""
     if not is_durable(results_path):
         raise ValueError("canary results must be stored outside temporary directories")
@@ -416,7 +420,7 @@ def promote_candidate(candidate_path: str, results_path: str,
     results = store.read_json(results_path)
     if not isinstance(results, dict):
         raise ValueError("canary results must be an object")
-    validate_promotion(candidate, results, accept_short=accept_short)
+    validate_promotion(candidate, results)
 
     overlay = candidate_overlay(candidate)
     store.atomic_write_json(destination or config.local_config_path(), overlay)
