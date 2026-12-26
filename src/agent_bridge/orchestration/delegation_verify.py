@@ -119,36 +119,12 @@ def _remove_tree(path: Path, *, ignore_errors: bool = False) -> bool:
 def select_executor(cfg: Any, *, platform_name: str | None = None) -> tuple[Any, str]:
     """The executor this machine actually dispatches through.
 
-    On Windows that is :class:`~.windows_delegation.WindowsWslExecutor`, built
-    from the verification record on this host. Verification has to use the
-    same executor production does, or it verifies something nobody runs: a
-    POSIX subprocess harness on a Windows machine would pass here and then be
-    replaced at dispatch time by an executor with entirely different gates.
-
-    The Windows executor is built even when nothing is verified. It then
-    refuses every job by name, which is a far more useful answer than an
-    unavailable harness, and it is the only caller positioned to record live
-    evidence once a real run succeeds.
+    Windows has none, so every direction is reported with the refusal rather
+    than verified against a POSIX harness nobody would run there.
     """
 
-    from .windows_preflight import is_windows
-
-    if is_windows(platform_name):
-        from . import windows_delegation
-
-        missing = [name for name in ("windows_wsl_runtime_root",
-                                     "windows_wsl_rootfs_path",
-                                     "windows_wsl_manifest_path")
-                   if getattr(cfg, name, None) is None]
-        if missing:
-            return None, "windows_wsl_configuration_missing"
-        config = windows_delegation.DelegationConfig(
-            runtime_root=cfg.windows_wsl_runtime_root,
-            rootfs_path=cfg.windows_wsl_rootfs_path,
-            manifest_path=cfg.windows_wsl_manifest_path,
-            sidecar_path=getattr(cfg, "windows_wsl_sidecar_path", None))
-        return windows_delegation.verified_executor(
-            config, platform_name=platform_name), ""
+    if delegation.is_windows(platform_name):
+        return None, delegation.BUILD_UNAVAILABLE_ON_WINDOWS
 
     if cfg.execution_queue_root is None:
         return None, "execution_configuration_missing"
@@ -595,6 +571,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--callers must name codex, claude, or both")
     if not setup_cmd.is_durable(args.out):
         parser.error("--out must be outside temporary directories")
+    if delegation.is_windows():
+        print(delegation.BUILD_UNAVAILABLE_ON_WINDOWS, file=sys.stderr)
+        return 1
     try:
         results = run(args.config, callers=callers)
     except Exception as exc:  # noqa: BLE001 - always leave a durable, honest record

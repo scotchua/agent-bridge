@@ -14,6 +14,9 @@ from agent_bridge import config, drift, model_resolver, operator_settings
 from agent_bridge.execution import codex_review
 from agent_bridge.orchestration import autoroute, mcp
 from agent_bridge.orchestration.execution_queue import ExecutionQueue, reserve_nothing
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 def catalog(**models):

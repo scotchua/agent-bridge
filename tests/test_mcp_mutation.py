@@ -148,6 +148,7 @@ class MCPMutationTests(unittest.TestCase):
                 "stage_revision": 1, "provider": "codex", "repo": str(self.root),
                 "base": "base", "head": "head", "model": "invented-model"}
         with mock.patch.object(mcp, "_commit", return_value="a" * 40), \
+             mock.patch.object(mcp.delegation, "is_windows", return_value=False), \
              mock.patch.object(mcp.codex_review, "compute_range", return_value={"diff": b""}):
             result = tools["review_dispatch"]["handler"](args)
         self.assertEqual(result, {"ok": False,

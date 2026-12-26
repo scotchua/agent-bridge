@@ -511,9 +511,8 @@ class SubprocessHarnessExecutor:
 
     def __init__(self, harnesses: Harnesses, *, client_derived_routes: frozenset[str] = frozenset(),
                  capture_limit_bytes: int = HARNESS_CAPTURE_MAX_BYTES, state_root: str | None = None):
-        # Construction stays portable so Windows MCP clients can submit and
-        # inspect queue work. Actual execution is rejected in __call__ until a
-        # Windows execution worker exists and has been tested.
+        # Construction stays portable so Windows MCP clients can inspect queue
+        # work. Dispatch and the worker both refuse on Windows.
         for name in ("codex", "claude", "python"):
             path = getattr(harnesses, name)
             if not path.is_absolute() or not path.is_file():
@@ -839,9 +838,8 @@ HARNESS_COMPLETE = "complete"
 #: The complete outcome vocabulary, shared by every executor.
 #:
 #: There is exactly one semantic schema for an execution outcome, and every
-#: executor speaks it: the POSIX ``SubprocessHarnessExecutor`` reading a
-#: harness receipt, and the Windows ``WindowsWslExecutor`` translating a guest
-#: response. Two executors with two different notions of "done" is how a
+#: executor speaks it, starting with the POSIX ``SubprocessHarnessExecutor``
+#: reading a harness receipt. Two executors with two different notions of "done" is how a
 #: verification failure became a completed job once already; a single
 #: vocabulary, enforced at the point the queue records a state, is what stops
 #: it becoming one again.
@@ -852,8 +850,9 @@ HARNESS_ABORTED = "aborted"
 HARNESS_STATUSES = frozenset({HARNESS_COMPLETE, HARNESS_VERIFICATION_FAILED,
                               HARNESS_NO_PATCH, HARNESS_FAILED, HARNESS_ABORTED})
 
-#: How an execution harness arrived at its status.  These are fixed queue and
-#: Windows-runtime diagnostics, not provider text.  Status reports expose
+#: How an execution harness arrived at its status.  These are fixed
+#: diagnostics, not provider text; the guest and runtime ones are retired and
+#: kept so older records stay readable.  Status reports expose
 #: only this vocabulary so an executor cannot turn a status poll into a route
 #: for arbitrary harness output.
 PUBLIC_HARNESS_VERDICTS = frozenset({

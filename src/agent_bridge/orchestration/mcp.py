@@ -26,7 +26,7 @@ from ..localq import gemma_child, quality
 from ..localq.intake import CHORE_WAIVER_REASONS, KNOWN_FLAGS, AutomaticIntake
 from ..localq.spool import (ALLOWED_CLASSIFICATIONS, FEEDBACK_REASONS, MECHANICAL_TASKS, AdmissionError, JobNotFound,
                             LocalQueue, QueueCaps, UNSUPPORTED_KIND_REASON)
-from . import autodecide, autoroute, gate, localfirst
+from . import autodecide, autoroute, delegation, gate, localfirst
 from .execution_queue import MAX_BRIEF_BYTES, ExecutionAdmissionError, ExecutionQueue
 from ..execution import codex_review, gemini_sessions
 from .. import config, operator_settings, revision
@@ -875,6 +875,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             # after a stage is claimed, and the gate's own read/write checks
             # already re-verify live rather than trust a receipt at face
             # value (gate.judge's stage re-check is the same reasoning).
+            if delegation.is_windows():
+                return {"ok": False, "error": delegation.BUILD_UNAVAILABLE_ON_WINDOWS}
             if state_root is None:
                 return {"ok": False, "error": "execution_dispatch_unavailable:no_state_root"}
             try:
@@ -1059,6 +1061,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         }, ["provider", "repo", "brief", "base", "head"])
 
         def dispatch_review(args: dict[str, Any]) -> dict[str, Any]:
+            if delegation.is_windows():
+                return {"ok": False, "error": delegation.BUILD_UNAVAILABLE_ON_WINDOWS}
             if state_root is None:
                 return {"ok": False, "error": "review_dispatch_unavailable:no_state_root"}
             try:

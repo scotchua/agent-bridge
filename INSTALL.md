@@ -97,65 +97,14 @@ have. If you walk the whole install on Windows, watch CLI discovery and pinning
 in step 2 and use the `.cmd` launchers shown in step 5. Please report what you
 find either way.
 
-**Automatic delegation is not available on Windows.** `onboard questionnaire`
-does not offer it here, and `onboard plan` and `apply` refuse it, because no
-Windows machine carries the boundary-verification record it requires. Its
-persistent execution worker is verified on macOS only. So on Windows today:
-consultation works, the offline suite passes, and automatic delegation does
-not turn on.
+**Automatic delegation is not available on Windows.** Asking another model
+works; having one build in your project does not. `onboard questionnaire` does
+not offer it here, `onboard plan` and `apply` refuse it, and a build request
+says so. Setup turns it on only on macOS.
 
-Two things that are easy to read as a contradiction, so stated plainly:
-
- • **The gate is a separate component from the execution lane.** The hook
-   installer writes a `.cmd` launcher for Windows, and the gate's own logic
-   is portable. That launcher has never been run under either host, so we do
-   not describe the Windows gate as working. It is written, not verified.
- • **The WSL2 paragraphs below describe provisioning work in progress**, not
-   a feature you can enable. The design is that jobs would run in an
-   ephemeral WSL2 guest and you would not install WSL yourself: setup detects
-   what is missing, enables the Windows features, installs or updates WSL,
-   installs the pinned guest image, and verifies the containment boundary,
-   asking separately before anything needing an administrator and before
-   anything that restarts the machine, then resuming itself afterwards.
-   `onboard plan` and `onboard status` report the current stage under
-   `windows_setup`. None of that path has been run on a live Windows host,
-   and delegation stays off until every stage is satisfied, which no machine
-   has reached.
-
-The command that does it is `bin\agent-bridge-windows-setup` (equivalently
-`python setup_bridge.py windows-setup`). `plan` shows where you are, `step`
-does the single next thing and takes the consent flags, `status` shows the
-resume record and the logon task, and `resume` is what the logon task runs for
-you after a restart. Consents are separate flags and none of them survives a
-reboot: a resumed stage that needs one waits for you. It has not been run on a
-live Windows host.
-
-`validate` reads the machine and prints one JSON report, writing nothing:
-
-```text
-bin\agent-bridge-windows-setup validate --report validation.json
-```
-
-Every check is named, says what it proves and what it does not, and a check
-that could not run is reported as blocked rather than skipped, so the verdict
-is `ready` only when all of them passed. Two runs on an unchanged machine
-produce the same checks, so you can diff one against the last. Attach the
-report when you tell somebody the lane works; it is the only form of that
-claim anybody can check.
-
-Delegation on Windows does not run Claude Code or Codex jobs yet. The mechanism
-is there: the guest is handed a memory-only session capsule for the job's
-lifetime, never an API key and never a copy of your credential store. What has
-not been observed on a real machine is whether a session minted on your host is
-accepted from inside the guest, and how one that expires mid-job behaves. Until
-a verification run on your own machine records both, provider jobs are refused
-by name. See [docs/WINDOWS-DELEGATION.md](docs/WINDOWS-DELEGATION.md) for the
-full boundary, the setup ladder and what is still open, and
-[docs/WINDOWS-ROOTFS.md](docs/WINDOWS-ROOTFS.md) for building the guest image.
-
-The guest blocks the host filesystem completely and blocks every route to your
-host and local network, but it does have outbound internet access, because the
-provider CLIs need it. None of it has been validated on a live Windows host.
+The gate is a separate component. The hook installer writes a `.cmd` launcher
+for Windows and the gate's own logic is portable, but that launcher has never
+been run under either host, so we do not describe the Windows gate as working.
 
 WSL is also supported for the consultation bridge and provides the POSIX
 implementation. It counts as Linux, so automatic delegation is refused there
@@ -666,13 +615,11 @@ inspection, matching how consultation's shared instructions, `config/local.json`
 **Windows and Linux** do not get automatic delegation at all. The persistent
 execution worker has only been independently verified on macOS, so
 `onboard questionnaire` does not offer the choice, and `onboard plan` and
-`onboard apply` refuse it with the message "automatic delegation is currently
-available only on macOS". On Windows the refusal lifts only when a boundary
-verification record exists on the machine; the project's documented live
-Windows validation has not produced one. The
-consultation bridge stays available on both platforms. The Windows provisioning
-work is described in the [Windows](#windows) section and is not a feature you
-can turn on.
+`onboard apply` refuse it. On Windows the message is "Building isn't available
+on Windows, but asking another model works."; on Linux it is "automatic
+delegation is currently available only on macOS". Nothing you can set up on the
+machine changes that.
+The consultation bridge stays available on both platforms.
 
 ## Delegation-first gate
 

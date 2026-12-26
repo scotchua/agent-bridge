@@ -27,6 +27,7 @@ except ImportError:  # Direct invocation by the worker.
     from agent_bridge import operator_settings, send_binding
     from agent_bridge.execution import codex_promotion, codex_task
 
+from agent_bridge.orchestration import delegation
 from agent_bridge.random_id import random_hex_id
 
 
@@ -608,6 +609,10 @@ def main(argv: list[str] | None = None) -> int:
     verify.add_argument("--dispositions", required=True, type=Path)
     verify.add_argument("--chain", action="append", default=[], type=Path)
     args = parser.parse_args(argv)
+    if args.command == "run" and delegation.is_windows():
+        print(json.dumps({"ok": False, "error": "TaskError",
+                          "error_detail": delegation.BUILD_UNAVAILABLE_ON_WINDOWS}, sort_keys=True))
+        return 1
     try:
         if args.command == "verify":
             result = review_verify(repo=args.repo, base=args.base, head=args.head, receipt=args.receipt,

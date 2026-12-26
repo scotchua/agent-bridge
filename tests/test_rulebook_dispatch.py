@@ -20,6 +20,9 @@ from agent_bridge.orchestration.execution_queue import (
 )
 from agent_bridge.rulebook import attach, cli, init
 from agent_bridge.random_id import random_hex_id
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 FAKE_PROVIDER = r'''#!/usr/bin/env python3

@@ -15,7 +15,7 @@ from ..capacity_router import StageRouter
 from .. import revision, store
 from ..localq.intake import AutomaticIntake
 from ..localq.service import Service
-from . import autoroute, gate
+from . import autoroute, delegation, gate
 from .config import load
 from .execution_queue import ExecutionQueue
 from .harness_probe import HarnessReadinessProbe
@@ -178,6 +178,10 @@ class Server:
             spec = self.tools.get(params["name"])
             arguments = params.get("arguments", {})
             if spec is None:
+                if delegation.is_windows() and params["name"] in {"execution_dispatch", "review_dispatch"}:
+                    # Not listed without a queue, but asked for by name: say why, not "unknown".
+                    refusal = self._content({"ok": False, "error": delegation.BUILD_UNAVAILABLE_ON_WINDOWS})
+                    return {"jsonrpc": "2.0", "id": request_id, "result": refusal}
                 return self._error(request_id, -32602, "unknown tool")
             if not isinstance(arguments, dict):
                 return self._error(request_id, -32602, "invalid params")

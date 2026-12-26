@@ -25,7 +25,7 @@ from agent_bridge.capacity_router import CapacityObservation, RoutingError, Stag
 from agent_bridge.execution import job_source
 from agent_bridge.localq.spool import FakeBackend, LocalQueue, ResourceSnapshot
 from agent_bridge import admin, operator_settings
-from agent_bridge.orchestration import autodecide, autoroute, execution_queue, gate, mcp
+from agent_bridge.orchestration import autodecide, autoroute, delegation, execution_queue, gate, mcp
 from agent_bridge.orchestration.execution_queue import (
     UNEXPECTED_FAILURE_DETAIL, ExecutionAdmissionError, ExecutionQueue, _atomic_json,
     _harness_summary, _harness_summary_file, outcome_is_success, Harnesses, SubprocessHarnessExecutor,
@@ -35,6 +35,17 @@ from agent_bridge.orchestration.execution_queue import LAUNCH_RETRY_SECONDS
 from agent_bridge.orchestration.server import Server
 from git_fixture import commit_all, git_env, head_commit, make_git_repo
 from sqlite_teardown import cleanup_temporary_directory
+
+
+_REAL_IS_WINDOWS = delegation.is_windows
+
+
+def setUpModule():
+    # Dispatch refuses outright on Windows (WindowsDispatchTests). The other
+    # tests are about the dispatch rules themselves and run on every runner.
+    patcher = mock.patch.object(delegation, "is_windows", return_value=False)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class FakeExecutor:
@@ -1801,6 +1812,30 @@ class ExecutionDispatchClassificationTests(unittest.TestCase):
             "stage": "implement", "owner_id": "owner-1", "stage_revision": owned["revision"]})
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"], "execution_dispatch_unavailable:no_state_root")
+
+
+class WindowsDispatchTests(unittest.TestCase):
+    """Both build requests refuse on Windows before anything is read or queued."""
+
+    def test_dispatch_and_review_refuse_with_one_plain_sentence(self):
+        execution = mock.MagicMock()
+        router = mock.MagicMock()
+        tools = mcp.build_tools("claude", router, mock.MagicMock(), None,
+                                execution=execution, state_root="unused")
+        for name in ("execution_dispatch", "review_dispatch"):
+            with self.subTest(name), \
+                 mock.patch.object(delegation, "is_windows", return_value=True):
+                self.assertEqual(tools[name]["handler"]({"provider": "codex"}), {
+                    "ok": False,
+                    "error": "Building isn't available on Windows, but asking another model works."})
+        execution.submit.assert_not_called()
+        router.require_live_execution_binding.assert_not_called()
+
+    def test_the_platform_check_reads_the_platform(self):
+        real = _REAL_IS_WINDOWS
+        self.assertTrue(real("win32"))
+        self.assertFalse(real("darwin"))
+        self.assertFalse(real("linux"))
 
 
 class ExplicitProjectAccessTests(unittest.TestCase):

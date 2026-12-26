@@ -16,6 +16,7 @@ except ImportError:  # The orchestration worker invokes this file directly.
     from agent_bridge.execution import claude_config, hostenv, job_source, verification_diagnostics, verify_policy
 
 from agent_bridge.execution import slot_home
+from agent_bridge.orchestration import delegation
 from agent_bridge.random_id import random_hex_id
 
 from agent_bridge.rulebook import attach as rulebook_attach
@@ -974,6 +975,10 @@ def main(argv=None):
     p.add_argument("--cleanup-timeout",type=int,default=60)
     p.add_argument("--verify-json",action="append",required=True)
     a=p.parse_args(argv)
+    if delegation.is_windows():
+        print(json.dumps({"ok": False, "error": "TaskError",
+                          "error_detail": delegation.BUILD_UNAVAILABLE_ON_WINDOWS}, sort_keys=True))
+        return 1
     try:
         checks=[json.loads(x) for x in a.verify_json]; del a.verify_json; result=run_task(**vars(a),verify_argv=checks)
     except (OSError,ValueError,TaskError,subprocess.SubprocessError) as exc:

@@ -22,6 +22,9 @@ from agent_bridge import admin, operator_settings, review_approval, review_repla
 from agent_bridge.backends import gemini_backend
 from agent_bridge.execution import claude_task, codex_review, codex_task, gemini_review, gemini_task
 from agent_bridge.orchestration import execution_queue
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 VALUES = {
     "account": "4111 1111 1111 1111",

@@ -44,6 +44,7 @@ except ImportError:  # Invoked directly by the execution worker.
     from agent_bridge.execution import claude_task, codex_task, gemini_exec_tool_gate, verify_policy
 
 from agent_bridge.execution import slot_home
+from agent_bridge.orchestration import delegation
 from agent_bridge.random_id import random_hex_id
 
 
@@ -1303,6 +1304,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--allowed-account-domain", action="append", default=[], dest="allowed_account_domains")
     p.add_argument("--verify-json", action="append", default=[])
     a = p.parse_args(argv)
+    if delegation.is_windows():
+        print(json.dumps({"ok": False, "error": "TaskError",
+                          "error_detail": delegation.BUILD_UNAVAILABLE_ON_WINDOWS}, sort_keys=True))
+        return 1
     try:
         binding_json = vars(a).pop("resume_binding_json")
         if binding_json is not None:

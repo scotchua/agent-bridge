@@ -53,6 +53,7 @@ _PROMOTION_PATCH = None
 
 
 def setUpModule():
+    building_host.available()
     # codex_task now takes part in codex-bridge's CLI promotion admission
     # (codex_promotion.py), which creates and locks its directory. Point it at
     # a temporary one so these tests never touch the operator's real
@@ -77,6 +78,7 @@ def tearDownModule():
 from agent_bridge.execution.codex_task import (
     TaskError, _env, _git, _relevant_paths, _remove, _run, _sandboxed,
     _source_state, _with_error_detail, main, run_task)
+import building_host  # noqa: E402
 
 # `_env()` builds a fixed, minimal environment from scratch (see the module
 # under test): it does not forward arbitrary variables from the parent

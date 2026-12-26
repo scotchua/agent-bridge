@@ -22,6 +22,9 @@ from agent_bridge.orchestration.execution_worker import (
     select_executor)
 import platform_support
 from git_fixture import make_git_repo
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 class ExecutionWorkerTests(unittest.TestCase):
@@ -31,6 +34,13 @@ class ExecutionWorkerTests(unittest.TestCase):
         self.addCleanup(quick.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        # Windows has no executor and refuses at selection. These tests are
+        # about the queue around it, including its Windows permissions.
+        executors = mock.patch(
+            "agent_bridge.orchestration.execution_worker.select_executor",
+            lambda cfg: select_executor(cfg, os_name="posix"))
+        executors.start()
+        self.addCleanup(executors.stop)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -77,10 +87,6 @@ class ExecutionWorkerTests(unittest.TestCase):
             "codex_task_executable": str(codex),
             "claude_task_executable": str(claude),
             "python_executable": str(executable),
-            # A Windows host selects the WSL executor, which needs its paths
-            # configured even to refuse by name; the paths need not exist
-            # for an empty queue to be drained.
-            **(WINDOWS_PATHS if os.name == "nt" else {}),
         }), encoding="utf-8")
         self.assertEqual(run(str(config), once=True, interval=0.01,
                              worker_id="test-worker"), 0)
@@ -106,7 +112,6 @@ class ExecutionWorkerTests(unittest.TestCase):
             "codex_task_executable": str(codex),
             "claude_task_executable": str(claude),
             "python_executable": str(executable),
-            **(WINDOWS_PATHS if os.name == "nt" else {}),
         }), encoding="utf-8")
         queue = _configured_queue(str(config))
         self.assertTrue(queue._require_stage_binding)
@@ -135,7 +140,6 @@ class ExecutionWorkerTests(unittest.TestCase):
             "codex_task_executable": str(codex),
             "claude_task_executable": str(claude),
             "python_executable": str(executable),
-            **(WINDOWS_PATHS if os.name == "nt" else {}),
         }), encoding="utf-8")
         sent = []
         staging = ExecutionQueue(state / "execution", lambda request, _: sent.append(request),
@@ -157,13 +161,6 @@ class ExecutionWorkerTests(unittest.TestCase):
         self.assertEqual(status["state"], "queued")
         self.assertEqual(status["wait_reason"], "dependency_hold")
         self.assertEqual(sent, [])
-
-
-WINDOWS_PATHS = {
-    "windows_wsl_runtime_root": "C:\\Users\\sam\\AgentBridge\\wsl",
-    "windows_wsl_rootfs_path": "C:\\Users\\sam\\AgentBridge\\rootfs.tar",
-    "windows_wsl_manifest_path": "C:\\Users\\sam\\AgentBridge\\manifest.json",
-}
 
 
 class ExecutorSelectionTests(unittest.TestCase):
@@ -217,54 +214,13 @@ class ExecutorSelectionTests(unittest.TestCase):
         executor = select_executor(self._config(), os_name="posix")
         self.assertIsInstance(executor, SubprocessHarnessExecutor)
 
-    def test_windows_gets_the_wsl_executor_not_the_posix_harness(self):
-        from agent_bridge.orchestration.windows_delegation import WindowsWslExecutor
-        executor = select_executor(self._config(**WINDOWS_PATHS), os_name="nt")
-        self.assertIsInstance(executor, WindowsWslExecutor)
-
-    def test_windows_without_delegation_paths_refuses_at_selection(self):
-        with self.assertRaisesRegex(ExecutionAdmissionError,
-                                    "windows_wsl_configuration_missing"):
-            select_executor(self._config(), os_name="nt")
-
-    def test_the_windows_executor_refuses_before_it_spawns(self):
-        executor = select_executor(self._config(**WINDOWS_PATHS), os_name="nt")
-        outcome = executor({"provider": "codex", "classification": "public"},
-                           self.root)
-        self.assertFalse(outcome["spawned"])
-        self.assertEqual(outcome["reason"], "refused")
-        self.assertNotEqual(outcome["returncode"], 0)
-
-    def test_an_unverified_windows_host_says_which_check_refused(self):
-        """No verification record, so the manifest read is what fails first."""
-        executor = select_executor(self._config(**WINDOWS_PATHS), os_name="nt")
-        executor.platform_name = "win32"
-        outcome = executor({"provider": "codex", "classification": "public"},
-                           self.root)
-        self.assertEqual(outcome["detail"],
-                         "provisioning_unverified:manifest_unreadable")
-
-    def test_the_worker_never_assumes_a_windows_host_is_provisioned(self):
-        executor = select_executor(self._config(**WINDOWS_PATHS), os_name="nt")
-        self.assertIsNone(executor.provision_state)
-        self.assertFalse(executor.provider_lane.enabled_for("claude"))
-
-    def test_the_windows_executor_carries_the_configured_pinned_paths(self):
-        executor = select_executor(self._config(**WINDOWS_PATHS), os_name="nt")
-        self.assertEqual(executor.config.rootfs_path,
-                         WINDOWS_PATHS["windows_wsl_rootfs_path"])
-        self.assertIsNone(executor.config.sidecar_path)
-
-
-class WindowsConfigurationTests(unittest.TestCase):
-    """Windows delegation paths are all-or-none and validated off Windows."""
+class WindowsAndRetiredKeyTests(unittest.TestCase):
+    """Windows refuses to build; old Windows lane settings still load."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-
-    def tearDown(self):
-        self.temp.cleanup()
 
     def _load(self, **extra):
         state = self.root / "state"
@@ -280,46 +236,26 @@ class WindowsConfigurationTests(unittest.TestCase):
         path.write_text(json.dumps(payload), encoding="utf-8")
         return orchestration_config.load(path)
 
-    def test_omitting_every_windows_path_is_allowed(self):
-        self.assertIsNone(self._load().windows_wsl_runtime_root)
+    def test_the_worker_refuses_on_windows_with_one_plain_sentence(self):
+        with self.assertRaises(ExecutionAdmissionError) as caught:
+            select_executor(self._load(), os_name="nt")
+        self.assertEqual(str(caught.exception),
+                         "Building isn't available on Windows, but asking another model works.")
 
-    def test_a_partial_windows_configuration_is_refused_at_load_time(self):
-        with self.assertRaisesRegex(orchestration_config.OrchestrationConfigError,
-                                    "windows_wsl_configuration_incomplete"):
-            self._load(windows_wsl_runtime_root=WINDOWS_PATHS["windows_wsl_runtime_root"])
-
-    def test_a_sidecar_without_the_rest_is_refused(self):
-        with self.assertRaisesRegex(orchestration_config.OrchestrationConfigError,
-                                    "windows_wsl_configuration_incomplete"):
-            self._load(windows_wsl_sidecar_path="C:\\a\\sidecar.json")
-
-    def test_a_complete_windows_configuration_loads_on_this_platform(self):
-        cfg = self._load(**WINDOWS_PATHS)
-        self.assertEqual(cfg.windows_wsl_manifest_path,
-                         WINDOWS_PATHS["windows_wsl_manifest_path"])
-
-    def test_the_paths_stay_strings_so_they_are_not_mangled_off_windows(self):
-        cfg = self._load(**WINDOWS_PATHS)
-        self.assertIsInstance(cfg.windows_wsl_rootfs_path, str)
-
-    def test_a_unc_path_is_refused(self):
-        with self.assertRaises(orchestration_config.OrchestrationConfigError):
-            self._load(**{**WINDOWS_PATHS,
-                          "windows_wsl_rootfs_path": "\\\\server\\share\\rootfs.tar"})
-
-    def test_a_relative_path_is_refused(self):
-        with self.assertRaises(orchestration_config.OrchestrationConfigError):
-            self._load(**{**WINDOWS_PATHS, "windows_wsl_rootfs_path": "rootfs.tar"})
-
-    def test_a_traversal_path_is_refused(self):
-        with self.assertRaises(orchestration_config.OrchestrationConfigError):
-            self._load(**{**WINDOWS_PATHS,
-                          "windows_wsl_rootfs_path": "C:\\a\\..\\rootfs.tar"})
+    def test_retired_windows_keys_set_or_null_are_ignored(self):
+        keys = ("windows_wsl_runtime_root", "windows_wsl_rootfs_path",
+                "windows_wsl_manifest_path", "windows_wsl_sidecar_path")
+        plain = self._load()
+        for platform_name in ("darwin", "linux", "win32"):
+            for value in ("C:\\a\\file", "relative", 7, None):
+                for present in (keys, keys[:1], keys[-1:]):
+                    with self.subTest(platform=platform_name, value=value, present=present), \
+                         mock.patch.object(sys, "platform", platform_name):
+                        self.assertEqual(self._load(**{key: value for key in present}), plain)
 
     def test_an_unknown_key_is_still_refused(self):
         with self.assertRaises(orchestration_config.OrchestrationConfigError):
             self._load(windows_wsl_extra_path="C:\\a")
-
 
 
 class QueuePrivacyTests(unittest.TestCase):
