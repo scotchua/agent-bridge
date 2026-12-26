@@ -559,6 +559,8 @@ class LogTests(StateCase):
         text = "a@example.invalid\n" * 7 + "2026-12-25\n" + "Card 1111 2222 3333 4444\n"
         self.assertEqual(sb.identifier_note(text),
                          "account on line 9; email on lines 1, 2, 3, 4, 5 and more")
+        for ending in ("\r", "\r\n"):
+            self.assertEqual(sb.identifier_note(f"one{ending}{ending}a@example.invalid"), "email on line 3")
         for sample in (text, "nothing here", "2026-12-25", "123-45-6789", "+1 (555) 010-0000"):
             with self.subTest(sample):
                 self.assertEqual(bool(sb.identifier_note(sample)), bool(sb.identifier_classes(sample)))

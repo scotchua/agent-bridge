@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import platform_support
 from test_execution_dispatcher import FakeExecutor
 from test_gemini_execution import _git, _init_repo
 from agent_bridge import config, drift, model_resolver, operator_settings
@@ -265,6 +266,19 @@ class DispatchTests(unittest.TestCase):
                 self.assertEqual(refused["error"], "review_dispatch_refused:review_too_large")
                 self.assertIn("Split the commits into smaller ranges", refused["detail"])
         self.assertEqual(list(self.queue.root.glob("*/request.json")), [])
+
+    def test_only_a_brief_the_queue_would_take_is_read_to_measure_it(self):
+        folder = Path(self.args["brief"]).parent
+        good, large = folder / "good.md", folder / "large.md"
+        good.write_bytes(b"x" * 100_000)
+        large.write_bytes(b"x" * 100_001)
+        self.assertEqual(len(mcp._brief_to_measure(str(good))), 100_000)
+        for refused in (str(large), str(folder), str(folder / "missing"), "good.md", None):
+            with self.subTest(refused):
+                self.assertEqual(mcp._brief_to_measure(refused), b"")
+        platform_support.require_symlinks(self)
+        (folder / "link.md").symlink_to(good)
+        self.assertEqual(mcp._brief_to_measure(str(folder / "link.md")), b"")
 
     def test_auto_retry_survives_catalog_change(self):
         first = self.dispatch(idempotency_key="retry")

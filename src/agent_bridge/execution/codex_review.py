@@ -208,14 +208,19 @@ class ReviewSendRefused(TaskError):
         receipt.update(self.result(), identifier_locations=self.locations)
         if self.review_sha256:
             receipt["review_sha256"] = self.review_sha256
-        receipt["repo"] = send_binding.safe_review_path(receipt["repo"])
-        receipt["paths"] = [
-            {**item, "path": send_binding.safe_review_path(item["path"])} for item in receipt["paths"]
+        _hide_identifiers_in_paths(receipt)
+
+
+def _hide_identifiers_in_paths(receipt: dict[str, Any]) -> None:
+    """For a review refused before its text was checked and sent."""
+    receipt["repo"] = send_binding.safe_review_path(receipt["repo"])
+    receipt["paths"] = [
+        {**item, "path": send_binding.safe_review_path(item["path"])} for item in receipt["paths"]
+    ]
+    if "omitted_binary_paths" in receipt:
+        receipt["omitted_binary_paths"] = [
+            send_binding.safe_review_path(path) for path in receipt["omitted_binary_paths"]
         ]
-        if "omitted_binary_paths" in receipt:
-            receipt["omitted_binary_paths"] = [
-                send_binding.safe_review_path(path) for path in receipt["omitted_binary_paths"]
-            ]
 
 
 def prepare_review_send(body: bytes, provider: str, classification: str, job: Path, routes):
@@ -444,6 +449,8 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
         pending = exc
     except Exception as exc:
         receipt.update(status="failed", error=type(exc).__name__, error_detail=str(exc) if isinstance(exc, TaskError) else None)
+        if isinstance(exc, ReviewTooLarge):
+            _hide_identifiers_in_paths(receipt)
         pending = exc
     else:
         pending = None

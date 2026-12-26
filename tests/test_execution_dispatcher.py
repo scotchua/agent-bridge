@@ -1364,6 +1364,14 @@ class CoherentDeadlineHarnessTests(unittest.TestCase):
         log = self.queue.root / queued["job_id"] / "harness" / "job" / "verify-2.stderr"
         self.assertEqual(result["failed_checks"], [
             {"command": "git diff --check 'a b.py'", "exit_code": 1, "logs": [str(log)]}])
+        platform_support.require_symlinks(self)
+        outside = self.root / "another-job.txt"
+        outside.write_text("someone else's")
+        log.unlink()
+        log.symlink_to(outside)
+        (log.parent.parent / "linked").symlink_to(self.root, target_is_directory=True)
+        (self.root / "verify-2.stdout").write_text("someone else's")
+        self.assertEqual(self.queue.result(queued["job_id"])["failed_checks"][0]["logs"], [])
 
     def test_a_job_without_a_patch_reports_none(self):
         queued = self._submit()
