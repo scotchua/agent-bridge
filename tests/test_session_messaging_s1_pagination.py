@@ -9,7 +9,7 @@ class PaginationTests(unittest.TestCase):
         record = SimpleNamespace(session_id='s')
         rows = [{'id': i, 'sender': 'x' * 12000} for i in range(1, 13)]
         store = SimpleNamespace(inbox=lambda record: rows, dropped=lambda record: [], thread=lambda record, thread: rows)
-        registry = SimpleNamespace(is_opted_in=lambda session: session == 's')
+        registry = SimpleNamespace(opted_in_as=lambda caller: caller is record)
         available = tools(registry, store, resolver=lambda: record)
         for name, extra in [('read_session_inbox', {}), ('read_session_thread', {'thread': 't'})]:
             handler = available[name]['handler']

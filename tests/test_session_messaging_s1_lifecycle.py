@@ -140,8 +140,9 @@ class LifecycleTests(unittest.TestCase):
                 self.l.running('w')
                 self.assertTrue(self.l.launching('w', 'claude', True))
                 self.l.spawning('w')
+                self.l.launched('w')
                 if messaged:
-                    self.l.launched('w')
+                    self.l.handing_over('w')
                 self.log.clear()
                 again('two')
                 self.l.accounting_recover = lambda *a: used.append(a)

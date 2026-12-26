@@ -168,6 +168,32 @@ class WakeTests(unittest.TestCase):
         self.assertEqual((result.outcome, result.reply_id, waited), ('refused', None, []))
         self.assertFalse(self.delivered())
 
+    def test_no_reply_when_messaging_goes_off_during_the_last_look(self):
+        ran = []
+
+        def ownership(target):
+            if ran:
+                self.switches.set_global(False)
+            return 'closed'
+        self.coordinator.ownership = ownership
+        self.adapter.wait = lambda handle, timeout: (ran.append(1), ('reply_posted', 'late', [None]))[1]
+        result = self.deliver()
+        self.assertEqual((result.outcome, result.reply_id), ('cancelled', None))
+
+    def test_a_withheld_message_goes_back_even_when_that_first_fails(self):
+        launched, unmark, waited = self.lifecycle.launched, self.messages.unmark, []
+
+        def off(wake):
+            launched(wake)
+            self.switches.set_global(False)
+        self.lifecycle.launched = off
+        self.adapter.wait = lambda handle, timeout: waited.append(1)
+        with patch.object(self.messages, 'unmark', side_effect=sqlite3.OperationalError('busy')):
+            self.deliver()
+        self.assertTrue(self.delivered())
+        self.messages.recover_undelivered(self.lifecycle.was_started)  # at the next start
+        self.assertEqual((waited, self.delivered()), ([], False))
+
     def test_a_reply_and_a_takeover_never_cross(self):
         """A takeover is either seen by the reply gate, or written after the reply."""
         from agent_bridge.session_messaging.lifecycle import request_cancel
@@ -466,7 +492,7 @@ class WakeTests(unittest.TestCase):
         """Crash at each real step of a launch: only a committed start counts."""
         lifecycle = self.coordinator.lifecycle
         steps = (lambda wake: lifecycle.running(wake), lambda wake: lifecycle.launching(wake, 'claude'),
-                 lambda wake: lifecycle.launched(wake))
+                 lambda wake: lifecycle.launched(wake), lambda wake: lifecycle.handing_over(wake))
         for reached in range(len(steps) + 1):
             with self.subTest(steps=reached):
                 wake = f'crashed-{reached}'

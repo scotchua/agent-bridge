@@ -106,7 +106,7 @@ def start_hook():
         payload = json.loads(data)
         session_id = payload.get('session_id') if isinstance(payload, dict) else None
         if isinstance(session_id, str) and session_id:
-            response = request(cfg['socket'], {'action': 'start_hook', 'session_id': session_id},
+            response = request(cfg['socket'], {'action': 'start_hook', 'session_id': session_id, 'event': payload.get('source')},
                                SIGN_UP_SECONDS)
             # S1R-3: tell the person (hook stdout reaches the session) that an
             # automatic wake was running for this session and is being cancelled.

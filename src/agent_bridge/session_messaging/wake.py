@@ -117,13 +117,13 @@ class WakeCoordinator:
             return False
 
     def _stopped(self, target):
-        """Switched off, or open again: a request may still be on its way."""
-        if not self._switched_on(target):
-            return True
+        """Open again, or switched off: a request may still be on its way."""
         try:
-            return self.ownership(target) == 'open'
+            if self.ownership(target) == 'open':
+                return True
         except Exception:
-            return False  # as for 'unknown': nobody is known to have it open
+            pass  # as for 'unknown': nobody is known to have it open
+        return not self._switched_on(target)  # last, since the look takes time
 
     def _reply_gate(self, session, wake, post):
         """Post the reply under the cancel store's write lock, unless a person
@@ -355,8 +355,6 @@ class WakeCoordinator:
                             raise RuntimeError('Process binding unavailable')
                         self.bind(wake_id, handle)
                         bound = True
-                    # Before launched(): once that commits, the message counts
-                    # as received, so nothing may fail between it and wait().
                     # The watcher acts only after this wake lock is released.
                     if self.cancel_path is not None:
                         thread = threading.Thread(target=self._watch_cancel, args=(wake_id, target_session_id, watch_done), daemon=True)
@@ -388,10 +386,10 @@ class WakeCoordinator:
                     # The provider gets its input only in wait(), so it never
                     # had the message and no call was made.
                     unasked = True
-                    requeued = self.messages.unmark(message_id, target_session_id, stamp)
                     self.ledger.record_call(wake_id, target.provider, (0, 0))
                     run_started = False
-                    raise _TakenOver
+                    raise _TakenOver  # the cleanup puts the message back
+                self.lifecycle.handing_over(wake_id)
             try:
                 child, handle = handle, None
                 adapter_outcome, reply, usages = self.adapter.wait(child, self.timeout)

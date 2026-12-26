@@ -556,6 +556,7 @@ class ClaudeWakeHarness:
                     handle = adapter.start_prepared(prepared)
                     coordinator.bind(wake, handle)
                     lifecycle.launched(wake)
+                    lifecycle.handing_over(wake)
                     outcome, _, _ = adapter.wait(handle, coordinator.timeout)
                 if not coordinator.ledger.has_calls(wake):
                     coordinator.ledger.record_call(wake, target.provider, None)

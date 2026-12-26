@@ -168,7 +168,7 @@ class MessageStore:
         with database.connect(self.path) as db:
             db.execute('UPDATE messages SET body=NULL WHERE body IS NOT NULL AND ((delivered IS NULL AND created<=?) OR (delivered IS NOT NULL AND delivered<=?))', (now-86400, now-30*86400))
 
-    def read(self, message_id, target_session, fits=None, mark=True):
+    def read(self, message_id, target_session, fits=None, mark=True, allowed=None):
         """Deliver a message. `fits(text)` is checked before the message is
         marked delivered (S1R-34): a frame the caller cannot send raises
         MessageTooLarge and leaves the message undelivered."""
@@ -189,6 +189,10 @@ class MessageStore:
                 raise MessageTooLarge('message too large')
             if not mark:
                 return text  # wake preparation; mark_delivered follows at launch
+            # The last word on whether the reader may have it: a sign-out from
+            # here on comes after the read.
+            if allowed is not None and not allowed():
+                return None
             db.execute('UPDATE messages SET delivered=COALESCE(delivered,?), wake_mark=NULL WHERE id=?', (self.clock(), message_id))
         self.audit.append('message_deliver', result.digest)
         return text

@@ -118,6 +118,17 @@ class Registry:
         with database.connect(self.path) as db:
             db.execute('DELETE FROM announcements WHERE provider=? AND session_id=? AND provider_pid=? AND hook_pid=? AND provider_start=? AND announced=?', tuple(note.__dict__.values()))
 
+    def opened(self, provider, session_id):
+        """A person opened this session again: it signs up again before use."""
+        with database.connect(self.path) as db:
+            db.execute('UPDATE sessions SET opted_in=0 WHERE provider=? AND session_id=?', (provider, session_id))
+
+    def opted_in_as(self, record):
+        """Whether this very record, not only its session id, is opted in."""
+        with database.connect(self.path) as db:
+            row = db.execute('SELECT opted_in FROM sessions WHERE provider=? AND session_id=? AND provider_pid=? AND hook_pid=? AND launch_path=? AND cwd=? AND provider_start=?', tuple(record.__dict__.values())).fetchone()
+        return bool(row and row[0])
+
     def reopened(self, note, record):
         """Remove the note, and the opt-in the session had before it was left."""
         with database.connect(self.path) as db:

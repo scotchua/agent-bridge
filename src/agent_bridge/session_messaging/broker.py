@@ -22,7 +22,8 @@ ANNOUNCEMENT_SECONDS = 30
 # A process that is just starting or exiting can be unreadable for a moment.
 SCAN_LOOKS, SCAN_PAUSE = 5, 0.05
 # A hook waits launcher.SIGN_UP_SECONDS for its answer.
-NOTICE_SECONDS = 2.5
+NOTICE_SECONDS = 0.25
+OPENED = ('startup', 'resume', 'clear')  # and not 'compact': nobody opened it anew
 PASSING = frozenset(('unreadable_executable', 'unreadable_process', 'process_changed'))
 
 
@@ -393,53 +394,64 @@ class IdentityBroker:
         self.registry.audit.append('registration_refuse', digest, reason)
         return False
 
-    def start_hook(self, hook_pid, session_id):
-        return self._start(hook_pid, session_id)[0]
+    def start_hook(self, hook_pid, session_id, event=None):
+        return self._start(hook_pid, session_id, event=event)[0]
 
-    def _start_in_time(self, hook_pid, session_id):
+    def _start_in_time(self, hook_pid, session_id, event=None):
         """``_start``, but the person hears of a running wake even when signing
         up has to wait longer than their hook does."""
         wake, answer = threading.Event(), []
-        work = threading.Thread(target=lambda: answer.append(self._start(hook_pid, session_id, wake)), daemon=True,
+        work = threading.Thread(target=lambda: answer.append(self._start(hook_pid, session_id, wake, event)), daemon=True,
                                 name='session-start')
         work.start()
-        work.join(NOTICE_SECONDS)
         while work.is_alive() and not wake.is_set():
             work.join(0.05)
+        work.join(NOTICE_SECONDS)
         return answer[0] if answer else (False, wake.is_set())
 
-    def _start(self, hook_pid, session_id, wake=None):
+    def _start(self, hook_pid, session_id, wake=None, event=None):
         """(registered, whether a wake was running for the session)."""
         # Many sessions may open at once, and a hook that waited too long ends.
         # So who it is, and that its session is open, is noted before the slow
         # look at the program, which happens outside the lock.
         self._request.wake = wake = wake or threading.Event()
-        chain = list(self._chain(hook_pid))
+        chain, unsure = list(self._chain(hook_pid)), False
         if len(chain) < 2 or not (name := self._provider(chain[1])):
             return self._refuse('invalid', session_id), False
         # A running wake gives way before anything that may wait, the lock too.
         if self.providers[name].session_of is not None and _session_id(session_id):
             self._probe_wake(name, chain[1], session_id)
+            # A chat opened again signs up again. Noted here, since it may be
+            # closed before it is confirmed, or be back in the same process.
+            if event in OPENED and not self._automated(name, chain[1]):
+                try:
+                    self.registry.opened(name, session_id)
+                except Exception:
+                    unsure = True
         with self.lock:
             if list(self._chain(hook_pid))[:2] != chain[:2]:
                 return self._refuse('invalid', session_id), wake.is_set()
-            refused = self._note_start(name, chain[1], hook_pid, session_id)
+            refused = self._note_start(name, chain[1], hook_pid, session_id, unsure)
         if refused:
             return False, wake.is_set()
         self._look(chain[1].executable)
         registered = self._register_start(name, chain, hook_pid, session_id)
         return registered, wake.is_set()
 
-    def _note_start(self, name, process, hook_pid, session_id):
-        """Announce an unconfirmed session and cancel its wake. True if refused."""
+    def _note_start(self, name, process, hook_pid, session_id, unsure=False):
+        """Announce an unconfirmed session and cancel its wake. True if refused.
+        ``unsure``: its earlier sign-up may stand, which the note then ends."""
         provider = self.providers[name]
         if provider.session_of is not None:
             # Before any refusal that follows: a person may be opening this
             # session in a way that cannot register, and a wake must still give
             # way. This grants nothing, so an unverified launch counts too.
             try:
-                if self._session_of(provider, process) != session_id:
+                if unsure or self._session_of(provider, process) != session_id:
                     self._announce(name, process, hook_pid, session_id)
+                    if unsure:
+                        self._refuse('invalid', session_id)
+                        return True
                 else:
                     self._probe_wake(name, process, session_id)
             except Exception:
@@ -575,12 +587,15 @@ class IdentityBroker:
                 waiting.append(child.pid)
         return False
 
-    def _probe_wake(self, name, process, session_id):
+    def _automated(self, name, process):
         try:
-            # S1R-38: a wake's own non-interactive launch never cancels it.
-            automated = bool(self.non_interactive(name, process))
+            return bool(self.non_interactive(name, process))
         except Exception:
-            automated = False
+            return False
+
+    def _probe_wake(self, name, process, session_id):
+        # S1R-38: a wake's own non-interactive launch never cancels it.
+        automated = self._automated(name, process)
         try:
             leased = not automated and bool(self.wake_lease(session_id))
         except Exception:
@@ -848,7 +863,7 @@ class IdentityBroker:
                     with self.lock:
                         self._confirm(name, chain[index:], asked)
                 except Exception:
-                    pass  # the checks below still refuse a stale row
+                    return None  # the note stays, so the next request tries again
                 record = self.registry.lookup_caller(process.pid)
                 if not (record and record.provider == name and record.provider_start == process.start):
                     return None
@@ -959,7 +974,7 @@ class IdentityBroker:
             return {'ok': False}
         action = request.get('action')
         if action == 'start_hook':
-            ok, leased = self._start_in_time(pid, request.get('session_id'))
+            ok, leased = self._start_in_time(pid, request.get('session_id'), request.get('event'))
             # Reported only from this call's verified lease probe.
             return {'ok': ok, 'wake_running': True} if leased else {'ok': ok}
         asked = self._look_first(pid) if action == 'register_session' else None

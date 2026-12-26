@@ -451,9 +451,9 @@ class BuiltBrokerTests(TemporaryHome):
         answers, held = [], threading.Event()
         ask = threading.Thread(target=lambda: (answers.append(
             self.broker.dispatch(11, {'action': 'start_hook', 'session_id': 'target'})), held.set()))
-        with patch.object(broker_module, 'NOTICE_SECONDS', 0.2), self.broker.lock:
+        with self.broker.lock:
             ask.start()
-            self.assertTrue(held.wait(5))
+            self.assertTrue(held.wait(2))  # long before the hook gives up
         ask.join()
         for thread in threading.enumerate():  # it goes on after the answer
             if thread.name == 'session-start':
@@ -477,6 +477,34 @@ class BuiltBrokerTests(TemporaryHome):
             if thread.name == 'session-start':
                 thread.join()
         self.assertEqual(answers, [{'ok': False, 'wake_running': True}])
+
+    def test_signing_out_during_a_read_stops_it(self):
+        self.claude(10, 'mine')
+        self.claude(20, 'sender')
+        ask = lambda pid, action, **args: self.broker.dispatch(pid, {'action': action, 'arguments': args})
+        for pid in (11, 21):
+            self.assertTrue(ask(pid, 'register_session')['ok'])
+        self.broker.switches = None  # not off
+        mine, messages = self.broker.registry.lookup_session('mine'), self.broker.messages
+        with patch.object(self.broker, '_open_now', lambda session: 'closed'):
+            sent = ask(21, 'send_session_message', target='mine', body='hello', classification='internal',
+                       thread='t', kind='notice')['message_id']
+        for step, action, args in (('inbox', 'read_session_inbox', {}), ('thread', 'read_session_thread', {'thread': 't'}),
+                                   ('thread', 'read_session_thread', {'thread': 't', 'message_id': sent}),
+                                   ('_screen', 'read_session_thread', {'thread': 't', 'message_id': sent})):
+            with self.subTest(step=step, args=args):
+                self.broker.registry.opt_in(mine)
+                real = getattr(messages, step)
+
+                def out(*given, **named):
+                    self.broker.registry.opt_out(mine)
+                    return real(*given, **named)
+                with patch.object(messages, step, out):
+                    answer = ask(11, action, **args)
+                self.assertFalse(answer['ok'])
+                self.assertIn('register_session', answer['error'])
+        self.broker.registry.opt_in(mine)
+        self.assertEqual([row['id'] for row in ask(11, 'read_session_inbox')['messages']], [sent])  # still unread
 
     def test_a_chat_that_is_signed_out_reads_nothing(self):
         self.claude(10, 'mine')
@@ -1166,6 +1194,39 @@ class ResumeAnnouncementTests(TemporaryHome):
         self.assertEqual(self.broker.identity(21).session_id, 'before')
         self.assertEqual(self.broker.registry.announcements(), [])
         self.assertFalse(self.broker.registry.is_opted_in('before'))  # reopened
+
+    def open_again(self, pid, session, event='resume'):
+        return self.broker.dispatch(pid, {'action': 'start_hook', 'session_id': session, 'event': event})
+
+    def test_opening_a_chat_ends_its_sign_up_even_if_it_closes_at_once(self):
+        registry = self.broker.registry
+        registry.opt_in(registry.lookup_session('before'))
+        self.host.pop(20), self.host.pop(21)
+        self.claude(30)  # its record does not name the chat yet
+        self.open_again(31, 'before')
+        self.host.pop(30), self.host.pop(31)
+        self.assertFalse(registry.is_opted_in('before'))
+
+    def test_opening_a_chat_the_record_already_names_ends_its_sign_up(self):
+        registry = self.broker.registry
+        for event, stays in (('compact', True), (None, True), (['resume'], True), ('resume', False)):
+            with self.subTest(event=event):
+                registry.opt_in(registry.lookup_session('before'))
+                self.open_again(21, 'before', event)
+                self.assertEqual(registry.is_opted_in('before'), stays)
+        registry.opt_in(registry.lookup_session('before'))
+        self.broker.non_interactive = lambda name, process: True
+        self.open_again(21, 'before')
+        self.assertTrue(registry.is_opted_in('before'))  # a wake's own launch
+
+    def test_a_sign_up_that_could_not_be_ended_is_not_used(self):
+        registry, failing = self.broker.registry, sqlite3.OperationalError('busy')
+        with patch.object(registry, 'opened', side_effect=failing):
+            self.assertFalse(self.open_again(21, 'before')['ok'])
+        with patch.object(registry, 'reopened', side_effect=failing):
+            self.assertIsNone(self.broker.identity(21))
+        self.assertEqual(self.broker.identity(21).session_id, 'before')
+        self.assertFalse(registry.is_opted_in('before'))
 
     def test_new_process_resuming_is_announced(self):
         self.claude(30)

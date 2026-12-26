@@ -255,13 +255,16 @@ class BrokerTests(unittest.TestCase):
         from unittest.mock import patch
         from agent_bridge.session_messaging import launcher
         for response, expected in (({'ok': False, 'wake_running': True}, True), ({'ok': True}, False)):
+            sent = []
             read_fd, write_fd = os.pipe()
-            os.write(write_fd, b'{"session_id": "one"}'); os.close(write_fd)
+            os.write(write_fd, b'{"session_id": "one", "source": "resume"}'); os.close(write_fd)
             stdin = os.fdopen(read_fd)
             out = io.StringIO()
             with patch.object(launcher, 'settings', return_value={'enabled': True, 'socket': '/nowhere'}), \
-                 patch.object(launcher, 'request', return_value=response), patch.object(sys, 'stdin', stdin), redirect_stdout(out):
+                 patch.object(launcher, 'request', lambda path, asked, wait: (sent.append(asked), response)[1]), \
+                 patch.object(sys, 'stdin', stdin), redirect_stdout(out):
                 self.assertEqual(launcher.start_hook(), 0)
+            self.assertEqual(sent, [{'action': 'start_hook', 'session_id': 'one', 'event': 'resume'}])
             stdin.close()
             self.assertEqual('automatic wake was running' in out.getvalue(), expected)
 
