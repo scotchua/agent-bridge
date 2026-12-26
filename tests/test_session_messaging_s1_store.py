@@ -978,17 +978,33 @@ class ResumeAnnouncementTests(TemporaryHome):
         self.assertEqual(stopped, ['first', 'second'])
 
     def test_a_later_wake_stays_when_whoever_opened_the_chat_has_left(self):
-        announce, running, stopped = self.broker.registry.announce, ['first'], []
-        self.broker.wake_lease = lambda session: bool(running)
-        self.broker.cancel_sink = lambda session: stopped.append(running[0])
+        announce = self.broker.registry.announce
+        for name, leave in (('ended', lambda: self.host.pop(20)),
+                            ('another program', lambda: self.host.update({20: dataclasses.replace(self.host[20], executable='/bin/zsh')}))):
+            with self.subTest(name):
+                self.claude(20, 'before')
+                running, stopped = ['first'], []
+                self.broker.wake_lease = lambda session: bool(running)
+                self.broker.cancel_sink = lambda session: stopped.append(running[0])
 
-        def slow(note):
-            running[0] = 'second'
-            del self.host[20]
-            return announce(note)
-        with patch.object(self.broker.registry, 'announce', slow):
-            self.assertFalse(self.hook(20, 'target'))
-        self.assertEqual(stopped, ['first'])
+                def slow(note):
+                    running[0] = 'second'
+                    leave()
+                    return announce(note)
+                with patch.object(self.broker.registry, 'announce', slow):
+                    self.assertFalse(self.hook(20, 'target'))
+                self.assertEqual(stopped, ['first'])
+
+    def test_a_refused_sign_up_leaves_the_registered_chat_alone(self):
+        def look(path):
+            self.broker.look_first = None
+            self.resume()
+            self.write(20, 'target')
+        self.broker.look_first = look
+        self.assertFalse(self.broker.dispatch(21, {'action': 'register_session'})['ok'])
+        self.assertTrue(self.broker.registry.is_opted_in('before'))
+        # The chat now open is confirmed by its own next request.
+        self.assertEqual(self.broker.identity(21).session_id, 'target')
 
     def test_repeated_hook_confirms(self):
         self.resume()

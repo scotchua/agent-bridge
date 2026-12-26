@@ -589,18 +589,20 @@ class IdentityBroker:
         finally:
             # Whoever opened it may have left meanwhile; then a later wake stays.
             now = self.processes.get(process.pid)
-            if now is not None and now.start == process.start:
+            if now is not None and (now.start, now.executable) == (process.start, process.executable):
                 self._probe_wake(name, process, session_id)
             self._last_lease = self._last_lease or leased
 
-    def _confirm(self, name, chain):
+    def _confirm(self, name, chain, asked=None):
         """Register an announced session once the provider's record names it.
-        ``chain`` starts at the provider process."""
+        ``chain`` starts at the provider process. A request changes nothing for
+        a session other than the one that asked."""
         provider, process = self.providers[name], chain[0]
         if provider.session_of is None:
             return
         for note in self.registry.announcements(process.pid):
             if (note.provider != name or note.provider_start != process.start
+                    or (asked and note.session_id != asked.session_id)
                     or self._session_of(provider, process) != note.session_id):
                 continue
             old = self.registry.lookup_session_by_pid(process.pid)
@@ -810,7 +812,7 @@ class IdentityBroker:
             if name:
                 try:
                     with self.lock:
-                        self._confirm(name, chain[index:])
+                        self._confirm(name, chain[index:], asked)
                 except Exception:
                     pass  # the checks below still refuse a stale row
                 record = self.registry.lookup_caller(process.pid)
