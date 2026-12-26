@@ -97,6 +97,12 @@ class BrokerMutationTests(unittest.TestCase):
         self.assertTrue(broker._receipt_duration(0.0))
         self.assertFalse(broker._receipt_duration(-1.0))
 
+    def test_receipt_think_accepts_off_on_or_a_known_level(self) -> None:
+        for value in (True, False, "low", "medium", "high"):
+            self.assertTrue(broker._receipt_think(value), value)
+        for value in (None, 0, 1, "", "xhigh", "LOW", ["low"], {}):
+            self.assertFalse(broker._receipt_think(value), value)
+
     def test_receipt_hash_accepts_exact_lowercase_digest(self) -> None:
         self.assertTrue(broker._receipt_hash("a" * 64))
         self.assertFalse(broker._receipt_hash("a" * 63))

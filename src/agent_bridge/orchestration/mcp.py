@@ -260,6 +260,9 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
     }, ["item_id", "stage", "owner_id", "expected_revision"])
     status = _schema(identity, ["item_id", "stage"])
     empty = _schema({}, [])
+    # Asking again after the thinking level changed is new work, not a repeat.
+    level = getattr(queue, "thinking", None)
+    at_level = f":thinking={level}" if level else ""
 
     def route_local(args: dict[str, Any]) -> dict[str, Any]:
         # This call retires no dispatch intent, and cannot: it carries no
@@ -318,7 +321,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     task_id=task_id, task_type=merged.get("task_type"),
                     classification=merged.get("classification"), caller=caller,
                     input_bytes=input_bytes, nonblank_lines=nonblank, risk_flags=flags,
-                    idempotency_key=caller_idempotency_key or task_id)
+                    idempotency_key=caller_idempotency_key or task_id + at_level)
             except (AdmissionError, TypeError, ValueError) as exc:
                 return {"ok": False, "error": str(exc) or type(exc).__name__}
             merged["checkpoint_id"] = checkpoint["checkpoint_id"]
@@ -445,7 +448,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         # operator-owned, but retaining it here keeps any future digest task
         # template from silently sharing an unrelated result.
         instruction_sha256 = hashlib.sha256(instruction.encode("utf-8")).hexdigest()
-        idem = idempotency_key or f"digest:{caller}:{task_type}:{window_sha256}:{instruction_sha256}"
+        idem = idempotency_key or f"digest:{caller}:{task_type}:{window_sha256}:{instruction_sha256}{at_level}"
         # Every purpose="work" call requires a checkpoint now. This mints
         # and consumes its own, keyed by the same deterministic identity
         # (``idem``) already derived above from the window and instruction
@@ -567,7 +570,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         else:
             params, task_input = {}, text
         nonblank = sum(1 for line in task_input.splitlines() if line.strip())
-        idem = f"{task_type}:{caller}:{preflight_sha}"
+        idem = f"{task_type}:{caller}:{preflight_sha}{at_level}"
         try:
             checkpoint = intake.checkpoint(task_id=idem, task_type=task_type,
                 classification=repo_policy.classification, caller=caller,
@@ -641,8 +644,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         "work_checkpoint_no_eligible_unit": {
             "description": ("Record, append-only, that a search for local mechanical work found "
                             "no eligible unit. Distinct from a refusal: no content was declared "
-                            "and none is invented. Do not use this when logs, execution results or "
-                            "facts for a change draft exist: checkpoint and route those chores. "
+                            "and none is invented. Only needed when local work was asked for. "
                             "Counted separately by work_checkpoint_audit."),
             "inputSchema": no_eligible_unit_schema,
             "handler": lambda args: call(intake.checkpoint, {
@@ -657,10 +659,9 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             "handler": lambda args: call(intake.audit, {}),
         },
         "work_route_local": {
-            "description": (f"Default for coordinator chores even when short: {log_triage_chore}"
-                            "summarize for execution receipts, "
-                            "Codex last messages, and short PR/commit/checkpoint drafts from diff stats "
-                            "and bullet facts. Other mechanical work retains its size floor. "
+            "description": (f"Send bounded mechanical text to the local model when the user asks for local work: "
+                            f"{log_triage_chore}summarize for a short factual summary. "
+                            "Those two may be short; other kinds keep a size floor. "
                             "Pass a prior work_checkpoint checkpoint_id for the same unit, or omit it and this call "
                             "creates the checkpoint automatically. Keep true classification and risk flags. "
                             "Certified backend contracts and opt-ins still apply. Review local output; "
@@ -670,8 +671,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         },
         "work_chore_waiver": {
             "description": ("Record an explicit cloud-done coordinator chore against its checkpoint. "
-                            "Required when handling a log summary, execution result summary or "
-                            "fact-based change draft in cloud. Records accounting only; grants no "
+                            "Needed only when local work was asked for and a log summary, execution "
+                            "result summary or fact-based change draft is done in cloud instead. Records accounting only; grants no "
                             "cloud permission and never invokes a fallback. Unrouted checkpoints "
                             "without a waiver appear as unaccounted in local-status --work-split."),
             "inputSchema": _schema({

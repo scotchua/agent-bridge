@@ -79,7 +79,7 @@ class OrchestrationServerTests(unittest.TestCase):
                 reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
                 instructions = reply["result"]["instructions"]
                 self.assertEqual("log_triage for test/CI logs" in instructions, enabled)
-                self.assertIn("summarize for execution receipts", instructions)
+                self.assertIn("summarize for a short factual summary", instructions)
                 description = server.tools["work_route_local"]["description"]
                 self.assertEqual("log_triage for test/CI logs" in description, enabled)
 
