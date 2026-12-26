@@ -151,8 +151,6 @@ class Service:
                     "version": 1, "backend_id": self.backend_id}
                 if recent is None:
                     return self._publish(None, held)
-        # Remember what was last seen, so a hold that changes back is published.
-        self._last_state = recent
         return {**recent, "last_result": None}
 
     @contextlib.contextmanager
@@ -185,24 +183,26 @@ class Service:
         return state
 
     def _recent_state(self, held: dict | None) -> dict | None:
-        """The state an idle pass can keep: the shared one, else this process's own.
+        """The state an idle pass can keep, or None when it is time to sample.
 
-        The process's own is the fallback because sessions started before and
-        after a configuration change disagree about the shared state. Without
-        it, each would sample on every pass to correct the other.
+        That is the shared one. When a service with another backend wrote it
+        (sessions started before and after a configuration change), it is this
+        process's own, or the two would sample on every pass to correct each
+        other.
         """
         try:
-            shared = json.loads(self.state_path.read_text(encoding="utf-8"))
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        for state in (shared, self._last_state):
-            queue = state.get("queue") if isinstance(state, dict) else None
-            updated_at = state.get("updated_at") if isinstance(state, dict) else None
-            if (isinstance(queue, dict) and queue.get("dependency_hold") == held
-                    and state.get("backend_id") == self.backend_id
-                    and isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool)
-                    and 0 <= time.time() - updated_at < IDLE_REFRESH_SECONDS):
-                return state
+        if isinstance(state, dict) and state.get("backend_id") != self.backend_id:
+            state = self._last_state
+        if not isinstance(state, dict):
+            return None
+        queue, updated_at = state.get("queue"), state.get("updated_at")
+        if (isinstance(queue, dict) and queue.get("dependency_hold") == held
+                and isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool)
+                and 0 <= time.time() - updated_at < IDLE_REFRESH_SECONDS):
+            return state
         return None
 
 
