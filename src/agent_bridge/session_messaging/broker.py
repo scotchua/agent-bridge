@@ -397,6 +397,7 @@ class IdentityBroker:
             return False, leased
         self._look(chain[1].executable)
         with self.lock:
+            self._last_lease = False  # another hook may have set it meanwhile
             registered = self._register_start(name, chain, hook_pid, session_id)
             return registered, leased or self._last_lease
 
@@ -573,10 +574,15 @@ class IdentityBroker:
         from .registry import Announcement
         if not isinstance(session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', session_id):
             return
+        # Before the note, which may wait for the store: a running wake must give
+        # way at once. And after it, for one that started before it was written.
+        self._probe_wake(name, process, session_id)
+        leased = self._last_lease
         try:
             self.registry.announce(Announcement(name, session_id, process.pid, hook_pid, process.start, self.clock()))
         finally:
-            self._probe_wake(name, process, session_id)
+            if not leased:
+                self._probe_wake(name, process, session_id)
 
     def _confirm(self, name, chain):
         """Register an announced session once the provider's record names it.
@@ -815,11 +821,28 @@ class IdentityBroker:
         except Exception:
             pass  # the checks under the lock then refuse it
 
-    def _look_first(self, caller_pid):
+    def _up_to_provider(self, caller_pid):
+        chain = []
         for process in self._chain(caller_pid):
-            if self._provider(process):
-                self._look(process.executable)
-                return
+            chain.append(process)
+            if self._provider(process) is not None:
+                break
+        return chain
+
+    def _look_first(self, caller_pid):
+        """The slow look for a caller. False when the caller, its session's
+        process or one between them is not what it was before the look."""
+        chain = self._up_to_provider(caller_pid)
+        name = self._provider(chain[-1]) if chain else None
+        if not name:
+            return True
+        with self.lock:
+            # A person has this session open, so its wake gives way now.
+            session_id = self._session_of(self.providers[name], chain[-1])
+            if session_id is not None:
+                self._probe_wake(name, chain[-1], session_id)
+        self._look(chain[-1].executable)
+        return self._up_to_provider(caller_pid) == chain
 
     def _open_now(self, target_session):
         """'open', 'closed' or 'unknown', for telling a sender. Grants nothing."""
@@ -834,9 +857,26 @@ class IdentityBroker:
             if (process is not None and process.start == target.provider_start
                     and self._session_of(self.providers[target.provider], process) == target_session):
                 return 'open'
-            return self.session_ownership(target, enumerate_pids)
+            state = self.session_ownership(target, enumerate_pids)
+            if state == 'unknown' and self._held_open(target, enumerate_pids):
+                return 'open'
+            return state
         except Exception:
             return 'unknown'
+
+    def _held_open(self, target, enumerate_pids):
+        """Whether some process's own record names the target. The ownership
+        scan stops at the first process it cannot judge; this one goes on."""
+        provider = self.providers[target.provider]
+        for pid in enumerate_pids():
+            path = self.processes.executable(pid)
+            if path is None or not provider.matches(path):
+                continue
+            process = self.processes.get(pid)
+            if (process is not None and self._session_of(provider, process) == target.session_id
+                    and self.processes.get(pid) == process):
+                return True
+        return False
 
     def _why_unknown(self, caller_pid):
         """Told to a session that could not sign up: where its Claude was found,
@@ -864,8 +904,8 @@ class IdentityBroker:
             ok, leased = self._start(pid, request.get('session_id'))
             # Reported only from this call's verified lease probe.
             return {'ok': ok, 'wake_running': True} if leased else {'ok': ok}
-        if action == 'register_session':
-            self._look_first(pid)
+        if action == 'register_session' and not self._look_first(pid):
+            return _no('this session changed while its program was checked. Try once more.')
         record = self.identity(pid)
         if not record and action == 'register_session':
             try:

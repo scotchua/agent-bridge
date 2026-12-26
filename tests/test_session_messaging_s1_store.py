@@ -282,7 +282,7 @@ class BuiltBrokerTests(TemporaryHome):
         cancelled = []
         self.broker.wake_lease, self.broker.cancel_sink = lambda session: True, cancelled.append
         self.assertEqual(sign_up(), {'ok': True, 'session_id': 'target'})
-        self.assertEqual(cancelled, ['target'])  # a person's open session ends its wake
+        self.assertEqual(set(cancelled), {'target'})  # a person's open session ends its wake
         self.assertTrue(self.broker.registry.is_opted_in('target'))
         # Cleared without a hook: the row follows the program's own record.
         self.write(10, 'after')
@@ -317,6 +317,54 @@ class BuiltBrokerTests(TemporaryHome):
                 self.assertFalse(self.hook(10, 'target'))
                 self.assertIsNone(self.broker.registry.lookup_session('target'))
 
+    def test_a_late_sign_up_is_for_who_asked_before_the_slow_look(self):
+        def reused():  # both numbers now belong to another open session
+            self.host[10] = dataclasses.replace(process(10), start=f'{SECONDS + 60}.000001')
+            self.write(10, 'other', procStart=ctime(SECONDS + 60))
+        for name, change in (('session replaced', reused),
+                             ('caller replaced', lambda: self.host.update({11: dataclasses.replace(self.host[11], start='9')})),
+                             ('caller gone', lambda: self.host.pop(11)),
+                             ('folder changed', lambda: self.host.update({10: dataclasses.replace(self.host[10], cwd='/elsewhere')}))):
+            with self.subTest(name):
+                self.claude(10, 'target')
+                self.broker.look_first = lambda path: change()
+                answer = self.broker.dispatch(11, {'action': 'register_session'})
+                self.assertFalse(answer['ok'])
+                self.assertIn('Try once more', answer['error'])
+                for session in ('target', 'other'):
+                    self.assertIsNone(self.broker.registry.lookup_session(session))
+
+    def test_a_late_sign_up_ends_the_wake_before_the_slow_look(self):
+        self.claude(10, 'target')
+        cancelled, seen = [], []
+        self.broker.wake_lease, self.broker.cancel_sink = lambda session: True, cancelled.append
+        self.broker.look_first = lambda path: seen.extend(cancelled)
+        self.assertTrue(self.broker.dispatch(11, {'action': 'register_session'})['ok'])
+        self.assertEqual(seen, ['target'])
+
+    def test_a_hook_does_not_report_another_sessions_wake(self):
+        self.claude(10, 'mine')
+        self.claude(20, 'other')
+        self.broker.wake_lease = lambda session: session == 'other'
+
+        def look(path):
+            # Its hook has noted its wake, and is still looking itself.
+            self.broker._note_start('claude', self.host[20], 21, 'other')
+            del self.host[10]
+        self.broker.look_first = look
+        self.assertEqual(self.broker.dispatch(11, {'action': 'start_hook', 'session_id': 'mine'}), {'ok': False})
+
+    def test_a_process_nobody_knows_does_not_hide_an_open_chat(self):
+        target = self.register_closed_target()
+        self.claude(5)  # judged first, and holds no session of its own
+        self.claude(30)
+        order = lambda: sorted(self.host)
+        with patch('agent_bridge.session_messaging.tracker.enumerate_pids', order):
+            self.assertEqual(self.broker._open_now('target'), 'unknown')
+            self.write(30, 'target')  # reopened, and its hook is not here yet
+            self.assertEqual(self.broker.session_ownership(target, order), 'unknown')
+            self.assertEqual(self.broker._open_now('target'), 'open')
+
     def test_a_resume_is_announced_before_the_slow_look(self):
         seen = []
         self.claude(10, 'before')
@@ -339,6 +387,7 @@ class BuiltBrokerTests(TemporaryHome):
             answer = send()
             self.assertFalse(answer['ok'])
             self.assertIn('SendMessage', answer['error'])
+            del self.host[30], self.host[31]
             with patch.object(self.broker, 'session_ownership', return_value='unknown'):
                 self.assertIn('could not be told', send()['delivery'])
         self.assertEqual(len(self.broker.messages.pending_wakes()), 2)
@@ -815,6 +864,23 @@ class ResumeAnnouncementTests(TemporaryHome):
         self.write(20, 'target')
         self.assertEqual(self.broker.identity(21).session_id, 'target')
         self.assertEqual(self.broker.registry.announcements(), [])
+
+    def test_the_wake_gives_way_before_the_note_is_written(self):
+        announce, seen = self.broker.registry.announce, []
+
+        def slow(note):
+            seen.extend(self.sunk)
+            return announce(note)
+        with patch.object(self.broker.registry, 'announce', slow):
+            self.resume()
+        self.assertEqual(seen, ['target'])
+
+    def test_a_wake_that_starts_while_the_note_is_written_gives_way(self):
+        announce, running = self.broker.registry.announce, []
+        self.broker.wake_lease = lambda session: bool(running)
+        with patch.object(self.broker.registry, 'announce', lambda note: (running.append(1), announce(note))):
+            self.assertEqual(self.resume(), {'ok': False, 'wake_running': True})
+        self.assertEqual(self.sunk, ['target'])
 
     def test_repeated_hook_confirms(self):
         self.resume()

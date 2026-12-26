@@ -196,6 +196,18 @@ class RunnerTests(unittest.TestCase):
                 adapter.runner.branches.delete(handle.wake_id)
                 self.assertFalse(handle.directory.exists())
 
+    def test_a_wake_never_runs_for_the_desktop_apps_own_folders(self):
+        # A folder may have been shared before setup refused these.
+        for name in ('Claude-Data', 'Claude', 'Packages'):
+            with self.subTest(name):
+                self.project = self.home / 'AppData' / 'Local' / name / 'work'
+                self.project.mkdir(parents=True)
+                child = FakeChild(fixture('claude'))
+                with self.assertRaisesRegex(ValueError, 'overlaps protected state'):
+                    self.launch('claude', child)
+                self.assertEqual(child.launches, [])
+                WakeBranchStore(self.root / 'state' / 'wakes').delete('synthetic-wake')
+
     def test_a_prompt_larger_than_the_pipe_arrives_whole(self):
         child = FakeChild(fixture('codex'))
         adapter, handle = self.launch('codex', child, prompt='x' * 1_000_000)
