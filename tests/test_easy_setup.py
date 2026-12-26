@@ -473,6 +473,21 @@ class SecondRunTests(unittest.TestCase):
         self.assertFalse(report.get("conflicts"), report)
         self.assertNotIn("claude-peer", self.pc.codex_settings().get("mcp_servers", {}))
 
+    def test_every_command_reads_the_undamaged_copy_of_the_notes(self):
+        notes = easy_setup.record_path(self.pc.home)
+        good = store.read_json(notes)
+        targets = {**good["answers"]["targets"], "claude_desktop": not good["answers"]["targets"]["claude_desktop"]}
+        store.atomic_write_json(notes, {**good, "answers": {**good["answers"], "targets": targets}})
+        self.assertEqual(onboard.load_answers(notes)["targets"], good["answers"]["targets"])
+        Path(notes).unlink()
+        self.assertEqual(onboard.load_answers(notes)["targets"], good["answers"]["targets"])
+        Path(notes + ".copy").write_text("{}")
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertEqual(onboard.main(["uninstall", "--answers", notes, "--home", self.pc.home, "--apply"]), 1)
+        self.assertIn("Restore this file from a backup", said.getvalue())
+        self.assertIn("claude-peer", self.pc.codex_settings()["mcp_servers"])
+
     def test_after_an_update_a_no_or_a_failure_does_not_say_it_is_off(self):
         before = Path(self.pc.local).read_bytes()
         self.pc.version, self.pc.check_passes = "2.0", False
