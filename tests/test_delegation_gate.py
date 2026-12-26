@@ -21,6 +21,7 @@ def setUpModule():
              if key not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}
     _gate_environment = mock.patch.dict(os.environ, clean, clear=True)
     _gate_environment.start()
+    building_host.available()
 
 
 def tearDownModule():

@@ -10,6 +10,9 @@ from test_delegation_gate import GateCase, owned_stage
 
 from agent_bridge.capacity_router import CapacityObservation, StageRouter
 from agent_bridge.orchestration import autoroute, gate, landing
+import building_host
+
+setUpModule = building_host.available
 
 HINT = "This worktree has its own assignment"
 

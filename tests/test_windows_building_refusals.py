@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import operator_isolation  # noqa: F401
@@ -20,7 +21,9 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge.capacity_router import CapacityObservation, StageRouter  # noqa: E402
 from agent_bridge.orchestration import (autodecide, autoroute, delegation, delegation_verify,  # noqa: E402
-                                        execution_worker)
+                                        execution_worker, gate)
+from agent_bridge.localq.spool import FakeBackend, LocalQueue, ResourceSnapshot  # noqa: E402
+from agent_bridge.orchestration.server import Server  # noqa: E402
 from git_fixture import make_git_repo  # noqa: E402
 
 SENTENCE = "Building isn't available on Windows, but asking another model works."
@@ -87,6 +90,73 @@ class RefusalTests(unittest.TestCase):
                     client="claude", repo=str(repo), state_root=str(state), capacity_db=database)
                 self.assertEqual(outcome.receipt["owner_route"], route)
                 self.assertEqual(outcome.intent is None, windows)
+
+    def peer_receipt(self, caller, code=None):
+        """A receipt an earlier version could have left: Codex owns the stage."""
+        state, repo = self.root / "state", make_git_repo(self.root / "repo")
+        self.router = StageRouter(str(self.root / "capacity.sqlite3"))
+        now = time.time()
+        for route in ("claude", "codex"):
+            self.router.observe_capacity(CapacityObservation(
+                route=route, observed_at=now, fresh_until=now + 3600, available=True, source="test"), trusted=True)
+        self.router.register("item", "build", allowed_routes=["codex"])
+        self.stage = self.router.assign("item", "build", owner_id="me", lease_seconds=600, expected_revision=0)
+        with mock.patch.object(delegation, "is_windows", return_value=False):
+            gate.record_decision(str(state), caller=caller, stage_record=self.stage, repo=str(repo),
+                                 reason="r", ttl_seconds=600, code=code, automatic=code is not None)
+        return str(state), str(repo)
+
+    def edit(self, client, state, repo, decide=None):
+        call = {"claude": ("Edit", {"file_path": os.path.join(repo, "a")}),
+                "codex": ("apply_patch", {"input": "*** Begin Patch\n*** Update File: a\n*** End Patch"})}[client]
+        return gate.judge(client, *call, repo, state_root=state,
+                          capacity_db=str(self.root / "capacity.sqlite3"), decide=decide)
+
+    def test_a_handoff_left_by_an_earlier_version_binds_nobody(self):
+        for code in (None, "routed_peer_client_over_ceiling", "routed_peer_implementation"):
+            with self.subTest(code), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+                self.root = Path(folder)
+                state, repo = self.peer_receipt("claude", code)
+                self.assertIsNone(gate.read_receipt(state, repo))
+                refused = self.edit("claude", state, repo)
+                self.assertEqual(refused.code, "no_routing_receipt")
+                self.assertNotIn("execution_dispatch", refused.reason)
+                with mock.patch.object(delegation, "is_windows", return_value=False):
+                    self.assertEqual(self.edit("claude", state, repo).code, "routed_elsewhere")
+
+    def test_with_automatic_routing_the_edit_goes_ahead_past_an_old_handoff(self):
+        state, repo = self.peer_receipt("claude", "routed_peer_client_over_ceiling")
+
+        def decide(repo, task_type, **options):
+            return autodecide.ensure_decision(client="claude", repo=repo, state_root=state, task_type=task_type,
+                                              capacity_db=str(self.root / "capacity.sqlite3"), **options)
+
+        self.assertEqual(self.edit("claude", state, repo, decide).permission, "allow")
+
+    def test_another_assistants_own_work_does_not_stop_this_one(self):
+        state, repo = self.peer_receipt("codex")
+        self.assertEqual(self.edit("codex", state, repo).code, "routing_receipt_valid")
+        refused = self.edit("claude", state, repo)
+        self.assertEqual(refused.code, "no_routing_receipt")
+        self.assertNotIn("execution_dispatch", refused.reason)
+
+    def test_a_handoff_cannot_be_recorded_by_hand(self):
+        state, repo = self.peer_receipt("codex")
+
+        def stored():
+            return {path: path.read_bytes() for path in Path(state, "routing").glob("*") if path.is_file()}
+
+        before = stored()
+        sampler = SimpleNamespace(sample=lambda: ResourceSnapshot(100.0, "normal", "normal", True, 120.0))
+        service = SimpleNamespace(queue=LocalQueue(str(self.root / "queue"), sampler=sampler, backend=FakeBackend()))
+        server = Server("claude", service, self.router, interval=0.01, state_root=state)
+        reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "routing_decide", "arguments": {
+                "item_id": "item", "stage": "build", "owner_id": "me", "stage_revision": self.stage["revision"],
+                "repo": repo, "reason": "r"}}})
+        self.assertEqual(reply["result"]["structuredContent"], {"ok": False, "error": SENTENCE})
+        self.assertTrue(before)
+        self.assertEqual(before, stored())
 
     def test_the_live_check_does_nothing_and_writes_nothing(self):
         out, said = self.root / "evidence.json", io.StringIO()

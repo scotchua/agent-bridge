@@ -66,13 +66,22 @@ class OverCeiling(AutoCase):
             return autodecide.ensure_decision(client="claude", repo=str(self.repo), state_root=str(self.state),
                                               capacity_db=str(self.db))
 
+        def edit():
+            # The hook itself runs in another process, which would not see the patched platform.
+            return gate.judge("claude", "Edit", {"file_path": str(self.repo / "a")}, str(self.repo),
+                              state_root=str(self.state), capacity_db=str(self.db),
+                              decide=lambda repo, task_type, **options: decide())
+
         self.assertEqual(decide().receipt["owner_route"], "codex")
+        self.assertEqual(edit().code, "routed_elsewhere")
         with mock.patch.object(delegation, "is_windows", return_value=True):
             # Claude's own limit is what stops it now, as it would without the bridge's handoff.
+            self.assertEqual(edit().code, "gate_own_route_refused")
             with self.assertRaises(autodecide.OwnRouteRefused):
                 decide()
             self.observe("claude")
-            self.assertEqual(decide().receipt["owner_route"], "claude")
+            self.assertEqual(edit().permission, "allow")
+            self.assertEqual(self.receipt_for(self.repo)["owner_route"], "claude")
 
     def test_codex_refused_routes_to_claude(self):
         self.policy("codex")

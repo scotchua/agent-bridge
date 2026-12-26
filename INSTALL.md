@@ -615,8 +615,10 @@ inspection, matching how consultation's shared instructions, `config/local.json`
 **Windows and Linux** do not get automatic delegation at all. The persistent
 execution worker has only been independently verified on macOS, so
 `onboard questionnaire` does not offer the choice, and `onboard plan` and
-`onboard apply` refuse it with the message "automatic delegation is currently
-available only on macOS". Nothing you can set up on the machine changes that.
+`onboard apply` refuse it. On Windows the message is "Building isn't available
+on Windows, but asking another model works."; on Linux it is "automatic
+delegation is currently available only on macOS". Nothing you can set up on the
+machine changes that.
 The consultation bridge stays available on both platforms.
 
 ## Delegation-first gate
