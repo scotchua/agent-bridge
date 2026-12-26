@@ -250,6 +250,17 @@ class RuntimeTests(unittest.TestCase):
                 services[1].once()
             self.assertEqual(len(samples), 2)
 
+    @unittest.skipIf(os.name == "nt", "the sampling turn uses flock")
+    def test_only_one_idle_service_samples_at_a_time(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            samples, (first, second) = self._idle_services(temporary, "same", "same")
+            with first._sampling_turn() as mine:
+                self.assertTrue(mine)
+                self.assertIsNone(second.once()["last_result"])
+            self.assertEqual(samples, [])
+            second.once()
+            self.assertEqual(len(samples), 1)
+
     def test_idle_refresh_stays_well_inside_the_liveness_limit(self):
         self.assertLess(IDLE_REFRESH_SECONDS, LocalFirstConfig().executor_liveness_seconds / 2)
 

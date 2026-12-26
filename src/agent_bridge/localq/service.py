@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -10,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Iterator
 
 from .runtime import MacSampler
 from .spool import CLIENT_ONLY_DEPENDENCIES, Backend, LocalQueue, QueueCaps, SubprocessBackend
@@ -140,10 +141,38 @@ class Service:
         if hold is None or client_only:
             result = self.queue.run_once("localq-service", skip_client_derived=client_only)
         held = {"dependency": hold, "client_derived_only": client_only} if hold else None
-        if result is None:
-            recent = self._recent_state(held)
-            if recent is not None:
-                return {**recent, "last_result": None}
+        if result is not None:
+            return self._publish(result, held)
+        recent = self._recent_state(held)
+        if recent is None:
+            with self._sampling_turn() as mine:
+                # Another service may have published while this one waited to look.
+                recent = self._recent_state(held) if mine else {
+                    "version": 1, "backend_id": self.backend_id}
+                if recent is None:
+                    return self._publish(None, held)
+        return {**recent, "last_result": None}
+
+    @contextlib.contextmanager
+    def _sampling_turn(self) -> Iterator[bool]:
+        """Whether this idle service may sample now. One at a time per queue root."""
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover - supported POSIX deployments use flock
+            yield True
+            return
+        fd = os.open(self.root, os.O_RDONLY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+            else:
+                yield True
+        finally:
+            os.close(fd)
+
+    def _publish(self, result: dict | None, held: dict | None) -> dict:
         state = {"version": 1, "updated_at": time.time(), "backend_id": self.backend_id,
                  "last_result": result,
                  "queue": {**self.queue.state_report(), "dependency_hold": held},
