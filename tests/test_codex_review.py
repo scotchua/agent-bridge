@@ -113,6 +113,28 @@ class CodexReviewTests(unittest.TestCase):
         self.assertEqual((receipt["status"], receipt["error"]), ("failed", "ReviewTooLarge"))
         self.assertIn("Split the commits", receipt["error_detail"])
 
+    def test_a_review_too_large_keeps_identifiers_in_file_names_out_of_its_record(self) -> None:
+        (self.repo / "123-45-6789.txt").write_text("x")
+        self.git("add", ".")
+        self.git("commit", "-m", "named after a client")
+        brief = Path(self.temp.name) / "brief.md"
+        brief.write_text("review")
+        fake = Path(self.temp.name) / "fake-codex"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o700)
+        with mock.patch.object(codex_review, "CODEX_MAX_INPUT_CHARACTERS", 100), \
+                mock.patch.object(codex_review.operator_settings, "client_derived_routes",
+                                  return_value=frozenset({"execution"})), \
+                self.assertRaises(codex_review.ReviewTooLarge):
+            codex_review.run_review(
+                brief=brief, repo=self.repo, base=self.base, classification="client_derived",
+                author_provider="claude", codex_bin=fake,
+                dispatch_record={"kind": "review", "classification": "client_derived", "client_derived_admitted": True},
+                task_root=Path(self.temp.name) / "jobs", codex_home=Path(self.temp.name) / "home")
+        receipt = next((Path(self.temp.name) / "jobs").glob("*/receipt.json")).read_text()
+        self.assertIn("ReviewTooLarge", receipt)
+        self.assertNotIn("123-45-6789", receipt)
+
     def test_the_size_limit_counts_characters_not_bytes(self) -> None:
         with mock.patch.object(codex_review, "CODEX_MAX_INPUT_CHARACTERS", 4):
             codex_review.check_codex_size("éé".encode(), "éé".encode())

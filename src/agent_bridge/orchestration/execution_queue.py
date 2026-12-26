@@ -67,6 +67,7 @@ PROVIDERS_FOR_CALLER = {
 }
 EXECUTION_PROVIDERS = ("claude", "codex", "gemini", "aider")
 BRIEF_SNAPSHOT = "brief.snapshot"
+MAX_BRIEF_BYTES = 100_000
 WAIT_AT_LAUNCH = frozenset({"execution_stage_ledger_unavailable", "active_session_conflict",
                             "project_policy_unavailable"})
 LAUNCH_RETRY_SECONDS = 60
@@ -1201,6 +1202,7 @@ def _failed_checks(harness: Any, folder: Path) -> list[dict[str, Any]]:
     if not isinstance(harness, Mapping) or harness.get("harness_status") != HARNESS_VERIFICATION_FAILED:
         return []
     failed = []
+    root = folder.resolve()
     rows = harness.get("verification")
     for number, row in enumerate(rows if isinstance(rows, list) else [], 1):
         if (not isinstance(row, Mapping) or not isinstance(row.get("argv"), list)
@@ -1209,7 +1211,9 @@ def _failed_checks(harness: Any, folder: Path) -> list[dict[str, Any]]:
             continue
         logs = [str(path) for name in ("stderr", "stdout")
                 for path in sorted(folder.glob(f"*/verify-{number}.{name}"))
-                if path.is_file() and path.stat().st_size]
+                # A build can leave links behind; only a real file of this job's own is named.
+                if not path.is_symlink() and path.resolve().is_relative_to(root)
+                and path.is_file() and path.stat().st_size]
         failed.append({"command": shlex.join(map(str, row["argv"])), "exit_code": row.get("returncode"),
                        "logs": logs})
     return failed
@@ -1805,7 +1809,7 @@ class ExecutionQueue:
         if not brief_path.is_file() or brief_path.is_symlink():
             raise ExecutionAdmissionError("brief_invalid")
         brief_bytes = brief_path.read_bytes()
-        if not brief_bytes or len(brief_bytes) > 100_000:
+        if not brief_bytes or len(brief_bytes) > MAX_BRIEF_BYTES:
             raise ExecutionAdmissionError("brief_size_invalid")
         try:
             brief_text = brief_bytes.decode("utf-8")
@@ -2500,10 +2504,9 @@ class ExecutionQueue:
         if failed_checks and receipt["state"] == "failed" and not receipt.get("error"):
             answer["error"] = HARNESS_VERIFICATION_FAILED
             answer["error_detail"] = (
-                f"The build finished, but {len(failed_checks)} of {len(harness['verification'])} checks failed. "
-                + ("The patch was kept. " if "patch" in answer else "")
-                + "Read the logs in failed_checks. If a check also fails without the patch, "
-                  "correct the check and send the build again.")
+                f"The build finished{' and its patch was kept' if 'patch' in answer else ''}, but "
+                f"{len(failed_checks)} of {len(harness['verification'])} checks failed; the logs in "
+                "failed_checks say why.")
             answer["failed_checks"] = failed_checks
         if receipt.get("provider") == "gemini":
             acked = receipt.get("acknowledged_at", receipt.get("submitted_at"))

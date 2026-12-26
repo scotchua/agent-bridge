@@ -26,7 +26,7 @@ from ..localq.intake import CHORE_WAIVER_REASONS, KNOWN_FLAGS, AutomaticIntake
 from ..localq.spool import (ALLOWED_CLASSIFICATIONS, FEEDBACK_REASONS, MECHANICAL_TASKS, AdmissionError, JobNotFound,
                             LocalQueue, QueueCaps, UNSUPPORTED_KIND_REASON)
 from . import autodecide, autoroute, gate, localfirst
-from .execution_queue import ExecutionAdmissionError, ExecutionQueue
+from .execution_queue import MAX_BRIEF_BYTES, ExecutionAdmissionError, ExecutionQueue
 from ..execution import codex_review, gemini_sessions
 from .. import config, operator_settings, revision
 
@@ -100,6 +100,16 @@ def _execution_route_classifications(policy: autoroute.Policy, execution: Execut
             route or "", operator_settings.client_derived_routes(legacy=[execution.client_derived_routes]))
     except autoroute.PolicyError as exc:
         raise RoutingError(str(exc)) from exc
+
+
+def _brief_to_measure(brief: Any) -> bytes:
+    """The brief's text, or nothing for one the queue is about to refuse anyway."""
+    path = Path(str(brief))
+    if not path.is_absolute() or path.is_symlink() or not path.is_file() \
+            or path.stat().st_size > MAX_BRIEF_BYTES:
+        return b""
+    with path.open("rb") as source:
+        return source.read(MAX_BRIEF_BYTES)
 
 
 def _commit(repo: str, revision: str) -> str | None:
@@ -1071,10 +1081,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 try:
                     review_range = codex_review.compute_range(Path(args["repo"]), base_sha, head_sha)
                     if provider == "codex":
-                        brief_path = Path(str(args.get("brief")))
                         codex_review.check_codex_range(
-                            Path(args["repo"]), review_range,
-                            brief_path.read_bytes() if brief_path.is_file() else b"",
+                            Path(args["repo"]), review_range, _brief_to_measure(args.get("brief")),
                             client_derived=repo_policy.classification == "client_derived")
                 except codex_review.ReviewTooLarge as exc:
                     return {"ok": False, "error": "review_dispatch_refused:review_too_large", "detail": str(exc)}
