@@ -198,7 +198,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_a_wake_never_runs_for_the_desktop_apps_own_folders(self):
         # A folder may have been shared before setup refused these.
-        for name in ('Claude-Data', 'Claude', 'Packages'):
+        for name in ('Claude-Data', 'Claude', 'Packages', 'Microsoft'):
             with self.subTest(name):
                 self.project = self.home / 'AppData' / 'Local' / name / 'work'
                 self.project.mkdir(parents=True)

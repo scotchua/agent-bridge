@@ -1,6 +1,7 @@
 """Reply-only wake coordination."""
 from contextlib import ExitStack
 from dataclasses import dataclass
+import contextlib
 import hashlib
 import uuid
 import threading
@@ -104,6 +105,27 @@ class WakeCoordinator:
                 return decide(requested)
         except Exception:
             return decide(True)  # fail closed
+
+    def _reply_gate(self, session, wake, post):
+        """Post the reply under the cancel store's write lock, unless a person
+        has taken over. A request is either seen here or comes after the reply.
+        Returns whether it was cancelled."""
+        if self.cancel_path is None:
+            post()
+            return False
+        from .lifecycle import CancelGate
+        try:
+            gate = CancelGate(self.cancel_path, session, wake, self.lifecycle.created(wake))
+            requested = gate.__enter__()
+        except Exception:
+            return True  # fail closed, as in _cancel_pending
+        try:
+            if not requested:
+                post()
+        finally:
+            with contextlib.suppress(Exception):  # what was posted stays posted
+                gate.__exit__(None, None, None)
+        return requested
 
     def _watch_cancel(self, wake_id, session, done):
         # S1R-3: a human start reported by the broker cancels the running wake.
@@ -369,14 +391,26 @@ class WakeCoordinator:
                 # recorded and immediately before the reply is posted.
                 if self._cancel_pending(target_session_id, wake_id):
                     self._cancelled.add(wake_id)
+                if adapter_outcome == 'reply_posted' and wake_id not in self._cancelled:
+                    try:
+                        opened = self.ownership(target) == 'open'
+                    except Exception:
+                        opened = False
+                    if opened:  # its request may still be on its way
+                        self._cancelled.add(wake_id)
                 if wake_id in self._cancelled:
                     adapter_outcome = 'cancelled'
                 if adapter_outcome == 'reply_posted':
-                    result = self.messages.submit(target, sender, reply, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
-                    if result == WITHHELD:
-                        result = self.messages.submit(target, sender, WITHHELD, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
-                    if isinstance(result, int):
-                        reply_id, outcome = result, 'reply_posted'
+                    def post():
+                        nonlocal reply_id, outcome
+                        result = self.messages.submit(target, sender, reply, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
+                        if result == WITHHELD:
+                            result = self.messages.submit(target, sender, WITHHELD, classification, metadata, thread=thread_id, kind='reply', in_reply_to=message_id, automatic=True)
+                        if isinstance(result, int):
+                            reply_id, outcome = result, 'reply_posted'
+                    if self._reply_gate(target_session_id, wake_id, post):
+                        self._cancelled.add(wake_id)
+                        outcome = 'cancelled'
                 elif adapter_outcome in ('reply_failed', 'cancelled', 'timed_out', 'tool_denied'):
                     outcome = adapter_outcome
                 unasked = unasked and outcome in ('reply_failed', 'timed_out')

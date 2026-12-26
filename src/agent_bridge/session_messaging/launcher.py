@@ -230,14 +230,17 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
     # then the sink in one thread, so what was probed is handed across there.
     probed = threading.local()
     def lease(session_id):
+        seen = time.time()  # before the look: one that starts meanwhile is a later one
         wake = probe_active_wake(root / 'lifecycle.db', session_id)
-        probed.found = (session_id, wake, time.time())
+        probed.found = (session_id, wake, seen)
         return wake is not None
     def write_cancel(session_id):
         probe, probed.found = getattr(probed, 'found', None), None
         wake, seen = probe[1:] if probe and probe[0] == session_id else (FAILED_PROBE, time.time())
-        threading.Thread(target=cancel_probed_wake, args=(root / 'cancel.db', session_id, wake, seen),
-                         daemon=True, name='session-cancel-write').start()
+        writer = threading.Thread(target=cancel_probed_wake, args=(root / 'cancel.db', session_id, wake, seen),
+                                  daemon=True, name='session-cancel-write')
+        writer.start()
+        writer.join(1)  # normally at once; a busy store must not hold the hook
     # Setup's opt-in: accept the installed Claude versions as they are now, so
     # an update needs no hand edit. This admits registration only; a wake still
     # needs its pinned executable and evidence for it.

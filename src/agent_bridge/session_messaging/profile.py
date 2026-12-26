@@ -19,6 +19,15 @@ def _path(value):
 
 
 SECURITY_BIN = '/usr/bin/security'
+# In the home folder: what may never be shared, nor hold a session that a wake
+# answers for. The wake sandbox itself denies only some of them again.
+PRIVATE_FOLDERS = (
+    '.claude', '.codex', '.gemini', '.ssh', '.config', '.agent-bridge', 'Library/Keychains',
+    '.aws', '.azure', '.gnupg', '.kube', '.docker', '.netrc', '.local/share/claude',
+    '.git-credentials', '.npmrc', '.pypirc', 'Library/Application Support/Claude',
+    'Library/Cookies', 'AppData/Roaming', 'AppData/Local/Microsoft',
+    'AppData/Local/Claude-Data', 'AppData/Local/Claude', 'AppData/Local/Packages',
+    '.local/share/keyrings', '.mozilla', '.pki', '.password-store', 'snap', '.var/app')
 
 
 def check_shared_folders(folders):

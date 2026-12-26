@@ -21,6 +21,8 @@ MODES = frozenset(('desktop', 'tui', 'headless', 'resume', 'nested'))
 ANNOUNCEMENT_SECONDS = 30
 # A process that is just starting or exiting can be unreadable for a moment.
 SCAN_LOOKS, SCAN_PAUSE = 5, 0.05
+# A hook waits launcher.SIGN_UP_SECONDS for its answer.
+NOTICE_SECONDS = 2.5
 PASSING = frozenset(('unreadable_executable', 'unreadable_process', 'process_changed'))
 
 
@@ -358,7 +360,7 @@ class IdentityBroker:
         from .providers import non_interactive
         self.non_interactive = non_interactive
         self._cancel_requested = set()
-        self._request = threading.local()  # .leased: this request found a running wake
+        self._request = threading.local()  # .wake: set when this request found a running one
         # callable(path): a slow look at a program, taken before the lock.
         self.look_first = None
 
@@ -381,7 +383,9 @@ class IdentityBroker:
             pid = process.ppid
 
     def _provider(self, process):
-        matches = [name for name, config in self.providers.items() if config.matches(process.executable)]
+        # Linux marks a program that an update removed; the session goes on.
+        path = process.executable.removesuffix(' (deleted)')
+        matches = [name for name, config in self.providers.items() if config.matches(path)]
         return matches[0] if len(matches) == 1 else False if matches else None
 
     def _refuse(self, reason, session_id=''):
@@ -392,12 +396,24 @@ class IdentityBroker:
     def start_hook(self, hook_pid, session_id):
         return self._start(hook_pid, session_id)[0]
 
-    def _start(self, hook_pid, session_id):
+    def _start_in_time(self, hook_pid, session_id):
+        """``_start``, but the person hears of a running wake even when signing
+        up has to wait longer than their hook does."""
+        wake, answer = threading.Event(), []
+        work = threading.Thread(target=lambda: answer.append(self._start(hook_pid, session_id, wake)), daemon=True,
+                                name='session-start')
+        work.start()
+        work.join(NOTICE_SECONDS)
+        if work.is_alive() and not wake.is_set():
+            work.join()
+        return answer[0] if answer else (False, wake.is_set())
+
+    def _start(self, hook_pid, session_id, wake=None):
         """(registered, whether a wake was running for the session)."""
         # Many sessions may open at once, and a hook that waited too long ends.
         # So who it is, and that its session is open, is noted before the slow
         # look at the program, which happens outside the lock.
-        self._request.leased = False
+        self._request.wake = wake = wake or threading.Event()
         chain = list(self._chain(hook_pid))
         if len(chain) < 2 or not (name := self._provider(chain[1])):
             return self._refuse('invalid', session_id), False
@@ -406,13 +422,13 @@ class IdentityBroker:
             self._probe_wake(name, chain[1], session_id)
         with self.lock:
             if list(self._chain(hook_pid))[:2] != chain[:2]:
-                return self._refuse('invalid', session_id), self._request.leased
+                return self._refuse('invalid', session_id), wake.is_set()
             refused = self._note_start(name, chain[1], hook_pid, session_id)
         if refused:
-            return False, self._request.leased
+            return False, wake.is_set()
         self._look(chain[1].executable)
         registered = self._register_start(name, chain, hook_pid, session_id)
-        return registered, self._request.leased
+        return registered, wake.is_set()
 
     def _note_start(self, name, process, hook_pid, session_id):
         """Announce an unconfirmed session and cancel its wake. True if refused."""
@@ -571,7 +587,9 @@ class IdentityBroker:
             leased = True  # S1R-41: an unreadable lease fails toward the person
         if leased:
             self._cancel_requested.add(session_id)
-            self._request.leased = True
+            wake = getattr(self._request, 'wake', None)
+            if wake is not None:
+                wake.set()
             if self.cancel_sink is not None:
                 try:
                     self.cancel_sink(session_id)
@@ -803,7 +821,8 @@ class IdentityBroker:
 
     def identity(self, caller_pid, asked=None):
         """The caller's row. ``asked`` is who made a request that has taken a
-        while: other processes, or another session in the same one, get nothing."""
+        while: other processes, or another session in the same one, get nothing.
+        Without it, that is whoever asks now, before anything that may wait."""
         chain = list(self._chain(caller_pid))
         if asked and chain[:len(asked.chain)] != asked.chain:
             return None
@@ -812,6 +831,7 @@ class IdentityBroker:
             if name is False:
                 return None
             if name:
+                asked = asked or Asked(chain[:index + 1], self._session_of(self.providers[name], process))
                 try:
                     with self.lock:
                         self._confirm(name, chain[index:], asked)
@@ -820,12 +840,12 @@ class IdentityBroker:
                 record = self.registry.lookup_caller(process.pid)
                 if not (record and record.provider == name and record.provider_start == process.start):
                     return None
-                if asked and self.providers[name].session_of is not None and record.session_id != asked.session_id:
-                    return None
                 # Security: re-confirm the process binding on every use, so a
                 # record stored under an older or weaker check is not trusted.
                 # A process whose own record names another session has moved on.
-                if self._session_of(self.providers[name], process) not in (None, record.session_id):
+                # With no such record at all, the store check alone decides.
+                current = self._session_of(self.providers[name], process)
+                if {current, asked.session_id} not in ({None}, {record.session_id}):
                     return None
                 try:
                     return record if self.providers[name].store(record.session_id, record) else None
@@ -877,9 +897,7 @@ class IdentityBroker:
                 return 'unknown'
             # Its own process first: another one that cannot be judged, such as
             # a running wake, must not hide that it is open.
-            process = self.processes.get(target.provider_pid)
-            if (process is not None and process.start == target.provider_start
-                    and self._session_of(self.providers[target.provider], process) == target_session):
+            if self._holds(self.providers[target.provider], target.provider_pid, target_session):
                 return 'open'
             state = self.session_ownership(target, enumerate_pids)
             if state == 'unknown' and self._held_open(target, enumerate_pids):
@@ -894,14 +912,19 @@ class IdentityBroker:
         provider = self.providers[target.provider]
         for pid in enumerate_pids():
             path = self.processes.executable(pid)
-            if path is None or not provider.matches(path):
-                continue
-            process = self.processes.get(pid)
-            if (process is not None and (process.pid, process.executable) == (pid, path)
-                    and self._session_of(provider, process) == target.session_id
-                    and self.processes.get(pid) == process):
+            if path is not None and provider.matches(path) and self._holds(provider, pid, target.session_id):
                 return True
         return False
+
+    def _holds(self, provider, pid, session_id):
+        """Whether this process is the provider's, now, and has the session open."""
+        def seen():
+            process = self.processes.get(pid)
+            return process, process and (process.pid, process.start, process.executable)
+        process, facts = seen()
+        return (process is not None and process.pid == pid
+                and bool(provider.matches(process.executable.removesuffix(' (deleted)')))
+                and self._session_of(provider, process) == session_id and seen()[1] == facts)
 
     def _why_unknown(self, caller_pid):
         """Told to a session that could not sign up: where its Claude was found,
@@ -926,7 +949,7 @@ class IdentityBroker:
             return {'ok': False}
         action = request.get('action')
         if action == 'start_hook':
-            ok, leased = self._start(pid, request.get('session_id'))
+            ok, leased = self._start_in_time(pid, request.get('session_id'))
             # Reported only from this call's verified lease probe.
             return {'ok': ok, 'wake_running': True} if leased else {'ok': ok}
         asked = self._look_first(pid) if action == 'register_session' else None

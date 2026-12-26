@@ -207,6 +207,12 @@ class SessionStoreTests(TemporaryHome):
         table[50] = dataclasses.replace(process(), executable='/tmp/claude')
         self.assertFalse(store('one', record))
 
+    def test_a_program_that_changes_during_the_check_is_refused(self):
+        self.write()
+        seen = iter((process(), dataclasses.replace(process(), executable='/tmp/other')))
+        store = claude_store(SimpleNamespace(get=lambda pid: next(seen)))
+        self.assertFalse(store('one', SessionRecord('claude', 'one', 50, 51, '/bin/claude', '/work', START)))
+
     def test_no_session_id_never_matches(self):
         store = claude_store({50: process()})
         record = SessionRecord('claude', 'one', 50, 51, '/bin/claude', '/work', START)
@@ -438,7 +444,66 @@ class BuiltBrokerTests(TemporaryHome):
                     self.assertTrue(gave_way.wait(5))
                 asks.join()
 
+    def test_the_person_hears_of_the_wake_although_signing_up_waits(self):
+        self.claude(10, 'target')
+        self.broker.wake_lease = lambda session: True
+        self.broker.cancel_sink = lambda session: None
+        answers, held = [], threading.Event()
+        ask = threading.Thread(target=lambda: (answers.append(
+            self.broker.dispatch(11, {'action': 'start_hook', 'session_id': 'target'})), held.set()))
+        with patch.object(broker_module, 'NOTICE_SECONDS', 0.2), self.broker.lock:
+            ask.start()
+            self.assertTrue(held.wait(5))
+        ask.join()
+        for thread in threading.enumerate():  # it goes on after the answer
+            if thread.name == 'session-start':
+                thread.join()
+        self.assertEqual(answers, [{'ok': False, 'wake_running': True}])
+
+    def test_the_cancel_is_written_before_the_hook_is_answered(self):
+        broker, state = self.broker, Path(self.cfg['state_dir'])
+        self.claude(10, 'target')
+        with patch('agent_bridge.session_messaging.lifecycle.probe_active_wake', return_value='wake-1'):
+            broker = launcher.build_broker(self.cfg, 8000)
+            broker.processes.get = self.host.get
+            self.assertTrue(broker.dispatch(11, {'action': 'start_hook', 'session_id': 'target'})['wake_running'])
+        with contextlib.closing(sqlite3.connect(state / 'cancel.db')) as db:
+            self.assertEqual(set(db.execute('SELECT session, wake FROM cancel_requests_v2')), {('target', 'wake-1')})
+
+    def test_a_request_is_only_for_the_chat_that_asked(self):
+        self.claude(10, 'target')
+        self.assertTrue(self.broker.dispatch(11, {'action': 'register_session'})['ok'])
+        lock, broker = self.broker.lock, self.broker
+
+        class Waits:  # the same Claude moves on to another chat meanwhile
+            def __enter__(_):
+                broker.lock = lock
+                self.write(10, 'other')
+                broker.start_hook(11, 'other')
+                return lock.__enter__()
+
+            def __exit__(_, *args):
+                return lock.__exit__(*args)
+        broker.lock = Waits()
+        self.assertFalse(broker.dispatch(11, {'action': 'read_session_inbox', 'arguments': {}})['ok'])
+        self.assertEqual(broker.registry.lookup_session_by_pid(10).session_id, 'other')
+
+    def test_a_chat_whose_program_an_update_removed_still_ends_a_wake(self):
+        self.claude(10, 'target')
+        self.host[10] = dataclasses.replace(self.host[10], executable='/bin/claude (deleted)')
+        cancelled = []
+        self.broker.wake_lease, self.broker.cancel_sink = lambda session: True, cancelled.append
+        self.assertEqual(self.broker.dispatch(11, {'action': 'start_hook', 'session_id': 'target'}),
+                         {'ok': False, 'wake_running': True})  # not verified, so not signed up
+        self.assertEqual(set(cancelled), {'target'})
+
     def test_a_program_that_changed_does_not_read_as_an_open_chat(self):
+        self.claude(10, 'mine')
+        self.assertTrue(self.broker.start_hook(11, 'mine'))
+        self.assertEqual(self.broker._open_now('mine'), 'open')
+        self.host[10] = dataclasses.replace(self.host[10], executable='/bin/zsh')
+        with patch('agent_bridge.session_messaging.tracker.enumerate_pids', lambda: []):
+            self.assertNotEqual(self.broker._open_now('mine'), 'open')
         target = self.register_closed_target()
         self.claude(30, 'target')
         self.assertTrue(self.broker._held_open(target, lambda: [30]))

@@ -108,6 +108,45 @@ class WakeTests(unittest.TestCase):
         self.assertFalse(cancel_active_wake(self.coordinator.cancel_path, self.lifecycle.path, 'target'))
         self.assertFalse(take_cancel_request(self.coordinator.cancel_path, 'target'))
 
+    def test_no_reply_once_the_chat_is_open_again(self):
+        ran = []
+        self.coordinator.ownership = lambda target: 'open' if ran else 'closed'
+        self.adapter.wait = lambda handle, timeout: (ran.append(1), ('reply_posted', 'late', [None]))[1]
+        result = self.deliver()
+        self.assertEqual((result.outcome, result.reply_id), ('cancelled', None))
+
+    def test_a_reply_and_a_takeover_never_cross(self):
+        """A takeover is either seen by the reply gate, or written after the reply."""
+        from agent_bridge.session_messaging.lifecycle import request_cancel
+        path = self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
+        submit, order = self.messages.submit, []
+
+        def slow(*args, **kwargs):
+            def take_over():
+                request_cancel(path, 'target')
+                order.append('takeover')
+            writer = threading.Thread(target=take_over)
+            writer.start()
+            writer.join(0.3)
+            order.append('reply')
+            self.addCleanup(writer.join)
+            return submit(*args, **kwargs)
+        self.messages.submit = slow
+        self.assertEqual(self.deliver().outcome, 'reply_posted')
+        self.assertEqual(order[0], 'reply')
+
+    def test_a_takeover_before_the_reply_gate_stops_the_reply(self):
+        from agent_bridge.session_messaging.lifecycle import request_cancel
+        path = self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
+        gate = self.coordinator._reply_gate
+
+        def late(session, wake, post):  # after every earlier check
+            request_cancel(path, 'target', wake=wake)
+            return gate(session, wake, post)
+        self.coordinator._reply_gate = late
+        result = self.deliver()
+        self.assertEqual((result.outcome, result.reply_id), ('cancelled', None))
+
     def test_an_unreadable_probe_never_cancels_a_later_wake(self):
         from agent_bridge.session_messaging.lifecycle import FAILED_PROBE, cancel_probed_wake, take_cancel_request
         path = Path(self.lifecycle.path).parent/'cancel.db'

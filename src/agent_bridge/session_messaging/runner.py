@@ -17,7 +17,7 @@ from .adapters import launch_env
 from .branches import private_directory
 from .claude_config import signin_files, verify_real_config
 from .egress import PROXY_USER
-from .profile import SECURITY_BIN, SYSTEM_READ_DIRS, sandbox_command, shared_folders
+from .profile import PRIVATE_FOLDERS, SECURITY_BIN, SYSTEM_READ_DIRS, sandbox_command, shared_folders
 from .spawn import NotStarted, reap, release, spawn_wake
 from .usage import cli_event, parse_cli_stream
 from .wake_hooks import HookReports, hook_socket
@@ -254,7 +254,7 @@ class ProcessRunner:
         cwd = Path(session.cwd)
         home = self.home
         protected = self._protected_paths()
-        excluded = (*protected, self.branches.root.parent)
+        excluded = (*protected, *(home / name for name in PRIVATE_FOLDERS), self.branches.root.parent)
         if not cwd.is_absolute() or not cwd.is_dir():
             raise ValueError('Wake session needs an absolute directory')
         cwd = cwd.resolve()
