@@ -594,6 +594,7 @@ class SecondRunTests(unittest.TestCase):
         servers = [self.pc.codex_settings()["mcp_servers"], json.loads(self.app_lists()[1].read_text())["mcpServers"]]
         return {entry["command"] for entries in servers for entry in entries.values()}
 
+    @unittest.skipUnless(operator_settings._HAS_SAFE_OPEN, "this file never allows anything there")
     def test_client_work_the_person_allowed_later_stays_allowed(self):
         path = Path(operator_settings.settings_path(self.pc.home, {}))
         for routes in (["peer"], ["execution", "peer"], []):
