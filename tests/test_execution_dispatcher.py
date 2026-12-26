@@ -869,6 +869,7 @@ class NoStageTests(unittest.TestCase):
             with self.assertRaisesRegex(ExecutionAdmissionError, "active_session_conflict"):
                 self.queue.submit(**follow_up, timeout_seconds=92)
             check.return_value = None
+            self.now[0] += 1
             second = self.queue.submit(**follow_up, timeout_seconds=92)["job_id"]
             self.assertNotEqual(second, first["job_id"])
             # Held by an open conversation, it still ends after a day instead of waiting forever.
