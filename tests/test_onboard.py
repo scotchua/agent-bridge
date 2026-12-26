@@ -202,6 +202,53 @@ class HardeningTests(unittest.TestCase):
             with self.assertRaises(ValueError):onboard._commit_updates({path:b"installer"},{path:b"old"})
             self.assertEqual(Path(path).read_bytes(),b"new by host")
 
+    def test_undo_leaves_an_edited_file_and_puts_back_the_others(self):
+        for keep_earlier, first in ((False, b"old"), (True, b"new")):
+            with self.subTest(keep_earlier=keep_earlier), tempfile.TemporaryDirectory() as tmp:
+                paths = [os.path.join(tmp, name) for name in ("first", "edited", "third", "fails")]
+                for path in paths:
+                    Path(path).write_bytes(b"old")
+                real = store.atomic_write_bytes
+
+                def writer(path, data, **kwargs):
+                    if path == paths[3] and data == b"new":
+                        Path(paths[1]).write_bytes(b"edited by its own program")
+                        raise OSError("synthetic failure")
+                    return real(path, data, **kwargs)
+
+                with mock.patch.object(store, "atomic_write_bytes", side_effect=writer), self.assertRaises(OSError):
+                    onboard._commit_updates(dict.fromkeys(paths, b"new"), dict.fromkeys(paths, b"old"),
+                                            keep_earlier=keep_earlier)
+                self.assertEqual([Path(path).read_bytes() for path in paths],
+                                 [first, b"edited by its own program", b"old", b"old"])
+
+    def test_a_failed_uninstall_reconnects_codex_when_claude_saved_its_own_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            choices = onboard.validate_answers(answers())
+            paths = onboard._paths(tmp)
+            store.atomic_write_json(paths["claude_json"], {"mcpServers": {
+                "codex-peer": onboard._command("claude", str(ROOT))}})
+            store.atomic_write_bytes(paths["codex_toml"], onboard._toml_block(
+                "claude-peer", onboard._command("codex", str(ROOT))).encode())
+            store.atomic_write_bytes(paths["agents"], onboard._managed_text_update(
+                paths["agents"], "instructions", f"Read {paths['shared']} before bridge work.\n"))
+            before = Path(paths["codex_toml"]).read_bytes()
+            seen, real = [], store.atomic_write_bytes
+
+            def writer(path, data, **kwargs):
+                if path == paths["agents"]:
+                    seen.append(Path(paths["codex_toml"]).read_bytes())
+                    Path(paths["claude_json"]).write_text('{"theme": "dark"}', encoding="utf-8")
+                    raise OSError("synthetic failure")
+                return real(path, data, **kwargs)
+
+            with mock.patch.object(store, "atomic_write_bytes", side_effect=writer), \
+                    self.assertRaisesRegex(OSError, "synthetic failure"):
+                onboard.uninstall(choices, str(ROOT), home=tmp, apply_changes=True)
+            self.assertNotIn(b"claude-peer", seen[0])  # It had been taken out.
+            self.assertEqual(Path(paths["codex_toml"]).read_bytes(), before)
+            self.assertEqual(Path(paths["claude_json"]).read_text(encoding="utf-8"), '{"theme": "dark"}')
+
     def test_uninstall_composes_peer_and_local_and_preserves_user_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             choices=onboard.validate_answers(answers(local_ollama={"enabled":True,"endpoint":"http://127.0.0.1:11434","model":"example:local","allow_internal":False}))

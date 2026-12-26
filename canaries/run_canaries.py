@@ -328,10 +328,15 @@ def reachability_probe(cfg: config.Config, caller: str, timeout: float,
         time.sleep(0.5)
     category = status.get("error_category")
     if status.get("status") == "complete":
-        reply = (registry.read_result(cfg, started["job_id"]) or {}).get("response") if must_answer else None
-        if must_answer and (not isinstance(reply, dict) or reply.get("status") != "answer"):
-            print("NO ANSWER (it declined or asked for more)")
-            return "no_answer"
+        if must_answer:
+            result = registry.read_result(cfg, started["job_id"])
+            reply = result.get("response") if isinstance(result, dict) else None
+            if not isinstance(reply, dict):
+                print("NO ANSWER (its reply was not saved, or cannot be read)")
+                return "no_answer"
+            if reply.get("status") != "answer":
+                print("NO ANSWER (it declined or asked for more)")
+                return "no_answer"
         print("ok")
         return None
     if category in ENVIRONMENT_FAILURES:

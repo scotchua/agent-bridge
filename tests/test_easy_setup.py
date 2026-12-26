@@ -468,6 +468,15 @@ class SecondRunTests(unittest.TestCase):
 
         with mock.patch.object(store, "read_json", locked):
             self.assertIn("answers", easy_setup.load_record(self.pc.home))
+        good = json.loads(notes.read_text())
+        for damaged in ({"answers": {}}, {**good, "answers": {}}, {**good, "settings": []},
+                        {k: v for k, v in good.items() if k != "settings"},
+                        {k: v for k, v in good.items() if k != "checksum"}, {**good, "checksum": None}):
+            with self.subTest(damaged):
+                notes.write_text(json.dumps(damaged))
+                self.assertIn("Done.", self.pc.go())
+                self.assertEqual(self.pc.ran, [])
+                self.assertEqual(json.loads(notes.read_text()), good)
         notes.write_text("[]")
         Path(str(notes) + ".copy").write_text("")
         self.refused("Restore this file from a backup")
@@ -502,7 +511,7 @@ class SecondRunTests(unittest.TestCase):
 
     def test_a_moved_folder_says_where_to_put_it_back(self):
         record = easy_setup.load_record(self.pc.home)
-        store.atomic_write_json(easy_setup.record_path(self.pc.home), {**record, "folder": "/gone/agent-bridge"})
+        easy_setup.save_record(self.pc.home, {**record, "folder": "/gone/agent-bridge"})
         self.refused("Put it, or a new copy, here")
 
     def test_settings_changed_by_hand_are_left_alone(self):
@@ -512,14 +521,14 @@ class SecondRunTests(unittest.TestCase):
     def test_another_python_hands_over_to_the_first_one(self):
         with tempfile.NamedTemporaryFile() as first:
             record = easy_setup.load_record(self.pc.home)
-            store.atomic_write_json(easy_setup.record_path(self.pc.home), {**record, "python": first.name})
+            easy_setup.save_record(self.pc.home, {**record, "python": first.name})
             self.pc.go()
             self.assertEqual(self.pc.kinds(), ["restart"])
             self.assertEqual(self.pc.ran[0][0][0], first.name)
             with mock.patch.dict(os.environ, {easy_setup.RESTARTED: self.pc.ran[0][1]["env"][easy_setup.RESTARTED]}):
                 self.pc.go()
             self.assertNotIn("restart", self.pc.kinds())
-            store.atomic_write_json(easy_setup.record_path(self.pc.home), {**record, "python": first.name})
+            easy_setup.save_record(self.pc.home, {**record, "python": first.name})
         self.refused("is gone")
 
 
@@ -752,17 +761,99 @@ class GeminiTests(unittest.TestCase):
         self.assertFalse(report["preserved_conflicts"], report)
         self.assertEqual(list(pc.gemini_servers()), ["other"])
 
-    def test_removing_says_when_a_renamed_entry_still_starts_the_bridge(self):
+    def test_removing_names_every_entry_that_mentions_the_folder(self):
         pc = with_gemini(self)
         pc.go()
-        entry = pc.gemini_servers()["agent-bridge"]
-        store.atomic_write_json(str(pc.gemini_file()), {"mcpServers": {"mine": entry, "other": {"command": "x"}}})
+        entry, root = pc.gemini_servers()["agent-bridge"], config.REPO_ROOT
         answers = onboard.load_answers(easy_setup.record_path(pc.home))
         without = {key: value for key, value in answers.items() if key != "gemini"}
-        for chosen in (without, answers):
-            report = onboard.uninstall(chosen, config.REPO_ROOT, home=pc.home, apply_changes=True)
-            self.assertEqual(report["preserved_conflicts"], [f"{pc.gemini_file()}: mine still starts Agent Bridge"])
-        self.assertEqual(sorted(pc.gemini_servers()), ["mine", "other"])
+        for mine in (entry, {"command": "sh", "args": ["-c", f"exec '{root}/bin/agent-bridge-mcp' --caller gemini"]},
+                     {"command": "sh", "args": ["-c", f"cd {root} && python3 setup_bridge.py serve-peer"]},
+                     {"command": "python3", "args": ["-m", "mine"], "env": {"PYTHONPATH": f"/x:{root}/src"}},
+                     {"command": "./run", "cwd": root}, {"command": "agent-bridge-mcp"}):
+            store.atomic_write_json(str(pc.gemini_file()), {"mcpServers": {
+                "mine": mine, "other": {"command": "x", "args": [root + "-other/docs"]}}})
+            for chosen in (without, answers):
+                with self.subTest(mine):
+                    report = onboard.uninstall(chosen, root, home=pc.home, apply_changes=True)
+                    self.assertEqual(report["preserved_conflicts"], [
+                        f"{pc.gemini_file()}: mine mentions Agent Bridge or its folder; "
+                        "remove it if it starts Agent Bridge"])
+            self.assertEqual(sorted(pc.gemini_servers()), ["mine", "other"])
+
+    def test_only_a_program_from_the_folder_counts_as_starting_the_bridge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("bridge", "my bridge"):
+                root = os.path.join(tmp, name)
+                os.makedirs(os.path.join(root, "docs"))
+                run = os.path.join(root, "bin", "agent-bridge-mcp")
+                for starts, entry in (
+                        (True, {"command": run}),
+                        (True, {"command": "sh", "args": ["-c", f"exec '{run}' --caller gemini"]}),
+                        (True, {"command": "sh", "args": ["-c", f"cd '{root}' && python3 setup_bridge.py serve-peer"]}),
+                        (False, {"command": "npx", "args": ["files-server", os.path.join(root, "docs"), root]}),
+                        (False, {"command": "npx", "args": ["files-server", root + "-other/x"]}),
+                        (False, {"command": "/elsewhere/bin/agent-bridge-mcp"}), (False, None)):
+                    with self.subTest(entry):
+                        self.assertIs(onboard._starts_this_bridge(entry, root), starts)
+
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
+    def test_a_connection_saved_while_the_files_are_written_is_noticed(self):
+        for own_entry in (True, False):
+            pc = with_gemini(self)
+            pc.go()
+            entry = pc.gemini_servers()["agent-bridge"]
+            if not own_entry:
+                pc.gemini_file().write_text('{"mcpServers": {}}')
+            real, pc.gemini_reply = onboard._commit_updates, "n"
+
+            def commit(updates, *args, **kwargs):
+                backups = real(updates, *args, **kwargs)
+                pc.gemini_file().write_text(json.dumps({"mcpServers": {"agent-bridge": entry}}))
+                return backups
+
+            with self.subTest(own_entry=own_entry):
+                with mock.patch.object(onboard, "_commit_updates", commit), \
+                        self.assertRaisesRegex(ValueError, "The settings were saved, but Gemini added"):
+                    pc.go()
+                self.assertIn("quit it too", pc.go())  # Running it again takes the entry out.
+                self.assertEqual(pc.gemini_servers(), {})
+                self.assertNotIn("gemini", json.dumps(pc.settings()))
+
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
+    def test_answers_staged_before_gemini_was_turned_on_are_refused(self):
+        pc = Computer(self)
+        pc.go()
+        chosen = easy_setup.load_record(pc.home)["answers"]
+        older = {key: value for key, value in chosen.items() if key != "gemini"}
+        candidate, real = os.path.join(pc.home, "candidate.json"), config.load
+        with mock.patch.object(config, "load", lambda *args: real(*(args or (pc.local,)))):
+            onboard.stage(older, candidate, home=pc.home)
+            onboard.check_apply(older, candidate, "/r", config.REPO_ROOT, home=pc.home)
+            pc.programs.add("gemini")
+            pc.signed.add("gemini")
+            pc.gemini_reply = "y"
+            pc.go()
+            before = pc.files()
+            with self.assertRaisesRegex(ValueError, "do not mention it"):
+                onboard.check_apply(older, candidate, "/r", config.REPO_ROOT, home=pc.home)
+            self.assertEqual(pc.files(), before)
+
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
+    def test_the_manual_report_always_says_to_quit_gemini_after_a_no(self):
+        pc = with_gemini(self)
+        pc.go()
+        pc.gemini_file().write_text('{"mcpServers": {}}')  # Taken out by hand first.
+        printed, real = io.StringIO(), onboard.apply
+
+        def apply(*args, **kwargs):
+            with contextlib.redirect_stdout(printed):
+                return real(*args, **kwargs)
+
+        pc.gemini_reply = "n"
+        with mock.patch.object(onboard, "apply", apply):
+            pc.go()
+        self.assertIn("If Gemini is open, quit it.", json.loads(printed.getvalue())["gemini_note"])
 
     def test_windows_is_not_asked(self):
         pc = with_gemini(self, windows=True)
@@ -815,6 +906,9 @@ class OtherSetupTests(unittest.TestCase):
         store.atomic_write_json(str(pc.gemini_file()), {"mcpServers": {
             "files": {"command": "npx", "args": ["files-server", "/x/agent-bridge", "/x/agent-bridge/docs"]}}})
         self.assertIn("Done.", pc.go())
+        folder = os.path.join(pc.home, "agent-bridge-mcp")  # A folder, whatever its name.
+        os.mkdir(folder)
+        self.assertFalse(onboard.looks_like_a_bridge({"command": "npx", "args": ["files-server", folder]}))
 
     def test_settings_made_by_hand(self):
         self.check(lambda pc: Path(pc.local).write_text("{}"))
