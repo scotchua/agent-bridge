@@ -98,6 +98,14 @@ class MessageStore:
             rows = db.execute('SELECT id,thread,kind,sender,created FROM messages WHERE target=? AND delivered IS NULL AND body IS NOT NULL ORDER BY id', (caller_record.session_id,)).fetchall()
         return [dict(zip(('id', 'thread', 'kind', 'sender', 'created'), row)) for row in rows]
 
+    def dropped(self, caller_record):
+        """What this session sent that ran out of time unread, for two days."""
+        self._caller(caller_record)
+        now = self.clock()
+        with database.connect(self.path) as db:
+            rows = db.execute("SELECT id,thread,target,created FROM messages WHERE sender=? AND delivered IS NULL AND body IS NULL AND reason='' AND created>? ORDER BY id DESC LIMIT 10", (caller_record.session_id, now - 3*86400)).fetchall()
+        return [dict(zip(('id', 'thread', 'target', 'created'), row)) for row in reversed(rows)]
+
     def thread(self, caller_record, thread):
         self._caller(caller_record)
         with database.connect(self.path) as db:

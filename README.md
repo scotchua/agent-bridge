@@ -140,6 +140,7 @@ portable guided commands, see [SETUP-WITH-AN-AGENT.md](docs/SETUP-WITH-AN-AGENT.
 | Agent Room (optional) | A local, loopback-only room where you approve one selected question to several assistants and read their replies together. |
 | Optional third-party providers | Hermes (installed CLI, default profile) and Grok (a local queue a Grok Bot works through two approved commands). Off unless you opt in at launch; never pre-selected in a room. |
 | Output router (optional) | Large read-only command output (logs, test runs, `git log`/`diff`) summarized by your local model before it reaches the cloud assistant; the full output stays on disk. Off by default. |
+| Session messaging (optional) | One Claude Code session on this computer can message another that is closed. The message wakes it in a contained run that can read only the folders you allow and can only reply. Works on Mac, Windows 11 and Linux, in the terminal and the desktop app (Linux: terminal). Codex sessions cannot be woken yet. Off until you set it up ([setup and limits](docs/session-messaging-setup.md)). |
 | Exchange records | Prompts, replies, job status and available model/version/effort provenance. |
 | Guided installation and removal | Staged settings, verification, backups, conflict checks and an uninstall preview. |
 
@@ -764,6 +765,7 @@ confirmation.
 | `docs/orchestration-mcp.md` | Manual advanced orchestration, local routing and external execution-worker setup. |
 | `docs/DELEGATION-GATE.md` | Host-enforced delegation-first gate, automatic routing, the audit report, and their stated limits. |
 | `docs/PEER-ROUNDS.md` | Agent Room, human-approved peer rounds, and the optional Hermes provider. |
+| `docs/session-messaging-setup.md` | Optional messages that wake a closed Claude Code session: setup, safety check, limits and removal. |
 | `docs/GROK-ROOM-SETUP.md` | The optional Grok Bot local queue and its two-command boundary. |
 | `start_chat.py` / `grok_room.py` | Agent Room launcher; the Grok Bot's queue helper. |
 | `src/agent_bridge/chat/` | Agent Room server, storage, peer rounds and the Hermes and Grok adapters. |

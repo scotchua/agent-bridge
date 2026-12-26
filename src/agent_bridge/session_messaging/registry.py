@@ -172,7 +172,9 @@ class Registry:
                 if old and (self._ended(old.provider_pid, old.provider_start) or moved(old) is True):
                     db.execute('DELETE FROM sessions WHERE provider_pid=? AND provider_start=?', (old.provider_pid, old.provider_start))
                 db.execute('INSERT INTO sessions(provider,session_id,provider_pid,hook_pid,launch_path,cwd,provider_start,ceiling,act,wake_tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)', (record.provider, record.session_id, record.provider_pid, record.hook_pid, record.launch_path, record.cwd, record.provider_start, self.providers[record.provider][0], '[]'))
-                db.execute('DELETE FROM announcements WHERE provider_pid=?', (record.provider_pid,))
+                # Only this session's own note. Another one says that a person is
+                # opening that session in this process, which still holds.
+                db.execute('DELETE FROM announcements WHERE provider_pid=? AND session_id=?', (record.provider_pid, record.session_id))
         except sqlite3.IntegrityError:
             self.audit.append('registration_refuse', digest, 'duplicate')
             return False

@@ -8,7 +8,7 @@ class PaginationTests(unittest.TestCase):
     def test_pages_and_validation(self):
         record = SimpleNamespace(session_id='s')
         rows = [{'id': i, 'sender': 'x' * 12000} for i in range(1, 13)]
-        store = SimpleNamespace(inbox=lambda record: rows, thread=lambda record, thread: rows)
+        store = SimpleNamespace(inbox=lambda record: rows, dropped=lambda record: [], thread=lambda record, thread: rows)
         available = tools(messages=store, resolver=lambda: record)
         for name, extra in [('read_session_inbox', {}), ('read_session_thread', {'thread': 't'})]:
             handler = available[name]['handler']
