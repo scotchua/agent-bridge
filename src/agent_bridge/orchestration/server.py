@@ -26,16 +26,13 @@ SERVER_VERSION = "0.2.0"
 MAX_FRAME_CHARS = 2 * 1024 * 1024
 INSTRUCTIONS = (
     "Durable work orchestration and local mechanical processing. This is separate "
-    "from peer consultation. Route mechanical work, client-derived included, through "
-    "work_checkpoint and work_route_local with its true classification; the on-device "
+    "from peer consultation. If the gate asks for a local digest, make the one call it "
+    "names. Otherwise use the local model only when the user asks for local work, through "
+    "work_checkpoint and work_route_local with "
+    "the true classification: {log_triage}summarize for a short factual summary. The on-device "
     "lane accepts client_derived. Peer and execution routes refuse client-derived input "
     "unless the operator enables their matching client_derived_routes setting. "
-    "Coordinator chores default to local even when short: {log_triage}"
-    "summarize for execution receipts, Codex last messages, and short PR/commit/checkpoint "
-    "drafts from diff stats and bullet facts. Use work_checkpoint/work_route_local; "
-    "backend contracts and opt-ins still apply. If doing a chore in cloud, record "
-    "work_chore_waiver with its checkpoint and a fixed reason. Missing dispositions "
-    "appear in local-status --work-split. Local drafts require review; silent cloud fallback is refused."
+    "Local drafts require review; silent cloud fallback is refused."
 )
 
 

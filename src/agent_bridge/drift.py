@@ -1395,7 +1395,7 @@ def run_gemma_check(config_path: str, *, home: str | None = None) -> dict[str, A
         except OSError as exc:
             return {"ok": False, "reason": "diagnostic_receipt_store_unavailable", "errno": exc.errno}
         evidence["receipt_directory"] = receipts
-        result = gemma_child.invoke({"job_id": "drift-synthetic", "task_type": "summarize", "input": GEMMA_CHECK_TEXT, "params": {"instruction": ""}}, delegate=str(cfg.gemma_delegate_executable), python=str(cfg.gemma_python_executable), receipt_root=receipts, receipt_validator=str(cfg.gemma_receipt_validator_executable), model_digest=str(cfg.gemma_model_digest), delegate_sha256=delegate_hash, validator_sha256=validator_hash, timeout=cfg.gemma_timeout_seconds)
+        result = gemma_child.invoke({"job_id": "drift-synthetic", "task_type": "summarize", "input": GEMMA_CHECK_TEXT, "params": {"instruction": ""}}, delegate=str(cfg.gemma_delegate_executable), python=str(cfg.gemma_python_executable), receipt_root=receipts, receipt_validator=str(cfg.gemma_receipt_validator_executable), model_digest=str(cfg.gemma_model_digest), delegate_sha256=delegate_hash, validator_sha256=validator_hash, timeout=cfg.gemma_timeout_seconds, thinking=cfg.local_model_thinking)
         return {"ok": True, "receipt_id": result.get("invocation_id"), **evidence}
     except Exception as exc:
         return {"ok": False, "reason": str(exc) or type(exc).__name__, **evidence}

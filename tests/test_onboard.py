@@ -42,7 +42,7 @@ class OnboardingTests(unittest.TestCase):
         """A rule to follow, not a claim that a hook enforces it: by default none does."""
         text = onboard._shared_instructions(answers())
         self.assertIn("Exact tools first: grep, rg, head, tail, and bounded reads.", text)
-        self.assertIn("get a local digest with work_digest_file before you read it whole", text)
+        self.assertNotIn("before you read it whole", text)
         self.assertIn("If a hook refuses the read, answer with the one call it names.", text)
         self.assertIn("work_route_local", text)
         self.assertIn("None of this is enforcement.", text)
