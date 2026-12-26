@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
+import io
 import json
 import os
 import shutil
@@ -1118,6 +1120,19 @@ class QueueIntegrationTests(unittest.TestCase):
         self.assertEqual(terminal["job_id"], job["job_id"])
         self.assertEqual(terminal["status"], "complete")
         self.assertEqual(terminal["result"]["provider"], "gemma_certified")
+
+    def test_the_child_uses_the_level_a_waiting_job_was_asked_for(self):
+        for sent, setting, used in (({}, "low", "low"), ({"thinking": "high"}, "low", "high"),
+                                    ({"thinking": None}, "low", None), ({"thinking": "low"}, None, "low")):
+            payload = {"task_type": "summarize", "input": "x", "params": {}, "job_id": "job-1", **sent}
+            argv = self.command()[2:] + (["--thinking", setting] if setting else [])
+            with self.subTest(sent=sent, setting=setting), \
+                    mock.patch.object(gemma_child, "invoke", return_value={}) as invoke, \
+                    mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(gemma_child.main(argv), 0)
+            self.assertEqual(invoke.call_args.kwargs["thinking"], used)
+            self.assertNotIn("thinking", invoke.call_args.args[0])
 
     def test_log_triage_bad_output_fails_job_with_fixed_reason(self):
         (self.fx["install"] / "triage_output.txt").write_text(

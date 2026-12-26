@@ -483,6 +483,16 @@ class LocalQueue:
             db.execute("""CREATE TABLE IF NOT EXISTS executor_lock (
                 name TEXT PRIMARY KEY, owner TEXT NOT NULL, lease_until REAL NOT NULL)""")
 
+    def _level_keys(self, normalized: str) -> dict[str | None, str]:
+        """This work's key at each thinking level.
+
+        The same work at another level is new work. With no level set the key
+        is unchanged, so earlier results are still found.
+        """
+        return {level: hashlib.sha256(
+            (normalized if level is None else f"{normalized}\nthinking={level}").encode("utf-8")).hexdigest()
+                for level in {None, self.thinking, *THINKING_LEVELS}}
+
     @staticmethod
     def _normalized(value: Any) -> str:
         return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
@@ -620,11 +630,7 @@ class LocalQueue:
         if (self.backend_id == "gemma_certified" and task_type in {"summarize", "classify", "log_triage"}
                 and len(normalized.encode("utf-8")) > QueueCaps().max_input_bytes):
             raise AdmissionError("input_too_large")
-        # The same work at another thinking level is new work. With no level set
-        # the key is unchanged, so earlier results are still found.
-        keys = {level: hashlib.sha256(
-            (normalized if level is None else f"{normalized}\nthinking={level}").encode("utf-8")).hexdigest()
-                for level in {None, self.thinking, *THINKING_LEVELS}}
+        keys = self._level_keys(normalized)
         content_key = keys[self.thinking]
         idem = idempotency_key or content_key
         if not isinstance(idem, str) or not idem or len(idem) > 256:
@@ -955,6 +961,16 @@ class LocalQueue:
                 return self._fail_unreadable_payload(row["job_id"])
             payload = {"task_type": row["task_type"], "input": input_value,
                        "params": params, "job_id": row["job_id"]}
+            if self.backend_id == "gemma_certified":
+                # A job runs at the level it was asked for, even when the setting
+                # changed while it waited. Its key says which level that was.
+                keys = self._level_keys(self._normalized({
+                    "task_type": row["task_type"], "input": input_value, "params": params,
+                    "priority": row["priority"], "classification": row["classification"],
+                    "caller": row["caller"], "purpose": row["purpose"]}))
+                level = next((name for name, key in keys.items() if key == row["content_key"]), self.thinking)
+                if level != self.thinking:
+                    payload["thinking"] = level
             renewer = threading.Thread(target=self._renew_lease_while_running,
                                        args=(row["job_id"], owner, stop_renewal), daemon=True)
             renewer.start()

@@ -260,6 +260,9 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
     }, ["item_id", "stage", "owner_id", "expected_revision"])
     status = _schema(identity, ["item_id", "stage"])
     empty = _schema({}, [])
+    # Asking again after the thinking level changed is new work, not a repeat.
+    level = getattr(queue, "thinking", None)
+    at_level = f":thinking={level}" if level else ""
 
     def route_local(args: dict[str, Any]) -> dict[str, Any]:
         # This call retires no dispatch intent, and cannot: it carries no
@@ -318,7 +321,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     task_id=task_id, task_type=merged.get("task_type"),
                     classification=merged.get("classification"), caller=caller,
                     input_bytes=input_bytes, nonblank_lines=nonblank, risk_flags=flags,
-                    idempotency_key=caller_idempotency_key or task_id)
+                    idempotency_key=caller_idempotency_key or task_id + at_level)
             except (AdmissionError, TypeError, ValueError) as exc:
                 return {"ok": False, "error": str(exc) or type(exc).__name__}
             merged["checkpoint_id"] = checkpoint["checkpoint_id"]
@@ -445,7 +448,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         # operator-owned, but retaining it here keeps any future digest task
         # template from silently sharing an unrelated result.
         instruction_sha256 = hashlib.sha256(instruction.encode("utf-8")).hexdigest()
-        idem = idempotency_key or f"digest:{caller}:{task_type}:{window_sha256}:{instruction_sha256}"
+        idem = idempotency_key or f"digest:{caller}:{task_type}:{window_sha256}:{instruction_sha256}{at_level}"
         # Every purpose="work" call requires a checkpoint now. This mints
         # and consumes its own, keyed by the same deterministic identity
         # (``idem``) already derived above from the window and instruction
@@ -567,7 +570,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         else:
             params, task_input = {}, text
         nonblank = sum(1 for line in task_input.splitlines() if line.strip())
-        idem = f"{task_type}:{caller}:{preflight_sha}"
+        idem = f"{task_type}:{caller}:{preflight_sha}{at_level}"
         try:
             checkpoint = intake.checkpoint(task_id=idem, task_type=task_type,
                 classification=repo_policy.classification, caller=caller,

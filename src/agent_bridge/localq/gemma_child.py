@@ -737,13 +737,15 @@ def main(argv: list[str] | None = None) -> int:
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict):
             raise ValueError("payload_invalid")
+        # Present only when the job was asked for at another level than the current one.
+        thinking = payload.pop("thinking", args.thinking)
         result = invoke(
             payload, delegate=args.delegate, python=args.python,
             receipt_root=args.receipt_root,
             receipt_validator=args.receipt_validator,
             delegate_sha256=args.delegate_sha256,
             validator_sha256=args.validator_sha256,
-            model_digest=args.model_digest, timeout=args.timeout, thinking=args.thinking)
+            model_digest=args.model_digest, timeout=args.timeout, thinking=thinking)
         print(json.dumps(result, ensure_ascii=True))
         return 0
     except Exception as exc:  # parent consumes only fixed adapter reasons

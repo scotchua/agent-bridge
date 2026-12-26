@@ -85,7 +85,8 @@ class Service:
         recorded_at = time.time()
         self._last_loop_error = {"code": LOOP_ERROR_CODE, "recorded_at": recorded_at}
         atomic_state(self.state_path, {"version": 1, "updated_at": recorded_at,
-                                       "backend_id": self.backend_id, "last_result": None,
+                                       "backend_id": self.backend_id, "thinking": self.queue.thinking,
+                                       "last_result": None,
                                        "loop_error": self._last_loop_error})
 
     @classmethod
@@ -134,6 +135,7 @@ class Service:
         if hold is None or client_only:
             result = self.queue.run_once("localq-service", skip_client_derived=client_only)
         state = {"version": 1, "updated_at": time.time(), "backend_id": self.backend_id,
+                 "thinking": self.queue.thinking,
                  "last_result": result,
                  "queue": {**self.queue.state_report(), "dependency_hold": (
                      {"dependency": hold, "client_derived_only": client_only} if hold else None)},

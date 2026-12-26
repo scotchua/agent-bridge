@@ -116,6 +116,26 @@ class LocalQueueTests(unittest.TestCase):
         with self.assertRaisesRegex(AdmissionError, "idempotency_key_conflict"):
             self.submit(idempotency_key="key-low", input="other")
 
+    def test_a_waiting_job_runs_at_the_level_it_was_asked_for(self):
+        def queue(level):
+            return LocalQueue(self.temp.name, sampler=self.sampler, backend=self.backend, caps=self.caps,
+                              clock=self.clock, thinking=level, backend_id="gemma_certified")
+
+        for asked, now in (("low", "high"), (None, "low"), ("medium", None), ("low", "low")):
+            self.queue = queue(asked)
+            text = f"asked {asked}, now {now}"
+            job = self.submit(input=text, params={})["job_id"]
+            self.queue = queue(now)
+            self.assertEqual(self.queue.run_once("runner")["job_id"], job)
+            sent = self.backend.calls[-1]
+            self.assertEqual(sent.get("thinking", now), asked)
+            self.assertEqual("thinking" in sent, asked != now)
+            if asked != now:
+                self.assertNotEqual(self.submit(input=text, params={})["job_id"], job)
+                self.assertEqual(self.queue.run_once("runner")["status"], "complete")
+            self.queue = queue(asked)
+            self.assertEqual(self.submit(input=text, params={})["job_id"], job)
+
     def test_thinking_failures_keep_their_reason(self):
         for reason in ("local_model_thinking_unavailable", "local_model_thinking_ignored"):
             for detail in (reason, "classify_failed:" + reason, "extract_document_0_failed:" + reason):

@@ -755,6 +755,21 @@ class ReadinessTests(unittest.TestCase):
         result = self._readiness(self._enabled_policy())
         self.assertEqual(result.code, "executor_not_running")
 
+    def test_a_measurement_counts_only_at_its_own_thinking_level(self):
+        for measured, running, ready in ((None, None, True), ("low", "low", True), (None, "high", False),
+                                         ("low", "high", False), ("low", None, False)):
+            with self.subTest(measured=measured, running=running):
+                self._write_calibration()
+                self._write_heartbeat()
+                for path, level in ((localfirst.calibration_path(str(self.state)), measured),
+                                    (localfirst.heartbeat_path(str(self.local_queue)), running)):
+                    store.atomic_write_json(path, {**store.read_json(path), **({"thinking": level} if level else {})})
+                result = self._readiness(self._enabled_policy())
+                self.assertEqual(result.ready, ready, result)
+                if not ready:
+                    self.assertEqual(result.code, "calibration_worker_changed")
+                    self.assertIn("thinking level", result.reason)
+
     def test_resource_deferred_dict_shape(self):
         self._write_calibration()
         self._write_heartbeat(verdict="deferred_dict")
