@@ -320,6 +320,12 @@ class Provider:
     available: object = lambda: True
 
 
+@dataclass(frozen=True)
+class Asked:
+    chain: list  # the processes from the caller to its session's
+    session_id: str | None  # by the provider's own record; None when it has none
+
+
 def bind_permissions_plan(path, socket_group=None):
     # S1R-1 (Scott, 2026-12-19, narrowed scope): S1 runs the broker as the
     # same account as the sessions it serves (macOS). A separate service
@@ -581,7 +587,10 @@ class IdentityBroker:
         try:
             self.registry.announce(Announcement(name, session_id, process.pid, hook_pid, process.start, self.clock()))
         finally:
-            self._probe_wake(name, process, session_id)
+            # Whoever opened it may have left meanwhile; then a later wake stays.
+            now = self.processes.get(process.pid)
+            if now is not None and now.start == process.start:
+                self._probe_wake(name, process, session_id)
             self._last_lease = self._last_lease or leased
 
     def _confirm(self, name, chain):
@@ -624,20 +633,20 @@ class IdentityBroker:
         self.registry.register(record, verified_mode=(name, mode), replaces=old if same else None,
                                moved=self._moved)
 
-    def _sign_up_late(self, caller_pid, asked=()):
+    def _sign_up_late(self, caller_pid, asked=None):
         """Register a session whose start hook never got through, such as one
         opened before messaging was on or while many opened at once. The same
         checks apply: the provider's record must name this very process."""
         with self.lock:
             chain = list(self._chain(caller_pid))
-            if chain[:len(asked)] != list(asked):
+            if asked and chain[:len(asked.chain)] != asked.chain:
                 return None
             for index, process in enumerate(chain):
                 name = self._provider(process)
                 if name is None:
                     continue
                 session_id = self._session_of(self.providers[name], process) if name else None
-                if session_id is None:
+                if session_id is None or (asked and session_id != asked.session_id):
                     return None
                 self._probe_wake(name, process, session_id)
                 self._enter(name, chain[index:], session_id, caller_pid)
@@ -788,11 +797,11 @@ class IdentityBroker:
             exempt = False
         return None if exempt else reason
 
-    def identity(self, caller_pid, asked=()):
-        """The caller's row. ``asked`` is the chain a request was judged by, up
-        to its session's process: another one now gets nothing."""
+    def identity(self, caller_pid, asked=None):
+        """The caller's row. ``asked`` is who made a request that has taken a
+        while: other processes, or another session in the same one, get nothing."""
         chain = list(self._chain(caller_pid))
-        if chain[:len(asked)] != list(asked):
+        if asked and chain[:len(asked.chain)] != asked.chain:
             return None
         for index, process in enumerate(chain):
             name = self._provider(process)
@@ -806,6 +815,8 @@ class IdentityBroker:
                     pass  # the checks below still refuse a stale row
                 record = self.registry.lookup_caller(process.pid)
                 if not (record and record.provider == name and record.provider_start == process.start):
+                    return None
+                if asked and self.providers[name].session_of is not None and record.session_id != asked.session_id:
                     return None
                 # Security: re-confirm the process binding on every use, so a
                 # record stored under an older or weaker check is not trusted.
@@ -836,21 +847,24 @@ class IdentityBroker:
         return chain
 
     def _look_first(self, caller_pid):
-        """The slow look for a caller. Returns who asked: the processes from the
-        caller to its session's, as they were before the look."""
+        """The slow look for a caller. Returns who asked, as it was before the
+        look, or None for a caller that is gone."""
         chain = self._up_to_provider(caller_pid)
-        name = self._provider(chain[-1]) if chain else None
+        if not chain:
+            return None
+        name = self._provider(chain[-1])
         if not name:
-            return chain
+            return Asked(chain, None)
+        provider = self.providers[name]
+        session_id = self._session_of(provider, chain[-1])
         with self.lock:
             # A person has this session open, so its wake gives way now, unless
             # the session closed while this waited for the lock.
-            if self._up_to_provider(caller_pid) == chain:
-                session_id = self._session_of(self.providers[name], chain[-1])
-                if session_id is not None:
-                    self._probe_wake(name, chain[-1], session_id)
+            if (session_id is not None and self._up_to_provider(caller_pid) == chain
+                    and self._session_of(provider, chain[-1]) == session_id):
+                self._probe_wake(name, chain[-1], session_id)
         self._look(chain[-1].executable)
-        return chain
+        return Asked(chain, session_id)
 
     def _open_now(self, target_session):
         """'open', 'closed' or 'unknown', for telling a sender. Grants nothing."""
@@ -913,7 +927,7 @@ class IdentityBroker:
             ok, leased = self._start(pid, request.get('session_id'))
             # Reported only from this call's verified lease probe.
             return {'ok': ok, 'wake_running': True} if leased else {'ok': ok}
-        asked = self._look_first(pid) if action == 'register_session' else ()
+        asked = self._look_first(pid) if action == 'register_session' else None
         if action == 'register_session' and not asked:
             return {'ok': False}  # whoever asked is gone
         record = self.identity(pid, asked) if asked else self.identity(pid)

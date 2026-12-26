@@ -353,6 +353,49 @@ class BuiltBrokerTests(TemporaryHome):
                     self.assertFalse(self.broker.dispatch(11, {'action': 'register_session'}).get('session_id') == 'other')
                 self.assertIsNone(self.broker.registry.lookup_session('other'))
 
+    def test_a_late_sign_up_is_never_for_the_chat_switched_to(self):
+        """The same Claude moves on to another chat before or after each step."""
+        request = {'action': 'register_session', 'arguments': {'label': 'first'}}
+        for hooked in (False, True):
+            for step in ('lock', '_look', '_look_first', 'identity', '_sign_up_late'):
+                with self.subTest(step, hooked=hooked):
+                    with contextlib.closing(sqlite3.connect(self.broker.registry.path)) as db, db:
+                        db.execute('DELETE FROM sessions')
+                    self.claude(10, 'target')
+                    broker, moved = self.broker, []
+
+                    def move():
+                        if not moved:
+                            moved.append(1)
+                            self.write(10, 'other')
+                            if hooked:
+                                self.assertTrue(broker.start_hook(11, 'other'))
+
+                    class Waits:
+                        def __enter__(_):
+                            broker.lock = lock
+                            move()
+                            return lock.__enter__()
+
+                        def __exit__(_, *args):
+                            return lock.__exit__(*args)
+                    lock = broker.lock
+                    if step == 'lock':
+                        broker.lock = Waits()
+                        answer = broker.dispatch(11, request)
+                    else:
+                        original = getattr(broker, step)
+
+                        def then_moves(*args, **kwargs):
+                            result = original(*args, **kwargs)
+                            move()
+                            return result
+                        with patch.object(broker, step, then_moves):
+                            answer = broker.dispatch(11, request)
+                    self.assertTrue(moved)
+                    self.assertNotEqual(answer.get('session_id'), 'other')
+                    self.assertFalse(broker.registry.is_opted_in('other'))
+
     def test_a_session_that_closed_meanwhile_cancels_nothing(self):
         self.claude(10, 'target')
         cancelled, broker = [], self.broker
@@ -933,6 +976,19 @@ class ResumeAnnouncementTests(TemporaryHome):
         with patch.object(self.broker.registry, 'announce', lambda note: (running.__setitem__(0, 'second'), announce(note))):
             self.assertEqual(self.resume(), {'ok': False, 'wake_running': True})
         self.assertEqual(stopped, ['first', 'second'])
+
+    def test_a_later_wake_stays_when_whoever_opened_the_chat_has_left(self):
+        announce, running, stopped = self.broker.registry.announce, ['first'], []
+        self.broker.wake_lease = lambda session: bool(running)
+        self.broker.cancel_sink = lambda session: stopped.append(running[0])
+
+        def slow(note):
+            running[0] = 'second'
+            del self.host[20]
+            return announce(note)
+        with patch.object(self.broker.registry, 'announce', slow):
+            self.assertFalse(self.hook(20, 'target'))
+        self.assertEqual(stopped, ['first'])
 
     def test_repeated_hook_confirms(self):
         self.resume()
