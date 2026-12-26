@@ -35,6 +35,7 @@ def main(argv: list[str] | None = None) -> int:
         from agent_bridge import easy_setup
         return easy_setup.main(rest)
     if command == "connections":
+        sys.dont_write_bytecode = True  # It only looks, so it leaves nothing behind here either.
         from agent_bridge import connections
         return connections.main(rest)
     if command == "setup":

@@ -1012,7 +1012,7 @@ def _looks_managed_command(value: Any) -> bool:
         return False
     args = value["args"]
     return any(isinstance(item, str) and os.path.basename(item) == "setup_bridge.py" for item in args) and any(
-        item in {"serve-peer", "serve-local", "serve-orchestration"} for item in args)
+        item in ("serve-peer", "serve-local", "serve-orchestration") for item in args)
 
 
 #: The programs that start a bridge connection, in any copy of this project.

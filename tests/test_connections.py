@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -72,6 +73,56 @@ class ConnectionsTests(unittest.TestCase):
                 self.assertIn(f"The list for {program} can't be read.", text)
                 self.assertNotIn("hidden", text)
                 self.write(key, before)
+
+    def test_a_list_that_is_there_but_cannot_be_opened_is_not_shown_as_empty(self):
+        self.fill()
+        real = open
+
+        def refused(path, *args, **kwargs):
+            if path == self.paths["codex_toml"]:
+                raise PermissionError(13, "refused", path)
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(connections, "open", refused, create=True):
+            self.assertIsNone(connections.found(self.home)["Codex"])
+
+    def test_an_empty_file_is_a_list_only_for_gemini(self):
+        for key in ("desktop_json", "gemini_json", "codex_toml"):
+            self.write(key, " \n")
+        self.assertEqual(connections.found(self.home), {"Claude": None, "Codex": {}, "Gemini": {}})
+        text = connections.report(connections.found(self.home))
+        self.assertTrue(text.startswith("The list for Claude can't be read."), text)
+        self.assertNotIn("No connections found", text)
+
+    def test_an_odd_entry_is_shown_by_name(self):
+        self.write("gemini_json", {"mcpServers": {"odd": {"args": ["setup_bridge.py", {}, []]}, "none": None}})
+        self.assertEqual(connections.found(self.home)["Gemini"], {"odd": "yes", "none": "yes"})
+
+    def test_something_else_with_the_bridges_name_is_its_own_row(self):
+        self.write("codex_toml", '[mcp_servers."Agent Bridge"]\ncommand = "x"\n[mcp_servers.claude-peer]\n'
+                                 f'command = "python3"\nenabled = false\nargs = {json.dumps(BRIDGE["args"])}\n')
+        self.assertEqual(connections.found(self.home)["Codex"], {connections.OTHER: "yes", "Agent Bridge": "off"})
+
+    def test_a_name_the_output_cannot_show_does_not_stop_it(self):
+        self.write("gemini_json", {"mcpServers": {"\u5de5\u5177": {}, "notes": {}}})
+        raw = io.BytesIO()
+        narrow = io.TextIOWrapper(raw, encoding="cp1252", write_through=True)
+        with mock.patch.object(connections.os.path, "expanduser", return_value=self.home), \
+                contextlib.redirect_stdout(narrow):
+            self.assertEqual(connections.main([]), 0)
+        self.assertIn(b"??", raw.getvalue())
+        self.assertIn(b"notes", raw.getvalue())
+
+    def test_it_leaves_no_files_beside_the_program(self):
+        cache = Path(self.home, "cache")
+        environment = {**os.environ, "PYTHONPYCACHEPREFIX": str(cache), "HOME": self.home, "USERPROFILE": self.home}
+        environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        for words in ([], ["--help"]):
+            subprocess.run([sys.executable, str(ROOT / "setup_bridge.py"), "connections", *words],
+                           env=environment, check=True, capture_output=True, timeout=120)
+        # Python itself may keep copies of its own library; none may come from this program.
+        self.assertEqual([path for path in cache.rglob("*.pyc")
+                          if "agent_bridge" in path.parts or path.name.startswith("setup_bridge.")], [])
 
     def test_nothing_installed_and_odd_names(self):
         self.assertTrue(connections.report(connections.found(self.home)).startswith("No connections found."))

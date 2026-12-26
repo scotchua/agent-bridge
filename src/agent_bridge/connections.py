@@ -5,21 +5,29 @@ because an entry can hold a password or a key.
 """
 from __future__ import annotations
 
+import json
 import os
+import sys
 import tomllib
 from typing import Any
 
-from . import onboard, store
+from . import onboard
 
 CANNOT_READ = "can't read"
 BRIDGE = "Agent Bridge"
+#: Something else that somebody gave the bridge's name.
+OTHER = "Agent Bridge (something else by that name)"
 
 
-def _entries(path: str, key: str) -> dict[str, Any]:
-    text = onboard._read_text(path)
-    if not text.strip():
+def _entries(path: str, key: str, *, may_be_empty: bool = False) -> dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8-sig") as source:
+            text = source.read()
+    except FileNotFoundError:
+        return {}  # Any other problem means the list is there but can't be read.
+    if may_be_empty and not text.strip():
         return {}
-    raw = tomllib.loads(text) if path.endswith(".toml") else store.read_json(path)
+    raw = tomllib.loads(text) if path.endswith(".toml") else json.loads(text)
     servers = raw.get(key, {}) if isinstance(raw, dict) else None
     if not isinstance(servers, dict):
         raise ValueError("not a list of connections")
@@ -42,9 +50,10 @@ def found(home: str) -> dict[str, dict[str, str] | None]:
         names: dict[str, str] | None = {}
         try:
             for path, key in files:
-                for name, entry in _entries(path, key).items():
+                # Gemini starts out with an empty file.
+                for name, entry in _entries(path, key, may_be_empty=program == "Gemini").items():
                     # The bridge goes by another name in each program.
-                    shown = BRIDGE if onboard.looks_like_a_bridge(entry) else name
+                    shown = BRIDGE if onboard.looks_like_a_bridge(entry) else OTHER if name == BRIDGE else name
                     if names.get(shown) != "yes":
                         names[shown] = _state(entry)
         except (OSError, ValueError, RecursionError):
@@ -61,11 +70,11 @@ def report(lists: dict[str, dict[str, str] | None]) -> str:
                      *(CANNOT_READ if each is None else each.get(name, "-") for each in lists.values())])
     widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
     lines = ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows]
-    if not names:
-        lines = ["No connections found."]
     unread = [program for program, each in lists.items() if each is None]
+    if not names:
+        lines = [] if unread else ["No connections found."]
     if unread:
-        lines += ["", f"The list for {' and '.join(unread)} can't be read. Open that program and check its settings."]
+        lines += [""] * bool(lines) + [f"The list for {' and '.join(unread)} can't be read. Open that program and check its settings."]
     lines += ["", "Not shown: connections that belong to one project, come with a plugin,",
               "or were added to your Claude account on claude.ai."]
     return "\n".join(lines)
@@ -76,5 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         print("usage: setup_bridge.py connections")
         return 0 if argv[0] in {"-h", "--help"} else 2
     lists = found(os.path.expanduser("~"))
-    print(report(lists))
+    # A name can hold letters this window or file can't show.
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(report(lists).encode(encoding, "replace").decode(encoding))
     return 1 if None in lists.values() else 0
