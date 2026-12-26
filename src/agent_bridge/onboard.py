@@ -334,7 +334,7 @@ def questionnaire(ask: Callable[[str], str] = input) -> dict[str, Any]:
 
 def load_answers(path: str) -> dict[str, Any]:
     raw = store.read_json(path)
-    if isinstance(raw, dict) and set(raw) == {"answers", "folder", "python", "settings"}:
+    if isinstance(raw, dict) and set(raw) == {"answers", "checksum", "folder", "python", "settings"}:
         raw = raw["answers"]  # The guided setup's own notes.
     return validate_answers(raw)
 
@@ -758,8 +758,14 @@ def _backup(path: str) -> str | None:
 
 
 def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None],
-                    *, shared_paths: frozenset[str] = frozenset()) -> list[str]:
-    """Write every update atomically.
+                    *, shared_paths: frozenset[str] = frozenset(),
+                    keep_earlier: bool = False) -> list[str]:
+    """Write every update atomically, or put back what was written.
+
+    A file another program changed since is left as it is. The others are put
+    back, unless ``keep_earlier``: then everything written before that file
+    stays too, because it may depend on it. Setup needs that: a registration it
+    cannot take back must keep the privacy choices it runs under.
 
     ``shared_paths`` names files this project does not own -- pre-existing
     config another tool (Claude Code, Codex) created and manages, such as
@@ -788,9 +794,9 @@ def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None
             if current == originals[path]:
                 continue
             if current != updates[path]:
-                # Another program changed it since, so it stays. So does everything
-                # written before it, such as the privacy choices it runs under.
-                break
+                if keep_earlier:
+                    break
+                continue
             if originals[path] is None:
                 os.unlink(path)
             else:
@@ -1322,7 +1328,7 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     # stopping halfway never leaves it running with the shipped defaults.
     first = [path for path in (active_path, paths["operator_settings"]) if path in updates]
     updates = {path: updates[path] for path in [*first, *(p for p in updates if p not in first)]}
-    backups = _commit_updates(updates, originals, shared_paths=_host_owned_paths(paths))
+    backups = _commit_updates(updates, originals, shared_paths=_host_owned_paths(paths), keep_earlier=True)
     delegation_report = None
     if delegation_choice["enabled"]:
         assert delegation_status is not None
