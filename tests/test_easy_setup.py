@@ -188,6 +188,18 @@ class FirstRunTests(unittest.TestCase):
             pc.go()
         self.assertEqual(pc.ran, [])
 
+    def test_the_question_counts_what_the_check_will_ask(self):
+        for services, questions, words in ((("claude", "codex"), "12 short", "plans and takes a few"),
+                                           (("claude", "codex", "gemini"), "36 short", "your Gemini sign-in")):
+            asked = []
+            with mock.patch.object(config, "load_effective"), \
+                    mock.patch.object(setup_cmd, "_configured_versions", return_value=dict.fromkeys(services)), \
+                    mock.patch.object(setup_cmd, "validate_promotion", side_effect=ValueError), \
+                    mock.patch.object(store, "read_json"), self.assertRaises(easy_setup.Stop):
+                easy_setup.live_check("c", "r", False, lambda text: asked.append(text) or "n", None)
+            self.assertIn(questions, asked[0])
+            self.assertIn(words, asked[0])
+
     def test_failed_install_stops_before_sign_in(self):
         pc = Computer(self, programs=(), windows=True)
         pc.installs = False

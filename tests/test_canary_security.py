@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
@@ -111,6 +112,22 @@ class CanarySecurityTests(unittest.TestCase):
         counts = setup_cmd.canary_minimums(setup_cmd.SHORT_CANARY_PROFILE, 2)
         self.assertEqual(sum(counts[name] for name in (
             'reachability_probes', 'one_turn_calls', 'three_turn_calls', 'schema_pressure_calls')), 12)
+
+    def test_short_check_needs_an_answer_to_the_first_question(self):
+        for final, wanted in (({"status": "complete"}, None),
+                              ({"status": "failed", "error_category": "peer_timeout"}, "peer_timeout"),
+                              ({"status": "running"}, "no_answer")):
+            with mock.patch.object(canaries.broker, "resolve_peer", return_value="codex"), \
+                    mock.patch.object(canaries.broker, "start", return_value={"job_id": "x"}), \
+                    mock.patch.object(canaries.registry, "reconcile", return_value=final), \
+                    mock.patch.object(canaries, "now", side_effect=[0, 0, 999]), \
+                    mock.patch.object(canaries.time, "sleep"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(canaries.reachability_probe(None, "claude", 10, peer="codex", must_answer=True),
+                                 wanted)
+        with self.assertRaises(ValueError):
+            setup_cmd.validate_canary_evidence({**self.short(), 'blocked': {'claude->codex': 'peer_timeout'}},
+                                               accept_short=True)
 
     def test_short_check_counts_only_where_it_is_accepted(self):
         setup_cmd.validate_canary_evidence(self.short(), accept_short=True)

@@ -196,8 +196,14 @@ def live_check(candidate_path: str, results_path: str, already_on: bool, ask: Ca
     if passed():
         print("The live check already passed.")
         return
-    if not yes("\nLast step: a live check with 12 short made-up questions. It uses your Claude and "
-               "Codex plans and takes a few minutes.\nRun it, then turn the bridge on?", ask):
+    peers = list(setup_cmd._configured_versions(candidate))  # What the check itself will ask.
+    counts = setup_cmd.canary_minimums(setup_cmd.SHORT_CANARY_PROFILE, len(peers) * (len(peers) - 1))
+    questions = sum(counts[kind] for kind in ("reachability_probes", "one_turn_calls",
+                                              "three_turn_calls", "schema_pressure_calls"))
+    uses = ("your Claude and Codex plans and your Gemini sign-in, and takes several minutes"
+            if "gemini" in peers else "your Claude and Codex plans and takes a few minutes")
+    if not yes(f"\nLast step: a live check with {questions} short made-up questions. It uses {uses}.\n"
+               "Run it, then turn the bridge on?", ask):
         raise Stop(f"{state} Run this again to finish.")
     run([sys.executable, os.path.join(config.REPO_ROOT, "canaries", "run_canaries.py"),
          "--config", candidate_path, "--direction", "both", "--short", "--out", results_path], check=False)
