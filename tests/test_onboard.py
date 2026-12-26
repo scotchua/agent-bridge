@@ -1,6 +1,8 @@
 """Offline tests for portable onboarding; all home paths are throwaways."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -221,6 +223,35 @@ class HardeningTests(unittest.TestCase):
                                             keep_earlier=keep_earlier)
                 self.assertEqual([Path(path).read_bytes() for path in paths],
                                  [first, b"edited by its own program", b"old", b"old"])
+
+    def test_undo_puts_back_the_others_when_one_file_cannot_be_opened(self):
+        for keep_earlier, first in ((False, b"old"), (True, b"new")):
+            with self.subTest(keep_earlier=keep_earlier), tempfile.TemporaryDirectory() as tmp:
+                paths = [os.path.join(tmp, name) for name in ("first", "locked", "third", "fails")]
+                for path in paths:
+                    Path(path).write_bytes(b"old")
+                write, read, locked = store.atomic_write_bytes, onboard._bytes, []
+
+                def writer(path, data, **kwargs):
+                    if path == paths[3] and data == b"new":
+                        locked.append(paths[1])
+                        raise OSError("the first problem")
+                    return write(path, data, **kwargs)
+
+                def reader(path):
+                    if path in locked:
+                        raise PermissionError("the second problem")
+                    return read(path)
+
+                said = io.StringIO()
+                with mock.patch.object(store, "atomic_write_bytes", side_effect=writer), \
+                        mock.patch.object(onboard, "_bytes", side_effect=reader), \
+                        contextlib.redirect_stderr(said), self.assertRaisesRegex(OSError, "the first problem"):
+                    onboard._commit_updates(dict.fromkeys(paths, b"new"), dict.fromkeys(paths, b"old"),
+                                            keep_earlier=keep_earlier)
+                self.assertEqual([Path(path).read_bytes() for path in paths], [first, b"new", b"old", b"old"])
+                self.assertIn(paths[1], said.getvalue())
+                self.assertNotIn(paths[2], said.getvalue())
 
     def test_a_failed_uninstall_reconnects_codex_when_claude_saved_its_own_file(self):
         with tempfile.TemporaryDirectory() as tmp:
