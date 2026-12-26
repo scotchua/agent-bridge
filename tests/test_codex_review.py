@@ -113,13 +113,18 @@ class CodexReviewTests(unittest.TestCase):
         self.assertEqual({item["path"] for item in review["paths"]}, {"one.txt", "two.txt"})
         self.assertTrue(all(item["head_blob"] for item in review["paths"]))
 
-    def test_out_of_range_finding_is_refused_unless_context(self) -> None:
+    def test_out_of_range_finding_is_kept_and_marked_as_context(self) -> None:
         bad = {"verdict": "changes_required", "findings": [{"severity": "high", "file": "old.py", "line": 1,
                "claim": "bad", "failure_scenario": "bad", "evidence": "bad"}]}
-        with self.assertRaises(codex_review.TaskError):
-            codex_review.validate_findings(bad, {"one.txt"})
-        bad["findings"][0]["context"] = True
-        self.assertTrue(codex_review.validate_findings(bad, {"one.txt"})["findings"][0]["context"])
+        for label in ({}, {"context": False}, {"context": True}):
+            finding = {**bad["findings"][0], **label}
+            kept = codex_review.validate_findings({**bad, "findings": [finding]}, {"one.txt"})
+            self.assertEqual(kept, {"verdict": "changes_required", "findings": [{**finding, "context": True}]})
+            self.assertEqual(codex_review.validate_findings(kept, {"one.txt"}), kept)
+            self.assertEqual(codex_review.validate_findings({**bad, "findings": [finding]}, {"old.py"})
+                             ["findings"][0]["context"], label.get("context", False))
+            with self.assertRaisesRegex(codex_review.TaskError, "verdict conflicts"):
+                codex_review.validate_findings({"verdict": "approve", "findings": [finding]}, {"one.txt"})
 
     def test_prompt_keeps_adversarial_text_inside_untrusted_diff(self) -> None:
         prompt = codex_review.build_prompt("trusted brief", {"base": self.base, "head": self.head,
