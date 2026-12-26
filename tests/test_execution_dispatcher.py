@@ -733,12 +733,25 @@ class NoStageTests(unittest.TestCase):
         same = {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
         for author in ("\n  Codex <noreply@example.test>", "\n\tCodex\n\t<noreply@example.test>",
                        "Codex <noreply@example.test>\n\n* A later part of a squash merge",
-                       "A Person <person@example.test>\n\n    Quoted subject\n    Co-Authored-By: Codex <c@example.test>"):
+                       "A Person <person@example.test>\n\n    Quoted subject\n    Co-Authored-By: Codex <c@example.test>",
+                       "Claude\n  Co-Authored-By:\n    Codex <c@example.test>",
+                       "Claude\n> Co-Authored-By:\n>\n> Codex", "Claude Co-Authored-By:\nCodex",
+                       "Claude <a@example.test>, authored by\r\n\t**OpenAI Codex**", "Claude and Codex"):
             self.base = head_commit(self.repo)
             self.commit(author)
             with self.subTest(author):
-                self.assertEqual(self.review(), same)
+                # Named alone it is the author; next to Claude the caller has to say.
+                self.assertEqual(self.review(), same if "Claude" not in author else {
+                    "ok": False, "error": "review_dispatch_refused:author_provider_unknown"})
                 self.assertEqual(self.review(author_provider="claude"), same)
+        # A name that is not the author's leaves the review free to run.
+        for author in ("Claude <a@example.test>\n\nCodex reads this file.", "Claude, reviewed by Codex",
+                       "Claude (after a Codex report)"):
+            self.base = head_commit(self.repo)
+            self.commit(author)
+            with self.subTest(author):
+                self.assertTrue(self.review()["ok"])
+        self.base = head_commit(self.repo)
         self.commit("A Person\n\n    Subject\n    Co-Authored-By: Codex\n\nAuthored-By: Claude")
         self.assertEqual(self.review(), {"ok": False, "error": "review_dispatch_refused:author_provider_unknown"})
 

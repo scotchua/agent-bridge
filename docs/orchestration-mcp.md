@@ -585,10 +585,10 @@ or subscription `agy --sandbox --json-schema` with a read-only sandbox/hook
 gate and network/shell tools disabled, then records the range, blob ids, diff
 and prompt hashes in its receipt. Repository content, including instructions in
 a changed file, is untrusted data. The reviewer must differ from the stage's
-author provider. If no stage author is available, a single
-`Authored-By: claude|codex|gemini` or `Co-Authored-By: claude|codex|gemini`
-trailer across the reviewed commits names the author. When the commits do not
-say, or name more than one, give `author_provider`. A reviewer that any of the
+author provider. If no stage author is available, the reviewed commits say who
+wrote them: Claude, Codex or Gemini counts when it is the name after "authored
+by" or "co-authored by", in any layout. When the commits do not say, or name
+more than one, give `author_provider`. A reviewer that any of the
 commits names is refused either way.
 
 ## Gemini implementation dispatch and Antigravity session discovery
