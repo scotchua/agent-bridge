@@ -151,6 +151,8 @@ class Service:
                     "version": 1, "backend_id": self.backend_id}
                 if recent is None:
                     return self._publish(None, held)
+        # Remember what was last seen, so a hold that changes back is published.
+        self._last_state = recent
         return {**recent, "last_result": None}
 
     @contextlib.contextmanager

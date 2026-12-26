@@ -272,6 +272,16 @@ class RuntimeTests(unittest.TestCase):
                     instance.once()
             self.assertEqual(len(samples), 2)
 
+    def test_a_hold_that_changes_back_is_published(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            _, (first, second) = self._idle_services(temporary, "same", "same")
+            first.once("gemma_model")
+            second.once()
+            first.once()
+            first.once("gemma_model")
+            saved = json.loads(first.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["queue"]["dependency_hold"]["dependency"], "gemma_model")
+
     def test_a_new_hold_or_a_loop_error_is_published_at_once(self):
         with tempfile.TemporaryDirectory() as temporary:
             samples, (instance,) = self._idle_services(temporary, "same")
