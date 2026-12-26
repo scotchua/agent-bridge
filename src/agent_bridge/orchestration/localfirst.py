@@ -592,14 +592,13 @@ def _open_verified(path: str) -> "tuple[int, os.stat_result]":
     version of this function relied on ``O_NOFOLLOW`` alone and compared
     only two ``fstat``s taken *after* the same open, which cannot see a
     name that was already a link at the moment of that open. The fix is
-    the same two-step ``windows_privacy.read_private_file`` and
-    ``windows_delegation.read_brief`` already use for the identical
-    reason: ``lstat`` the name first and refuse a link there, then require
+    the same two-step ``windows_privacy.read_private_file``
+    already uses for the identical reason: ``lstat`` the name first and refuse a link there, then require
     the descriptor ``open`` actually produces to be that same object
     (``st_dev``/``st_ino``) before anything is read from it. A swap in the
     narrow window between the ``lstat`` and the ``open`` is detected, not
-    prevented -- the same residual risk those two functions carry and
-    state, and the reason this comparison happens before any byte is read
+    prevented -- the same residual risk that function carries and
+    states, and the reason this comparison happens before any byte is read
     rather than only afterward.
     """
     try:

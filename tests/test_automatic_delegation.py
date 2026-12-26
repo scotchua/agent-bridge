@@ -25,8 +25,7 @@ sys.path.insert(0, str(ROOT / "src"))
 import operator_isolation  # noqa: E402,F401
 from agent_bridge import config, onboard, setup_cmd, store  # noqa: E402
 from agent_bridge.orchestration import (  # noqa: E402
-    autoroute, delegation, gate as delegation_gate, windows_preflight,
-    windows_wsl_provision as wp)
+    autoroute, delegation, gate as delegation_gate)
 import platform_support  # noqa: E402
 
 
@@ -78,15 +77,6 @@ def evidence(cfg, *, codex_to_claude=None, claude_to_codex=None, local_model=Non
     }
 
 
-
-def _write_private(path, text):
-    """Fixtures write records the way production does: owner-only.
-
-    The evidence loader refuses anything else, on purpose: a record other
-    accounts could have written is not evidence about this machine. Through
-    the platform layer, so on Windows the record carries an applied ACL.
-    """
-    platform_support.write_private_bytes(str(path), text.encode("utf-8"))
 
 class AnswersCompatibilityTests(unittest.TestCase):
     def test_old_answers_file_without_the_key_defaults_disabled(self):
@@ -348,13 +338,9 @@ class ApplyHarness(unittest.TestCase):
         # These are orchestration integration tests, not host-support tests.
         # Keep their result independent of the CI runner's operating system;
         # delegation_platform_blocker has its own platform-boundary coverage.
-        for patcher in (
-            mock.patch.object(onboard, "delegation_platform_blocker", return_value=""),
-            mock.patch.object(onboard, "_windows_preflight_summary", return_value=None),
-            mock.patch.object(onboard, "_windows_setup_summary", return_value=None),
-        ):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(onboard, "delegation_platform_blocker", return_value="")
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _stage(self, tmp, choices):
         home = os.path.join(tmp, "home")
@@ -785,455 +771,42 @@ _GOOD_MANIFEST = {
 }
 
 
-def _fake_windows_subprocess_run(*, ready: bool):
-    """Bounded fake for windows_preflight's ``subprocess.run`` calls only."""
-    def runner(argv, **kwargs):
-        exe = argv[0]
-        if exe == "cmd.exe":
-            stdout = b"Microsoft Windows [Version 10.0.22631.3527]\r\n"
-        elif exe == "wsl.exe":
-            stdout = b"WSL version: 2.1.5.0\r\n" if ready else b"WSL version: 1.0.0.0\r\n"
-        elif exe == "powershell.exe":
-            stdout = b"Enabled\r\n" if ready else b"Disabled\r\n"
-        elif exe == "systeminfo.exe":
-            stdout = (b"Virtualization Enabled In Firmware: Yes\r\n" if ready
-                      else b"Virtualization Enabled In Firmware: No\r\n")
-        else:
-            raise AssertionError(f"unexpected command spawned in a test: {argv!r}")
-        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr=b"")
-    return runner
+RETIRED_WINDOWS_KEYS = ("windows_wsl_runtime_root", "windows_wsl_rootfs_path",
+                        "windows_wsl_manifest_path", "windows_wsl_sidecar_path")
 
 
-WINDOWS_DELEGATION_CHOICE = {
-    "enabled": True,
-    "windows_wsl_manifest_path": r"C:\Users\agent\wsl\manifest.json",
-    "windows_wsl_rootfs_path": r"C:\Users\agent\wsl\rootfs.tar",
-}
+class RetiredWindowsKeyTests(unittest.TestCase):
+    """Answers files written for the removed Windows lane must keep loading."""
 
+    def test_set_or_null_keys_are_ignored_on_every_platform(self):
+        for platform_name in ("darwin", "linux", "win32"):
+            for enabled in (True, False):
+                for value in (r"C:\a\file", "relative", "", None):
+                    choice = dict({key: value for key in RETIRED_WINDOWS_KEYS}, enabled=enabled)
+                    with self.subTest(platform=platform_name, enabled=enabled, value=value), \
+                         mock.patch.object(onboard.sys, "platform", platform_name):
+                        validated = onboard.validate_answers(answers(automatic_delegation=choice))
+                        self.assertEqual(validated["automatic_delegation"], {"enabled": enabled})
 
-class WindowsPathCompatibilityTests(unittest.TestCase):
-    def test_old_answers_without_windows_fields_stay_disabled(self):
-        raw = {"version": 1, "directions": "both",
-               "targets": {"codex": True, "claude_code": True, "claude_desktop": False},
-               "privacy": {"mode": "baseline"}, "local_ollama": {"enabled": False},
-               "automatic_delegation": {"enabled": False}}
-        validated = onboard.validate_answers(raw)
-        self.assertEqual(validated["automatic_delegation"], {"enabled": False})
+    def test_one_key_alone_is_ignored(self):
+        validated = onboard.validate_answers(answers(automatic_delegation={
+            "enabled": True, "windows_wsl_manifest_path": r"C:\a\manifest.json"}))
+        self.assertEqual(validated["automatic_delegation"], {"enabled": True})
 
-    def test_enabled_without_windows_fields_is_still_accepted(self):
-        validated = onboard.validate_answers(answers(automatic_delegation={"enabled": True}))
-        self.assertNotIn("windows_wsl_manifest_path", validated["automatic_delegation"])
-        self.assertNotIn("windows_wsl_rootfs_path", validated["automatic_delegation"])
-
-    def test_valid_windows_paths_are_accepted_and_preserved(self):
-        validated = onboard.validate_answers(answers(
-            automatic_delegation=dict(WINDOWS_DELEGATION_CHOICE)))
-        self.assertEqual(validated["automatic_delegation"]["windows_wsl_manifest_path"],
-                         WINDOWS_DELEGATION_CHOICE["windows_wsl_manifest_path"])
-        self.assertEqual(validated["automatic_delegation"]["windows_wsl_rootfs_path"],
-                         WINDOWS_DELEGATION_CHOICE["windows_wsl_rootfs_path"])
-
-    def test_manifest_without_rootfs_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "must both be set or both omitted"):
-            onboard.validate_answers(answers(automatic_delegation={
-                "enabled": True, "windows_wsl_manifest_path": r"C:\a\manifest.json"}))
-
-    def test_relative_windows_path_is_refused(self):
-        with self.assertRaises(ValueError):
-            onboard.validate_answers(answers(automatic_delegation={
-                "enabled": True, "windows_wsl_manifest_path": r"manifest.json",
-                "windows_wsl_rootfs_path": r"C:\a\rootfs.tar"}))
-
-    def test_unc_windows_path_is_refused(self):
-        with self.assertRaises(ValueError):
-            onboard.validate_answers(answers(automatic_delegation={
-                "enabled": True, "windows_wsl_manifest_path": r"\\server\share\manifest.json",
-                "windows_wsl_rootfs_path": r"C:\a\rootfs.tar"}))
-
-    def test_device_windows_path_is_refused(self):
-        with self.assertRaises(ValueError):
-            onboard.validate_answers(answers(automatic_delegation={
-                "enabled": True, "windows_wsl_manifest_path": r"\\?\C:\a\manifest.json",
-                "windows_wsl_rootfs_path": r"C:\a\rootfs.tar"}))
-
-    def test_traversal_windows_path_is_refused(self):
-        with self.assertRaises(ValueError):
-            onboard.validate_answers(answers(automatic_delegation={
-                "enabled": True, "windows_wsl_manifest_path": r"C:\a\..\manifest.json",
-                "windows_wsl_rootfs_path": r"C:\a\rootfs.tar"}))
-
-    def test_disabled_rejects_stray_windows_fields(self):
-        with self.assertRaisesRegex(ValueError, "omit local_worker_executable"):
-            onboard.validate_answers(answers(automatic_delegation={
-                "enabled": False, "windows_wsl_manifest_path": r"C:\a\manifest.json"}))
-
-
-class WindowsPreflightWiringTests(unittest.TestCase):
-    def test_ready_when_all_checks_and_manifest_pass(self):
-        with mock.patch("agent_bridge.orchestration.windows_preflight.subprocess.run",
-                        side_effect=_fake_windows_subprocess_run(ready=True)), \
-             mock.patch.object(onboard.store, "sha256_file", return_value="a" * 64), \
-             mock.patch.object(onboard.store, "read_json", return_value=dict(_GOOD_MANIFEST)):
-            summary = onboard._windows_preflight_summary(WINDOWS_DELEGATION_CHOICE, platform="win32")
-        self.assertEqual(summary["status"], windows_preflight.STATUS_PREREQUISITES_READY)
-        self.assertTrue(summary["prerequisites_ready"])
-        self.assertIn("does not enable", summary["prerequisites_ready_meaning"])
-        for check in summary["checks"].values():
-            self.assertTrue(check.startswith("ready: "))
-
-    def test_missing_manifest_path_is_reported_as_not_ready(self):
-        with mock.patch("agent_bridge.orchestration.windows_preflight.subprocess.run",
-                        side_effect=_fake_windows_subprocess_run(ready=True)):
-            summary = onboard._windows_preflight_summary({"enabled": True}, platform="win32")
-        self.assertEqual(summary["status"], windows_preflight.STATUS_PREREQUISITES_NOT_READY)
-        self.assertFalse(summary["prerequisites_ready"])
-        self.assertTrue(summary["checks"]["manifest"].startswith("not ready: "))
-
-    def test_failed_prerequisite_checks_are_reported_as_not_ready(self):
-        with mock.patch("agent_bridge.orchestration.windows_preflight.subprocess.run",
-                        side_effect=_fake_windows_subprocess_run(ready=False)), \
-             mock.patch.object(onboard.store, "sha256_file", return_value="a" * 64), \
-             mock.patch.object(onboard.store, "read_json", return_value=dict(_GOOD_MANIFEST)):
-            summary = onboard._windows_preflight_summary(WINDOWS_DELEGATION_CHOICE, platform="win32")
-        self.assertEqual(summary["status"], windows_preflight.STATUS_PREREQUISITES_NOT_READY)
-        self.assertFalse(summary["prerequisites_ready"])
-        self.assertTrue(summary["checks"]["wsl_version"].startswith("not ready: "))
-        self.assertTrue(summary["checks"]["virtual_machine_platform"].startswith("not ready: "))
-        self.assertTrue(summary["checks"]["firmware_virtualization"].startswith("not ready: "))
-
-    def test_no_preflight_command_is_run_on_non_windows_platforms(self):
-        def _forbidden(*args, **kwargs):
-            raise AssertionError("preflight must never spawn a process on non-Windows platforms")
-        with mock.patch("agent_bridge.orchestration.windows_preflight.subprocess.run",
-                        side_effect=_forbidden):
-            for platform_name in ("darwin", "linux"):
-                summary = onboard._windows_preflight_summary(WINDOWS_DELEGATION_CHOICE, platform=platform_name)
-                self.assertIsNone(summary)
-
-    def test_ready_prerequisites_are_not_the_same_as_delegation_enabled(self):
-        ready_report = {"status": windows_preflight.STATUS_PREREQUISITES_READY,
-                        "prerequisites_ready": True, "checks": {}, "detail": ""}
-        with mock.patch.object(onboard, "_windows_preflight_summary", return_value=ready_report), \
-             mock.patch.object(onboard.delegation, "platform_boundary_report",
-                              return_value={"platform": "windows",
-                                            "execution_worker_service": "not installed automatically",
-                                            "continuous_service_verified": False,
-                                            "resource_sampler": "n/a", "registration_and_config": "supported"}):
-            choices = onboard.validate_answers(answers(automatic_delegation={"enabled": True}))
+    def test_status_on_windows_is_blocked_with_the_plain_sentence(self):
+        choices = onboard.validate_answers(answers(automatic_delegation={"enabled": True}))
+        with mock.patch.object(onboard.sys, "platform", "win32"):
             result = onboard.status(choices)
-        self.assertTrue(result["windows_preflight"]["prerequisites_ready"])
         self.assertEqual(result["execution_delegation"], "blocked")
-        self.assertEqual(result["execution_delegation_detail"]["reason"],
-                         "windows_wsl_configuration_missing")
-        self.assertEqual(result["execution_delegation_detail"]["provider_lane"],
-                         "closed")
-        self.assertIn("verification record", result["execution_delegation_note"])
-        self.assertIn("boundary-verification", result["execution_delegation_note"])
+        self.assertEqual(result["execution_delegation_note"],
+                         delegation.BUILD_UNAVAILABLE_ON_WINDOWS)
 
-
-class WindowsPlanReportingTests(unittest.TestCase):
-    def setUp(self):
-        patcher = mock.patch.object(onboard, "delegation_platform_blocker", return_value="")
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def test_plan_includes_windows_preflight_and_blocked_execution_note(self):
-        ready_report = {"status": windows_preflight.STATUS_PREREQUISITES_READY,
-                        "prerequisites_ready": True, "checks": {}, "detail": ""}
-        with mock.patch.object(onboard, "_windows_preflight_summary", return_value=ready_report):
-            choices = onboard.validate_answers(answers(automatic_delegation={"enabled": True}))
-            result = onboard.plan(choices, str(ROOT))
-        automatic = result["automatic_delegation"]
-        self.assertEqual(automatic["windows_preflight"], ready_report)
-        self.assertIn("is off", automatic["execution_delegation_note"])
-        self.assertEqual(automatic["execution_delegation"]["state"], "blocked")
-
-    def test_plan_omits_windows_preflight_on_non_windows(self):
-        with mock.patch.object(onboard, "_windows_preflight_summary", return_value=None):
-            choices = onboard.validate_answers(answers(automatic_delegation={"enabled": True}))
-            result = onboard.plan(choices, str(ROOT))
-        self.assertIsNone(result["automatic_delegation"]["windows_preflight"])
-        self.assertIsNone(result["automatic_delegation"]["execution_delegation_note"])
-
-
-class WindowsApplyRefusalTests(unittest.TestCase):
-    """Applying on Windows must still report execution delegation blocked."""
-
-    def setUp(self):
-        # Model a machine that has already satisfied the separate platform
-        # admission gate so this test can exercise the reporting below it.
-        patcher = mock.patch.object(onboard, "delegation_platform_blocker", return_value="")
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def _stage(self, tmp, choices):
-        home = os.path.join(tmp, "home")
-        candidate = os.path.join(tmp, "candidate.json")
-        results = os.path.join(tmp, "results.json")
-        os.makedirs(os.path.join(home, ".codex"), exist_ok=True)
-        active = active_in(tmp)
-        staged = setup_cmd.write_candidate(candidate, onboard.privacy_overlay(choices), active)
-        plan_doc = {"answers_sha256": onboard._sha(choices),
-                   "effective_config_sha256": config.effective_config_sha256(staged.raw),
-                   "directions": choices["directions"], "targets": choices["targets"],
-                   "pins": {peer: {key: staged.peer(peer).get(key) for key in ("executable", "allowed_versions")}
-                            for peer in ("claude", "codex")}}
-        store.atomic_write_json(candidate + ".onboarding-plan.json", plan_doc)
-        results_doc = {"verdict": "PASS", "effective_config_sha256": config.effective_config_sha256(staged.raw),
-                      "configured_versions": {"claude": [], "codex": []},
-                      "observed_versions": {"claude": [], "codex": []},
-                      "controls_requested": {"timeout_canaries": 1}, "controls_executed": {"timeout_canaries": 1}}
-        store.atomic_write_json(results, results_doc)
-        return home, candidate, results
-
-    def test_successful_preflight_still_reports_execution_delegation_blocked_on_windows(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            choices = onboard.validate_answers(answers(automatic_delegation={"enabled": True}))
-            home, candidate, results = self._stage(tmp, choices)
-            cfg = delegation.build_config(home, str(ROOT), local_worker_executable=None)
-            delegation_results = os.path.join(tmp, "delegation.json")
-            store.atomic_write_json(delegation_results, evidence(cfg))
-            ready_report = {"status": windows_preflight.STATUS_PREREQUISITES_READY,
-                            "prerequisites_ready": True, "checks": {}, "detail": ""}
-            windows_boundary = {"platform": "windows",
-                               "execution_worker_service": "not installed automatically",
-                               "continuous_service_verified": False,
-                               "resource_sampler": "n/a", "registration_and_config": "supported"}
-            with mock.patch.object(setup_cmd, "validate_promotion"), \
-                 mock.patch.object(setup_cmd, "promote_candidate", return_value={}), \
-                 mock.patch.object(setup_cmd, "is_durable", return_value=True), \
-                 mock.patch.object(setup_cmd, "find_all", return_value=[]), \
-                 mock.patch.object(config, "local_config_path", return_value=os.path.join(tmp, "local.json")), \
-                 mock.patch.object(onboard.delegation, "platform_boundary_report", return_value=windows_boundary), \
-                 mock.patch.object(onboard, "_windows_preflight_summary", return_value=ready_report):
-                buffer = io.StringIO()
-                with contextlib.redirect_stdout(buffer):
-                    onboard.apply(choices, candidate, results, str(ROOT), home=home,
-                                 delegation_results=delegation_results)
-            report = json.loads(buffer.getvalue())["automatic_delegation"]
-            self.assertEqual(report["status"]["overall"], "enabled")
-            self.assertEqual(report["windows_preflight"], ready_report)
-            self.assertEqual(report["execution_delegation"], "blocked")
-            self.assertIn("remains blocked", report["execution_delegation_note"])
-
-
-class WindowsSetupLadderWiringTests(unittest.TestCase):
-    """Onboarding must describe guided setup, not assume WSL is present."""
-
-    def setUp(self):
-        patcher = mock.patch.object(onboard, "delegation_platform_blocker", return_value="")
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def _summary(self, *, ready, choice=None, manifest_ok=True):
-        patches = [
-            mock.patch("agent_bridge.orchestration.windows_preflight.subprocess.run",
-                       side_effect=_fake_windows_subprocess_run(ready=ready)),
-            mock.patch.object(onboard.store, "sha256_file",
-                              return_value=("a" if manifest_ok else "b") * 64),
-            mock.patch.object(onboard.store, "read_json", return_value=dict(_GOOD_MANIFEST)),
-        ]
-        with contextlib.ExitStack() as stack:
-            for patch in patches:
-                stack.enter_context(patch)
-            return onboard._windows_setup_summary(
-                choice if choice is not None else WINDOWS_DELEGATION_CHOICE,
-                platform="win32")
-
-    def test_a_machine_with_nothing_installed_starts_at_the_firmware_or_feature_stage(self):
-        summary = self._summary(ready=False)
-        self.assertIn(summary["stage"],
-                      (wp.STAGE_FIRMWARE_VIRTUALIZATION, wp.STAGE_WINDOWS_FEATURES))
-        self.assertFalse(summary["delegation_may_be_enabled"])
-
-    def test_it_names_the_next_step_in_plain_language_with_its_boundaries(self):
-        summary = self._summary(ready=False)
-        step = summary["next"]
-        self.assertTrue(step["title"])
-        self.assertTrue(step["detail"])
-        self.assertIn(step["actor"], (wp.ACTOR_INSTALLER, wp.ACTOR_INSTALLER_ELEVATED,
-                                      wp.ACTOR_USER))
-        self.assertIn("requires_admin", step)
-        self.assertIn("reboots", step)
-
-    def test_it_reports_the_admin_and_restart_boundaries_that_are_still_ahead(self):
-        summary = self._summary(ready=False)
-        self.assertTrue(summary["requires_admin_ahead"])
-        self.assertTrue(summary["requires_reboot_ahead"])
-
-    def test_the_image_and_verification_stages_are_always_ahead_of_a_ready_machine(self):
-        summary = self._summary(ready=True)
-        self.assertIn(wp.STAGE_BOUNDARY_VERIFICATION, summary["remaining_stages"])
-
-    def test_a_fully_prepared_machine_still_stops_at_boundary_verification(self):
-        summary = self._summary(ready=True)
-        self.assertEqual(summary["stage"], wp.STAGE_BOUNDARY_VERIFICATION)
-        self.assertFalse(summary["delegation_may_be_enabled"])
-        self.assertIn("boundary", summary["gate"])
-
-    def test_an_unconfigured_guest_image_is_its_own_stage_not_an_assumption(self):
-        summary = self._summary(ready=True, choice={"enabled": True})
-        self.assertEqual(summary["stage"], wp.STAGE_GUEST_IMAGE)
-        self.assertIn(wp.STAGE_GUEST_IMAGE, summary["remaining_stages"])
-
-    def test_a_mismatched_rootfs_hash_is_not_an_installed_image(self):
-        summary = self._summary(ready=True, manifest_ok=False)
-        self.assertEqual(summary["stage"], wp.STAGE_GUEST_IMAGE)
-
-    def test_it_carries_the_evidence_behind_every_conclusion(self):
-        summary = self._summary(ready=True)
-        names = {check["name"] for check in summary["evidence"]["checks"]}
-        self.assertIn("boundary_verified", names)
-        self.assertIn("guest_image", names)
-        self.assertIn("feature:VirtualMachinePlatform", names)
-        self.assertIn("feature:Microsoft-Windows-Subsystem-Linux", names)
-
-    def test_it_states_the_boundaries_it_cannot_cross(self):
-        summary = self._summary(ready=True)
-        self.assertIn("administrator", summary["limitations"])
-        self.assertIn("firmware", summary["limitations"])
-        self.assertIn("restart", summary["limitations"])
-
-    def test_it_runs_no_command_on_a_non_windows_platform(self):
-        def forbidden(*args, **kwargs):
-            raise AssertionError("setup reporting must not spawn a process off Windows")
-        with mock.patch("agent_bridge.orchestration.windows_preflight.subprocess.run",
-                        side_effect=forbidden):
-            for platform_name in ("darwin", "linux"):
-                self.assertIsNone(onboard._windows_setup_summary(
-                    WINDOWS_DELEGATION_CHOICE, platform=platform_name))
-
-    def test_plan_and_status_both_carry_the_setup_ladder(self):
-        stub = {"stage": wp.STAGE_WINDOWS_FEATURES, "delegation_may_be_enabled": False}
-        with mock.patch.object(onboard, "_windows_preflight_summary", return_value=None), \
-             mock.patch.object(onboard, "_windows_setup_summary", return_value=stub), \
-             mock.patch.object(onboard.delegation, "platform_boundary_report",
-                              return_value={"platform": "windows",
-                                            "execution_worker_service": "not installed automatically",
-                                            "continuous_service_verified": False,
-                                            "resource_sampler": "n/a",
-                                            "registration_and_config": "supported"}):
-            choices = onboard.validate_answers(answers(automatic_delegation={"enabled": True}))
-            self.assertEqual(onboard.plan(choices, str(ROOT))["automatic_delegation"]["windows_setup"], stub)
-            self.assertEqual(onboard.status(choices)["windows_setup"], stub)
-
-    def test_the_plan_describes_reversible_per_user_activation_on_windows(self):
-        with mock.patch.object(onboard, "_windows_preflight_summary", return_value=None), \
-             mock.patch.object(onboard, "_windows_setup_summary", return_value=None), \
-             mock.patch.object(onboard.delegation, "platform_boundary_report",
-                              return_value={"platform": "windows",
-                                            "execution_worker_service": "not installed automatically",
-                                            "continuous_service_verified": False,
-                                            "resource_sampler": "n/a",
-                                            "registration_and_config": "supported"}):
-            choices = onboard.validate_answers(answers(automatic_delegation={"enabled": True}))
-            activation = onboard.plan(choices, str(ROOT))["automatic_delegation"]["windows_activation"]
-        self.assertEqual(activation["task_name"], "AgentBridgeExecutionWorker")
-        self.assertIn("no administrator", activation["scope"].replace("\n", " "))
-        self.assertIn("remove it yourself", activation["reversible"])
-        self.assertIn("live", activation["note"])
-
-    def test_the_plan_offers_no_windows_activation_on_a_mac(self):
-        with mock.patch.object(onboard, "_windows_preflight_summary", return_value=None), \
-             mock.patch.object(onboard, "_windows_setup_summary", return_value=None), \
-             mock.patch.object(sys, "platform", "darwin"):
-            choices = onboard.validate_answers(answers(automatic_delegation={"enabled": True}))
-            plan_report = onboard.plan(choices, str(ROOT))["automatic_delegation"]
-        self.assertIsNone(plan_report["windows_activation"])
-
-    def test_the_gate_is_the_ladder_not_the_preflight(self):
-        # prerequisites_ready is about local evidence; it must never be the
-        # thing that turns delegation on.
-        summary = self._summary(ready=True)
-        self.assertFalse(summary["delegation_may_be_enabled"])
-
-
-
-class WindowsDelegationStateTests(unittest.TestCase):
-    """The verdict comes from the machine's record, never from a constant."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
-        from agent_bridge.orchestration import windows_delegation as wd
-        from agent_bridge.orchestration import windows_evidence as wev
-        from agent_bridge.orchestration import windows_wsl_runtime as wr
-        self.wd, self.wev, self.wr = wd, wev, wr
-        self.rootfs = self.root / "rootfs.tar"
-        self.rootfs.write_bytes(b"pinned" * 64)
-        import hashlib
-        self.rootfs_sha256 = hashlib.sha256(self.rootfs.read_bytes()).hexdigest()
-        self.manifest = self.root / "manifest.json"
-        self.manifest.write_text(json.dumps({
-            "schema_version": 1, "distro_release": "12.9",
-            "rootfs_sha256": self.rootfs_sha256, "node_version": "20.19.0",
-            "claude_version": "1.0.0", "codex_version": "0.1.0"}))
-        self.choice = {
-            "windows_wsl_runtime_root": str(self.root),
-            "windows_wsl_rootfs_path": str(self.rootfs),
-            "windows_wsl_manifest_path": str(self.manifest)}
-
-    def tearDown(self):
-        self.temp.cleanup()
-
-    def _write_evidence(self, **overrides):
-        fields = dict(
-            recorded_at="2026-09-14T00:00:00Z",
-            host_fingerprint=self.wev.host_fingerprint(),
-            wsl_version="2.3.26.0", rootfs_sha256=self.rootfs_sha256,
-            guest_runner_sha256=self.wd.guest_runner_sha256(),
-            canaries=self.wr.CANARY_ORDER, boundary_verified=True,
-            provider_lane=self.wev.ProviderLane())
-        fields.update(overrides)
-        _write_private(self.wev.evidence_path(str(self.root)),
-                       json.dumps(self.wev.Evidence(**fields).as_dict()))
-
-    def test_an_unconfigured_machine_is_blocked_by_name(self):
-        verdict = onboard._windows_delegation_state({})
-        self.assertEqual(verdict["state"], "blocked")
-        self.assertEqual(verdict["reason"], "windows_wsl_configuration_missing")
-
-    def test_a_configured_machine_with_no_record_is_blocked_by_name(self):
-        verdict = onboard._windows_delegation_state(self.choice)
-        self.assertEqual(verdict["state"], "blocked")
-        self.assertEqual(verdict["reason"], "evidence_absent")
-
-    def test_a_verified_machine_is_not_reported_as_blocked(self):
-        self._write_evidence()
-        verdict = onboard._windows_delegation_state(self.choice)
-        self.assertEqual(verdict["state"], "ready")
-        self.assertEqual(verdict["verified_at"], "2026-09-14T00:00:00Z")
-
-    def test_a_verified_machine_still_has_a_closed_provider_lane(self):
-        self._write_evidence()
-        verdict = onboard._windows_delegation_state(self.choice)
-        self.assertEqual(verdict["provider_lane"], "closed")
-        self.assertEqual(verdict["provider_lane_providers"], [])
-
-    def test_the_lane_opens_only_where_the_record_says_it_was_observed(self):
-        self._write_evidence(provider_lane=self.wev.ProviderLane(
-            verified=True, providers=("claude",), portability_observed=True,
-            refresh_behaviour_observed=True))
-        verdict = onboard._windows_delegation_state(self.choice)
-        self.assertEqual(verdict["provider_lane"], "open")
-        self.assertEqual(verdict["provider_lane_providers"], ["claude"])
-
-    def test_a_replaced_image_puts_a_verified_machine_back_to_blocked(self):
-        self._write_evidence()
-        self.manifest.write_text(json.dumps({
-            "schema_version": 1, "distro_release": "12.9",
-            "rootfs_sha256": "0" * 64, "node_version": "20.19.0",
-            "claude_version": "1.0.0", "codex_version": "0.1.0"}))
-        verdict = onboard._windows_delegation_state(self.choice)
-        self.assertEqual(verdict["state"], "blocked")
-        self.assertEqual(verdict["reason"], "evidence_image_changed")
-
-    def test_an_unreadable_manifest_is_blocked_by_name(self):
-        verdict = onboard._windows_delegation_state(
-            {**self.choice, "windows_wsl_manifest_path": str(self.root / "gone")})
-        self.assertEqual(verdict["state"], "blocked")
-        self.assertEqual(verdict["reason"], "manifest_unreadable")
-
+    def test_status_off_windows_adds_no_execution_verdict(self):
+        choices = onboard.validate_answers(answers(automatic_delegation={"enabled": True}))
+        for platform_name in ("darwin", "linux"):
+            with self.subTest(platform_name), \
+                 mock.patch.object(onboard.sys, "platform", platform_name):
+                self.assertNotIn("execution_delegation", onboard.status(choices))
 
 
 if __name__ == "__main__":

@@ -234,7 +234,7 @@ class ReadWindowTests(unittest.TestCase):
     getattr fallback is 0, contributing nothing there), so a symlink placed
     at the name between an earlier os.path.islink check and read_window's
     own os.open was followed silently. The fix mirrors
-    windows_privacy.read_private_file / windows_delegation.read_brief:
+    windows_privacy.read_private_file:
     lstat the name first and refuse a link there, then require the
     descriptor os.open actually produces to be that same object
     (st_dev/st_ino) before any byte is read."""
@@ -267,9 +267,8 @@ class ReadWindowTests(unittest.TestCase):
         """Simulates the TOCTOU window read_window's two-step check exists
         for: os.lstat reports one object's identity, but the descriptor
         os.open actually opens is a different one. Detected, not prevented
-        -- the same residual risk windows_privacy.read_private_file and
-        windows_delegation.read_brief carry and state for the identical
-        reason, and the reason this comparison happens before any byte is
+        -- the same residual risk windows_privacy.read_private_file
+        carries and states for the identical reason, and the reason this comparison happens before any byte is
         read rather than only afterward."""
         path = self.base / "app.log"
         path.write_text("x" * 100, encoding="utf-8")

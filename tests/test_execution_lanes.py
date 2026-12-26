@@ -806,52 +806,6 @@ print(json.dumps({"ok": True, "status": "complete"}))
         self.assertEqual(self.run_after_retry()["state"], "complete")
         self.assertEqual(self.sent.get_nowait(), job)
 
-    def test_wsl_rechecks_ledger_after_canaries_before_sending_payload(self):
-        from agent_bridge.orchestration import windows_wsl_runtime as runtime
-
-        stage_router = mock.MagicMock()
-        self.queue._stage_router = stage_router
-        job = self.submit()
-        directory = self.queue.root / job
-        payload = SimpleNamespace(stdin_data="test payload")
-        refuse = True
-
-        def runtime_run(request, *, platform_name, ops):
-            ops.run_host(["canary"])
-            if refuse:
-                stage_router.require_live_execution_binding.side_effect = OSError("test ledger unavailable")
-            try:
-                ops.run_host(["provider"], stdin_data=request.stdin_data)
-            except runtime.WindowsWslRuntimeError as exc:
-                return runtime.RuntimeResult(status=runtime.STATUS_ABORTED, reason=exc.reason)
-            return runtime.RuntimeResult(status=runtime.STATUS_COMPLETED, reason=runtime.REASON_OK)
-
-        def execute(request, selected):
-            result = ew._run_wsl_job(payload, platform_name="win32")
-            self.assertTrue(result.ok)
-            return self.send(request, selected)
-
-        execute.records_provider_spawn = True
-        self.queue.executor = execute
-        with (mock.patch.object(runtime, "run_job", side_effect=runtime_run),
-              mock.patch.object(runtime.HostOps, "run_host") as run_host):
-            self.assertEqual(self.queue.run_once("worker-test")["wait_reason"],
-                             "dependency_hold")
-            self.assertEqual([call.args[0] for call in run_host.call_args_list], [["canary"]])
-            self.assertNotIn(eq.STEP_PROVIDER_SPAWNED,
-                             {step["step"] for step in eq._read_steps(directory)})
-
-            def check_record(argv, **kwargs):
-                if argv == ["provider"]:
-                    self.assertIn(eq.STEP_PROVIDER_SPAWNED,
-                                  {step["step"] for step in eq._read_steps(directory)})
-
-            refuse = False
-            stage_router.require_live_execution_binding.side_effect = None
-            run_host.side_effect = check_record
-            self.assertEqual(self.run_after_retry()["state"], "complete")
-            self.assertEqual(self.sent.get_nowait(), job)
-
     def test_gemini_retry_is_durable_and_next_job_runs_first(self):
         with mock.patch.object(gemini_sessions, "check_active_conflict", return_value=None):
             job = self.submit("gemini", check_active_sessions=True)

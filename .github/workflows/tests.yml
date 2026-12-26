@@ -189,46 +189,13 @@ jobs:
           # anything platform-specific.
           python3 -m unittest discover -s tests -p "test_delegation_verify_isolation.py"
 
-      # Every Windows delegation component is pure or takes an injected
-      # platform seam, so the whole set runs on all three runners. That is the
-      # point: a Windows-only test that only ever runs on one runner is a test
-      # that stops being read.
-      - name: Windows delegation components (portable)
-        # Host-side components run on every runner. The in-guest runner's
-        # own process behaviour (test_guest_runner's execution classes,
-        # test_capture_diff, test_auth_probe's lifecycle) executes only inside
-        # the Linux guest and skips itself, by name, on a Windows host; the
-        # validators and constants those files also cover still run there.
+      # Shared queue, outcome and verification checks on all three runners.
+      - name: Execution queue and worker (portable)
         run: |
-          python3 -m unittest discover -s tests -p "test_windows_wsl.py"
-          python3 -m unittest discover -s tests -p "test_windows_preflight.py"
-          python3 -m unittest discover -s tests -p "test_windows_wsl_runtime.py"
-          python3 -m unittest discover -s tests -p "test_windows_wsl_provision.py"
-          python3 -m unittest discover -s tests -p "test_windows_activation.py"
-          python3 -m unittest discover -s tests -p "test_windows_rootfs.py"
-          python3 -m unittest discover -s tests -p "test_windows_delegation.py"
-          python3 -m unittest discover -s tests -p "test_guest_runner.py"
-          python3 -m unittest discover -s tests -p "test_windows_evidence.py"
-          python3 -m unittest discover -s tests -p "test_windows_auth.py"
           python3 -m unittest discover -s tests -p "test_windows_privacy.py"
-          python3 -m unittest discover -s tests -p "test_windows_provision_driver.py"
-          python3 -m unittest discover -s tests -p "test_signing.py"
-          python3 -m unittest discover -s tests -p "test_auth_probe.py"
-          python3 -m unittest discover -s tests -p "test_workspace_packing.py"
-          python3 -m unittest discover -s tests -p "test_workspace_unpacking.py"
-          python3 -m unittest discover -s tests -p "test_capture_diff.py"
-          python3 -m unittest discover -s tests -p "test_verification_egress.py"
-          python3 -m unittest discover -s tests -p "test_brief_and_base_binding.py"
           python3 -m unittest discover -s tests -p "test_execution_outcome_contract.py"
           python3 -m unittest discover -s tests -p "test_claude_config_dir.py"
-          # The production entrypoint. Listed here rather than left to a local
-          # run, because a regression suite for a command nobody runs in CI is
-          # the same gap this command was built to close.
-          python3 -m unittest discover -s tests -p "test_windows_setup.py"
-          # The executor-selection seam is the one place a Windows host picks
-          # the WSL2 lane, so it runs on the Windows runner too. The mode-bit
-          # assertions inside go through the platform ACL check there rather
-          # than being skipped.
+          # Includes the refusal a Windows build request gets.
           python3 -m unittest discover -s tests -p "test_execution_worker.py"
           python3 -m unittest discover -s tests -p "test_execution_lanes.py"
 
@@ -266,29 +233,18 @@ jobs:
       - name: Windows command launcher smoke test
         if: runner.os == 'Windows'
         shell: cmd
-        run: |
-          bin\agent-bridge-windows-setup.cmd plan --runtime-root "%TEMP%\agent-bridge-ci" > windows-setup.json
-          python -c "import json; d=json.load(open('windows-setup.json')); assert d['command']=='plan'"
+        run: bin\agent-bridge-setup.cmd --help
 
-      - name: Deterministic Windows validation and signing regressions
+      - name: Windows file, locking and success-rule regressions
         run: |
-          python3 -m unittest discover -s tests -p "test_windows_validation.py"
           python3 -m unittest discover -s tests -p "test_windows_semantics.py"
           python3 -m unittest discover -s tests -p "test_success_gate_unity.py"
-          python3 -m unittest discover -s tests -p "test_release_signing.py"
+          python3 -m unittest discover -s tests -p "test_private_key_scan.py"
           python3 -m unittest discover -s tests -p "test_consultation_named_risk.py"
 
       - name: The repository holds no private key
         shell: bash
-        run: python3 tools/release_signing.py scan
-
-      - name: The signed test image is reproducible
-        shell: bash
-        run: python3 tools/make_test_image.py --check
-
-      - name: Provider-lane fixtures run the real subprocess path
-        if: runner.os != 'Windows'
-        run: python3 -m unittest discover -s tests -p "test_provider_lane_fixtures.py"
+        run: python3 tools/private_key_scan.py
 
       - name: Setup reports cleanly with no CLIs installed
         shell: bash

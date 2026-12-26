@@ -26,7 +26,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge.orchestration import delegation, execution_queue as eq
-from agent_bridge.orchestration import windows_delegation as wdg
 from git_fixture import make_git_repo
 
 
@@ -159,27 +158,6 @@ class HarnessReceiptReadingTests(unittest.TestCase):
         self.assertFalse(eq._harness_summary(stdout)["harness_ok"])
 
 
-class WindowsPathTests(unittest.TestCase):
-    """The WSL2 executor builds the same outcome shape the queue validates."""
-
-    def test_the_windows_outcome_passes_the_queue_contract(self):
-        source = (ROOT / "src" / "agent_bridge" / "orchestration"
-                  / "windows_delegation.py").read_text(encoding="utf-8")
-        for key in eq.OUTCOME_REQUIRED_KEYS:
-            self.assertIn(f'"{key}"', source)
-
-    def test_the_windows_lane_derives_ok_from_the_guest_status(self):
-        source = (ROOT / "src" / "agent_bridge" / "orchestration"
-                  / "windows_delegation.py").read_text(encoding="utf-8")
-        self.assertIn('outcome["harness_ok"] = harness_status == '
-                      'guest_runner.HARNESS_COMPLETE', source)
-
-    def test_a_refusal_outcome_is_aborted_rather_than_absent(self):
-        source = (ROOT / "src" / "agent_bridge" / "orchestration"
-                  / "windows_delegation.py").read_text(encoding="utf-8")
-        self.assertIn("guest_runner.HARNESS_ABORTED", source)
-
-
 class EvidencePathTests(unittest.TestCase):
     """The offline evidence gate, which used to re-derive the rule itself."""
 
@@ -228,18 +206,12 @@ class NoSecondDefinitionTests(unittest.TestCase):
         "orchestration/execution_worker.py",
         "orchestration/delegation.py",
         "orchestration/delegation_verify.py",
-        "orchestration/windows_delegation.py",
     )
 
     #: Functions that read an outcome exit code for a reason that is not
     #: "did this succeed". Each one is listed by name with why, because an
     #: unexplained exemption is how a re-derived rule gets back in.
     EXEMPT = {
-        # Cross-checks the guest's claimed harness status against its own
-        # per-command evidence. It refuses a contradictory report; it never
-        # promotes one to a success.
-        ("orchestration/windows_delegation.py", "parse_guest_response"):
-            "consistency check between a claimed status and its evidence",
     }
 
     @staticmethod

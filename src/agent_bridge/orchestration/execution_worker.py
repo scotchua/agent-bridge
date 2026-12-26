@@ -27,13 +27,13 @@ from .. import store
 from ..capacity_router import StageRouter
 from . import autoroute
 from .config import OrchestrationConfig, load
+from .delegation import BUILD_UNAVAILABLE_ON_WINDOWS
 from .execution_queue import (
     ExecutionAdmissionError,
     ExecutionClaim,
     ExecutionQueue,
     Harnesses,
     SubprocessHarnessExecutor,
-    provider_spawn_guard,
 )
 from .windows_privacy import PrivacyError, require_private_file
 
@@ -151,10 +151,8 @@ def readiness_holds(cfg: object, providers: set[str], *, slot: int = 1) -> dict[
     """Return fixed holds for queued providers whose login cannot be proved.
 
     This is a login-status probe only.  It makes no generation request and
-    does not infer remaining subscription quota from a successful login.  The
-    Windows lane has no equivalent same-lane read-only status command: its
-    credentials live in the WSL guest capsule, so this function deliberately
-    holds nothing there rather than guessing from host-side credentials.
+    does not infer remaining subscription quota from a successful login.  It
+    holds nothing on Windows, where no job is ever executed.
     """
 
     if os.name == "nt":
@@ -353,63 +351,16 @@ def _consume_drift_refresh_request(queue_root: Path) -> bool:
     return _discard_refresh_request(path)
 
 
-def _run_wsl_job(request, *, platform_name):
-    from . import windows_wsl_runtime as runtime
-
-    guard = provider_spawn_guard.get()
-    if guard is None:
-        return runtime.run_job(request, platform_name=platform_name)
-    refusal = None
-
-    class GuardedHostOps(runtime.HostOps):
-        def run_host(self, argv, *, stdin_data="", **kwargs):
-            nonlocal refusal
-            # The guest job gets the payload on stdin after the import and
-            # canaries. Those earlier host calls carry no provider request.
-            if stdin_data and stdin_data is request.stdin_data:
-                try:
-                    guard()
-                except ExecutionAdmissionError as exc:
-                    refusal = exc
-                    raise runtime.WindowsWslRuntimeError(str(exc)) from None
-            return super().run_host(argv, stdin_data=stdin_data, **kwargs)
-
-    result = runtime.run_job(request, platform_name=platform_name, ops=GuardedHostOps())
-    if refusal is not None and result.cleanup.complete:
-        raise refusal
-    return result
-
-
 def select_executor(cfg, *, os_name: str | None = None):
     """Choose the executor this platform actually has.
 
-    On Windows the POSIX harness executor cannot run at all, so the queue gets
-    the WSL2 executor instead. That executor refuses rather than runs today,
-    but it refuses with the specific reason (provisioning stage, or the
-    provider authentication blocker), which is what an operator needs, instead
-    of a generic "platform unsupported" from a harness that was never going to
-    work here.
+    Windows has none: the POSIX harness executor cannot run there, so the
+    worker refuses at selection with the same sentence a dispatch gets.
     """
 
     name = os.name if os_name is None else os_name
     if name == "nt":
-        if cfg.windows_wsl_runtime_root is None:
-            raise ExecutionAdmissionError("windows_wsl_configuration_missing")
-        # Imported here so POSIX workers never pay for, or depend on, the
-        # Windows delegation stack.
-        from .windows_delegation import DelegationConfig, verified_executor
-        # verified_executor, not the bare class: the worker must not decide for
-        # itself that the host is provisioned. It reads the machine-bound
-        # verification record, and gets an executor that refuses by name when
-        # there is not one.
-        executor = verified_executor(DelegationConfig(
-            runtime_root=cfg.windows_wsl_runtime_root,
-            rootfs_path=cfg.windows_wsl_rootfs_path,
-            manifest_path=cfg.windows_wsl_manifest_path,
-            sidecar_path=cfg.windows_wsl_sidecar_path,
-        ), run_job=_run_wsl_job)
-        executor.records_provider_spawn = True
-        return executor
+        raise ExecutionAdmissionError(BUILD_UNAVAILABLE_ON_WINDOWS)
     required = (cfg.codex_task_executable, cfg.claude_task_executable,
                 cfg.python_executable)
     if any(value is None for value in required):

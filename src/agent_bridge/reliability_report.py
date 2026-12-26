@@ -84,6 +84,7 @@ _SAFE_EXECUTION_CODES = frozenset({
     "review_verify_argv_forbidden", "stage_revision_invalid", "timeout_invalid",
     "total_timeout_invalid", "verify_argv_invalid", "verify_argv_rejected",
     "verify_not_runnable", "verify_timeout_invalid", "verification_default_evidence_missing",
+    # Retired with the Windows building lane, kept so older records stay readable.
     "windows_wsl_configuration_missing",
     # The worker's own check of a harness patch (D2).
     "patch_hash_mismatch", "patch_outside_job", "patch_too_large", "patch_unreadable",

@@ -14,15 +14,13 @@ Windows runners, so the gate's *logic* is already exercised there. Three things
 are not:
 
 * **the gate's own ``bin/agent-bridge-gate-hook.cmd`` launcher**, which has
-  never been executed on any host. The Windows smoke test in CI runs
-  ``agent-bridge-windows-setup.cmd``, a different launcher;
+  never been executed on any host;
 * **the installed command string being one ``cmd.exe`` can actually run.** That
   string is built by ``gate.hook_command``, which until recently quoted paths
   with ``shlex.quote``: POSIX single quotes, which ``cmd.exe`` does not treat as
   quoting at all. On an ordinary Windows home containing a space the installed
   hook would have been unrunnable and silent;
-* **the two execution lanes and the end-to-end workflow**, which CI skips on
-  Windows outright.
+* **the end-to-end workflow**, which CI skips on Windows outright.
 
 The one rule that makes this script worth running
 -------------------------------------------------

@@ -49,9 +49,7 @@ above, it covers:
 - the portable orchestration, automatic-routing and automatic-delegation tests,
   such as `test_localq.py`, `test_delegation_gate.py`, `test_automatic_gate.py`
   and `test_automatic_delegation.py`;
-- the Windows delegation component tests, which run on every platform;
-- `python3 tools/release_signing.py scan` and
-  `python3 tools/make_test_image.py --check`; and
+- `python3 tools/private_key_scan.py`; and
 - a check that `./bin/agent-bridge-setup` exits 1 with no CLIs installed, and
   that the MCP server lists only the opposite peer's tools.
 

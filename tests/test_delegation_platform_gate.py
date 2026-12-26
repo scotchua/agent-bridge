@@ -1,13 +1,7 @@
 """The gate that keeps automatic execution off unverified platforms.
 
-Public main refuses automatic delegation anywhere but macOS. This branch is
-the Windows lane, so the obvious thing to do while building it was to relax
-that refusal, and this file exists to make sure nobody does.
-
-The refusal is kept and computed. ``delegation_platform_blocker`` asks whether
-*this machine* carries a boundary-verification record, which is a fact rather
-than a platform name, so the gate opens when the lane is actually proven and
-not when somebody edits a string. No machine can satisfy it today.
+Automatic delegation is refused anywhere but macOS. Windows gets one plain
+sentence: building is not available there, asking another model is.
 """
 
 from __future__ import annotations
@@ -39,46 +33,25 @@ class PlatformBlockerTests(unittest.TestCase):
     def test_every_other_platform_is_refused(self):
         for name in ("win32", "cygwin", "linux", "freebsd", "aix"):
             with self.subTest(name):
-                self.assertTrue(onboard.delegation_platform_blocker({}, platform_name=name))
+                self.assertTrue(onboard.delegation_platform_blocker(platform_name=name))
 
-    def test_the_refusal_is_one_string_rather_than_three_wordings(self):
-        for name in ("win32", "linux"):
-            self.assertEqual(onboard.delegation_platform_blocker({}, platform_name=name),
-                             onboard.DELEGATION_PLATFORM_REFUSAL)
+    def test_windows_gets_the_one_plain_sentence(self):
+        self.assertEqual(
+            onboard.delegation_platform_blocker(platform_name="win32"),
+            "Building isn't available on Windows. Asking another model works.")
 
     def test_the_refusal_names_macos_so_a_caller_can_say_why(self):
+        self.assertEqual(onboard.delegation_platform_blocker(platform_name="linux"),
+                         onboard.DELEGATION_PLATFORM_REFUSAL)
         self.assertIn("only on macOS", onboard.DELEGATION_PLATFORM_REFUSAL)
-
-    def test_an_unconfigured_windows_machine_is_refused_without_observing(self):
-        """The gate must not run a preflight sweep to decide whether to ask."""
-
-        with mock.patch.object(onboard.windows_preflight, "run_preflight") as sweep:
-            self.assertTrue(onboard.delegation_platform_blocker({}, platform_name="win32"))
-        sweep.assert_not_called()
-
-    def test_a_windows_machine_with_no_record_is_refused(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            choice = {"windows_wsl_runtime_root": str(root),
-                      "windows_wsl_manifest_path": str(root / "manifest.json")}
-            self.assertTrue(onboard.delegation_platform_blocker(choice,
-                                                                platform_name="win32"))
-
-    def test_the_gate_reads_the_record_the_worker_reads(self):
-        """Not a second opinion. The same helper dispatch uses."""
-
-        with mock.patch.object(onboard, "_windows_delegation_state",
-                               return_value={"state": "ready"}) as state:
-            self.assertEqual(onboard.delegation_platform_blocker({}, platform_name="win32"), "")
-        state.assert_called_once()
 
 
 class CallSiteTests(unittest.TestCase):
     """Three call sites, one rule, each checked on its own."""
 
-    def test_plan_refuses_off_macos(self):
+    def test_plan_refuses_on_windows(self):
         with mock.patch.object(onboard.sys, "platform", "win32"):
-            with self.assertRaisesRegex(ValueError, "only on macOS"):
+            with self.assertRaisesRegex(ValueError, "Building isn't available on Windows"):
                 onboard.plan(ANSWERS, "/repo")
 
     def test_plan_refuses_on_linux_too(self):
@@ -158,10 +131,7 @@ class DocumentedBoundaryTests(unittest.TestCase):
         negated = re.compile(
             r"\b(?:not|never|no|none|nothing|neither|without|unverified)\b",
             re.IGNORECASE)
-        for name in ("README.md", "INSTALL.md", "docs/WINDOWS-DELEGATION.md",
-                     "docs/WINDOWS-ROOTFS.md", "docs/SETUP-WITH-AN-AGENT.md",
-                     "docs/WINDOWS-VALIDATION-RUNBOOK.md",
-                     "docs/RELEASE-SIGNING.md"):
+        for name in ("README.md", "INSTALL.md", "docs/SETUP-WITH-AN-AGENT.md"):
             text = (ROOT / name).read_text(encoding="utf-8")
             for match in claims.finditer(text):
                 window = text[max(0, match.start() - 60):match.start()]

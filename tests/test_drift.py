@@ -1820,15 +1820,6 @@ class IsolatedDriftTests(unittest.TestCase):
                      and item.value.startswith("-") and item.value != "-"}
             for name in (("codex", "claude") if cli == "both" else (cli,)):
                 found[name].update(flags)
-        guest = ast.parse((ROOT / "src/agent_bridge/orchestration/guest_runner.py").read_text(encoding="utf-8"))
-        for function in ("provider_argv", "auth_probe_argv"):
-            node = next(item for item in guest.body if isinstance(item, ast.FunctionDef) and item.name == function)
-            branch = next(item for item in node.body if isinstance(item, ast.If))
-            for name, statements in (("claude", branch.body), ("codex", branch.orelse)):
-                flags = {aliases.get(item.value, item.value) for statement in statements for item in ast.walk(statement)
-                         if isinstance(item, ast.Constant) and isinstance(item.value, str)
-                         and item.value.startswith("-") and item.value != "-"}
-                found[name].update(flags)
         return found["codex"], found["claude"]
 
 
