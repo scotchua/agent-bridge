@@ -8,7 +8,7 @@ merges, or injects work into a desktop conversation.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
 import functools
@@ -86,6 +86,8 @@ _SELECTION_FIELDS = ("model_selection", "work_profile", "tier", "step_down_reaso
 DEFAULT_VERIFY_TIMEOUT_SECONDS = 300
 DEFAULT_CLEANUP_TIMEOUT_SECONDS = 60
 DEFAULT_JOB_OVERHEAD_SECONDS = 300
+#: Written in a request only when given.
+OPTIONAL_IDENTITY = ("resume_session_id", "parent_job_id", "target_branch", "exception_id")
 MAX_GENERATION_TIMEOUT_SECONDS = 7200
 MAX_VERIFY_TIMEOUT_SECONDS = 3600
 MAX_CLEANUP_TIMEOUT_SECONDS = 300
@@ -2085,9 +2087,21 @@ class ExecutionQueue:
                 existing = self._idempotent_job(caller, key, identity)
                 if existing is not None:
                     return self.status(existing)
-        elif item_id is None:
+        # Reviews and non-POSIX workers keep their existing admission shape;
+        # only POSIX execution jobs receive a private pinned source here.
+        pin_source = kind == "execution" and _posix_job_sources_enabled()
+        same: dict[str, Any] | None = None
+        if not key and item_id is None:
             # Sent twice while the first is still waiting or running: one job.
-            existing = self._live_twin({**identity, "check_active_sessions": bool(check_active_sessions)})
+            # Checked again under a lock when the job is published.
+            same = {**dict.fromkeys(OPTIONAL_IDENTITY), **identity,
+                    "check_active_sessions": bool(check_active_sessions)}
+            if pin_source:
+                try:
+                    same["base_commit"] = job_source.resolve_commit(repo_path, base)
+                except job_source.JobSourceError as exc:
+                    raise ExecutionAdmissionError(f"job_source_refused:{exc.reason}") from None
+            existing = self._live_twin(same)
             if existing is not None:
                 return self.status(existing)
 
@@ -2107,9 +2121,6 @@ class ExecutionQueue:
             if conflict is not None:
                 raise ExecutionAdmissionError("active_session_conflict", details=conflict)
 
-        # Reviews and non-POSIX workers keep their existing admission shape;
-        # only POSIX execution jobs receive a private pinned source here.
-        pin_source = kind == "execution" and _posix_job_sources_enabled()
         if pin_source:
             reservation = (caller, key) if key else None
             directory: Path | None = None
@@ -2153,7 +2164,10 @@ class ExecutionQueue:
                            "check_active_sessions": bool(check_active_sessions),
                            "paid_fallback": False, "idempotency_key": key,
                            "submitted_at": self.clock()}
-                with self._admission_condition:
+                with self._admission_condition, self._one_submission(same) as existing:
+                    if existing is not None:
+                        self._discard_unadmitted_source(directory)
+                        return self.status(existing)
                     _atomic_json(directory / "job-source-manifest.json", manifest)
                     self._publish_job(directory, request, {
                         **choice_fields,
@@ -2184,11 +2198,11 @@ class ExecutionQueue:
                             self._admission_condition.notify_all()
             return self.status(job_id)
 
-        with self._lock:
+        with self._lock, self._one_submission(same) as existing:
             if key:
                 existing = self._idempotent_job(caller, key, identity)
-                if existing is not None:
-                    return self.status(existing)
+            if existing is not None:
+                return self.status(existing)
             if provider == "gemini" and kind == "execution" and check_active_sessions:
                 self._refuse_queued_gemini_conflict(str(repo_path), item_id, resume_session_id)
             job_id = random_hex_id(32, prefix="/", suffix="/harness/")
@@ -2222,11 +2236,20 @@ class ExecutionQueue:
         resolve = getattr(harnesses, "provider_executable", None)
         return resolve("gemini") if resolve is not None else None
 
+    @contextmanager
+    def _one_submission(self, same: Mapping[str, Any] | None) -> Iterator[str | None]:
+        """Yield the live twin, if any, while no other program can publish one."""
+        if same is None:
+            yield None
+            return
+        with store.file_lock(str(self.root / ".submission.lock")):
+            yield self._live_twin(same)
+
     def _live_twin(self, identity: Mapping[str, Any]) -> str | None:
         """A queued or running job for exactly this request, sent without a key."""
         with self._lock:
             for directory, receipt in self._jobs():
-                if receipt.get("state") not in {"queued", "running"}:
+                if receipt.get("state") not in ("queued", "running"):  # A tuple: a damaged state can be a list.
                     continue
                 request = self._receipt_for_scan(directory / "request.json")
                 if (request is not None and request.get("idempotency_key") is None
@@ -2250,7 +2273,7 @@ class ExecutionQueue:
             if not rpath.is_file() or not qpath.is_file():
                 continue
             rec = self._receipt_for_scan(rpath)
-            if rec is None or rec.get("state") not in {"queued", "running"}:
+            if rec is None or rec.get("state") not in ("queued", "running"):
                 continue
             if rec.get("provider") != "gemini":
                 continue

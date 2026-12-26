@@ -1,5 +1,6 @@
 """Offline tests for durable cross-provider implementation dispatch."""
 
+import concurrent.futures
 import hashlib
 import io
 import json
@@ -724,6 +725,19 @@ class NoStageTests(unittest.TestCase):
         with mock.patch.object(mcp, "_trailer_authors", return_value=None):
             self.assertIn("author_provider_unknown", self.review(author_provider="claude")["error"])
 
+    def test_the_commits_decide_who_wrote_them(self):
+        differs = {"ok": False, "error": "review_dispatch_refused:author_provider_differs_from_commits"}
+        self.assertEqual(self.review(author_provider="local"), differs)
+        self.assertTrue(self.review(author_provider="claude")["ok"])
+        same = {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
+        for author in ("\n  Codex <noreply@example.test>", "\n\tCodex\n\t<noreply@example.test>",
+                       "Codex <noreply@example.test>\n\n* A later part of a squash merge"):
+            self.base = head_commit(self.repo)
+            self.commit(author)
+            with self.subTest(author):
+                self.assertEqual(self.review(), same)
+                self.assertEqual(self.review(author_provider="claude"), same)
+
     def test_the_same_request_twice_is_one_job_until_it_finishes(self):
         first = self.build()
         self.assertEqual(self.build()["job_id"], first["job_id"])
@@ -731,6 +745,44 @@ class NoStageTests(unittest.TestCase):
         self.assertNotEqual(self.build(timeout_seconds=901)["job_id"], first["job_id"])
         self.queue.run_once("worker")
         self.assertNotEqual(self.build()["job_id"], first["job_id"])
+
+    def test_the_same_request_from_two_programs_at_once_is_one_job(self):
+        for send in (self.build, self.review):
+            with self.subTest(send.__name__):
+                real, both = self.queue._live_twin, threading.Barrier(2, timeout=30)
+                looked = threading.local()
+
+                def look(same):
+                    found = real(same)
+                    if not getattr(looked, "once", False):
+                        looked.once = True
+                        both.wait()  # Neither sees the other on the first look.
+                    return found
+
+                with mock.patch.object(self.queue, "_live_twin", side_effect=look), \
+                        concurrent.futures.ThreadPoolExecutor(2) as pool:
+                    jobs = [job.result(60) for job in [pool.submit(send), pool.submit(send)]]
+                self.assertTrue(all(job["ok"] for job in jobs), jobs)
+                self.assertEqual(len({job["job_id"] for job in jobs}), 1)
+        self.assertEqual(len([path for path in self.queue.root.iterdir() if path.is_dir()
+                              and (path / "request.json").is_file()]), 2)
+
+    def test_a_different_start_or_option_is_another_job(self):
+        first = self.build()
+        self.assertNotEqual(self.build(target_branch="other")["job_id"], first["job_id"])
+        self.assertEqual(self.build()["job_id"], first["job_id"])
+        self.commit("Claude <noreply@example.test> again")  # HEAD is now another commit.
+        self.assertNotEqual(self.build()["job_id"], first["job_id"])
+
+    def test_leaving_an_option_out_does_not_find_a_job_that_has_it(self):
+        with_branch = self.build(target_branch="other")
+        self.assertNotEqual(self.build()["job_id"], with_branch["job_id"])
+
+    def test_a_damaged_receipt_does_not_stop_other_requests(self):
+        path = self.queue.root / self.build()["job_id"] / "receipt.json"
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "state": ["queued"]}),
+                        encoding="utf-8")
+        self.assertTrue(self.build(timeout_seconds=901)["ok"])
 
     def test_a_request_that_waited_a_day_does_not_start(self):
         job = self.build()

@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -86,7 +87,9 @@ def _trailer_authors(repo: str, base: str, head: str) -> set[str] | None:
     except (OSError, subprocess.SubprocessError):
         return None
     providers = set()
-    for line in output.splitlines():
+    # A trailer may continue on indented lines. Every paragraph is read, not
+    # only Git's last one: a squash merge keeps earlier trailers in the middle.
+    for line in re.sub(r"\r?\n[ \t]+(?=\S)", " ", output).splitlines():
         key, separator, value = line.partition(":")
         if separator and key.strip().lower() in {"co-authored-by", "authored-by"}:
             # Real Git trailers contain a display name and often an e-mail
@@ -1093,9 +1096,12 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     named = args.get("author_provider")
                     if named is not None and signed is not None:
                         # Naming somebody else never hides what the commits say.
-                        if provider in signed:
+                        if provider in {named, *signed}:
                             return {"ok": False,
                                     "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
+                        if signed and named not in signed:
+                            return {"ok": False,
+                                    "error": "review_dispatch_refused:author_provider_differs_from_commits"}
                         author = named
                     elif signed is not None and len(signed) == 1:
                         author = next(iter(signed))
