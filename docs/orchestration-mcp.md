@@ -271,7 +271,9 @@ configuration, for example `{"codex": 1}`, and restart the worker. Each value
 is an integer from 1 through 3. Aider always runs one. Windows runs one job in
 total.
 
-A Gemini follow-up waits while another job is using the same conversation.
+Gemini follow-ups to one conversation run one at a time, in the order they were
+sent. If a job was cut off and nobody can tell whether its program stopped, the
+next follow-up waits for up to a day; a new conversation can start right away.
 Earlier versions asked for a separate sign-in for each extra Gemini job, under
 `~/.agent-bridge/execution-slots/gemini`. New work no longer uses those
 folders. They are read only to follow up on a conversation that started there.

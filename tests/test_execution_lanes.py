@@ -452,6 +452,59 @@ print(json.dumps({"ok": True, "status": "complete"}))
         with mock.patch.object(self.queue, "_process_unresolved", return_value=False):
             self.assertEqual(self.queue.claim_next("worker").directory.name, child)
 
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
+    def test_a_follow_up_waits_for_a_live_job_whose_receipt_cannot_be_read(self):
+        self.queue.jobs_per_provider = {"gemini": 3}
+        parent = self.finished_conversation()
+        running = self.submit("gemini", parent_job_id=parent)
+        self.assertEqual(self.queue.claim_next("worker").directory.name, running)
+        waiting = self.submit("gemini", resume_session_id="test-session")
+        others = [self.submit("gemini") for _ in range(3)]
+        folder = self.queue.root / running
+        eq._atomic_json(folder / eq.HARNESS_PROCESS_FILENAME, {"pgid": 42})
+        (folder / "receipt.json").write_text("{damaged", encoding="utf-8")
+        with mock.patch.object(eq, "_orphan_identity", return_value=(42, "still there")):
+            self.assertEqual([self.queue.claim_next("worker").directory.name for _ in range(2)], others[:2])
+            self.assertIsNone(self.queue.claim_next("worker"))
+        with mock.patch.object(eq, "_orphan_identity", return_value=(42, eq.GROUP_GONE)):
+            self.assertEqual(self.queue.claim_next("worker").directory.name, waiting)
+
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
+    def test_a_job_from_before_process_records_holds_only_its_conversation_for_a_day(self):
+        self.queue.jobs_per_provider = {"gemini": 1}
+        parent = self.finished_conversation()
+        old = self.submit("gemini", parent_job_id=parent)
+        claim = self.queue.claim_next("worker")
+        eq._append_step(claim.directory, eq.STEP_PROVIDER_SPAWNED, "begin", 1, 0)
+        self.queue._recover_interrupted()
+        self.assertEqual(self.queue.status(old)["state"], "blocked")
+        waiting, other = self.submit("gemini", resume_session_id="test-session"), self.submit("gemini")
+        claim = self.queue.claim_next("worker")
+        self.assertEqual(claim.directory.name, other)
+        self.queue.execute_claim(claim)
+        self.assertIsNone(self.queue.claim_next("worker"))
+        later = self.queue.clock() + eq.MAX_QUEUED_JOB_AGE_SECONDS + 1
+        with mock.patch.object(self.queue, "clock", return_value=later):
+            self.assertEqual(self.queue.claim_next("worker").directory.name, waiting)
+
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
+    def test_follow_ups_keep_their_order_while_the_first_waits_to_retry(self):
+        self.queue.jobs_per_provider = {"gemini": 3}
+        parent = self.finished_conversation()
+        first = self.submit("gemini", parent_job_id=parent)
+        second = self.submit("gemini", resume_session_id="test-session")
+        other = self.submit("gemini")
+        path = self.queue.root / first / "receipt.json"
+        now = self.queue.clock()
+        eq._atomic_json(path, eq._read_json(path) | {"retry_at": now + 60})
+        self.assertEqual(self.queue.claim_next("worker").directory.name, other)
+        self.assertIsNone(self.queue.claim_next("worker"))
+        with mock.patch.object(self.queue, "clock", return_value=now + 61):
+            claim = self.queue.claim_next("worker")
+            self.assertEqual(claim.directory.name, first)
+            self.queue.execute_claim(claim)
+            self.assertEqual(self.queue.claim_next("worker").directory.name, second)
+
     @unittest.skipUnless(os.name == "posix", "POSIX execution stores")
     def test_one_sign_in_check_covers_every_job_and_an_old_lane_is_checked_by_itself(self):
         self.queue.jobs_per_provider = {"gemini": 3}

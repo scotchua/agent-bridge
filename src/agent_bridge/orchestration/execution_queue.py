@@ -2562,32 +2562,46 @@ class ExecutionQueue:
             return self.status(claim.directory.name)
 
     def _conversation(self, directory: Path) -> str | None:
-        """The conversation a queued or running follow-up continues."""
+        """The conversation a queued follow-up continues."""
         request = self._receipt_for_scan(directory / "request.json")
         return request.get("resume_session_id") if request is not None else None
 
     def _busy(self, jobs: list[tuple[Path, dict]]) -> tuple[Counter[str], set[str | None]]:
         """Jobs that may still have a process, by provider, and their conversations.
 
-        A child that outlived its job counts until it is gone. None stands for
-        a Gemini job whose request cannot be read: it may be using any
+        A child that outlived its job counts until it is gone, also when the
+        job's receipt can no longer be read. A job from before processes were
+        recorded shows no way to tell: it holds its conversation for a day,
+        longer than any job may run, but no place in the count.
+
+        None stands for a job whose request cannot be read: it may be using any
         conversation, so every follow-up waits for it.
         """
         occupied: Counter[str] = Counter()
         talking: set[str | None] = set()
-        for directory, row in jobs:
-            if row.get("state") == "running" or (
-                    row.get("state") in TERMINAL and row.get("provider") != "aider"
-                    and self._has_process_record(directory)
-                    and self._process_unresolved(directory, row)):
-                occupied[row.get("provider")] += 1
-                harness = row.get("harness")
-                if row.get("provider") == "gemini" and self._receipt_for_scan(directory / "request.json") is None:
-                    talking.add(None)
-                for name in (self._conversation(directory),
-                             harness.get("gemini_session_id") if isinstance(harness, Mapping) else None):
-                    if isinstance(name, str):
-                        talking.add(name)
+        recent = self.clock() - MAX_QUEUED_JOB_AGE_SECONDS
+        readable = {directory for directory, _ in jobs}
+        unreadable = [(directory, {}) for directory in self.root.iterdir() if directory not in readable]
+        for directory, row in jobs + unreadable:
+            state, recorded = row.get("state"), self._has_process_record(directory)
+            if state == "queued" or state in TERMINAL and row.get("provider") == "aider" or not row and not recorded:
+                continue
+            counts = state == "running" or recorded and self._process_unresolved(directory, row)
+            stopped = row.get("finished_at", row.get("started_at"))
+            if not counts and (type(stopped) not in (int, float) or stopped < recent
+                               or not self._process_unresolved(directory, row)):
+                continue
+            request = self._receipt_for_scan(directory / "request.json")
+            provider = row.get("provider") or (request or {}).get("provider")
+            if counts:
+                occupied[provider] += 1
+            if request is None and provider in (None, "gemini"):
+                talking.add(None)
+            harness = row.get("harness")
+            for name in ((request or {}).get("resume_session_id"),
+                         harness.get("gemini_session_id") if isinstance(harness, Mapping) else None):
+                if isinstance(name, str):
+                    talking.add(name)
         return occupied, talking
 
     def _has_room(self, provider: str, running: int, occupied: int) -> bool:
@@ -2662,22 +2676,25 @@ class ExecutionQueue:
                         and 0 < receipt.get("ledger_retries", 0) <= LEDGER_ORDERED_RETRIES):
                     in_order.add(provider)
                     continue
-                if (receipt.get("state") != "queued" or provider not in EXECUTION_PROVIDERS
+                if receipt.get("state") != "queued":
+                    continue
+                # Whatever keeps a follow-up waiting, the ones sent after it to
+                # the same conversation wait too.
+                conversation = self._conversation(selected) if provider == "gemini" else None
+                taken = conversation is not None and (conversation in talking or None in talking)
+                if conversation is not None:
+                    talking.add(conversation)
+                if (taken or provider not in EXECUTION_PROVIDERS
                         or receipt.get("waiting_on_dependency")
                         or not self._has_room(provider, running[provider], occupied[provider])
                         or receipt.get("retry_at", 0) > now
                         or (allowed_providers is not None and provider not in allowed_providers)):
                     continue
-                # A follow-up must use the store that owns its conversation, and
-                # wait while another job is still writing to that conversation.
+                # A follow-up must use the store that owns its conversation.
                 slot = (self._pinned_slot(selected, receipt) if provider == "gemini" else None) or 1
                 ready = self.ready_slots.get(provider)
                 if ready is not None and slot not in ready:
                     continue
-                if talking:
-                    conversation = self._conversation(selected)
-                    if conversation is not None and (conversation in talking or None in talking):
-                        continue
                 if (selected / "claim.lock").exists() or self._has_process_record(selected):
                     self._reconcile_interrupted(selected, receipt)
                     continue
