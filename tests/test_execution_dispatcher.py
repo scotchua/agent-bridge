@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -747,12 +748,25 @@ class NoStageTests(unittest.TestCase):
         same = {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
         for author in ("\n  Codex <noreply@example.test>", "\n\tCodex\n\t<noreply@example.test>",
                        "Codex <noreply@example.test>\n\n* A later part of a squash merge",
-                       "A Person <person@example.test>\n\n    Quoted subject\n    Co-Authored-By: Codex <c@example.test>"):
+                       "A Person <person@example.test>\n\n    Quoted subject\n    Co-Authored-By: Codex <c@example.test>",
+                       "Claude\n  Co-Authored-By:\n    Codex <c@example.test>",
+                       "Claude\n> Co-Authored-By:\n>\n> Codex", "Claude Co-Authored-By:\nCodex",
+                       "Claude <a@example.test>, authored by\r\n\t**OpenAI Codex**", "Claude and Codex"):
             self.base = head_commit(self.repo)
             self.commit(author)
             with self.subTest(author):
-                self.assertEqual(self.review(), same)
+                # Named alone it is the author; next to Claude the caller has to say.
+                self.assertEqual(self.review(), same if "Claude" not in author else {
+                    "ok": False, "error": "review_dispatch_refused:author_provider_unknown"})
                 self.assertEqual(self.review(author_provider="claude"), same)
+        # A name that is not the author's leaves the review free to run.
+        for author in ("Claude <a@example.test>\n\nCodex reads this file.", "Claude, reviewed by Codex",
+                       "Claude (after a Codex report)"):
+            self.base = head_commit(self.repo)
+            self.commit(author)
+            with self.subTest(author):
+                self.assertTrue(self.review()["ok"])
+        self.base = head_commit(self.repo)
         self.commit("A Person\n\n    Subject\n    Co-Authored-By: Codex\n\nAuthored-By: Claude")
         self.assertEqual(self.review(), {"ok": False, "error": "review_dispatch_refused:author_provider_unknown"})
 
@@ -879,9 +893,34 @@ class NoStageTests(unittest.TestCase):
                 check.return_value = conflict
                 with self.subTest(conflict=conflict), mock.patch.object(self.queue, "_live_twin", side_effect=look):
                     self.assertEqual(self.queue.submit(**follow_up)["job_id"], first["job_id"])
-                if conflict:
-                    with self.assertRaisesRegex(ExecutionAdmissionError, "active_session_conflict"):
-                        self.queue.submit(**follow_up, timeout_seconds=92)
+            # A different follow-up waits for the first; one that ran elsewhere still refuses.
+            with self.assertRaisesRegex(ExecutionAdmissionError, "active_session_conflict"):
+                self.queue.submit(**follow_up, timeout_seconds=92)
+            check.return_value = None
+            self.now[0] += 1
+            second = self.queue.submit(**follow_up, timeout_seconds=92)["job_id"]
+            self.assertNotEqual(second, first["job_id"])
+            # Held by an open conversation, it still ends after a day instead of waiting forever.
+            check.return_value = {"reason": "running"}
+            self.now[0] += 24 * 3600
+            for job_id in jobs:
+                shutil.rmtree(self.queue.root / job_id)
+            self.queue.run_once("worker")
+            status = self.queue.status(first["job_id"])
+            self.assertEqual((status["state"], status["error_detail"]), ("failed", "queued_job_expired"))
+
+    def test_a_waiting_job_that_can_no_longer_start_is_not_the_answer_to_a_new_request(self):
+        first = self.build()["job_id"]
+        self.assertEqual(self.build()["job_id"], first)
+        path = self.queue.root / first / "request.json"
+        request = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({name: value for name, value in request.items() if name != "submitted_at"}),
+                        encoding="utf-8")
+        second = self.build()["job_id"]
+        self.assertNotEqual(second, first)
+        self.now[0] += 24 * 3600
+        self.capacity(True)
+        self.assertNotIn(self.build()["job_id"], {first, second})
 
 
 class StageBindingRecheckTests(unittest.TestCase):

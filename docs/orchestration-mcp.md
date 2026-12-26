@@ -281,7 +281,9 @@ configuration, for example `{"codex": 1}`, and restart the worker. Each value
 is an integer from 1 through 3. Aider always runs one. Windows runs one job in
 total.
 
-A Gemini follow-up waits while another job is using the same conversation.
+Gemini follow-ups to one conversation run one at a time, in the order they were
+sent. If a job was cut off and nobody can tell whether its program stopped, the
+next follow-up waits for up to a day; a new conversation can start right away.
 Earlier versions asked for a separate sign-in for each extra Gemini job, under
 `~/.agent-bridge/execution-slots/gemini`. New work no longer uses those
 folders. They are read only to follow up on a conversation that started there.
@@ -601,10 +603,10 @@ or subscription `agy --sandbox --json-schema` with a read-only sandbox/hook
 gate and network/shell tools disabled, then records the range, blob ids, diff
 and prompt hashes in its receipt. Repository content, including instructions in
 a changed file, is untrusted data. The reviewer must differ from the stage's
-author provider. If no stage author is available, a single
-`Authored-By: claude|codex|gemini` or `Co-Authored-By: claude|codex|gemini`
-trailer across the reviewed commits names the author. When the commits do not
-say, or name more than one, give `author_provider`. A reviewer that any of the
+author provider. If no stage author is available, the reviewed commits say who
+wrote them: Claude, Codex or Gemini counts when it is the name after "authored
+by" or "co-authored by", in any layout. When the commits do not say, or name
+more than one, give `author_provider`. A reviewer that any of the
 commits names is refused either way.
 
 Codex takes at most 1,048,576 characters in one request. A review whose brief

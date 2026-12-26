@@ -81,26 +81,19 @@ def _trailer_author(repo: str, base: str, head: str) -> str | None:
 def _trailer_authors(repo: str, base: str, head: str) -> set[str] | None:
     """Every provider the commits name, or None when they cannot be read."""
     try:
-        output = subprocess.run(["git", "-C", repo, "log", "--format=%B", f"{base}..{head}"],
+        output = subprocess.run(["git", "-C", repo, "log", "--format=%B%x00", f"{base}..{head}"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 check=True, timeout=30, shell=False).stdout.decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
         return None
     providers = set()
-    # Every paragraph is read, not only Git's last one: a squash merge keeps
-    # earlier trailers in the middle. An indented line can be the rest of a
-    # trailer or a quoted trailer of its own, so both readings count.
-    joined = re.sub(r"\r?\n[ \t]+(?=\S)", " ", output)
-    for line in output.splitlines() + joined.splitlines():
-        key, separator, value = line.partition(":")
-        if separator and key.strip().lower() in {"co-authored-by", "authored-by"}:
-            # Real Git trailers contain a display name and often an e-mail
-            # address ("Claude Opus 5.5 <...>").  Human co-authors convey no
-            # provider provenance, so ignore them rather than making an
-            # otherwise unambiguous provider look unknown.
-            candidate = value.strip().split(maxsplit=1)[0].casefold() if value.strip() else ""
-            if candidate in {"claude", "codex", "gemini"}:
-                providers.add(candidate)
+    for message in output.split("\0"):
+        # The name after any "authored by" counts, however the message is laid
+        # out. Following Git's trailer layout let odd spacing hide a name. One
+        # name too many only means the caller must say who wrote the change.
+        for name in re.findall(r"authored[\W_]*by[\W_]*(?=([^\r\n<,;(]*))", message, re.IGNORECASE):
+            providers.update({"claude", "codex", "gemini"}.intersection(
+                re.findall(r"[^\W\d_]+", name.casefold())))
     return providers
 
 
