@@ -411,6 +411,7 @@ print(json.dumps({"ok": True, "status": "complete"}))
         self.assertEqual(last.directory.name, explicit)
         self.assertEqual(self.queue.execute_claim(last)["state"], "complete")
 
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
     def test_a_damaged_conversation_name_does_not_stop_other_jobs(self):
         for damaged in ([], {"a": 1}, 7):
             with self.subTest(damaged):
