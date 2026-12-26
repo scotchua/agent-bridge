@@ -607,7 +607,7 @@ class GeminiTests(unittest.TestCase):
         self.assertIn("[Y/n]", pc.gemini_asked[0])
         self.assertEqual(pc.ran, [])
         pc.gemini_reply = "n"
-        pc.go()
+        self.assertIn("If Gemini is open, quit it too.", pc.go())
         self.assertEqual(pc.settings(), before)
         self.assertEqual(json.loads(pc.gemini_file().read_text()), {"theme": 1, "mcpServers": {"other": other}})
 
@@ -661,6 +661,55 @@ class GeminiTests(unittest.TestCase):
             self.assertIn("Done.", pc.go())
             self.assertNotIn("gemini", json.dumps(pc.settings()))
 
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
+    def test_a_list_edited_while_gemini_is_turned_off_is_noticed(self):
+        """Another program saves the list right after setup looked at it."""
+        for own_entry in (True, False):
+            pc = with_gemini(self)
+            pc.go()
+            entry = pc.gemini_servers()["agent-bridge"]
+            if not own_entry:
+                pc.gemini_file().write_text('{"mcpServers": {}}')
+            before, real = pc.settings(), onboard._gemini_list
+            edited = json.dumps({"mcpServers": {"mine": {**entry, "env": {}}}})
+            applying = []
+
+            def list_now(home):
+                content = real(home)
+                if applying:
+                    pc.gemini_file().write_text(edited)
+                return content
+
+            def apply(*args, **kwargs):
+                applying.append(1)
+                return real_apply(*args, **kwargs)
+
+            real_apply, pc.gemini_reply = onboard.apply, "n"
+            with self.subTest(own_entry=own_entry), mock.patch.object(onboard, "_gemini_list", list_now), \
+                    mock.patch.object(onboard, "apply", apply), self.assertRaisesRegex(ValueError, "changed during"):
+                pc.go()
+            self.assertEqual(pc.settings(), before)
+            self.assertEqual(pc.gemini_file().read_text(), edited)
+
+    def test_older_answers_that_do_not_mention_gemini_never_keep_it_on(self):
+        pc = with_gemini(self)
+        pc.go()
+        chosen = easy_setup.load_record(pc.home)["answers"]
+        older = {key: value for key, value in chosen.items() if key != "gemini"}
+        candidate = os.path.join(pc.home, "candidate.json")
+        real = config.load
+        with mock.patch.object(config, "load", lambda *args: real(*(args or (pc.local,)))):
+            with self.assertRaisesRegex(ValueError, "do not mention it"):
+                onboard.stage(older, candidate, home=pc.home)
+            onboard.stage(chosen, candidate, home=pc.home)
+            plan = Path(candidate + ".onboarding-plan.json")
+            pins = json.loads(plan.read_text())["pins"]
+            pins.pop("gemini")
+            plan.write_text(json.dumps({**json.loads(plan.read_text()), "pins": pins,
+                                        "answers_sha256": onboard._sha(older)}))
+            with self.assertRaisesRegex(ValueError, "Gemini setting no longer matches"):
+                onboard.check_apply(older, candidate, "/r", config.REPO_ROOT, home=pc.home)
+
     def test_the_settings_must_match_the_answer_about_gemini(self):
         real = config.load
 
@@ -703,6 +752,18 @@ class GeminiTests(unittest.TestCase):
         self.assertFalse(report["preserved_conflicts"], report)
         self.assertEqual(list(pc.gemini_servers()), ["other"])
 
+    def test_removing_says_when_a_renamed_entry_still_starts_the_bridge(self):
+        pc = with_gemini(self)
+        pc.go()
+        entry = pc.gemini_servers()["agent-bridge"]
+        store.atomic_write_json(str(pc.gemini_file()), {"mcpServers": {"mine": entry, "other": {"command": "x"}}})
+        answers = onboard.load_answers(easy_setup.record_path(pc.home))
+        without = {key: value for key, value in answers.items() if key != "gemini"}
+        for chosen in (without, answers):
+            report = onboard.uninstall(chosen, config.REPO_ROOT, home=pc.home, apply_changes=True)
+            self.assertEqual(report["preserved_conflicts"], [f"{pc.gemini_file()}: mine still starts Agent Bridge"])
+        self.assertEqual(sorted(pc.gemini_servers()), ["mine", "other"])
+
     def test_windows_is_not_asked(self):
         pc = with_gemini(self, windows=True)
         shown = pc.go()
@@ -730,8 +791,30 @@ class OtherSetupTests(unittest.TestCase):
         self.assertEqual(pc.files(), before)
 
     def test_a_bridge_connection_in_gemini(self):
-        entry = {"command": "py", "args": ["/x/setup_bridge.py", "serve-peer", "--caller", "gemini"]}
-        self.check(lambda pc: store.atomic_write_json(str(pc.gemini_file()), {"mcpServers": {"mine": entry}}))
+        gemini = ["--caller", "gemini"]
+        for entry in ({"command": "py", "args": ["/x/setup_bridge.py", "serve-peer", *gemini]},
+                      {"command": "/x/bin/agent-bridge-mcp", "args": gemini},
+                      {"command": "sh", "args": ["-c", "exec '/x y/bin/agent-bridge-mcp' --caller gemini"]},
+                      {"command": "C:\\x\\bin\\agent-bridge-mcp.cmd", "args": gemini},
+                      {"command": "/x/bin/agent-bridge-orchestration"},
+                      {"command": "python3", "args": ["-P", "-m", "agent_bridge.mcp_server", *gemini]}):
+            with self.subTest(entry):
+                self.check(lambda pc: store.atomic_write_json(
+                    str(pc.gemini_file()), {"mcpServers": {"mine": entry}}))
+
+    def test_a_direct_connection_in_codex(self):
+        def prepare(pc):
+            path = Path(onboard._paths(pc.home)["codex_toml"])
+            path.parent.mkdir(parents=True)
+            path.write_text('[mcp_servers.mine]\ncommand = "/x/bin/agent-bridge-mcp"\nargs = ["--caller", "codex"]\n')
+
+        self.check(prepare)
+
+    def test_an_unrelated_connection_does_not_stop_setup(self):
+        pc = Computer(self)
+        store.atomic_write_json(str(pc.gemini_file()), {"mcpServers": {
+            "files": {"command": "npx", "args": ["files-server", "/x/agent-bridge", "/x/agent-bridge/docs"]}}})
+        self.assertIn("Done.", pc.go())
 
     def test_settings_made_by_hand(self):
         self.check(lambda pc: Path(pc.local).write_text("{}"))

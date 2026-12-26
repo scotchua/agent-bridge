@@ -118,10 +118,10 @@ def refuse_existing_setup(home: str, record: dict[str, Any]) -> None:
         raise Stop("Agent Bridge is already set up, and its settings have changed since. Nothing was "
                    "changed now. If something is wrong, ask Claude or Codex to check Agent Bridge.")
     gemini = {} if sys.platform == "win32" else onboard.gemini_servers(home)
-    codex_toml = onboard._read_text(onboard._paths(home)["codex_toml"])
+    codex = tomllib.loads(onboard._read_text(onboard._paths(home)["codex_toml"])).get("mcp_servers", {})
     if (settings_now() or os.path.exists(packaged.config_path(home)) or packaged_setup.find_competing_registration(home)
-            or "claude-peer" in tomllib.loads(codex_toml).get("mcp_servers", {})
-            or any(map(onboard._looks_managed_command, gemini.values()))):
+            or "claude-peer" in codex
+            or any(map(onboard.looks_like_a_bridge, [*codex.values(), *gemini.values()]))):
         raise Stop("Agent Bridge is already set up another way on this computer, so nothing was changed. "
                    "If something is wrong, ask Claude or Codex to check Agent Bridge.")
 
@@ -345,6 +345,8 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     print(f"\nDone. Quit and reopen {apps}, then ask Claude:\n"
           f'  "Ask Codex what it thinks of this plan."\n{also}'
           f"Keep this folder where it is: {config.REPO_ROOT}")
+    if gemini is False and already_on and installed("gemini"):
+        print("If Gemini is open, quit it too. Until then it can still use the bridge.")
     return 0
 
 

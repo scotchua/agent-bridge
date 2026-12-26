@@ -367,6 +367,9 @@ def stage(answers: dict[str, Any], candidate_path: str, root: str = config.REPO_
         raise ValueError("custom privacy excluding synthetic cannot complete the required full canaries; change the explicit choice before staging")
     refuse_gemini_on_windows(answers)
     active = config.load()
+    if "gemini" not in answers and active.peer_enabled("gemini"):
+        raise ValueError("Gemini is on in the active settings, but these answers do not mention it. Add "
+                         '"gemini": {"enabled": true} to keep it, or false to turn it off, then stage again')
     # A new isolated Codex home must exist before its CLI can report login.
     store.secure_mkdir(os.path.expanduser(str(active.peer("codex").get("codex_home", "~/.agent-bridge/codex-home"))))
     if answers.get("gemini") == {"enabled": False}:
@@ -1001,6 +1004,22 @@ def _looks_managed_command(value: Any) -> bool:
         item in {"serve-peer", "serve-local", "serve-orchestration"} for item in args)
 
 
+#: The programs that start a bridge connection, in any copy of this project.
+_BRIDGE_PROGRAM = re.compile(r"(^|[\\/\s\"'])agent-bridge-(plugin-)?(mcp|orchestration)(\.cmd)?($|[\s\"'])"
+                             r"|\bagent_bridge(\.\w+)*\.(\w*mcp\w*|server)\b", re.IGNORECASE)
+
+
+def looks_like_a_bridge(value: Any) -> bool:
+    """Whether a client's entry starts any copy of the bridge, by its launcher or by setup_bridge.py."""
+    if _looks_managed_command(value):
+        return True
+    if not isinstance(value, dict):
+        return False
+    args = value.get("args")
+    words = [value.get("command"), *(args if isinstance(args, list) else [])]
+    return any(isinstance(word, str) and _BRIDGE_PROGRAM.search(word) for word in words)
+
+
 def _starts_this_bridge(value: Any, root: str) -> bool:
     """Whether an entry in a client's own list runs a program from this folder, however it is written."""
     if not isinstance(value, dict):
@@ -1012,13 +1031,26 @@ def _starts_this_bridge(value: Any, root: str) -> bool:
     return any(os.path.isabs(path) and os.path.realpath(path).startswith(inside) for path in paths)
 
 
-def gemini_servers(home: str) -> dict[str, Any]:
-    """Gemini's own list of servers, to look at only. One that can't be read counts as empty."""
+def _gemini_list(home: str) -> bytes | None:
+    """Gemini's own list of servers as it is now, or None when there is none to read."""
     try:
-        servers = store.read_json(_paths(home)["gemini_json"]).get("mcpServers")
-    except (OSError, ValueError, AttributeError):
+        with open(_paths(home)["gemini_json"], "rb") as source:
+            return source.read()
+    except OSError:
+        return None
+
+
+def _servers_in(content: bytes | None) -> dict[str, Any]:
+    try:
+        servers = json.loads((content or b"").decode("utf-8-sig")).get("mcpServers")
+    except (ValueError, AttributeError):
         return {}
     return servers if isinstance(servers, dict) else {}
+
+
+def gemini_servers(home: str) -> dict[str, Any]:
+    """Gemini's own list of servers, to look at only. One that can't be read counts as empty."""
+    return _servers_in(_gemini_list(home))
 
 
 def _refuse_stale_registrations(paths: dict[str, str], desired: dict[str, set[str]]) -> None:
@@ -1067,7 +1099,7 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
                     raise ValueError("candidate privacy choices no longer match answers; stage again")
         elif candidate.raw.get(key) != expected.get(key):
             raise ValueError("candidate privacy choices no longer match answers; stage again")
-    if "gemini" in answers and candidate.peer_enabled("gemini") != answers["gemini"]["enabled"]:
+    if candidate.peer_enabled("gemini") != ("gemini" in chosen_peers(answers)):
         raise ValueError("candidate Gemini setting no longer matches answers; stage again")
     if not check_only:
         if not isinstance(results, dict):
@@ -1081,14 +1113,16 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     # Gemini's list is touched only when Gemini is chosen, or to take our own entry out again.
     gemini = "gemini" in chosen_peers(answers)
     no_gemini = answers.get("gemini") == {"enabled": False}
+    gemini_list = _gemini_list(home)  # Read once, so what is checked is what is changed.
+    gemini_entries = _servers_in(gemini_list)
     drop_gemini = (no_gemini and not os.path.islink(paths["gemini_json"])
-                   and gemini_servers(home).get("agent-bridge") == _command("gemini", root))
-    if no_gemini and any(_starts_this_bridge(value, root) for name, value in gemini_servers(home).items()
+                   and gemini_entries.get("agent-bridge") == _command("gemini", root))
+    if no_gemini and any(_starts_this_bridge(value, root) for name, value in gemini_entries.items()
                          if not (drop_gemini and name == "agent-bridge")):
         raise ValueError("Gemini can still start Agent Bridge, and its list was changed or moved, so it can't be "
                          f"taken out safely. Remove Agent Bridge from this file first: {paths['gemini_json']}")
     originals = {path: _bytes(path) for key, path in paths.items()
-                 if key != "gemini_json" or gemini or drop_gemini}
+                 if key != "gemini_json" or gemini}
     active_path = config.local_config_path()
     originals[active_path] = _bytes(active_path)
     callers = CALLERS[answers["directions"]]
@@ -1197,8 +1231,11 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     if gemini:
         add_json(paths["gemini_json"], "agent-bridge", _command("gemini", root))
     elif drop_gemini:
+        assert gemini_list is not None
+        originals[paths["gemini_json"]] = gemini_list
         add(paths["gemini_json"], _remove_json_registration(
-            paths["gemini_json"], "agent-bridge", _command("gemini", root)))
+            paths["gemini_json"], "agent-bridge", _command("gemini", root),
+            json.loads(gemini_list.decode("utf-8-sig"))))
     # This local receipt tracks generated content for safe upgrades; it grants
     # no permissions. Replace an older body only while it still matches.
     receipt = {} if originals[paths["receipt"]] is None else json.loads(originals[paths["receipt"]])
@@ -1274,6 +1311,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
 
     if check_only:
         return
+    if no_gemini and _gemini_list(home) != gemini_list:
+        raise ValueError(f"Gemini's list changed during setup, so nothing was changed; run it again: {paths['gemini_json']}")
     # From the candidate checked above, never read again: another setup may
     # have replaced the file since.
     active_bytes = settings_bytes(setup_cmd.candidate_overlay(candidate))
@@ -1331,6 +1370,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     print(json.dumps({"backups": backups, "installed_files": sorted(updates),
                       "restore_note": "Inspect backups before restoring; whole-file restore may erase later edits.",
                       "host_loading_verified": False,
+                      **({"gemini_note": "Quit any open Gemini; it keeps its old connection until then."}
+                         if drop_gemini else {}),
                       "operator_settings": {
                           "path": paths["operator_settings"],
                           "client_derived_routes": sorted(set(answers["client_derived_routes"]))},
@@ -1541,6 +1582,10 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
                 remove_json(paths["desktop_json"], "local-peer", local)
     if gemini and not delegation_only:
         remove_json(paths["gemini_json"], "agent-bridge", _command("gemini", root))
+    if not delegation_only:
+        for name, value in gemini_servers(home).items():
+            if not (gemini and name == "agent-bridge") and _starts_this_bridge(value, root):
+                conflicts.append(f"{paths['gemini_json']}: {name} still starts Agent Bridge")
     delegation_choice = answers["automatic_delegation"]
     if delegation_choice["enabled"]:
         orchestration_for_codex = _orchestration_command("codex", root, paths["delegation_config"])
