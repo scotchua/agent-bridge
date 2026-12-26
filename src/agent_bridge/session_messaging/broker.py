@@ -575,14 +575,14 @@ class IdentityBroker:
         if not isinstance(session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', session_id):
             return
         # Before the note, which may wait for the store: a running wake must give
-        # way at once. And after it, for one that started before it was written.
+        # way at once. And after it, for one that started while it was written.
         self._probe_wake(name, process, session_id)
         leased = self._last_lease
         try:
             self.registry.announce(Announcement(name, session_id, process.pid, hook_pid, process.start, self.clock()))
         finally:
-            if not leased:
-                self._probe_wake(name, process, session_id)
+            self._probe_wake(name, process, session_id)
+            self._last_lease = self._last_lease or leased
 
     def _confirm(self, name, chain):
         """Register an announced session once the provider's record names it.
@@ -624,12 +624,14 @@ class IdentityBroker:
         self.registry.register(record, verified_mode=(name, mode), replaces=old if same else None,
                                moved=self._moved)
 
-    def _sign_up_late(self, caller_pid):
+    def _sign_up_late(self, caller_pid, asked=()):
         """Register a session whose start hook never got through, such as one
         opened before messaging was on or while many opened at once. The same
         checks apply: the provider's record must name this very process."""
         with self.lock:
             chain = list(self._chain(caller_pid))
+            if chain[:len(asked)] != list(asked):
+                return None
             for index, process in enumerate(chain):
                 name = self._provider(process)
                 if name is None:
@@ -639,7 +641,7 @@ class IdentityBroker:
                     return None
                 self._probe_wake(name, process, session_id)
                 self._enter(name, chain[index:], session_id, caller_pid)
-                return self.identity(caller_pid)
+                return self.identity(caller_pid, asked)
         return None
 
     def _announced(self, target):
@@ -786,8 +788,12 @@ class IdentityBroker:
             exempt = False
         return None if exempt else reason
 
-    def identity(self, caller_pid):
+    def identity(self, caller_pid, asked=()):
+        """The caller's row. ``asked`` is the chain a request was judged by, up
+        to its session's process: another one now gets nothing."""
         chain = list(self._chain(caller_pid))
+        if chain[:len(asked)] != list(asked):
+            return None
         for index, process in enumerate(chain):
             name = self._provider(process)
             if name is False:
@@ -830,19 +836,21 @@ class IdentityBroker:
         return chain
 
     def _look_first(self, caller_pid):
-        """The slow look for a caller. False when the caller, its session's
-        process or one between them is not what it was before the look."""
+        """The slow look for a caller. Returns who asked: the processes from the
+        caller to its session's, as they were before the look."""
         chain = self._up_to_provider(caller_pid)
         name = self._provider(chain[-1]) if chain else None
         if not name:
-            return True
+            return chain
         with self.lock:
-            # A person has this session open, so its wake gives way now.
-            session_id = self._session_of(self.providers[name], chain[-1])
-            if session_id is not None:
-                self._probe_wake(name, chain[-1], session_id)
+            # A person has this session open, so its wake gives way now, unless
+            # the session closed while this waited for the lock.
+            if self._up_to_provider(caller_pid) == chain:
+                session_id = self._session_of(self.providers[name], chain[-1])
+                if session_id is not None:
+                    self._probe_wake(name, chain[-1], session_id)
         self._look(chain[-1].executable)
-        return self._up_to_provider(caller_pid) == chain
+        return chain
 
     def _open_now(self, target_session):
         """'open', 'closed' or 'unknown', for telling a sender. Grants nothing."""
@@ -873,7 +881,8 @@ class IdentityBroker:
             if path is None or not provider.matches(path):
                 continue
             process = self.processes.get(pid)
-            if (process is not None and self._session_of(provider, process) == target.session_id
+            if (process is not None and (process.pid, process.executable) == (pid, path)
+                    and self._session_of(provider, process) == target.session_id
                     and self.processes.get(pid) == process):
                 return True
         return False
@@ -904,12 +913,13 @@ class IdentityBroker:
             ok, leased = self._start(pid, request.get('session_id'))
             # Reported only from this call's verified lease probe.
             return {'ok': ok, 'wake_running': True} if leased else {'ok': ok}
-        if action == 'register_session' and not self._look_first(pid):
-            return _no('this session changed while its program was checked. Try once more.')
-        record = self.identity(pid)
+        asked = self._look_first(pid) if action == 'register_session' else ()
+        if action == 'register_session' and not asked:
+            return {'ok': False}  # whoever asked is gone
+        record = self.identity(pid, asked) if asked else self.identity(pid)
         if not record and action == 'register_session':
             try:
-                record = self._sign_up_late(pid)
+                record = self._sign_up_late(pid, asked)
             except Exception:
                 record = None
         if not record:
