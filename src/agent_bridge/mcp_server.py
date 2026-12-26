@@ -551,6 +551,9 @@ def main(argv: list[str] | None = None) -> int:
             print("the plugin's codex-peer conflicts with an existing codex-peer registration; keep the clone install, or remove the old registration yourself", file=sys.stderr)
             return 2
     cfg = load_config(args.config)
+    if refusal := cfg.refuses_caller(args.caller):
+        print(refusal, file=sys.stderr)
+        return 2
     for directory in ("ledger", "conversations", "jobs", "workspaces", "quarantine"):
         store.secure_mkdir(cfg.state(directory))
     # Fail at startup rather than writing history somewhere that cannot keep it

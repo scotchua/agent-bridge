@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import setup_bridge  # noqa: E402
 from agent_bridge import connections, onboard  # noqa: E402
+from platform_support import require_symlinks  # noqa: E402
 
 BRIDGE = {"command": "python3", "args": [str(ROOT / "setup_bridge.py"), "serve-peer", "--caller", "codex"]}
 
@@ -43,15 +44,16 @@ class ConnectionsTests(unittest.TestCase):
                                  f'args = {json.dumps(BRIDGE["args"])}\n')
         self.write("gemini_json", {"mcpServers": {"notes": {"url": "https://example.invalid/hidden-3", "disabled": True}}})
 
-    def test_each_program_and_the_bridge_under_one_name(self):
+    def test_each_program_with_its_own_names(self):
         self.fill()
         self.assertEqual(connections.found(self.home), {
-            "Claude": {"books": "yes", "Agent Bridge": "yes", "notes": "yes"},
-            "Codex": {"books": "off", "Agent Bridge": "yes"}, "Gemini": {"notes": "off"}})
+            "Claude": {"books": "yes", "codex-peer": "yes", "notes": "yes"},
+            "Codex": {"books": "off", "claude-peer": "yes"}, "Gemini": {"notes": "off"}})
         text = connections.report(connections.found(self.home))
-        self.assertEqual([line.split() for line in text.splitlines()[:4]], [
-            ["Connection", "Claude", "Codex", "Gemini"], ["Agent", "Bridge", "yes", "yes", "-"],
-            ["books", "yes", "off", "-"], ["notes", "yes", "-", "off"]])
+        self.assertEqual([line.split() for line in text.splitlines()[:5]], [
+            ["Connection", "Claude", "Codex", "Gemini"], ["books", "yes", "off", "-"],
+            ["claude-peer", "-", "yes", "-"], ["codex-peer", "yes", "-", "-"], ["notes", "yes", "-", "off"]])
+        self.assertIn("Agent Bridge names its own claude-peer, codex-peer,", text)
         self.assertNotIn("hidden", text)
 
     def test_a_connection_on_in_either_claude_list_is_on(self):
@@ -98,10 +100,28 @@ class ConnectionsTests(unittest.TestCase):
         self.write("gemini_json", {"mcpServers": {"odd": {"args": ["setup_bridge.py", {}, []]}, "none": None}})
         self.assertEqual(connections.found(self.home)["Gemini"], {"odd": "yes", "none": "yes"})
 
-    def test_something_else_with_the_bridges_name_is_its_own_row(self):
-        self.write("codex_toml", '[mcp_servers."Agent Bridge"]\ncommand = "x"\n[mcp_servers.claude-peer]\n'
-                                 f'command = "python3"\nenabled = false\nargs = {json.dumps(BRIDGE["args"])}\n')
-        self.assertEqual(connections.found(self.home)["Codex"], {connections.OTHER: "yes", "Agent Bridge": "off"})
+    def test_every_name_is_its_own_row_whatever_it_starts(self):
+        """Nothing is renamed or merged, and no path in an entry is looked up."""
+        share = r"\\\\server\\share\\agent-bridge-mcp"
+        self.write("claude_json", {"mcpServers": {
+            "Agent Bridge": {"command": "x"}, "agent bridge": BRIDGE,
+            "files": {"command": "file-server", "args": ["/nonexistent/agent-bridge-mcp", share], "disabled": True}}})
+        with mock.patch.object(os.path, "isdir", side_effect=AssertionError("looked up a path")):
+            self.assertEqual(connections.found(self.home)["Claude"],
+                             {"Agent Bridge": "yes", "agent bridge": "yes", "files": "off"})
+
+    def test_a_link_to_something_gone_is_not_an_empty_list(self):
+        require_symlinks(self)
+        link = Path(self.paths["codex_toml"])
+        for broken in (link, link.parent):
+            with self.subTest(broken.name):
+                broken.parent.mkdir(parents=True, exist_ok=True)
+                broken.symlink_to(Path(self.home, "moved-away"))
+                self.assertIsNone(connections.found(self.home)["Codex"])
+                broken.unlink()
+                if broken is link:
+                    link.parent.rmdir()
+        self.assertEqual(connections.found(self.home)["Codex"], {})
 
     def test_a_name_the_output_cannot_show_does_not_stop_it(self):
         self.write("gemini_json", {"mcpServers": {"\u5de5\u5177": {}, "notes": {}}})

@@ -14,9 +14,8 @@ from typing import Any
 from . import onboard
 
 CANNOT_READ = "can't read"
-BRIDGE = "Agent Bridge"
-#: Something else that somebody gave the bridge's name.
-OTHER = "Agent Bridge (something else by that name)"
+#: What setup calls the bridge's own connections. Only explained, never used to tell what an entry is.
+BRIDGE_NAMES = ("claude-peer", "codex-peer", "local-peer", "agent-bridge", "agent-bridge-orchestration")
 
 
 def _entries(path: str, key: str, *, may_be_empty: bool = False) -> dict[str, Any]:
@@ -24,7 +23,12 @@ def _entries(path: str, key: str, *, may_be_empty: bool = False) -> dict[str, An
         with open(path, encoding="utf-8-sig") as source:
             text = source.read()
     except FileNotFoundError:
-        return {}  # Any other problem means the list is there but can't be read.
+        there = path
+        while not os.path.lexists(there):
+            there = os.path.dirname(there)
+        if not os.path.exists(there):
+            raise  # A link to something that is gone, not a program that was never set up.
+        return {}
     if may_be_empty and not text.strip():
         return {}
     raw = tomllib.loads(text) if path.endswith(".toml") else json.loads(text)
@@ -52,10 +56,8 @@ def found(home: str) -> dict[str, dict[str, str] | None]:
             for path, key in files:
                 # Gemini starts out with an empty file.
                 for name, entry in _entries(path, key, may_be_empty=program == "Gemini").items():
-                    # The bridge goes by another name in each program.
-                    shown = BRIDGE if onboard.looks_like_a_bridge(entry) else OTHER if name == BRIDGE else name
-                    if names.get(shown) != "yes":
-                        names[shown] = _state(entry)
+                    if names.get(name) != "yes":
+                        names[name] = _state(entry)
         except (OSError, ValueError, RecursionError):
             names = None
         result[program] = names
@@ -63,7 +65,7 @@ def found(home: str) -> dict[str, dict[str, str] | None]:
 
 
 def report(lists: dict[str, dict[str, str] | None]) -> str:
-    names = sorted({name for each in lists.values() for name in each or {}}, key=lambda name: (name != BRIDGE, name.lower()))
+    names = sorted({name for each in lists.values() for name in each or {}}, key=lambda name: (name.lower(), name))
     rows = [["Connection", *lists]]
     for name in names:
         rows.append(["".join(char if char.isprintable() else "?" for char in name),
@@ -75,8 +77,12 @@ def report(lists: dict[str, dict[str, str] | None]) -> str:
         lines = [] if unread else ["No connections found."]
     if unread:
         lines += [""] * bool(lines) + [f"The list for {' and '.join(unread)} can't be read. Open that program and check its settings."]
-    lines += ["", "Not shown: connections that belong to one project, come with a plugin,",
-              "or were added to your Claude account on claude.ai."]
+    lines += [""]
+    if any(name in BRIDGE_NAMES for name in names):
+        lines += [f"Agent Bridge names its own {', '.join(BRIDGE_NAMES[:-1])} and {BRIDGE_NAMES[-1]}."]
+    lines += ["Gemini here is Antigravity.",
+              "Not shown: connections that belong to one project, come with a plugin, were added to",
+              "your Claude account on claude.ai, or are in Gemini CLI, which keeps its own list."]
     return "\n".join(lines)
 
 

@@ -10,7 +10,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
-import json
 import os
 import shutil
 import subprocess
@@ -65,11 +64,7 @@ def on_a_plan(peer: str, codex_home: str) -> tuple[str | None, bool]:
 
 def record_path(home: str) -> str:
     """This setup's own notes, apart from the answers file of the manual route."""
-    return os.path.join(home, ".agent-bridge", "onboarding", "guided-setup.json")
-
-
-def checksum(record: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
+    return os.path.join(home, ".agent-bridge", "onboarding", onboard.GUIDED_NOTES)
 
 
 def save_record(home: str, record: dict[str, Any]) -> None:
@@ -78,25 +73,16 @@ def save_record(home: str, record: dict[str, Any]) -> None:
     Each carries a checksum, so any damage shows, whatever it looks like.
     """
     for path in (record_path(home), record_path(home) + ".copy"):
-        store.atomic_write_json(path, {**record, "checksum": checksum(record)})
+        store.atomic_write_json(path, {**record, "checksum": onboard.notes_checksum(record)})
 
 
 def load_record(home: str) -> dict[str, Any]:
-    damaged = False
-    for path in (record_path(home), record_path(home) + ".copy"):
-        try:
-            record = store.read_json(path)
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
-            record = None
-        if isinstance(record, dict) and record.pop("checksum", None) == checksum(record):
-            return record
-        damaged = True
-    if damaged:
-        raise Stop("Agent Bridge's setup notes can't be read, so nothing was changed. If it was already on, it "
-                   f"still is. Restore this file from a backup, then run this again: {record_path(home)}")
-    return {}
+    try:
+        return onboard.read_notes(record_path(home))
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        raise Stop(str(exc)) from None
 
 
 def settings_now() -> str | None:
@@ -125,11 +111,9 @@ def refuse_existing_setup(home: str, record: dict[str, Any]) -> None:
             return  # None: a new copy took the folder's place, so its settings must be made again.
         raise Stop("Agent Bridge is already set up, and its settings have changed since. Nothing was "
                    "changed now. If something is wrong, ask Claude or Codex to check Agent Bridge.")
-    gemini = {} if sys.platform == "win32" else onboard.gemini_servers(home)
     codex = tomllib.loads(onboard._read_text(onboard._paths(home)["codex_toml"])).get("mcp_servers", {})
     if (settings_now() or os.path.exists(packaged.config_path(home)) or packaged_setup.find_competing_registration(home)
-            or "claude-peer" in codex
-            or any(map(onboard.looks_like_a_bridge, [*codex.values(), *gemini.values()]))):
+            or "claude-peer" in codex or any(map(onboard.looks_like_a_bridge, codex.values()))):
         raise Stop("Agent Bridge is already set up another way on this computer, so nothing was changed. "
                    "If something is wrong, ask Claude or Codex to check Agent Bridge.")
 
@@ -157,12 +141,14 @@ def wants_gemini(record: dict[str, Any], ask: Callable[[str], str]) -> bool | No
                last["enabled"] if last else bool(installed("gemini")))
 
 
-def refuse_other_gemini_entry(home: str) -> None:
-    servers = onboard.gemini_servers(home)
-    if "agent-bridge" in servers and servers["agent-bridge"] != onboard._command("gemini", config.REPO_ROOT):
-        raise Stop("Gemini already has a different connection named agent-bridge, so nothing was changed. Run this "
-                   "again and answer no to Gemini, or first remove that connection from this file: "
-                   + onboard._paths(home)["gemini_json"])
+def refuse_other_gemini_entry(home: str, first_time: bool) -> None:
+    """Only after a yes to Gemini. Its own list is of no concern to anyone who doesn't use it."""
+    for name, value in onboard.gemini_servers(home).items():
+        if ((name == "agent-bridge" or first_time and onboard.looks_like_a_bridge(value))
+                and value != onboard._command("gemini", config.REPO_ROOT)):
+            raise Stop(f"Gemini already has a different connection named {name}, so nothing was changed. Run this "
+                       "again and answer no to Gemini, or first remove that connection from this file: "
+                       + onboard._paths(home)["gemini_json"])
 
 
 def install_missing(peers: tuple[str, ...], ask: Callable[[str], str], run: Callable[..., Any]) -> None:
@@ -316,7 +302,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     python_runtime.record(home=home)
     gemini = wants_gemini(record, ask)
     if gemini:
-        refuse_other_gemini_entry(home)
+        refuse_other_gemini_entry(home, first_time=not record.get("settings"))
     peers = onboard.chosen_peers({"gemini": {"enabled": bool(gemini)}})
     install_missing(peers, ask, run)
     codex_home = os.path.expanduser(str(config.load().peer("codex").get("codex_home", "~/.agent-bridge/codex-home")))

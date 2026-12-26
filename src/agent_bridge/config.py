@@ -378,6 +378,17 @@ class Config:
             return isinstance(exe, str) and bool(exe.strip())
         return True
 
+    def refuses_caller(self, caller: str) -> str | None:
+        """Why this caller may not use the bridge, or None.
+
+        A no to Gemini in setup holds here, whatever Gemini's own list of
+        connections says. No setting at all is not a no.
+        """
+        if caller == "gemini" and self.peer("gemini").get("enabled") is False:
+            return ("agent-bridge: Gemini is turned off in Agent Bridge on this computer. To turn it on, "
+                    "run Agent Bridge's setup again and answer yes to Gemini.")
+        return None
+
     #: Environment names that must never be supplied through configuration.
     #: Credentials reach a peer through its own credential store, never through
     #: this file and never through an MCP server definition.
