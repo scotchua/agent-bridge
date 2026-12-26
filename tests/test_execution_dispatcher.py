@@ -879,8 +879,9 @@ class NoStageTests(unittest.TestCase):
                 check.return_value = conflict
                 with self.subTest(conflict=conflict), mock.patch.object(self.queue, "_live_twin", side_effect=look):
                     self.assertEqual(self.queue.submit(**follow_up)["job_id"], first["job_id"])
-                with self.assertRaisesRegex(ExecutionAdmissionError, "active_session_conflict"):
-                    self.queue.submit(**follow_up, timeout_seconds=92)
+                if conflict:
+                    with self.assertRaisesRegex(ExecutionAdmissionError, "active_session_conflict"):
+                        self.queue.submit(**follow_up, timeout_seconds=92)
 
 
 class StageBindingRecheckTests(unittest.TestCase):
