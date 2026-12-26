@@ -1203,7 +1203,9 @@ def _failed_checks(harness: Any, folder: Path) -> list[dict[str, Any]]:
     failed = []
     rows = harness.get("verification")
     for number, row in enumerate(rows if isinstance(rows, list) else [], 1):
-        if not isinstance(row, Mapping) or row.get("returncode") == 0 or not isinstance(row.get("argv"), list):
+        if (not isinstance(row, Mapping) or not isinstance(row.get("argv"), list)
+                or outcome_is_success({"returncode": 0, "harness_ok": True,
+                                       "harness_status": HARNESS_COMPLETE, "verification": [row]})):
             continue
         logs = [str(path) for name in ("stderr", "stdout")
                 for path in sorted(folder.glob(f"*/verify-{number}.{name}"))
@@ -1806,9 +1808,18 @@ class ExecutionQueue:
         if not brief_bytes or len(brief_bytes) > 100_000:
             raise ExecutionAdmissionError("brief_size_invalid")
         try:
-            brief_bytes.decode("utf-8")
+            brief_text = brief_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ExecutionAdmissionError("brief_not_utf8") from exc
+        if (kind == "execution" and exception_id is None and provider in {"claude", "codex", "gemini"}
+                and classification in send_binding.CLIENT_DERIVED):
+            # The harness scans everything it sends and would refuse this
+            # brief too, after a wait and without saying where to look.
+            found = send_binding.identifier_note(brief_text)
+            if found:
+                raise ExecutionAdmissionError(
+                    f"brief_has_identifiers: the brief looks like it holds an identifier ({found}). "
+                    "Nothing was sent. Take it out and send the build again.")
         if provider == "aider" and model == "auto":
             raise ExecutionAdmissionError("auto_model_unavailable")
         if provider == "aider":

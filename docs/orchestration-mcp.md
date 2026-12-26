@@ -580,6 +580,10 @@ For automatic choices it identifies the tier that supplied the model.
 Design work and named-risk work never step below standard; if neither top nor
 standard has an eligible candidate, admission fails with `auto_model_unavailable`.
 
+A client-derived build whose brief looks like it holds an identifier is refused
+as `brief_has_identifiers` before it is queued, with the kind and the line but
+never the value.
+
 When a build finishes but a check fails, `execution_result` returns the error
 `verification_failed` and `failed_checks`: each failed command, its exit code
 and its log files. A check that also fails without the patch is a problem with
