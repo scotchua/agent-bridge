@@ -19,6 +19,11 @@ from . import worker_child
 
 LOOP_ERROR_CODE = "local_worker_loop_error"
 
+#: How long an idle service trusts the last shared state before it samples the
+#: machine again. Every open session runs one of these loops over one queue
+#: root, and a sample starts several system commands, so idle loops share it.
+IDLE_REFRESH_SECONDS = 20.0
+
 
 def atomic_state(path: Path, value: dict) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -65,6 +70,7 @@ class Service:
                                 state_root=state_root)
         self.state_path = self.root / "runtime-state.json"
         self._last_loop_error = self._load_last_loop_error()
+        self._last_state: dict | None = None
 
     def _load_last_loop_error(self) -> dict[str, float | str] | None:
         """Retain only the fixed loop diagnostic from a prior service process."""
@@ -84,6 +90,7 @@ class Service:
         """Persist a fixed, content-free worker-loop failure diagnostic."""
         recorded_at = time.time()
         self._last_loop_error = {"code": LOOP_ERROR_CODE, "recorded_at": recorded_at}
+        self._last_state = None
         atomic_state(self.state_path, {"version": 1, "updated_at": recorded_at,
                                        "backend_id": self.backend_id, "last_result": None,
                                        "loop_error": self._last_loop_error})
@@ -132,14 +139,40 @@ class Service:
         result = None
         if hold is None or client_only:
             result = self.queue.run_once("localq-service", skip_client_derived=client_only)
+        held = {"dependency": hold, "client_derived_only": client_only} if hold else None
+        if result is None:
+            recent = self._recent_state(held)
+            if recent is not None:
+                return {**recent, "last_result": None}
         state = {"version": 1, "updated_at": time.time(), "backend_id": self.backend_id,
                  "last_result": result,
-                 "queue": {**self.queue.state_report(), "dependency_hold": (
-                     {"dependency": hold, "client_derived_only": client_only} if hold else None)},
+                 "queue": {**self.queue.state_report(), "dependency_hold": held},
                  "sampler": getattr(self.sampler, "last_details", {}),
                  "loop_error": self._last_loop_error}
         atomic_state(self.state_path, state)
+        self._last_state = state
         return state
+
+    def _recent_state(self, held: dict | None) -> dict | None:
+        """The state an idle pass can keep: the shared one, else this process's own.
+
+        The process's own is the fallback because sessions started before and
+        after a configuration change disagree about the shared state. Without
+        it, each would sample on every pass to correct the other.
+        """
+        try:
+            shared = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        for state in (shared, self._last_state):
+            queue = state.get("queue") if isinstance(state, dict) else None
+            updated_at = state.get("updated_at") if isinstance(state, dict) else None
+            if (isinstance(queue, dict) and queue.get("dependency_hold") == held
+                    and state.get("backend_id") == self.backend_id
+                    and isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool)
+                    and 0 <= time.time() - updated_at < IDLE_REFRESH_SECONDS):
+                return state
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
