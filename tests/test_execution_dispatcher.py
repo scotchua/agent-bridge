@@ -24,7 +24,7 @@ from agent_bridge.capacity_router import CapacityObservation, RoutingError, Stag
 from agent_bridge.execution import job_source
 from agent_bridge.localq.spool import FakeBackend, LocalQueue, ResourceSnapshot
 from agent_bridge import admin, operator_settings
-from agent_bridge.orchestration import autodecide, autoroute, gate, mcp
+from agent_bridge.orchestration import autodecide, autoroute, execution_queue, gate, mcp
 from agent_bridge.orchestration.execution_queue import (
     UNEXPECTED_FAILURE_DETAIL, ExecutionAdmissionError, ExecutionQueue, _atomic_json,
     _harness_summary, _harness_summary_file, outcome_is_success, Harnesses, SubprocessHarnessExecutor,
@@ -731,12 +731,15 @@ class NoStageTests(unittest.TestCase):
         self.assertTrue(self.review(author_provider="claude")["ok"])
         same = {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
         for author in ("\n  Codex <noreply@example.test>", "\n\tCodex\n\t<noreply@example.test>",
-                       "Codex <noreply@example.test>\n\n* A later part of a squash merge"):
+                       "Codex <noreply@example.test>\n\n* A later part of a squash merge",
+                       "A Person <person@example.test>\n\n    Quoted subject\n    Co-Authored-By: Codex <c@example.test>"):
             self.base = head_commit(self.repo)
             self.commit(author)
             with self.subTest(author):
                 self.assertEqual(self.review(), same)
                 self.assertEqual(self.review(author_provider="claude"), same)
+        self.commit("A Person\n\n    Subject\n    Co-Authored-By: Codex\n\nAuthored-By: Claude")
+        self.assertEqual(self.review(), {"ok": False, "error": "review_dispatch_refused:author_provider_unknown"})
 
     def test_the_same_request_twice_is_one_job_until_it_finishes(self):
         first = self.build()
@@ -767,6 +770,43 @@ class NoStageTests(unittest.TestCase):
         self.assertEqual(len([path for path in self.queue.root.iterdir() if path.is_dir()
                               and (path / "request.json").is_file()]), 2)
 
+    def test_a_start_that_moves_while_two_programs_ask_is_still_one_job(self):
+        real, moved = job_source.prepare_job_source, threading.Barrier(2, timeout=30)
+
+        def prepare(*args):
+            if moved.wait() == 0:
+                self.commit("Claude <noreply@example.test> again")
+            moved.wait()
+            return real(*args)
+
+        with mock.patch.object(job_source, "prepare_job_source", side_effect=prepare), \
+                concurrent.futures.ThreadPoolExecutor(2) as pool:
+            jobs = [job.result(60) for job in [pool.submit(self.build), pool.submit(self.build)]]
+        self.assertEqual(len({job["job_id"] for job in jobs}), 1, jobs)
+        request = json.loads((self.queue.root / jobs[0]["job_id"] / "request.json").read_text(encoding="utf-8"))
+        self.assertEqual(request["base_commit"], head_commit(self.repo))
+
+    def test_without_a_pinned_source_only_a_full_commit_can_match(self):
+        with mock.patch.object(execution_queue, "_posix_job_sources_enabled", return_value=False):
+            send = {"caller": "claude", "provider": "codex", "repo": str(self.repo), "brief": str(self.brief),
+                    "classification": "synthetic", "model": "gpt-5", "effort": "medium",
+                    "verify_argv": [["pytest", "-q"]]}
+            for base, count in (("HEAD", 2), (self.base, 1)):
+                with self.subTest(base):
+                    self.assertEqual(len({self.queue.submit(base=base, **send)["job_id"] for _ in range(2)}), count)
+
+    def test_a_different_automatic_choice_is_still_the_same_request(self):
+        jobs = []
+        for chosen in ("gpt-5", "gpt-5-other"):
+            with mock.patch.object(execution_queue.model_resolver, "auto_model",
+                                   return_value=(chosen, "standard", None)), \
+                    mock.patch.object(execution_queue.model_resolver, "resolve_for_lane",
+                                      return_value=(chosen, SimpleNamespace(action="requested", model=chosen))):
+                jobs.append(self.build(model="auto", effort="auto"))
+        self.assertTrue(all(job["ok"] for job in jobs), jobs)
+        self.assertEqual(jobs[1]["job_id"], jobs[0]["job_id"])
+        self.assertNotEqual(self.build(model="gpt-5")["job_id"], jobs[0]["job_id"])
+
     def test_a_different_start_or_option_is_another_job(self):
         first = self.build()
         self.assertNotEqual(self.build(target_branch="other")["job_id"], first["job_id"])
@@ -783,6 +823,10 @@ class NoStageTests(unittest.TestCase):
         path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "state": ["queued"]}),
                         encoding="utf-8")
         self.assertTrue(self.build(timeout_seconds=901)["ok"])
+        path.write_text('{"state": "queued"}', encoding="utf-8")
+        again = self.build()
+        self.assertTrue(again["ok"], again)
+        self.assertNotEqual(again["job_id"], path.parent.name)
 
     def test_a_request_that_waited_a_day_does_not_start(self):
         job = self.build()
@@ -803,6 +847,25 @@ class NoStageTests(unittest.TestCase):
         with mock.patch.object(gemini_sessions, "check_active_conflict", return_value=None):
             jobs = {self.queue.submit(**send, timeout_seconds=seconds)["job_id"] for seconds in (90, 91)}
         self.assertEqual(len(jobs), 2)
+        # The same follow-up from two programs: the slower one gets the first one's job.
+        follow_up = {**send, "resume_session_id": "11111111-2222-4333-8444-555555555555"}
+        known = {"repo": str(self.repo), "classification": "synthetic"}
+        with mock.patch.object(gemini_sessions, "check_active_conflict", return_value=None) as check, \
+                mock.patch.object(gemini_sessions, "get_session", return_value=known):
+            first = self.queue.submit(**follow_up)
+            real, looks = self.queue._live_twin, []
+
+            def look(same):
+                looks.append(same)
+                return None if len(looks) == 1 else real(same)
+
+            for conflict in (None, {"reason": "running"}):
+                looks.clear()
+                check.return_value = conflict
+                with self.subTest(conflict=conflict), mock.patch.object(self.queue, "_live_twin", side_effect=look):
+                    self.assertEqual(self.queue.submit(**follow_up)["job_id"], first["job_id"])
+                with self.assertRaisesRegex(ExecutionAdmissionError, "active_session_conflict"):
+                    self.queue.submit(**follow_up, timeout_seconds=92)
 
 
 class StageBindingRecheckTests(unittest.TestCase):

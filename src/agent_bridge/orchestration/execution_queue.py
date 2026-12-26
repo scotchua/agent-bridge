@@ -88,6 +88,9 @@ DEFAULT_CLEANUP_TIMEOUT_SECONDS = 60
 DEFAULT_JOB_OVERHEAD_SECONDS = 300
 #: Written in a request only when given.
 OPTIONAL_IDENTITY = ("resume_session_id", "parent_job_id", "target_branch", "exception_id")
+#: What automatic selection decides. Two requests that both leave the choice to
+#: the bridge are the same request, also when the choice comes out differently.
+AUTOMATIC_CHOICE = frozenset({"model", "model_resolved", "tier", "step_down_reason", "effort"})
 MAX_GENERATION_TIMEOUT_SECONDS = 7200
 MAX_VERIFY_TIMEOUT_SECONDS = 3600
 MAX_CLEANUP_TIMEOUT_SECONDS = 300
@@ -1626,7 +1629,7 @@ class ExecutionQueue:
         comparison.setdefault("tier", identity["tier"])
         comparison.setdefault("verification_default", "explicit" if previous.get("verify_argv") else "none")
         if comparison.get("model_selection") == "auto" and identity.get("model_selection") == "auto":
-            identity = {k: v for k, v in identity.items() if k not in {"model", "model_resolved", "tier", "step_down_reason", "effort"}}
+            identity = {k: v for k, v in identity.items() if k not in AUTOMATIC_CHOICE}
         if any(comparison.get(name) != value for name, value in identity.items()):
             raise ExecutionAdmissionError("idempotency_conflict")
         return job_id
@@ -2091,11 +2094,16 @@ class ExecutionQueue:
         # only POSIX execution jobs receive a private pinned source here.
         pin_source = kind == "execution" and _posix_job_sources_enabled()
         same: dict[str, Any] | None = None
-        if not key and item_id is None:
+        # Without a pinned source the start may be a name that moves, so only a
+        # full commit id says that two requests start at the same place.
+        fixed_start = pin_source or re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", base) is not None
+        if not key and item_id is None and fixed_start:
             # Sent twice while the first is still waiting or running: one job.
             # Checked again under a lock when the job is published.
             same = {**dict.fromkeys(OPTIONAL_IDENTITY), **identity,
                     "check_active_sessions": bool(check_active_sessions)}
+            if choice_fields["model_selection"] == "auto":
+                same = {name: value for name, value in same.items() if name not in AUTOMATIC_CHOICE}
             if pin_source:
                 try:
                     same["base_commit"] = job_source.resolve_commit(repo_path, base)
@@ -2119,6 +2127,9 @@ class ExecutionQueue:
                 agy_bin=agy_bin,
             )
             if conflict is not None:
+                existing = self._live_twin(same)  # The conflict may be this very request.
+                if existing is not None:
+                    return self.status(existing)
                 raise ExecutionAdmissionError("active_session_conflict", details=conflict)
 
         if pin_source:
@@ -2139,7 +2150,13 @@ class ExecutionQueue:
                                 raise ExecutionAdmissionError("idempotency_conflict")
                             self._admission_condition.wait()
                     if provider == "gemini" and kind == "execution" and check_active_sessions:
-                        self._refuse_queued_gemini_conflict(str(repo_path), item_id, resume_session_id)
+                        try:
+                            self._refuse_queued_gemini_conflict(str(repo_path), item_id, resume_session_id)
+                        except ExecutionAdmissionError:
+                            existing = self._live_twin(same)
+                            if existing is not None:
+                                return self.status(existing)
+                            raise
                     job_id = random_hex_id(32, prefix="/", suffix="/harness/")
                     directory = self.root / job_id
                     directory.mkdir(mode=0o700)
@@ -2164,6 +2181,8 @@ class ExecutionQueue:
                            "check_active_sessions": bool(check_active_sessions),
                            "paid_fallback": False, "idempotency_key": key,
                            "submitted_at": self.clock()}
+                if same is not None:
+                    same["base_commit"] = manifest["commit"]  # What this job really starts at.
                 with self._admission_condition, self._one_submission(same) as existing:
                     if existing is not None:
                         self._discard_unadmitted_source(directory)
@@ -2245,8 +2264,10 @@ class ExecutionQueue:
         with store.file_lock(str(self.root / ".submission.lock")):
             yield self._live_twin(same)
 
-    def _live_twin(self, identity: Mapping[str, Any]) -> str | None:
+    def _live_twin(self, identity: Mapping[str, Any] | None) -> str | None:
         """A queued or running job for exactly this request, sent without a key."""
+        if identity is None:
+            return None
         with self._lock:
             for directory, receipt in self._jobs():
                 if receipt.get("state") not in ("queued", "running"):  # A tuple: a damaged state can be a list.
@@ -2254,6 +2275,10 @@ class ExecutionQueue:
                 request = self._receipt_for_scan(directory / "request.json")
                 if (request is not None and request.get("idempotency_key") is None
                         and all(request.get(name) == value for name, value in identity.items())):
+                    try:
+                        self.status(directory.name)
+                    except (ExecutionAdmissionError, OSError, KeyError, TypeError, ValueError):
+                        continue  # Its record is damaged, so it can't answer for this request.
                     return directory.name
         return None
 

@@ -87,9 +87,11 @@ def _trailer_authors(repo: str, base: str, head: str) -> set[str] | None:
     except (OSError, subprocess.SubprocessError):
         return None
     providers = set()
-    # A trailer may continue on indented lines. Every paragraph is read, not
-    # only Git's last one: a squash merge keeps earlier trailers in the middle.
-    for line in re.sub(r"\r?\n[ \t]+(?=\S)", " ", output).splitlines():
+    # Every paragraph is read, not only Git's last one: a squash merge keeps
+    # earlier trailers in the middle. An indented line can be the rest of a
+    # trailer or a quoted trailer of its own, so both readings count.
+    joined = re.sub(r"\r?\n[ \t]+(?=\S)", " ", output)
+    for line in output.splitlines() + joined.splitlines():
         key, separator, value = line.partition(":")
         if separator and key.strip().lower() in {"co-authored-by", "authored-by"}:
             # Real Git trailers contain a display name and often an e-mail
