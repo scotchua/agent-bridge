@@ -1649,8 +1649,20 @@ class ExecutionQueue:
                 "owner_id": request.get("owner_id"), "route": request.get("provider"),
                 "revision": request.get("stage_revision"), "assignment": request.get("stage_assignment")}
 
+    @staticmethod
+    def _has_no_stage(request: Mapping[str, Any]) -> bool:
+        return all(request.get(name) is None for name in
+                   ("item_id", "stage", "owner_id", "stage_revision", "stage_assignment"))
+
     def _require_live_stage_binding(self, request: Mapping[str, Any], *, launch: bool = False) -> None:
         """Recheck the binding, extending numbered assignments at launch."""
+        if self._has_no_stage(request):
+            # Nothing to own, but yesterday's request must not start by surprise.
+            submitted = request.get("submitted_at")
+            if launch and (isinstance(submitted, bool) or not isinstance(submitted, (int, float))
+                           or not 0 <= self.clock() - submitted < MAX_QUEUED_JOB_AGE_SECONDS):
+                raise ExecutionAdmissionError("queued_job_expired")
+            return
         if self._stage_router is None:
             if self._require_stage_binding:
                 raise ExecutionAdmissionError("execution_stage_ledger_unavailable")
@@ -1719,7 +1731,8 @@ class ExecutionQueue:
         try:
             admission = (self._stage_router.execution_admission(
                              receipt=directory / "receipt.json", **self._stage_binding(request))
-                         if self._stage_router is not None else nullcontext())
+                         if self._stage_router is not None and not self._has_no_stage(request)
+                         else nullcontext())
             with admission:
                 if request.get("provider") == "gemini":
                     # None explicitly marks a new conversation. Older receipts
@@ -1734,7 +1747,8 @@ class ExecutionQueue:
     def submit(self, *, caller: str, provider: str, repo: str, brief: str,
                base: str, classification: str, model: str = "auto", effort: str = "auto",
                work_profile: object = _OMITTED, reserved_models: tuple[str, ...] = (),
-               item_id: str, stage: str, owner_id: str, stage_revision: int,
+               item_id: str | None = None, stage: str | None = None,
+               owner_id: str | None = None, stage_revision: int | None = None,
                stage_assignment: int | None = None,
                verify_argv: list[list[str]] | None = None,
                timeout_seconds: int = 900, paid_fallback: bool = False,
@@ -1899,11 +1913,13 @@ class ExecutionQueue:
                     except ExecutionAdmissionError:
                         suggestion = None
                 raise ExecutionAdmissionError("model_unavailable", suggested_model=suggestion)
-        item_id = self._clean_text(item_id, "item_id")
-        stage = self._clean_text(stage, "stage")
-        owner_id = self._clean_text(owner_id, "owner_id")
-        if isinstance(stage_revision, bool) or not isinstance(stage_revision, int) or stage_revision < 0:
-            raise ExecutionAdmissionError("stage_revision_invalid")
+        # A job may come with a stage from the ledger, or with none at all.
+        if any(value is not None for value in (item_id, stage, owner_id, stage_revision, stage_assignment)):
+            item_id = self._clean_text(item_id, "item_id")
+            stage = self._clean_text(stage, "stage")
+            owner_id = self._clean_text(owner_id, "owner_id")
+            if isinstance(stage_revision, bool) or not isinstance(stage_revision, int) or stage_revision < 0:
+                raise ExecutionAdmissionError("stage_revision_invalid")
         if (stage_assignment is not None
                 and (isinstance(stage_assignment, bool)
                      or not isinstance(stage_assignment, int)
@@ -2069,6 +2085,11 @@ class ExecutionQueue:
                 existing = self._idempotent_job(caller, key, identity)
                 if existing is not None:
                     return self.status(existing)
+        elif item_id is None:
+            # Sent twice while the first is still waiting or running: one job.
+            existing = self._live_twin({**identity, "check_active_sessions": bool(check_active_sessions)})
+            if existing is not None:
+                return self.status(existing)
 
         if provider == "gemini" and kind == "execution" and check_active_sessions:
             if not self._resolver_state_root:
@@ -2201,10 +2222,22 @@ class ExecutionQueue:
         resolve = getattr(harnesses, "provider_executable", None)
         return resolve("gemini") if resolve is not None else None
 
+    def _live_twin(self, identity: Mapping[str, Any]) -> str | None:
+        """A queued or running job for exactly this request, sent without a key."""
+        with self._lock:
+            for directory, receipt in self._jobs():
+                if receipt.get("state") not in {"queued", "running"}:
+                    continue
+                request = self._receipt_for_scan(directory / "request.json")
+                if (request is not None and request.get("idempotency_key") is None
+                        and all(request.get(name) == value for name, value in identity.items())):
+                    return directory.name
+        return None
+
     def _refuse_queued_gemini_conflict(
         self,
         repo_path: str,
-        item_id: str,
+        item_id: str | None,
         resume_session_id: str | None,
     ) -> None:
         repo_real = os.path.realpath(repo_path) if os.path.exists(repo_path) else repo_path
@@ -2227,7 +2260,7 @@ class ExecutionQueue:
             req_repo = req.get("repo")
             req_repo_real = os.path.realpath(req_repo) if isinstance(req_repo, str) and os.path.exists(req_repo) else req_repo
             same_session = resume_session_id and req.get("resume_session_id") == resume_session_id
-            same_stage = req_repo_real == repo_real and req.get("item_id") == item_id
+            same_stage = item_id is not None and req_repo_real == repo_real and req.get("item_id") == item_id
             if same_session or same_stage:
                 raise ExecutionAdmissionError(
                     "active_session_conflict",

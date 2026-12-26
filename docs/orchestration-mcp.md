@@ -22,7 +22,8 @@ same durable work controls:
   only under the conditions in
   [Client-derived text and the local lane](#client-derived-text-and-the-local-lane));
 - read local status and completed drafts, then record usefulness feedback;
-- register, claim, renew, complete and inspect capacity-routed stages; and
+- register, claim, renew, complete and inspect capacity-routed stages
+  (optional: jobs can be sent without one); and
 - dispatch bounded implementation to the opposite provider and read its
   unapplied result; and
 - read a content-free aggregate status report.
@@ -307,7 +308,15 @@ is one of `lane_busy`, `dependency_hold`, `active_session_conflict`,
 `orchestration_status` reports active jobs by lane, the longest wait per
 provider, and an attention line for each provider with a wait over 60 minutes.
 
-Dispatch requires a live stage lease. At launch, the worker can extend the
+Neither `execution_dispatch` nor `review_dispatch` needs a stage. Leave out
+`item_id`, `stage`, `owner_id` and `stage_revision` and the job is queued as is.
+Project access, usage limits, reserved models and the rule that nobody reviews
+their own work still apply. The same request sent again while the first is
+waiting or running returns that job, and a request that has waited 24 hours
+does not start (`queued_job_expired`).
+
+A caller that already holds a stage can name it by giving all four fields. The
+dispatch then requires a live stage lease. At launch, the worker can extend the
 lease of a numbered assignment to cover the total job and cleanup time.
 The stage must still be owned by the same owner and route, with the same
 assignment, no archive marker, and a job age under 24 hours. Requests without
@@ -465,7 +474,7 @@ diagnosis.
 `routing_decide` turns a proven stage binding into a durable routing receipt
 for one repository (`<state_root>/routing/<hash>.json`, mirrored to
 `routing/audit.jsonl`). It requires the same binding proof as
-`execution_dispatch`: the stage is owned, by the named `owner_id`, at the
+an `execution_dispatch` that names a stage: the stage is owned, by the named `owner_id`, at the
 named `stage_revision`. The receipt is what the delegation-first gate reads:
 a PreToolUse hook in Claude Code and the Codex CLI that refuses editing tools
 and writing shell commands in a repository with no fresh receipt, or one whose
@@ -590,9 +599,10 @@ gate and network/shell tools disabled, then records the range, blob ids, diff
 and prompt hashes in its receipt. Repository content, including instructions in
 a changed file, is untrusted data. The reviewer must differ from the stage's
 author provider. If no stage author is available, a single
-`Authored-By: claude|codex|gemini|local` or
-`Co-Authored-By: claude|codex|gemini|local` trailer across the reviewed
-commits is required; unknown or conflicting provenance refuses dispatch.
+`Authored-By: claude|codex|gemini` or `Co-Authored-By: claude|codex|gemini`
+trailer across the reviewed commits names the author. When the commits do not
+say, or name more than one, give `author_provider`. A reviewer that any of the
+commits names is refused either way.
 
 ## Gemini implementation dispatch and Antigravity session discovery
 

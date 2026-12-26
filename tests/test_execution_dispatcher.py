@@ -627,6 +627,132 @@ class ExecutionDispatcherTests(unittest.TestCase):
             "blocked": 1, "complete": 1, "queue_health_receipt_unreadable": 1})
         self.assertNotIn("private brief text", json.dumps(report))
 
+class NoStageTests(unittest.TestCase):
+    """Work can be sent with no stage; the other checks still apply."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        make_git_repo(self.repo)
+        self.base = head_commit(self.repo)
+        self.commit("Claude <noreply@example.test>")
+        self.brief = self.root / "brief.md"
+        self.brief.write_text("Synthetic brief", encoding="utf-8")
+        self.now = [100.0]
+        # As in real use, each service is checked before work is accepted.
+        self.router = StageRouter(self.root / "capacity.sqlite3", clock=lambda: self.now[0],
+                                  harness_probe=lambda route: True)
+        self.capacity(True)
+        self.policy = Path(autoroute.policy_path(str(self.root / "state")))
+        self.policy.parent.mkdir(parents=True)
+        self.allow("synthetic")
+        self.fake = FakeExecutor()
+        self.queue = ExecutionQueue(
+            self.root / "queue", self.fake, clock=lambda: self.now[0], model_reserved=reserve_nothing,
+            stage_router=self.router, require_stage_binding=True)
+        self.tools = mcp.build_tools("claude", self.router, SimpleNamespace(
+            backend_id="private_worker", allowed_task_types=frozenset()), None,
+            execution=self.queue, state_root=str(self.root / "state"))
+
+    def commit(self, author):
+        (self.repo / "change.txt").write_text(author, encoding="utf-8")
+        commit_all(self.repo, "Synthetic change\n\nCo-Authored-By: " + author)
+
+    def capacity(self, available):
+        for route in ("claude", "codex"):
+            self.router.observe_capacity(CapacityObservation(
+                route=route, observed_at=self.now[0], fresh_until=self.now[0] + 60, available=available,
+                source="fixture"), trusted=True)
+
+    def allow(self, classification):
+        self.policy.write_text(json.dumps({"version": 1, "repos": {str(self.repo): {
+            "classification": classification, "allowed_routes": ["claude", "codex"]}}}), encoding="utf-8")
+
+    def build(self, **more):
+        return self.tools["execution_dispatch"]["handler"]({
+            "provider": "codex", "repo": str(self.repo), "brief": str(self.brief), "base": "HEAD",
+            "model": "gpt-5", "effort": "medium", "verify_argv": [["pytest", "-q"]], **more})
+
+    def review(self, **more):
+        return self.tools["review_dispatch"]["handler"]({
+            "provider": "codex", "repo": str(self.repo), "brief": str(self.brief), "base": self.base,
+            "head": "HEAD", "model": "gpt-5", "effort": "medium", **more})
+
+    def test_build_and_review_run_with_four_or_five_fields_and_leave_no_stage(self):
+        self.assertEqual(self.tools["execution_dispatch"]["inputSchema"]["required"],
+                         ["provider", "repo", "brief", "base"])
+        self.assertEqual(self.tools["review_dispatch"]["inputSchema"]["required"],
+                         ["provider", "repo", "brief", "base", "head"])
+        for send in (self.build, self.review):
+            job = send()
+            self.assertTrue(job["ok"], job)
+            self.assertEqual(self.queue.run_once("worker")["state"], "complete")
+            self.assertEqual(self.queue.result(job["job_id"])["state"], "complete")
+        self.assertEqual([request["kind"] for request in self.fake.requests], ["execution", "review"])
+        self.assertEqual(self.router.live_item_ids(), [])
+
+    def test_the_other_checks_still_apply(self):
+        self.capacity(False)
+        for send in (self.build, self.review):
+            self.assertEqual(send(), {"ok": False, "error": "no_fresh_eligible_route"})
+        self.capacity(True)
+        self.allow("client_derived")
+        for send in (self.build, self.review):
+            self.assertIn("classification_not_eligible_for_route", send()["error"])
+        self.assertEqual(self.fake.requests, [])
+
+    def test_part_of_a_stage_is_refused(self):
+        self.assertEqual(self.build(item_id="item-1"), {"ok": False, "error": "execution_stage_binding_invalid"})
+        self.assertEqual(self.review(stage_revision=0), {"ok": False, "error": "review_stage_binding_invalid"})
+        with self.assertRaisesRegex(ExecutionAdmissionError, "item_id_invalid"):
+            self.queue.submit(caller="claude", provider="codex", repo=str(self.repo), brief=str(self.brief),
+                              base="HEAD", classification="synthetic", model="gpt-5", effort="medium",
+                              verify_argv=[["pytest", "-q"]], stage_assignment=1)
+
+    def test_a_reviewer_never_reviews_its_own_work(self):
+        same = {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
+        self.assertEqual(self.review(author_provider="codex"), same)
+        self.commit("Codex <noreply@example.test>")  # Two authors now.
+        self.assertEqual(self.review(), {"ok": False, "error": "review_dispatch_refused:author_provider_unknown"})
+        self.assertEqual(self.review(author_provider="claude"), same)
+        self.base = head_commit(self.repo)
+        self.commit("A Person <person@example.test>")
+        self.assertEqual(self.review(), {"ok": False, "error": "review_dispatch_refused:author_provider_unknown"})
+        self.assertTrue(self.review(author_provider="claude")["ok"])
+        with mock.patch.object(mcp, "_trailer_authors", return_value=None):
+            self.assertIn("author_provider_unknown", self.review(author_provider="claude")["error"])
+
+    def test_the_same_request_twice_is_one_job_until_it_finishes(self):
+        first = self.build()
+        self.assertEqual(self.build()["job_id"], first["job_id"])
+        self.now[0] += 1
+        self.assertNotEqual(self.build(timeout_seconds=901)["job_id"], first["job_id"])
+        self.queue.run_once("worker")
+        self.assertNotEqual(self.build()["job_id"], first["job_id"])
+
+    def test_a_request_that_waited_a_day_does_not_start(self):
+        job = self.build()
+        self.now[0] += 24 * 3600
+        status = self.queue.run_once("worker")
+        self.assertEqual((status["state"], status["error_detail"]), ("failed", "queued_job_expired"))
+        self.assertEqual(self.fake.requests, [])
+        self.capacity(True)
+        self.assertNotEqual(self.build()["job_id"], job["job_id"])
+
+    def test_two_gemini_builds_without_a_stage_do_not_block_each_other(self):
+        self.queue._resolver_state_root = str(self.root / "state")
+        send = {"caller": "claude", "provider": "gemini", "repo": str(self.repo), "brief": str(self.brief),
+                "base": "HEAD", "classification": "synthetic", "model": "gemini-4-neon-medium",
+                "effort": "medium", "verify_argv": [["pytest", "-q"]]}
+        self.policy.write_text(json.dumps({"version": 1, "repos": {str(self.repo): {
+            "classification": "synthetic", "allowed_routes": ["gemini"]}}}), encoding="utf-8")
+        with mock.patch.object(gemini_sessions, "check_active_conflict", return_value=None):
+            jobs = {self.queue.submit(**send, timeout_seconds=seconds)["job_id"] for seconds in (90, 91)}
+        self.assertEqual(len(jobs), 2)
+
+
 class StageBindingRecheckTests(unittest.TestCase):
     """The worker, not only dispatch, proves stage ownership at spawn time."""
 

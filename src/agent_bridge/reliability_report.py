@@ -95,6 +95,8 @@ _SAFE_EXECUTION_CODES = frozenset({
     # The stage-binding recheck in PR #61 (R5).
     "execution_stage_binding_invalid", "execution_stage_ledger_unavailable",
     "stage_assignment_invalid",
+    # A request sent without a stage that waited a day.
+    "queued_job_expired",
     # Bounded harness capture in PR #62 (R6).
     "execution_capture_limit_invalid", "execution_harness_capture_failed",
     "execution_harness_output_overflow",
