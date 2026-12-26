@@ -108,6 +108,8 @@ class ClaudeTokenTests(unittest.TestCase):
 class TestKeychainTestGuard(unittest.TestCase):
     def test_pytest_guard_prevents_a_real_security_spawn(self):
         """Removing conftest's guard makes this test attempt the reader."""
+        if "pytest" not in sys.modules:
+            self.skipTest("the guard belongs to pytest")
         self.assertIsNot(claude_token._reader, claude_token._read_keychain)
         with mock.patch.object(claude_token.subprocess, "run",
                                side_effect=AssertionError("real security must not run")):
@@ -153,7 +155,8 @@ class ClaudeTokenChildIsolationTests(unittest.TestCase):
             real_popen = subprocess.Popen
 
             def record(argv, **kwargs):
-                captured.append(kwargs["env"])
+                if argv[0] != "ps":  # The queue also looks up the harness process.
+                    captured.append(kwargs["env"])
                 return real_popen(argv, **kwargs)
 
             with mock.patch.dict(os.environ, parent_env, clear=True), \

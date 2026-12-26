@@ -55,6 +55,11 @@ above, it covers:
 - a check that `./bin/agent-bridge-setup` exits 1 with no CLIs installed, and
   that the MCP server lists only the opposite peer's tools.
 
+Every other test file runs too, on macOS and Linux with Python 3.13, through
+`python3 tools/run_other_tests.py`. It finds them by itself, so a new test file
+needs no change to a workflow. Name a file in `tests.yml` when it must also run
+on Windows or Python 3.11.
+
 Run the files that match the area you changed. A pull request run executes all
 of them.
 
