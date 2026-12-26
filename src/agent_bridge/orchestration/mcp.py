@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -73,6 +74,12 @@ def _trailer_author(repo: str, base: str, head: str) -> str | None:
     Commit bodies are untrusted provenance claims, so disagreement is unknown,
     not a convenient choice.  Stage provenance, when present, takes priority.
     """
+    providers = _trailer_authors(repo, base, head)
+    return next(iter(providers)) if providers is not None and len(providers) == 1 else None
+
+
+def _trailer_authors(repo: str, base: str, head: str) -> set[str] | None:
+    """Every provider the commits name, or None when they cannot be read."""
     try:
         output = subprocess.run(["git", "-C", repo, "log", "--format=%B", f"{base}..{head}"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -80,7 +87,11 @@ def _trailer_author(repo: str, base: str, head: str) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     providers = set()
-    for line in output.splitlines():
+    # Every paragraph is read, not only Git's last one: a squash merge keeps
+    # earlier trailers in the middle. An indented line can be the rest of a
+    # trailer or a quoted trailer of its own, so both readings count.
+    joined = re.sub(r"\r?\n[ \t]+(?=\S)", " ", output)
+    for line in output.splitlines() + joined.splitlines():
         key, separator, value = line.partition(":")
         if separator and key.strip().lower() in {"co-authored-by", "authored-by"}:
             # Real Git trailers contain a display name and often an e-mail
@@ -90,7 +101,7 @@ def _trailer_author(repo: str, base: str, head: str) -> str | None:
             candidate = value.strip().split(maxsplit=1)[0].casefold() if value.strip() else ""
             if candidate in {"claude", "codex", "gemini"}:
                 providers.add(candidate)
-    return next(iter(providers)) if len(providers) == 1 else None
+    return providers
 
 
 def _execution_route_classifications(policy: autoroute.Policy, execution: ExecutionQueue,
@@ -803,6 +814,22 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 "difficulty": {"type": "string", "enum": list(config.DIFFICULTIES)},
             }, ["kind", "difficulty"]),
         }
+        stage_fields = {
+            "item_id": {"type": "string",
+                        "description": "Leave out item_id, stage, owner_id and stage_revision unless you "
+                                       "already hold a stage; then give all four."},
+            "stage": {"type": "string"}, "owner_id": {"type": "string"},
+            "stage_revision": {"type": "integer", "minimum": 0},
+        }
+
+        def held_stage(args: dict[str, Any]) -> dict[str, Any]:
+            """The stage this request names, or {} when it names none."""
+            if all(args.get(name) is None for name in stage_fields):
+                return {}
+            return router.require_live_execution_binding(
+                args.get("item_id"), args.get("stage"), owner_id=args.get("owner_id"),
+                route=args.get("provider"), revision=args.get("stage_revision"))
+
         dispatch = _schema({
             "provider": {"type": "string", "enum": ["claude", "codex", "gemini", "aider"]},
             "repo": {"type": "string"}, "brief": {"type": "string"},
@@ -822,11 +849,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             "total_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 14400},
             "paid_fallback": {"type": "boolean"},
             "idempotency_key": {"type": "string", "maxLength": 256},
-            "item_id": {"type": "string"}, "stage": {"type": "string"},
-            "owner_id": {"type": "string"},
-            "stage_revision": {"type": "integer", "minimum": 0},
-        }, ["provider", "repo", "brief", "base",
-            "item_id", "stage", "owner_id", "stage_revision"])
+            **stage_fields,
+        }, ["provider", "repo", "brief", "base"])
 
         def dispatch_execution(args: dict[str, Any]) -> dict[str, Any]:
             # classification is deliberately not a caller-supplied field (it
@@ -851,9 +875,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 return {"ok": False, "error": "execution_dispatch_unavailable:no_state_root"}
             try:
                 provider = args.get("provider")
-                current = router.require_live_execution_binding(
-                    args.get("item_id"), args.get("stage"), owner_id=args.get("owner_id"),
-                    route=provider, revision=args.get("stage_revision"))
+                current = held_stage(args)
                 try:
                     policy = autoroute.load_policy(state_root)
                 except (OSError, ValueError, autoroute.PolicyError) as exc:
@@ -921,7 +943,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 return {"ok": False, "error": str(exc) or type(exc).__name__}
             if result.get("error") == "model_unavailable":
                 result["error"] = "execution_dispatch_refused:model_unavailable"
-            if result.get("ok") and state_root is not None:
+            if result.get("ok") and state_root is not None and current:
                 # The gate wrote a dispatch intent when it routed this
                 # repository away from its caller. The job now exists, so the
                 # intent is met: retiring it here is what keeps the audit's
@@ -1001,6 +1023,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             },
             "execution_dispatch": {
                 "description": "Queue implementation on a bounded subscription harness or explicitly on paid aider (non-client only). "
+                               "No stage is needed. "
                                "No paid fallback, apply, commit, push or merge. The classification dispatched "
                                "comes from the operator's project access policy, never "
                                "a caller-supplied value; a repository or route the policy does not admit is "
@@ -1026,10 +1049,10 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             **selection_fields,
             "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200},
             "idempotency_key": {"type": "string", "maxLength": 256},
-            "item_id": {"type": "string"}, "stage": {"type": "string"},
-            "owner_id": {"type": "string"}, "stage_revision": {"type": "integer", "minimum": 0},
-        }, ["provider", "repo", "brief", "base", "head",
-            "item_id", "stage", "owner_id", "stage_revision"])
+            "author_provider": {"type": "string", "enum": ["claude", "codex", "gemini", "local"],
+                                "description": "Who wrote the change. Only needed when its commits do not say."},
+            **stage_fields,
+        }, ["provider", "repo", "brief", "base", "head"])
 
         def dispatch_review(args: dict[str, Any]) -> dict[str, Any]:
             if state_root is None:
@@ -1037,9 +1060,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             try:
                 provider = args.get("provider")
                 try:
-                    current = router.require_live_execution_binding(
-                        args.get("item_id"), args.get("stage"), owner_id=args.get("owner_id"),
-                        route=provider, revision=args.get("stage_revision"))
+                    current = held_stage(args)
                 except RoutingError as exc:
                     if str(exc) == "execution_stage_binding_invalid":
                         raise RoutingError("review_stage_binding_invalid") from None
@@ -1080,7 +1101,20 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     return {"ok": False, "error": "review_dispatch_refused:review_too_large", "detail": str(exc)}
                 except (OSError, ValueError, codex_review.TaskError):
                     return {"ok": False, "error": "review_dispatch_refused:range_invalid"}
-                author = author or _trailer_author(args["repo"], args["base"], args["head"])
+                if author is None:
+                    signed = _trailer_authors(args["repo"], args["base"], args["head"])
+                    named = args.get("author_provider")
+                    if named is not None and signed is not None:
+                        # Naming somebody else never hides what the commits say.
+                        if provider in {named, *signed}:
+                            return {"ok": False,
+                                    "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
+                        if signed and named not in signed:
+                            return {"ok": False,
+                                    "error": "review_dispatch_refused:author_provider_differs_from_commits"}
+                        author = named
+                    elif signed is not None and len(signed) == 1:
+                        author = next(iter(signed))
                 if author is None:
                     return {"ok": False, "error": "review_dispatch_refused:author_provider_unknown"}
                 if author == provider:
@@ -1088,6 +1122,9 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 reserved = autoroute.reserved_model_match(args.get("model"), policy.reserved_models)
                 if args.get("model") != "auto" and reserved is not None:
                     return {"ok": False, "error": f"review_dispatch_refused:model_reserved_to_operator:{reserved}"}
+                if not current:
+                    # Claiming a stage checks this; a request without one has not.
+                    router.require_execution_presence(provider)
                 if hasattr(router, "_db") and hasattr(router, "_ceiling_enforced"):
                     with router._db() as db:
                         if provider in router._ceiling_enforced(db, router.clock()):
@@ -1134,7 +1171,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
 
         tools.update({
             "review_dispatch": {
-                "description": "Queue a read-only Codex or Gemini review of an explicit commit range. The author provider must differ from the reviewer and is taken from the stage or commit trailers.",
+                "description": "Queue a read-only Codex or Gemini review of an explicit commit range. The author provider must differ from the reviewer and is taken from the commits, or from author_provider when they do not say. No stage is needed.",
                 "inputSchema": review_dispatch_schema, "handler": dispatch_review,
             },
             "review_result": {
