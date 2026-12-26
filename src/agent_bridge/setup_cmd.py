@@ -154,8 +154,10 @@ def login_help(peer: str, path: str, codex_home: str, windows: bool) -> list[str
 
 
 def version_of(path: str) -> str:
+    from .runner import env_with_script_runtime
     try:
         proc = subprocess.run([path, "--version"], capture_output=True,
+                              env=env_with_script_runtime(path, dict(os.environ)),
                               timeout=30, check=False, shell=False)
     except (OSError, subprocess.SubprocessError):
         return ""

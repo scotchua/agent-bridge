@@ -358,7 +358,8 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     try:
         with contextlib.redirect_stdout(io.StringIO()):  # its report is for the manual route
             onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home,
-                          accept_short=True, earlier_python=gone)
+                          accept_short=True, earlier_python=gone,
+                          keep_operator_settings=bool(record.get("settings")))
     except Exception:
         if settings_now() == before:  # Else it could not all be undone, and running this again finishes it.
             save_record(home, record)

@@ -651,7 +651,12 @@ def _toml_registration_update(path: str, name: str, command: dict[str, Any],
         if found != command and (earlier is None or found != earlier):
             raise ValueError(f"{path} managed registration was edited; preserve it or uninstall with its original choices")
         before, rest = text.split(begin, 1)
-        _, after = rest.split(end, 1)
+        inside, after = rest.split(end, 1)
+        if (begin + inside + end).replace("\r\n", "\n") != _toml_block(name, found).rstrip("\n"):
+            # Something was added between the markers. Replacing the block would delete it.
+            if found == command:
+                return None
+            raise ValueError(f"{path} managed registration was edited; preserve it or uninstall with its original choices")
         updated = before.rstrip() + newline + newline + block + after.lstrip("\r\n")
     else:
         if name in parsed.get("mcp_servers", {}):
@@ -878,8 +883,12 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
           home: str | None = None, desktop_path: str | None = None,
            delegation_results: str | None = None, earlier_sha: str | None = None, *,
            check_only: bool = False, accept_short: bool = False,
-           earlier_python: str | None = None) -> None:
-    """``earlier_python`` is one that is gone: entries that start the bridge with it are ours to update."""
+           earlier_python: str | None = None, keep_operator_settings: bool = False) -> None:
+    """``earlier_python`` is one that is gone: entries that start the bridge with it are ours to update.
+
+    ``keep_operator_settings`` leaves that file alone once it is there. The
+    person may have changed it a moment ago.
+    """
     if os.path.realpath(root) != os.path.realpath(config.REPO_ROOT):
         raise ValueError("apply must use the checkout whose setup_bridge.py is running")
     root = os.path.realpath(root)
@@ -1119,7 +1128,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     operator_bytes = operator_settings.render(
         answers["client_derived_routes"],
         operator_settings.existing_allow_client_derived(home, operator_environ))
-    if originals[paths["operator_settings"]] != operator_bytes:
+    if (originals[paths["operator_settings"]] != operator_bytes
+            and not (keep_operator_settings and originals[paths["operator_settings"]] is not None)):
         updates[paths["operator_settings"]] = operator_bytes
 
     if check_only:
@@ -1287,11 +1297,13 @@ def _install_gate(home: str, root: str, config_path: str,
 def apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,
           home: str | None = None, desktop_path: str | None = None,
           delegation_results: str | None = None, earlier_sha: str | None = None, *,
-          accept_short: bool = False, earlier_python: str | None = None) -> None:
+          accept_short: bool = False, earlier_python: str | None = None,
+          keep_operator_settings: bool = False) -> None:
     lock = os.path.join(home or os.path.expanduser("~"), ".agent-bridge", "onboarding", "install.lock")
     with store.file_lock(lock):
         _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results,
-               earlier_sha, accept_short=accept_short, earlier_python=earlier_python)
+               earlier_sha, accept_short=accept_short, earlier_python=earlier_python,
+               keep_operator_settings=keep_operator_settings)
 
 
 def check_apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,

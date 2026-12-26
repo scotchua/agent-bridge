@@ -190,15 +190,16 @@ class FirstRunTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "Windows starts these programs another way")
     def test_sign_in_finds_node_next_to_a_program_that_needs_it(self):
-        which = easy_setup.shutil.which
+        which, version_of = easy_setup.shutil.which, setup_cmd.version_of
         pc = Computer(self, signed=())
         folder = Path(pc.home, "node versions", "bin")
         folder.mkdir(parents=True)
         for name in ("node", "claude", "codex"):
-            (folder / name).write_text("#!/usr/bin/env node\n")
+            (folder / name).write_text("#!/bin/sh\necho 1.0\n" if name == "node" else "#!/usr/bin/env node\n")
             (folder / name).chmod(0o755)
-        with mock.patch.object(setup_cmd, "find_all", side_effect=lambda peer: [str(folder / peer)]), \
+        with mock.patch.object(setup_cmd, "find_all", side_effect=lambda peer: [str(folder / peer)] if peer != "gemini" else []), \
                 mock.patch.object(easy_setup.shutil, "which", which), \
+                mock.patch.object(setup_cmd, "version_of", version_of), \
                 mock.patch.dict(os.environ, {"PATH": "/nothing/here"}):
             pc.go()
         for command, kwargs in pc.ran[:2]:
@@ -573,12 +574,37 @@ class SecondRunTests(unittest.TestCase):
                 self.assertEqual(self.pc.ran, [])
                 self.assertEqual(self.pythons(), {now})
                 self.assertEqual(easy_setup.load_record(self.pc.home), record)
+        # Nothing someone added to our part of Codex's settings is ever deleted.
+        path = self.app_lists()[0]
+        added = path.read_text(encoding="utf-8").replace(
+            '[mcp_servers."claude-peer"]', '# mine\n[mcp_servers."claude-peer"]')
+        path.write_text(added, encoding="utf-8")
+        self.assertIn("Done.", self.pc.go())
+        self.assertEqual(path.read_text(encoding="utf-8"), added)
+        easy_setup.save_record(self.pc.home, {**record, "python": python})
+        self.name_python(now, python)
+        with self.assertRaisesRegex(ValueError, "was edited"):
+            self.pc.go()
+        self.assertIn("# mine", path.read_text(encoding="utf-8"))
+        path.write_text(added.replace("# mine\n", ""), encoding="utf-8")
+        self.app_lists()[1].write_text(self.app_lists()[1].read_text().replace(json.dumps(python), json.dumps(now)))
         # An entry that differs in any other way is still someone's own.
         easy_setup.save_record(self.pc.home, {**record, "python": python})
         self.name_python(now, python + "-mine")
         with self.assertRaises(ValueError):
             self.pc.go()
         self.assertEqual(self.pythons(), {python + "-mine"})
+
+    def test_client_work_the_person_stops_during_the_live_check_stays_off(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        path.write_text(json.dumps({"version": 1, "client_derived_routes": ["peer"]}))
+
+        def check(*args, **kwargs):
+            path.write_text(json.dumps({"version": 1, "client_derived_routes": []}))
+
+        with mock.patch.object(easy_setup, "live_check", check):
+            self.assertIn("Done.", self.pc.go())
+        self.assertEqual(json.loads(path.read_text())["client_derived_routes"], [])
 
     def app_lists(self):
         paths = onboard._paths(self.pc.home)
@@ -704,8 +730,9 @@ class GeminiTests(unittest.TestCase):
 
         pc = with_gemini(self)
         pc.go()
-        servers = {caller: mcp_server.Server(caller, config.load(pc.local), pc.local)
-                   for caller in ("claude", "codex", "gemini")}
+        # The apps start it without a path. One given a path must hold as well.
+        servers = {caller: mcp_server.Server(caller, config.load(pc.local)) for caller in ("claude", "codex", "gemini")}
+        with_path = mcp_server.Server("claude", config.load(pc.local), pc.local)
         asks = [("claude", "gemini_start"), ("codex", "gemini_continue"), ("gemini", "codex_start"),
                 ("gemini", "claude_read")]
         for caller, tool in asks:
@@ -726,8 +753,11 @@ class GeminiTests(unittest.TestCase):
                 self.assertNotEqual(call(servers[caller], tool), "peer_turned_off")
             good = Path(pc.local).read_bytes()
             Path(pc.local).write_text("{")
-            self.assertEqual(call(servers["claude"], "gemini_start"), "peer_turned_off")
+            for caller, tool in asks:
+                self.assertEqual(call(servers[caller], tool), "peer_turned_off")
+            self.assertEqual(call(with_path, "gemini_start"), "peer_turned_off")
             Path(pc.local).write_bytes(good)
+            self.assertEqual(call(with_path, "gemini_start"), "peer_turned_off")
             # Finishing later still takes our entry out of Gemini's list.
             pc.check_passes = True
             self.assertIn("Done.", pc.go())

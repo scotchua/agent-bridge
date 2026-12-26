@@ -20,7 +20,7 @@ import os
 import sys
 from typing import Any, Callable
 
-from . import broker, revision, store
+from . import broker, config, revision, store
 from .config import Config, load as load_config
 from .errors import BrokerError, ErrorCategory, hint
 
@@ -445,6 +445,10 @@ class Server:
         if not isinstance(getattr(self, "cfg", None), Config):
             return False
         try:
+            local = config.local_config_path()
+            # Loading skips a damaged file and uses the defaults, which say nothing about Gemini.
+            if self._config_path is None and os.path.lexists(local) and not isinstance(store.read_json(local), dict):
+                return True
             return load_config(self._config_path).refuses_caller("gemini") is not None
         except (OSError, ValueError):
             return True
