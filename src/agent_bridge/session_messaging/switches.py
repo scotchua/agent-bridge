@@ -53,6 +53,10 @@ class Switches:
             return False
         return True if own in rows else None
 
+    def switched_off(self, session):
+        """By a switch, not by the folder rule or a missing sign-up."""
+        return self._own_switch(session) is False
+
     def is_enabled(self, session):
         if not isinstance(session, str) or not session:
             return False

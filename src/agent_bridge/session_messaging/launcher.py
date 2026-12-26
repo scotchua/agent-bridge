@@ -476,7 +476,8 @@ def deliver_once(coordinator, stop_event=None, clock=time.monotonic):
             return
         # S1R-36: a message for a stopped session is held, not retried later.
         if not coordinator.switches.is_enabled(target):
-            coordinator.messages.hold(message_id=message_id)
+            if coordinator.stopped_for_good(target):
+                coordinator.messages.hold(message_id=message_id)
             continue
         # Waits, untouched, while the safety check does not cover the program.
         # The delivery service sets this; see check_watch.

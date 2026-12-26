@@ -197,11 +197,34 @@ class WakeTests(unittest.TestCase):
     def test_a_failed_handover_goes_back_and_leaves_messaging_on(self):
         waited = []
         self.adapter.wait = lambda handle, timeout: waited.append(1)
-        with patch.object(self.lifecycle, 'handing_over', side_effect=sqlite3.OperationalError('busy')):
+        busy = sqlite3.OperationalError('busy')  # and still so in the cleanup
+        with patch.object(self.lifecycle, 'handing_over', side_effect=busy), \
+                patch.object(self.lifecycle, 'was_started', side_effect=busy):
             self.assertEqual(self.deliver().outcome, 'refused')
         self.assertEqual((waited, self.delivered()), ([], False))
         self.assertTrue(self.switches.is_enabled('target'))
         self.assertIn(self.mid, [row[0] for row in self.messages.pending_wakes()])  # not held
+
+    def test_a_message_waits_for_a_reopened_chat_to_sign_up_again(self):
+        from agent_bridge.session_messaging.launcher import deliver_once
+        target = self.registry.lookup_session('target')
+        waiting = lambda: self.mid in [row[0] for row in self.messages.pending_wakes()]
+        self.switches.folder_rule = lambda session: self.registry.is_opted_in(session)
+        self.registry.opened(target.provider, 'target')
+        deliver_once(self.coordinator)
+        self.assertTrue(waiting())
+        self.assertFalse(self.delivered())
+        self.registry.opt_in(target)
+        deliver_once(self.coordinator)
+        self.assertTrue(self.delivered())
+
+    def test_a_message_is_held_when_a_reopened_chat_is_also_off(self):
+        from agent_bridge.session_messaging.launcher import deliver_once
+        self.switches.folder_rule = lambda session: self.registry.is_opted_in(session)
+        self.registry.opened('claude', 'target')
+        self.switches.set_session('target', False)
+        deliver_once(self.coordinator)
+        self.assertEqual(self.messages.pending_wakes(), [])
 
     def test_a_reply_and_a_takeover_never_cross(self):
         """A takeover is either seen by the reply gate, or written after the reply."""
