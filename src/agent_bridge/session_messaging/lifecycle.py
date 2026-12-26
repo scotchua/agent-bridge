@@ -303,7 +303,7 @@ class Lifecycle:
 
     def was_started(self, wake):
         """Whether the provider could have received the message. Its input is
-        withheld until launched() has committed this."""
+        withheld until handing_over() has committed this."""
         with database.connect(self.path) as db:
             return db.execute('SELECT 1 FROM started_wakes WHERE wake=?', (wake,)).fetchone() is not None
 
@@ -312,6 +312,11 @@ class Lifecycle:
             cur = db.execute("UPDATE wakes SET state='running' WHERE wake=? AND state='launching'", (wake,))
             if cur.rowcount != 1:
                 raise ValueError('Wake is not launching')
+
+    def handing_over(self, wake):
+        """Right before the provider gets its input: from here on the message
+        counts as received."""
+        with database.connect(self.path) as db:
             db.execute('INSERT OR IGNORE INTO started_wakes VALUES (?)', (wake,))
 
     def hold_unconfirmed(self, wake):
@@ -419,6 +424,11 @@ class Lifecycle:
             if unspawned:
                 # The crash came before any process: nothing ran or was billed.
                 self.not_started(wake)
+            with database.connect(self.path) as db:
+                # Its worker is gone and never gave it the message, so it used
+                # nothing. 'unknown': an older store, which cannot tell.
+                db.execute("DELETE FROM accounting_pending WHERE wake=? AND provider != 'unknown' "
+                           'AND wake NOT IN (SELECT wake FROM started_wakes)', (wake,))
             self.finish(wake)
         self.ready = True
 

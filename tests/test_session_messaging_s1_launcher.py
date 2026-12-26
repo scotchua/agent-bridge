@@ -11,13 +11,13 @@ from agent_bridge.session_messaging import launcher
 
 
 class LauncherTests(unittest.TestCase):
-    def test_hook_sends_only_host_session_id(self):
+    def test_hook_sends_only_host_session_id_and_event(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile(mode='w+') as stdin:
-            stdin.write('{"session_id":"abc", "provider":"ignored"}')
+            stdin.write('{"session_id":"abc", "source":"resume", "provider":"ignored"}')
             stdin.seek(0)
             with patch.dict(os.environ, {'HOME': tmp}), patch.object(launcher, 'settings', return_value={'enabled': True, 'socket': tmp + '/socket'}), patch('sys.stdin', stdin), patch.object(launcher, 'request') as request:
                 self.assertEqual(launcher.start_hook(), 0)
-                request.assert_called_once_with(tmp + '/socket', {'action': 'start_hook', 'session_id': 'abc'}, launcher.SIGN_UP_SECONDS)
+                request.assert_called_once_with(tmp + '/socket', {'action': 'start_hook', 'session_id': 'abc', 'event': 'resume'}, launcher.SIGN_UP_SECONDS)
 
     def test_hook_fails_silently(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile(mode='w+') as stdin:

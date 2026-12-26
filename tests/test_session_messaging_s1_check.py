@@ -544,7 +544,8 @@ class DeliveryAcceptsTests(CheckCase):
                 coordinator.messages.hold = lambda *, message_id: held.append(message_id)
                 coordinator.hold = lambda target: waited.append(target) or True
                 launcher.deliver_once(coordinator)
-                self.assertEqual((waited, held), (['inside'], [2, 3]))
+                # One for a chat that is not signed up waits for it to sign up.
+                self.assertEqual((waited, held), (['inside'], [2]))
             finally:
                 coordinator.lifecycle.close()
 

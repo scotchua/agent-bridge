@@ -137,18 +137,19 @@ def tools(registry=None, messages=None, resolver=unavailable_resolver, *, forwar
         return response
 
     def inbox(record, a):
-        if not registry.is_opted_in(record.session_id):
-            return {'ok': False, 'error': _REGISTER_FIRST}
         page = _page(messages.inbox(record), record, 'inbox', a)
         dropped = [] if 'cursor' in a else messages.dropped(record)
+        # Asked after the look, so a sign-out during it counts.
+        if not registry.opted_in_as(record):
+            return {'ok': False, 'error': _REGISTER_FIRST}
         if dropped:
             page['not_delivered'], page['not_delivered_note'] = dropped, _NOT_DELIVERED
         return page
 
     def thread(record, a):
-        if not registry.is_opted_in(record.session_id):
-            return {'ok': False, 'error': _REGISTER_FIRST}
         rows = messages.thread(record, a['thread'])
+        if not registry.opted_in_as(record):
+            return {'ok': False, 'error': _REGISTER_FIRST}
         if 'message_id' in a:
             if 'limit' in a or 'cursor' in a:
                 raise ValueError('pagination unavailable for a message')
@@ -157,8 +158,11 @@ def tools(registry=None, messages=None, resolver=unavailable_resolver, *, forwar
             # S1R-34: the frame limit is checked before delivery is recorded.
             def fits(text):
                 return len(json.dumps({'ok': True, 'message': text}).encode()) + 1 < 60000
-            body = messages.read(a['message_id'], record.session_id, fits=fits)
+            body = messages.read(a['message_id'], record.session_id, fits=fits,
+                                 allowed=lambda: registry.opted_in_as(record))
             if body is None:
+                if not registry.opted_in_as(record):
+                    return {'ok': False, 'error': _REGISTER_FIRST}
                 raise ValueError('unavailable')
             return {'ok': True, 'message': body}
         return _page(rows, record, 'thread:' + a['thread'], a)

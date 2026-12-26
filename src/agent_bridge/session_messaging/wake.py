@@ -82,8 +82,13 @@ class WakeCoordinator:
     def _hold_if_stopped(self, message_id, target):
         # S1R-36: a stop cannot hold a message marked delivered. Call this
         # after the mark is undone: a later stop then holds it itself.
-        if not self.switches.is_enabled(target):
+        if self.stopped_for_good(target):
             self.messages.hold(target=target, message_id=message_id)
+
+    def stopped_for_good(self, target):
+        """Whether a message for the target is held. One for a chat that was
+        only reopened waits until that chat signs up again."""
+        return self.switches.standing(target) is False
 
     def _wake_lock(self, wake):
         with self._locks_guard:
@@ -117,13 +122,13 @@ class WakeCoordinator:
             return False
 
     def _stopped(self, target):
-        """Switched off, or open again: a request may still be on its way."""
-        if not self._switched_on(target):
-            return True
+        """Open again, or switched off: a request may still be on its way."""
         try:
-            return self.ownership(target) == 'open'
+            if self.ownership(target) == 'open':
+                return True
         except Exception:
-            return False  # as for 'unknown': nobody is known to have it open
+            pass  # as for 'unknown': nobody is known to have it open
+        return not self._switched_on(target)  # last, since the look takes time
 
     def _reply_gate(self, session, wake, post):
         """Post the reply under the cancel store's write lock, unless a person
@@ -230,6 +235,7 @@ class WakeCoordinator:
         prepared = None
         size = None
         stamp, requeued, counted, unasked = None, False, False, False
+        received = False  # whether the provider may have had the message
         handle = None  # a started process that wait() does not own yet
         watch_done, watcher = threading.Event(), None
         try:
@@ -355,8 +361,6 @@ class WakeCoordinator:
                             raise RuntimeError('Process binding unavailable')
                         self.bind(wake_id, handle)
                         bound = True
-                    # Before launched(): once that commits, the message counts
-                    # as received, so nothing may fail between it and wait().
                     # The watcher acts only after this wake lock is released.
                     if self.cancel_path is not None:
                         thread = threading.Thread(target=self._watch_cancel, args=(wake_id, target_session_id, watch_done), daemon=True)
@@ -388,10 +392,17 @@ class WakeCoordinator:
                     # The provider gets its input only in wait(), so it never
                     # had the message and no call was made.
                     unasked = True
-                    requeued = self.messages.unmark(message_id, target_session_id, stamp)
                     self.ledger.record_call(wake_id, target.provider, (0, 0))
                     run_started = False
-                    raise _TakenOver
+                    raise _TakenOver  # the cleanup puts the message back
+                try:
+                    self.lifecycle.handing_over(wake_id)
+                    received = True
+                except Exception:
+                    # No input went out, so nothing was used either.
+                    self.ledger.record_call(wake_id, target.provider, (0, 0))
+                    run_started = False
+                    raise
             try:
                 child, handle = handle, None
                 adapter_outcome, reply, usages = self.adapter.wait(child, self.timeout)
@@ -470,14 +481,14 @@ class WakeCoordinator:
             try:
                 # Any failure between the mark and the start leaves the message
                 # unread by the provider. Restart recovery covers a failure here.
-                requeued = requeued or (stamp is not None and not self.lifecycle.was_started(wake_id)
+                requeued = requeued or (stamp is not None and not received
                                         and self.messages.unmark(message_id, target_session_id, stamp))
             except Exception:
                 pass
             try:
                 # Only a start uses up a wake; a failed launch is retried, and
                 # so is a run that never asked for a model call.
-                if counted and (unasked or not self.lifecycle.was_started(wake_id)):
+                if counted and (unasked or not received):
                     self.caps.release(thread_id, target_session_id)
             except Exception:
                 pass

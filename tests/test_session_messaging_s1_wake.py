@@ -168,6 +168,78 @@ class WakeTests(unittest.TestCase):
         self.assertEqual((result.outcome, result.reply_id, waited), ('refused', None, []))
         self.assertFalse(self.delivered())
 
+    def test_no_reply_when_messaging_goes_off_during_the_last_look(self):
+        ran = []
+
+        def ownership(target):
+            if ran:
+                self.switches.set_global(False)
+            return 'closed'
+        self.coordinator.ownership = ownership
+        self.adapter.wait = lambda handle, timeout: (ran.append(1), ('reply_posted', 'late', [None]))[1]
+        result = self.deliver()
+        self.assertEqual((result.outcome, result.reply_id), ('cancelled', None))
+
+    def test_a_withheld_message_goes_back_even_when_that_first_fails(self):
+        launched, unmark, waited = self.lifecycle.launched, self.messages.unmark, []
+
+        def off(wake):
+            launched(wake)
+            self.switches.set_global(False)
+        self.lifecycle.launched = off
+        self.adapter.wait = lambda handle, timeout: waited.append(1)
+        with patch.object(self.messages, 'unmark', side_effect=sqlite3.OperationalError('busy')):
+            self.deliver()
+        self.assertTrue(self.delivered())
+        self.messages.recover_undelivered(self.lifecycle.was_started)  # at the next start
+        self.assertEqual((waited, self.delivered()), ([], False))
+
+    def test_a_failed_handover_goes_back_and_leaves_messaging_on(self):
+        waited = []
+        self.adapter.wait = lambda handle, timeout: waited.append(1)
+        busy = sqlite3.OperationalError('busy')  # and still so in the cleanup
+        with patch.object(self.lifecycle, 'handing_over', side_effect=busy), \
+                patch.object(self.lifecycle, 'was_started', side_effect=busy):
+            self.assertEqual(self.deliver().outcome, 'refused')
+        self.assertEqual((waited, self.delivered()), ([], False))
+        self.assertTrue(self.switches.is_enabled('target'))
+        self.assertIn(self.mid, [row[0] for row in self.messages.pending_wakes()])  # not held
+
+    def test_a_handover_that_failed_costs_nothing_after_a_restart(self):
+        self.adapter.wait = lambda handle, timeout: self.fail('no input was due')
+        busy = sqlite3.OperationalError('busy')  # until the worker is gone
+        with patch.object(self.lifecycle, 'handing_over', side_effect=busy), \
+                patch.object(self.lifecycle, 'accounting_done', side_effect=busy), \
+                self.assertRaises(sqlite3.OperationalError):
+            self.deliver()
+        self.lifecycle.recover()
+        self.assertTrue(self.switches.is_enabled('target'))
+        self.assertIn(self.mid, [row[0] for row in self.messages.pending_wakes()])
+
+    def test_a_message_waits_for_a_reopened_chat_to_sign_up_again(self):
+        from agent_bridge.session_messaging.launcher import deliver_once
+        target = self.registry.lookup_session('target')
+        waiting = lambda: self.mid in [row[0] for row in self.messages.pending_wakes()]
+        self.switches.folder_rule = lambda session: self.registry.is_opted_in(session) or 'waiting'
+        self.registry.opened(target.provider, 'target')
+        deliver_once(self.coordinator)
+        self.assertTrue(waiting())
+        self.assertFalse(self.delivered())
+        # Signing up just as the loop looks is not a stop either.
+        self.switches.folder_rule = lambda session: self.registry.is_opted_in(session) or (
+            self.registry.opt_in(target) or 'waiting')
+        self.assertFalse(self.coordinator.stopped_for_good('target'))
+        deliver_once(self.coordinator)
+        self.assertTrue(self.delivered())
+
+    def test_a_message_is_held_when_a_reopened_chat_is_also_off(self):
+        from agent_bridge.session_messaging.launcher import deliver_once
+        self.switches.folder_rule = lambda session: self.registry.is_opted_in(session) or 'waiting'
+        self.registry.opened('claude', 'target')
+        self.switches.set_session('target', False)
+        deliver_once(self.coordinator)
+        self.assertEqual(self.messages.pending_wakes(), [])
+
     def test_a_reply_and_a_takeover_never_cross(self):
         """A takeover is either seen by the reply gate, or written after the reply."""
         from agent_bridge.session_messaging.lifecycle import request_cancel
@@ -466,7 +538,7 @@ class WakeTests(unittest.TestCase):
         """Crash at each real step of a launch: only a committed start counts."""
         lifecycle = self.coordinator.lifecycle
         steps = (lambda wake: lifecycle.running(wake), lambda wake: lifecycle.launching(wake, 'claude'),
-                 lambda wake: lifecycle.launched(wake))
+                 lambda wake: lifecycle.launched(wake), lambda wake: lifecycle.handing_over(wake))
         for reached in range(len(steps) + 1):
             with self.subTest(steps=reached):
                 wake = f'crashed-{reached}'
@@ -764,6 +836,7 @@ class WakeTests(unittest.TestCase):
         self.assertTrue(self.lifecycle.acquire('target', 'crashed'))
         self.lifecycle.running('crashed')
         self.assertTrue(self.lifecycle.launching('crashed', 'codex'))
+        self.lifecycle.handing_over('crashed')
         self.lifecycle.recover()
         self.assertEqual(self.coordinator.ledger.shutoff_reason('target'), 'usage_missing')
         self.assertEqual(self.lifecycle.active_wakes('target'), [])

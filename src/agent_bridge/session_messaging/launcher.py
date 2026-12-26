@@ -106,7 +106,7 @@ def start_hook():
         payload = json.loads(data)
         session_id = payload.get('session_id') if isinstance(payload, dict) else None
         if isinstance(session_id, str) and session_id:
-            response = request(cfg['socket'], {'action': 'start_hook', 'session_id': session_id},
+            response = request(cfg['socket'], {'action': 'start_hook', 'session_id': session_id, 'event': payload.get('source')},
                                SIGN_UP_SECONDS)
             # S1R-3: tell the person (hook stdout reaches the session) that an
             # automatic wake was running for this session and is being cancelled.
@@ -449,6 +449,7 @@ def in_allowed_folder(registry, folders):
     """The switches' folder rule: a Claude session may be woken only when it opted
     in and works inside a folder the operator allowed. None for any other."""
     from .profile import check_shared_folders
+    from .switches import WAITING
     folders = check_shared_folders(folders)
 
     def rule(session_id):
@@ -456,7 +457,7 @@ def in_allowed_folder(registry, folders):
         if record is None or record.provider != 'claude':
             return None
         if not registry.is_opted_in(session_id):
-            return False
+            return WAITING
         cwd = os.path.realpath(record.cwd)
         return any(cwd == folder or cwd.startswith(folder + os.sep) for folder in folders
                    if os.path.isdir(folder) and os.path.realpath(folder) == folder)
@@ -476,7 +477,8 @@ def deliver_once(coordinator, stop_event=None, clock=time.monotonic):
             return
         # S1R-36: a message for a stopped session is held, not retried later.
         if not coordinator.switches.is_enabled(target):
-            coordinator.messages.hold(message_id=message_id)
+            if coordinator.stopped_for_good(target):
+                coordinator.messages.hold(message_id=message_id)
             continue
         # Waits, untouched, while the safety check does not cover the program.
         # The delivery service sets this; see check_watch.
