@@ -764,7 +764,7 @@ class ReadinessTests(unittest.TestCase):
                 for path, level in ((localfirst.calibration_path(str(self.state)), measured),
                                     (localfirst.heartbeat_path(str(self.local_queue)), running)):
                     store.atomic_write_json(path, {**store.read_json(path), **({"thinking": level} if level else {})})
-                result = self._readiness(self._enabled_policy())
+                result = self._readiness(self._enabled_policy(), load=autoroute.Load(ratio=0.1, known=True))
                 self.assertEqual(result.ready, ready, result)
                 if not ready:
                     self.assertEqual(result.code, "calibration_worker_changed")
