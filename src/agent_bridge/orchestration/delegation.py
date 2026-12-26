@@ -37,8 +37,8 @@ PROVIDER_FOR_CALLER = {"codex": "claude", "claude": "codex"}
 NO_WORKER_SENTINEL = "no-local-worker-configured"
 #: What every build request is told on Windows. The execution queue has no
 #: executor there; asking another model uses the peer bridge, not the queue.
-BUILD_UNAVAILABLE_ON_WINDOWS = ("Building isn't available on Windows. "
-                                "Asking another model works.")
+BUILD_UNAVAILABLE_ON_WINDOWS = ("Building isn't available on Windows, "
+                                "but asking another model works.")
 
 
 def is_windows(platform_name: str | None = None) -> bool:

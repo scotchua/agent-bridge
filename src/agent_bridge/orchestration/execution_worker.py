@@ -27,7 +27,7 @@ from .. import store
 from ..capacity_router import StageRouter
 from . import autoroute
 from .config import OrchestrationConfig, load
-from .delegation import BUILD_UNAVAILABLE_ON_WINDOWS
+from . import delegation
 from .execution_queue import (
     ExecutionAdmissionError,
     ExecutionClaim,
@@ -360,7 +360,7 @@ def select_executor(cfg, *, os_name: str | None = None):
 
     name = os.name if os_name is None else os_name
     if name == "nt":
-        raise ExecutionAdmissionError(BUILD_UNAVAILABLE_ON_WINDOWS)
+        raise ExecutionAdmissionError(delegation.BUILD_UNAVAILABLE_ON_WINDOWS)
     required = (cfg.codex_task_executable, cfg.claude_task_executable,
                 cfg.python_executable)
     if any(value is None for value in required):
@@ -404,6 +404,9 @@ def _configured_queue(config_path: str) -> ExecutionQueue:
 
 def run(config_path: str, *, once: bool, interval: float,
         worker_id: str | None = None, refresh: bool = False) -> int:
+    if delegation.is_windows():
+        # Before the lock and the queue folder: there is nothing to run here.
+        raise ExecutionAdmissionError(delegation.BUILD_UNAVAILABLE_ON_WINDOWS)
     if interval <= 0:
         raise ExecutionAdmissionError("interval_invalid")
     cfg = load(config_path)

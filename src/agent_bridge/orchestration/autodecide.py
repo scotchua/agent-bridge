@@ -65,7 +65,7 @@ from typing import Any
 from .. import store
 from ..capacity_router import (CapacityObservation, DECLARED_SOURCE, PRESENCE_SOURCE,
                                RoutingError, StageRouter, MAX_FRESHNESS_SECONDS)
-from . import autoroute, gate, localfirst, capacity_feed
+from . import autoroute, delegation, gate, localfirst, capacity_feed
 
 #: How long an automatically claimed stage is leased for. Long enough that an
 #: ordinary editing session does not re-decide on every call, short enough
@@ -684,6 +684,9 @@ def ensure_decision(*, client: str, repo: str, state_root: str, capacity_db: str
 
     capacity_report = router.report()
     available = fresh_routes(router, capacity_report)
+    if delegation.is_windows():
+        # No peer can build here, so work is never handed to one.
+        available -= frozenset(autoroute.PEERS_FOR_CLIENT[client])
     job_routes = autoroute.allowed_job_routes(repo_root, policy)
     # The marker is stamped on the claimed assignment, independent of the shared receipt.
     # Its recorded assignment belongs to the original decider; later assignments

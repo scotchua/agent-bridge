@@ -34,6 +34,7 @@ from agent_bridge.capacity_router import CapacityObservation, RoutingError, Stag
 from agent_bridge.localq.spool import FakeBackend, LocalQueue, ResourceSnapshot  # noqa: E402
 from agent_bridge.orchestration import autoroute, gate, localfirst  # noqa: E402
 from agent_bridge.orchestration.server import Server  # noqa: E402
+import building_host  # noqa: E402
 
 
 class Sampler:
@@ -1177,7 +1178,7 @@ class TheHookPayloadIsUtf8WhateverTheLocaleSays(unittest.TestCase):
 
     def run_gate(self, payload: bytes, environment: dict[str, str]):
         """Run the child once, retrying only an apparent interpreter crash."""
-        command = [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate",
+        command = [sys.executable, "-P", *building_host.GATE,
                    "--client", "claude", "--config", str(self.config)]
         completed = subprocess.run(command, input=payload, capture_output=True,
                                    timeout=120, env=environment)

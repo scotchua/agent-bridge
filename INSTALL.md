@@ -100,7 +100,7 @@ find either way.
 **Automatic delegation is not available on Windows.** Asking another model
 works; having one build in your project does not. `onboard questionnaire` does
 not offer it here, `onboard plan` and `apply` refuse it, and a build request
-says so. Its execution worker runs on macOS only.
+says so. Setup turns it on only on macOS.
 
 The gate is a separate component. The hook installer writes a `.cmd` launcher
 for Windows and the gate's own logic is portable, but that launcher has never

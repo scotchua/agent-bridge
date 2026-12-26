@@ -29,8 +29,9 @@ class PrivateKeyScanTests(unittest.TestCase):
         self.assertEqual(scan.main(["--root", str(self.directory)]), 1)
 
     def test_the_scanner_finds_a_planted_key_by_name(self):
-        (self.directory / "release.pem").write_bytes(b"synthetic\n")
-        self.assertEqual(scan.scan_tree(self.directory), ["release.pem"])
+        for name in ("id_ed25519", "release.pem"):
+            (self.directory / name).write_bytes(b"synthetic\n")
+        self.assertEqual(sorted(scan.scan_tree(self.directory)), ["id_ed25519", "release.pem"])
 
 
 if __name__ == "__main__":

@@ -167,7 +167,7 @@ class ExecutorSelectionTests(unittest.TestCase):
         executor, reason = dv.select_executor(self._cfg(), platform_name="win32")
         self.assertIsNone(executor)
         self.assertEqual(reason,
-                         "Building isn't available on Windows. Asking another model works.")
+                         "Building isn't available on Windows, but asking another model works.")
 
     def test_posix_still_selects_the_subprocess_harness(self):
         executor, reason = dv.select_executor(self._cfg(), platform_name="darwin")

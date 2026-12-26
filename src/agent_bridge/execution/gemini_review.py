@@ -31,6 +31,7 @@ except ImportError:  # Direct invocation by execution worker.
     from agent_bridge.backends import gemini_backend
     from agent_bridge.execution import claude_task, codex_review, gemini_exec_tool_gate, gemini_task
 
+from agent_bridge.orchestration import delegation
 from agent_bridge.random_id import random_hex_id
 
 
@@ -427,6 +428,10 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--client-derived-routes", action="append", default=[], choices=["execution"])
     run.add_argument("--allowed-account-domain", action="append", default=[], dest="allowed_account_domains")
     args = parser.parse_args(argv)
+    if delegation.is_windows():
+        print(json.dumps({"ok": False, "error": "TaskError",
+                          "error_detail": delegation.BUILD_UNAVAILABLE_ON_WINDOWS}, sort_keys=True))
+        return 1
     try:
         values = vars(args)
         del values["command"]

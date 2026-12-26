@@ -38,7 +38,7 @@ class PlatformBlockerTests(unittest.TestCase):
     def test_windows_gets_the_one_plain_sentence(self):
         self.assertEqual(
             onboard.delegation_platform_blocker(platform_name="win32"),
-            "Building isn't available on Windows. Asking another model works.")
+            "Building isn't available on Windows, but asking another model works.")
 
     def test_the_refusal_names_macos_so_a_caller_can_say_why(self):
         self.assertEqual(onboard.delegation_platform_blocker(platform_name="linux"),

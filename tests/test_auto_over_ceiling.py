@@ -10,6 +10,9 @@ from agent_bridge.capacity_router import RoutingError, StageRouter
 from agent_bridge.orchestration import autodecide, gate, mcp
 from agent_bridge.orchestration.capacity_feed import FEED_SOURCE
 from agent_bridge.orchestration.execution_queue import ExecutionQueue, reserve_nothing
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 class OverCeiling(AutoCase):

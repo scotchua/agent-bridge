@@ -22,6 +22,9 @@ from agent_bridge.orchestration.execution_worker import (
     select_executor)
 import platform_support
 from git_fixture import make_git_repo
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 class ExecutionWorkerTests(unittest.TestCase):
@@ -234,7 +237,7 @@ class WindowsAndRetiredKeyTests(unittest.TestCase):
         with self.assertRaises(ExecutionAdmissionError) as caught:
             select_executor(self._load(), os_name="nt")
         self.assertEqual(str(caught.exception),
-                         "Building isn't available on Windows. Asking another model works.")
+                         "Building isn't available on Windows, but asking another model works.")
 
     def test_retired_windows_keys_set_or_null_are_ignored(self):
         keys = ("windows_wsl_runtime_root", "windows_wsl_rootfs_path",

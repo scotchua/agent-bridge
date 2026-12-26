@@ -195,6 +195,19 @@ def delegation_platform_blocker(*, platform_name: str | None = None) -> str:
     return DELEGATION_PLATFORM_REFUSAL
 
 
+def _sha_with_retired_paths(path: str) -> str | None:
+    """How a version that still kept the two retired Windows paths recorded these answers.
+
+    A plan staged by that version stays usable after an update.
+    """
+    raw, answers = store.read_json(path), load_answers(path)
+    choice = raw.get("automatic_delegation") or {}
+    kept = {key: choice.get(key) for key in ("windows_wsl_manifest_path", "windows_wsl_rootfs_path")}
+    if not answers["automatic_delegation"]["enabled"] or not all(isinstance(value, str) for value in kept.values()):
+        return None
+    return _sha({**answers, "automatic_delegation": {**answers["automatic_delegation"], **kept}})
+
+
 def questionnaire(ask: Callable[[str], str] = input) -> dict[str, Any]:
     direction = _choice("Directions [both/codex_to_claude/claude_to_codex]: ", set(CALLERS), ask)
     print("Baseline: public, synthetic and your non-client internal work may go to either provider. "
@@ -686,7 +699,7 @@ def _refuse_stale_registrations(paths: dict[str, str], desired: dict[str, set[st
 
 def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,
           home: str | None = None, desktop_path: str | None = None,
-          delegation_results: str | None = None) -> None:
+          delegation_results: str | None = None, earlier_sha: str | None = None) -> None:
     if os.path.realpath(root) != os.path.realpath(config.REPO_ROOT):
         raise ValueError("apply must use the checkout whose setup_bridge.py is running")
     root = os.path.realpath(root)
@@ -694,7 +707,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     recorded = store.read_json(plan_path)
     candidate = config.load_effective(candidate_path)
     results = store.read_json(results_path)
-    if not isinstance(recorded, dict) or recorded.get("answers_sha256") != _sha(answers):
+    if (not isinstance(recorded, dict) or not recorded.get("answers_sha256")
+            or recorded["answers_sha256"] not in (_sha(answers), earlier_sha)):
         raise ValueError("answers differ from the staged deployment plan; stage a new candidate")
     if recorded.get("effective_config_sha256") != config.effective_config_sha256(candidate.raw):
         raise ValueError("candidate differs from the staged deployment plan; stage again")
@@ -1049,10 +1063,11 @@ def _install_gate(home: str, root: str, config_path: str,
 
 def apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,
           home: str | None = None, desktop_path: str | None = None,
-          delegation_results: str | None = None) -> None:
+          delegation_results: str | None = None, earlier_sha: str | None = None) -> None:
     lock = os.path.join(home or os.path.expanduser("~"), ".agent-bridge", "onboarding", "install.lock")
     with store.file_lock(lock):
-        _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results)
+        _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results,
+               earlier_sha)
 
 
 def _remove_json_registration(path: str, name: str, command: dict[str, Any],
@@ -1216,7 +1231,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(stage(load_answers(args.answers), args.candidate, args.root, home=args.home), indent=2))
         elif args.command == "apply":
             apply(load_answers(args.answers), args.candidate, args.results, args.root,
-                  home=args.home, delegation_results=args.delegation_results)
+                  home=args.home, delegation_results=args.delegation_results,
+                  earlier_sha=_sha_with_retired_paths(args.answers))
             print("Applied version-bound candidate and selected personal registrations.")
         elif args.command == "activate-launch-agent":
             home = args.home or os.path.expanduser("~")

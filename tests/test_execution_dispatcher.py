@@ -1504,7 +1504,7 @@ class WindowsDispatchTests(unittest.TestCase):
                  mock.patch.object(delegation, "is_windows", return_value=True):
                 self.assertEqual(tools[name]["handler"]({"provider": "codex"}), {
                     "ok": False,
-                    "error": "Building isn't available on Windows. Asking another model works."})
+                    "error": "Building isn't available on Windows, but asking another model works."})
         execution.submit.assert_not_called()
         router.require_live_execution_binding.assert_not_called()
 

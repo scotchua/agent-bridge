@@ -24,6 +24,9 @@ from agent_bridge.orchestration.harness_probe import HarnessReadinessProbe
 from agent_bridge.orchestration.execution_queue import Harnesses, SubprocessHarnessExecutor
 from agent_bridge.localq.spool import SubprocessBackend
 from harness import Sandbox
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 class ClaudeTokenTests(unittest.TestCase):

@@ -197,6 +197,7 @@ jobs:
           python3 -m unittest discover -s tests -p "test_claude_config_dir.py"
           # Includes the refusal a Windows build request gets.
           python3 -m unittest discover -s tests -p "test_execution_worker.py"
+          python3 -m unittest discover -s tests -p "test_windows_building_refusals.py"
           python3 -m unittest discover -s tests -p "test_execution_lanes.py"
 
       # These used to be macOS-only, because both harnesses hard-coded the

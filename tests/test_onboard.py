@@ -1,6 +1,8 @@
 """Offline tests for portable onboarding; all home paths are throwaways."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -82,6 +84,35 @@ class OnboardingTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "confirmed login"):
                     onboard.stage(onboard.validate_answers(answers()), candidate)
             self.assertFalse(os.path.exists(candidate))
+
+    def test_a_plan_staged_before_the_windows_paths_were_retired_still_applies(self):
+        paths = {"windows_wsl_manifest_path": "C:\\a\\m.json", "windows_wsl_rootfs_path": "C:\\a\\r.tar"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "answers.json")
+            store.atomic_write_json(path, answers(automatic_delegation={"enabled": True, **paths}))
+            now = onboard.load_answers(path)
+            before = {**now, "automatic_delegation": {"enabled": True, **paths}}
+            self.assertNotEqual(onboard._sha(before), onboard._sha(now))
+            self.assertEqual(onboard._sha_with_retired_paths(path), onboard._sha(before))
+            candidate = os.path.join(tmp, "candidate.json")
+            for name in (candidate, os.path.join(tmp, "results.json")):
+                store.atomic_write_json(name, {})
+            for recorded, accepted in ((onboard._sha(before), True), (onboard._sha(now), True),
+                                       ("0" * 64, False), (None, False)):
+                store.atomic_write_json(candidate + ".onboarding-plan.json", {"answers_sha256": recorded})
+                # The next check after the answers is the candidate's own.
+                expected = "candidate differs" if accepted else "answers differ"
+                said = io.StringIO()
+                with self.subTest(recorded=recorded), contextlib.redirect_stderr(said), \
+                        mock.patch.object(onboard.config, "load_effective", return_value=active_in(tmp)):
+                    onboard.main(["apply", "--answers", path, "--candidate", candidate,
+                                  "--results", os.path.join(tmp, "results.json"), "--root", str(ROOT),
+                                  "--home", os.path.join(tmp, "home")])
+                    self.assertIn(expected, said.getvalue())
+            for choice in ({"enabled": True}, {"enabled": False, **paths},
+                           {"enabled": True, "windows_wsl_manifest_path": "C:\\a"}, None):
+                store.atomic_write_json(path, answers(**({"automatic_delegation": choice} if choice else {})))
+                self.assertIsNone(onboard._sha_with_retired_paths(path))
 
     def test_apply_merges_named_configs_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
