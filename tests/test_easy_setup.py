@@ -766,6 +766,101 @@ class GeminiTests(unittest.TestCase):
         self.assertFalse(report["preserved_conflicts"], report)
         self.assertEqual(list(pc.gemini_servers()), ["other"])
 
+    def test_an_entry_the_person_added_is_never_taken_out(self):
+        pc = with_gemini(self)
+        mine = {"mcpServers": {"agent-bridge": onboard._command("gemini", config.REPO_ROOT)}}
+        store.atomic_write_json(str(pc.gemini_file()), mine)
+        for _ in range(2):  # A second run does not make it ours.
+            pc.go()
+        answers = onboard.load_answers(easy_setup.record_path(pc.home))
+        report = onboard.uninstall(answers, config.REPO_ROOT, home=pc.home, apply_changes=True)
+        self.assertEqual(report["preserved_conflicts"], [
+            f"{pc.gemini_file()}: agent-bridge mentions Agent Bridge or its folder; "
+            "remove it if it starts Agent Bridge"])
+        pc.go()
+        pc.gemini_reply = "n"
+        pc.go()
+        self.assertEqual(json.loads(pc.gemini_file().read_text()), mine)
+        self.assertIsNotNone(config.load(pc.local).refuses_caller("gemini"))
+
+    def test_after_removing_an_entry_added_by_hand_is_the_persons_own(self):
+        pc = with_gemini(self)
+        pc.go()
+        entry = pc.gemini_servers()["agent-bridge"]
+        answers = onboard.load_answers(easy_setup.record_path(pc.home))
+        for expected in ([], ["agent-bridge"]):
+            onboard.uninstall(answers, config.REPO_ROOT, home=pc.home, apply_changes=True)
+            self.assertEqual(list(pc.gemini_servers()), expected)
+            store.atomic_write_json(str(pc.gemini_file()), {"mcpServers": {"agent-bridge": entry}})
+
+    def test_a_no_is_saved_when_geminis_folder_is_read_only(self):
+        pc = with_gemini(self)
+        pc.go()
+        before, real = pc.gemini_file().read_bytes(), store.atomic_write_bytes
+
+        def write(path, *args, **kwargs):
+            if os.path.dirname(path) == str(pc.gemini_file().parent):
+                raise PermissionError(path)
+            return real(path, *args, **kwargs)
+
+        patch = mock.patch.object(store, "atomic_write_bytes", write)
+        patch.start()
+        self.addCleanup(patch.stop)
+        pc.gemini_reply = "n"
+        self.assertIn("Done.", pc.go())
+        self.assertIsNotNone(config.load(pc.local).refuses_caller("gemini"))
+        self.assertEqual(pc.gemini_file().read_bytes(), before)
+        pc.gemini_reply = "y"  # Nothing to write there, so a yes works too.
+        self.assertIn("Done.", pc.go())
+        self.assertIsNone(config.load(pc.local).refuses_caller("gemini"))
+
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
+    def test_a_linked_list_with_our_entry_can_be_turned_on_again(self):
+        pc = with_gemini(self)
+        pc.go()
+        real = pc.gemini_file().with_name("synced.json")
+        pc.gemini_file().rename(real)
+        pc.gemini_file().symlink_to(real)
+        for reply in "ny":
+            pc.gemini_reply = reply
+            self.assertIn("Done.", pc.go())
+        self.assertIsNone(config.load(pc.local).refuses_caller("gemini"))
+        self.assertTrue(pc.gemini_file().is_symlink())
+
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
+    def test_settings_staged_before_a_no_do_not_undo_it(self):
+        pc = Computer(self)
+        real = config.load
+        candidate = os.path.join(pc.home, "candidate.json")
+        pc.go()
+        with mock.patch.object(config, "load", lambda *args: real(*(args or (pc.local,)))):
+            older = {key: value for key, value in easy_setup.load_record(pc.home)["answers"].items()
+                     if key != "gemini"}
+            settings = pc.settings()
+            Path(pc.local).write_text(json.dumps({**settings, "peers": {
+                key: value for key, value in settings["peers"].items() if key != "gemini"}}))
+            onboard.stage(older, candidate, home=pc.home)
+            onboard.check_apply(older, candidate, "/r", config.REPO_ROOT, home=pc.home)
+            Path(pc.local).write_text(json.dumps(settings))
+            with self.assertRaisesRegex(ValueError, "turned off after"):
+                onboard.check_apply(older, candidate, "/r", config.REPO_ROOT, home=pc.home)
+            onboard.stage(older, candidate, home=pc.home)
+            onboard.check_apply(older, candidate, "/r", config.REPO_ROOT, home=pc.home)
+            self.assertIsNotNone(config.load_effective(candidate).refuses_caller("gemini"))
+
+    def test_the_guided_notes_work_as_answers_however_the_name_is_typed(self):
+        pc = Computer(self)
+        pc.go()
+        path = Path(easy_setup.record_path(pc.home))
+        answers = onboard.load_answers(str(path))
+        typed = path.with_name(path.name.upper())
+        for copy in ("", ".copy"):
+            Path(str(typed) + copy).write_bytes(Path(str(path) + copy).read_bytes())
+        self.assertEqual(onboard.load_answers(str(typed)), answers)
+        with mock.patch.object(onboard, "apply") as applied, contextlib.redirect_stdout(io.StringIO()):
+            onboard.main(["apply", "--answers", str(path), "--candidate", "/c", "--results", "/r"])
+        self.assertEqual(applied.call_args.args[0], answers)
+
     def test_removing_names_every_entry_that_mentions_the_folder(self):
         pc = with_gemini(self)
         pc.go()

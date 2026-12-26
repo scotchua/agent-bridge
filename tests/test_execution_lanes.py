@@ -411,6 +411,18 @@ print(json.dumps({"ok": True, "status": "complete"}))
         self.assertEqual(last.directory.name, explicit)
         self.assertEqual(self.queue.execute_claim(last)["state"], "complete")
 
+    def test_a_damaged_conversation_name_does_not_stop_other_jobs(self):
+        for damaged in ([], {"a": 1}, 7):
+            with self.subTest(damaged):
+                job, other = self.submit("gemini"), self.submit("claude")
+                path = self.queue.root / job / "request.json"
+                eq._atomic_json(path, {**json.loads(path.read_text(encoding="utf-8")), "resume_session_id": damaged})
+                claims = [self.queue.claim_next("worker") for _ in range(2)]
+                self.assertIn(other, [claim.directory.name for claim in claims if claim])
+                for claim in claims:
+                    if claim:
+                        self.queue.execute_claim(claim)
+
     def test_a_second_follow_up_is_queued_not_refused(self):
         parent = self.finished_conversation()
         with mock.patch.object(eq.gemini_sessions, "check_active_conflict", return_value=None):

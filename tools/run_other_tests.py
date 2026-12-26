@@ -24,7 +24,7 @@ FILE_SECONDS = 900
 def other_files(root: Path = ROOT) -> list[str]:
     """The test files under ``root`` that no command in tests.yml runs."""
     workflow = (root / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
-    commands = "\n".join(line for line in workflow.splitlines() if not line.lstrip().startswith("#"))
+    commands = re.sub(r"(?m)(^|\s)#.*", "", workflow)
     named = re.findall(r'discover (?:-v )?-s tests -p "([^"]+)"', commands)
     named += re.findall(r"python3? tests/(test_\w+\.py)", commands)
     return [path.name for path in sorted((root / "tests").glob("test_*.py"))

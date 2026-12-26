@@ -150,10 +150,11 @@ class RefusalTests(unittest.TestCase):
         sampler = SimpleNamespace(sample=lambda: ResourceSnapshot(100.0, "normal", "normal", True, 120.0))
         service = SimpleNamespace(queue=LocalQueue(str(self.root / "queue"), sampler=sampler, backend=FakeBackend()))
         server = Server("claude", service, self.router, interval=0.01, state_root=state)
-        reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "routing_decide", "arguments": {
-                "item_id": "item", "stage": "build", "owner_id": "me", "stage_revision": self.stage["revision"],
-                "repo": repo, "reason": "r"}}})
+        with mock.patch.object(gate, "decision_lock", side_effect=AssertionError("refuse before the lock")):
+            reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "routing_decide", "arguments": {
+                    "item_id": "item", "stage": "build", "owner_id": "me", "stage_revision": self.stage["revision"],
+                    "repo": repo, "reason": "r"}}})
         self.assertEqual(reply["result"]["structuredContent"], {"ok": False, "error": SENTENCE})
         self.assertTrue(before)
         self.assertEqual(before, stored())

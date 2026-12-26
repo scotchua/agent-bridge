@@ -123,6 +123,13 @@ class ConnectionsTests(unittest.TestCase):
                     link.parent.rmdir()
         self.assertEqual(connections.found(self.home)["Codex"], {})
 
+    def test_a_missing_drive_ends_the_look(self):
+        # No folder on the way up exists, not even the drive itself.
+        with mock.patch.object(connections.os.path, "lexists", return_value=False), \
+                mock.patch.object(connections.os.path, "exists", return_value=False):
+            with self.assertRaises(FileNotFoundError):
+                connections._entries(self.paths["codex_toml"], "mcp_servers")
+
     def test_a_name_the_output_cannot_show_does_not_stop_it(self):
         self.write("gemini_json", {"mcpServers": {"\u5de5\u5177": {}, "notes": {}}})
         raw = io.BytesIO()

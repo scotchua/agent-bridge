@@ -33,6 +33,21 @@ def active_in(directory):
 
 
 class OnboardingTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0, "needs folder permissions")
+    def test_a_file_that_cannot_be_opened_is_not_taken_for_a_missing_one(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary, "locked")
+            self.assertIsNone(onboard._bytes(str(folder / "settings.json")))
+            folder.mkdir()
+            (folder / "settings.json").write_text("{}", encoding="utf-8")
+            folder.chmod(0)
+            self.addCleanup(lambda: folder.exists() and folder.chmod(0o700))
+            try:
+                with self.assertRaises(PermissionError):
+                    onboard._bytes(str(folder / "settings.json"))
+            finally:
+                folder.chmod(0o700)
+
     def test_routing_policy_scaffold_offers_gemini(self):
         scaffold = json.loads(onboard._routing_policy_scaffold())
         example = next(iter(scaffold["_example"].values()))

@@ -81,7 +81,8 @@ def _trailer_author(repo: str, base: str, head: str) -> str | None:
 def _trailer_authors(repo: str, base: str, head: str) -> set[str] | None:
     """Every provider the commits name, or None when they cannot be read."""
     try:
-        output = subprocess.run(["git", "-C", repo, "log", "--format=%B%x00", f"{base}..{head}"],
+        output = subprocess.run(["git", "-C", repo, "-c", "i18n.logOutputEncoding=UTF-8", "log",
+                                 "--format=%B%x00", f"{base}..{head}"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 check=True, timeout=30, shell=False).stdout.decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
@@ -775,6 +776,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     or current["revision"] != args.get("stage_revision")
                     or router.superseded(current["item_id"], current["stage"])):
                 raise RoutingError("execution_stage_binding_invalid")
+            if gate.handoff_has_no_builder(caller, current["owner_route"]):
+                raise RoutingError(delegation.BUILD_UNAVAILABLE_ON_WINDOWS)
             # The same lock the gate holds while it decides, so a hand-made
             # receipt never lands between the gate's decision and its read.
             with gate.decision_lock(state_root, args.get("repo")):
@@ -1108,7 +1111,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 except (OSError, ValueError, codex_review.TaskError):
                     return {"ok": False, "error": "review_dispatch_refused:range_invalid"}
                 if author is None:
-                    signed = _trailer_authors(args["repo"], args["base"], args["head"])
+                    signed = _trailer_authors(args["repo"], review_range["merge_base"], head_sha)
                     named = args.get("author_provider")
                     if named is not None and signed is not None:
                         # Naming somebody else never hides what the commits say.

@@ -1203,7 +1203,7 @@ def _failed_checks(harness: Any, folder: Path) -> list[dict[str, Any]]:
     if not isinstance(harness, Mapping) or harness.get("harness_status") != HARNESS_VERIFICATION_FAILED:
         return []
     failed = []
-    root = folder.resolve()
+    root = folder.parent.resolve() / folder.name  # Not where a linked folder leads.
     rows = harness.get("verification")
     for number, row in enumerate(rows if isinstance(rows, list) else [], 1):
         if (not isinstance(row, Mapping) or not isinstance(row.get("argv"), list)
@@ -1682,8 +1682,10 @@ class ExecutionQueue:
     def _too_old_to_start(self, request: Mapping[str, Any]) -> bool:
         """Also when the request no longer says when it was sent."""
         submitted = request.get("submitted_at")
-        return (isinstance(submitted, bool) or not isinstance(submitted, (int, float))
-                or not 0 <= self.clock() - submitted < MAX_QUEUED_JOB_AGE_SECONDS)
+        if isinstance(submitted, bool) or not isinstance(submitted, (int, float)):
+            return True
+        now = self.clock()
+        return not now - MAX_QUEUED_JOB_AGE_SECONDS < submitted <= now
 
     def _require_live_stage_binding(self, request: Mapping[str, Any], *, launch: bool = False) -> None:
         """Recheck the binding, extending numbered assignments at launch."""
@@ -2301,6 +2303,7 @@ class ExecutionQueue:
                     continue
                 request = self._receipt_for_scan(directory / "request.json")
                 if (request is not None and request.get("idempotency_key") is None
+                        and receipt.get("provider") == request.get("provider")
                         and all(request.get(name) == value for name, value in identity.items())
                         and (receipt["state"] == "running" or not self._too_old_to_start(request))):
                     try:
@@ -2684,7 +2687,8 @@ class ExecutionQueue:
     def _conversation(self, directory: Path) -> str | None:
         """The conversation a queued follow-up continues."""
         request = self._receipt_for_scan(directory / "request.json")
-        return request.get("resume_session_id") if request is not None else None
+        name = request.get("resume_session_id") if request is not None else None
+        return name if isinstance(name, str) else None  # A damaged one must not stop the other jobs.
 
     def _busy(self, jobs: list[tuple[Path, dict]]) -> tuple[Counter[str], set[str | None]]:
         """Jobs that may still have a process, by provider, and their conversations.

@@ -24,7 +24,7 @@ def _entries(path: str, key: str, *, may_be_empty: bool = False) -> dict[str, An
             text = source.read()
     except FileNotFoundError:
         there = path
-        while not os.path.lexists(there):
+        while not os.path.lexists(there) and there != os.path.dirname(there):  # A drive can be missing too.
             there = os.path.dirname(there)
         if not os.path.exists(there):
             raise  # A link to something that is gone, not a program that was never set up.
@@ -82,7 +82,8 @@ def report(lists: dict[str, dict[str, str] | None]) -> str:
         lines += [f"Agent Bridge names its own {', '.join(BRIDGE_NAMES[:-1])} and {BRIDGE_NAMES[-1]}."]
     lines += ["Gemini here is Antigravity.",
               "Not shown: connections that belong to one project, come with a plugin, were added to",
-              "your Claude account on claude.ai, or are in Gemini CLI, which keeps its own list."]
+              "your Claude account on claude.ai, are set by your company, or are in Gemini CLI,",
+              "which keeps its own list."]
     return "\n".join(lines)
 
 

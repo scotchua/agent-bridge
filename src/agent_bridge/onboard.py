@@ -324,10 +324,15 @@ def read_notes(path: str) -> dict[str, Any]:
     raise FileNotFoundError(path)
 
 
+def _raw_answers(path: str) -> Any:
+    # Mac and Windows open the same file whatever case its name is typed in.
+    if os.path.basename(path).casefold() == GUIDED_NOTES:
+        return read_notes(path).get("answers")
+    return store.read_json(path)
+
+
 def load_answers(path: str) -> dict[str, Any]:
-    if os.path.basename(path) == GUIDED_NOTES:
-        return validate_answers(read_notes(path).get("answers"))
-    return validate_answers(store.read_json(path))
+    return validate_answers(_raw_answers(path))
 
 
 def settings_bytes(overlay: dict[str, Any]) -> bytes:
@@ -504,10 +509,11 @@ def status(answers: dict[str, Any]) -> dict[str, Any]:
 def _bytes(path: str) -> bytes | None:
     if os.path.islink(path):
         raise ValueError(f"refusing to replace symlink {path}; use its explicit target after review")
-    if not os.path.exists(path):
-        return None
-    with open(path, "rb") as source:
-        return source.read()
+    try:
+        with open(path, "rb") as source:
+            return source.read()
+    except (FileNotFoundError, NotADirectoryError):
+        return None  # A file that is there but can't be opened is never taken for a missing one.
 
 
 def _backup(path: str) -> str | None:
@@ -831,6 +837,12 @@ def _servers_in(content: bytes | None) -> dict[str, Any]:
     return servers if isinstance(servers, dict) else {}
 
 
+def _added_gemini(paths: dict[str, str]) -> bool:
+    """Whether setup itself put our entry in Gemini's list. An identical one can be the person's own."""
+    receipt = store.read_json_or_none(paths["receipt"])
+    return isinstance(receipt, dict) and receipt.get("gemini_entry_added") is True
+
+
 def gemini_servers(home: str) -> dict[str, Any]:
     """Gemini's own list of servers, to look at only. One that can't be read counts as empty."""
     return _servers_in(_gemini_list(home))
@@ -900,15 +912,20 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     no_gemini = answers.get("gemini") == {"enabled": False}
     # Read once, so what is checked is what is changed. Only tidying: any entry
     # left there no longer works, see Config.refuses_caller.
-    gemini_list = _gemini_list(home) if no_gemini and config.load().peer_enabled("gemini") else None
-    drop_gemini = (no_gemini and not os.path.islink(paths["gemini_json"])
-                   and _servers_in(gemini_list).get("agent-bridge") == _command("gemini", root))
+    active = config.load()
+    gemini_list = _gemini_list(home) if gemini or no_gemini and active.peer_enabled("gemini") else None
+    gemini_there = _servers_in(gemini_list).get("agent-bridge") == _command("gemini", root)
+    gemini_ours = _added_gemini(paths)
+    drop_gemini = no_gemini and gemini_there and gemini_ours and not os.path.islink(paths["gemini_json"])
+    # With our entry already there, the list needs no change, so it may also be a link or read-only.
     originals = {path: _bytes(path) for key, path in paths.items()
-                 if key != "gemini_json" or gemini}
+                 if key != "gemini_json" or gemini and not gemini_there}
     active_path = config.local_config_path()
     originals[active_path] = _bytes(active_path)
-    # Looked at again here, because Gemini may have been turned on since these answers were staged.
-    refuse_unmentioned_gemini(answers, config.load())
+    # Looked at again here, because Gemini may have been turned on or off since these answers were staged.
+    refuse_unmentioned_gemini(answers, active)
+    if not gemini and active.refuses_caller("gemini") and not candidate.refuses_caller("gemini"):
+        raise ValueError("Gemini was turned off after this candidate was staged; stage a new candidate")
     callers = CALLERS[answers["directions"]]
 
     delegation_choice = answers["automatic_delegation"]
@@ -1012,14 +1029,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
                 add_json(paths["claude_json"], "agent-bridge-orchestration", orchestration_for_claude)
             if answers["targets"]["claude_desktop"]:
                 add_json(paths["desktop_json"], "agent-bridge-orchestration", orchestration_for_claude)
-    if gemini:
+    if gemini and not gemini_there:
         add_json(paths["gemini_json"], "agent-bridge", _command("gemini", root))
-    elif drop_gemini:
-        assert gemini_list is not None
-        originals[paths["gemini_json"]] = gemini_list
-        add(paths["gemini_json"], _remove_json_registration(
-            paths["gemini_json"], "agent-bridge", _command("gemini", root),
-            json.loads(gemini_list.decode("utf-8-sig"))))
     # This local receipt tracks generated content for safe upgrades; it grants
     # no permissions. Replace an older body only while it still matches.
     receipt = {} if originals[paths["receipt"]] is None else json.loads(originals[paths["receipt"]])
@@ -1036,7 +1047,10 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
         updates[paths["shared"]] = shared
     pointer = f"Read {paths['shared']} before bridge work.\n"
     new_receipt = (json.dumps({"version": 1, "instruction_body": pointer,
-                              "shared_sha256": hashlib.sha256(shared).hexdigest()}, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                              "shared_sha256": hashlib.sha256(shared).hexdigest(),
+                              **({"gemini_entry_added": True}
+                                 if gemini and not gemini_there or gemini_ours and not no_gemini else {})},
+                             indent=2, sort_keys=True) + "\n").encode("utf-8")
     if originals[paths["receipt"]] != new_receipt:
         updates[paths["receipt"]] = new_receipt
     if answers["targets"]["codex"]:
@@ -1105,6 +1119,18 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     first = [path for path in (active_path, paths["operator_settings"]) if path in updates]
     updates = {path: updates[path] for path in [*first, *(p for p in updates if p not in first)]}
     backups = _commit_updates(updates, originals, shared_paths=_host_owned_paths(paths), keep_earlier=True)
+    if drop_gemini:
+        # On its own, after the no is saved: a list that can't be changed never stops the no.
+        assert gemini_list is not None
+        tidied = _remove_json_registration(paths["gemini_json"], "agent-bridge", _command("gemini", root),
+                                           json.loads(gemini_list.decode("utf-8-sig")))
+        assert tidied is not None
+        try:
+            backups += _commit_updates({paths["gemini_json"]: tidied}, {paths["gemini_json"]: gemini_list},
+                                       shared_paths=_host_owned_paths(paths))
+            updates[paths["gemini_json"]] = tidied
+        except (OSError, ValueError):
+            pass  # The entry stays, and no longer works.
     delegation_report = None
     if delegation_choice["enabled"]:
         assert delegation_status is not None
@@ -1344,8 +1370,15 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
                 remove_json(paths["claude_json"], "local-peer", local)
             if answers["targets"]["claude_desktop"]:
                 remove_json(paths["desktop_json"], "local-peer", local)
-    if gemini and not delegation_only:
+    # An identical entry setup did not add is the person's own: it stays, and is named below.
+    gemini_ours = _added_gemini(paths)
+    if gemini and not delegation_only and (
+            gemini_ours or gemini_servers(home).get("agent-bridge") != _command("gemini", root)):
         remove_json(paths["gemini_json"], "agent-bridge", _command("gemini", root))
+        if paths["gemini_json"] in updates:
+            receipt = store.read_json(paths["receipt"])
+            receipt.pop("gemini_entry_added")
+            add(paths["receipt"], (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     delegation_choice = answers["automatic_delegation"]
     if delegation_choice["enabled"]:
         orchestration_for_codex = _orchestration_command("codex", root, paths["delegation_config"])
@@ -1389,7 +1422,7 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
     if not delegation_only:
         # Read last, so it is what is there now, whatever was removed or reported above.
         for name, value in gemini_servers(home).items():
-            leaving = gemini and not apply_changes and name == "agent-bridge" and value == _command("gemini", root)
+            leaving = gemini_ours and gemini and not apply_changes and name == "agent-bridge" and value == _command("gemini", root)
             reported = any(line.startswith(f"{paths['gemini_json']}: {name} ") for line in conflicts)
             if not leaving and not reported and (looks_like_a_bridge(value) or _paths_in(value, root)):
                 conflicts.append(f"{paths['gemini_json']}: {name} mentions Agent Bridge or its folder; "
@@ -1430,7 +1463,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "stage":
             print(json.dumps(stage(load_answers(args.answers), args.candidate, args.root, home=args.home), indent=2))
         elif args.command == "apply":
-            raw = store.read_json(args.answers)
+            raw = _raw_answers(args.answers)
             answers = validate_answers(raw)
             apply(answers, args.candidate, args.results, args.root,
                   home=args.home, delegation_results=args.delegation_results,

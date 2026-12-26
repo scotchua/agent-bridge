@@ -24,7 +24,8 @@ class OtherTestsTests(unittest.TestCase):
             (root / ".github" / "workflows" / "tests.yml").write_text(
                 'run: python3 tests/test_suite.py\nrun: python3 -m unittest discover -s tests -p "test_named.py"\n'
                 'run: python3 -m unittest discover -v -s tests -p "test_group_*.py"\n'
-                '# python3 -m unittest discover -s tests -p "test_off.py"\n', encoding="utf-8")
+                '# python3 -m unittest discover -s tests -p "test_off.py"\n'
+                'run: true  # python3 -m unittest discover -s tests -p "test_off.py"\n', encoding="utf-8")
             self.assertEqual(run_other_tests.other_files(root), ["test_new.py", "test_off.py"])
 
     def test_the_parts_cover_every_file_once(self):

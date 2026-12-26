@@ -781,6 +781,42 @@ class NoStageTests(unittest.TestCase):
         self.commit("A Person\n\n    Subject\n    Co-Authored-By: Codex\n\nAuthored-By: Claude")
         self.assertEqual(self.review(), {"ok": False, "error": "review_dispatch_refused:author_provider_unknown"})
 
+    def test_git_settings_and_crossed_branches_hide_no_author(self):
+        same = {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(self.repo), *args], check=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE).stdout.decode().strip()
+
+        self.base = head_commit(self.repo)
+        self.commit("Codex <noreply@example.test>")
+        git("config", "i18n.logOutputEncoding", "UTF-16LE")
+        self.assertEqual(self.review(), same)
+        git("config", "--unset", "i18n.logOutputEncoding")
+        # Two branches that merged each other have two merge bases. The review
+        # covers what changed since the one it compares with, so its commits count.
+        start = git("rev-parse", "HEAD")
+        tree = git("rev-parse", "HEAD^{tree}")
+
+        def made(message, *parents):
+            return git("commit-tree", tree, "-m", message, *(part for each in parents for part in ("-p", each)))
+
+        one = made("One\n\nCo-Authored-By: Codex <c@example.test>", start)
+        two = made("Two\n\nCo-Authored-By: Codex <c@example.test>", start)
+        self.base = made("Left\n\nCo-Authored-By: Claude <c@example.test>", one, two)
+        head = made("Right\n\nCo-Authored-By: Claude <c@example.test>", two, one)
+        self.assertEqual(self.review(head=head, author_provider="claude"), same)
+
+    def test_a_damaged_record_never_answers_a_new_request(self):
+        for name, key, value in (("request.json", "submitted_at", 10 ** 400), ("receipt.json", "provider", "claude")):
+            first = self.build()["job_id"]
+            path = self.queue.root / first / name
+            path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), key: value}), encoding="utf-8")
+            with self.subTest(key):
+                self.assertNotEqual(self.build()["job_id"], first)
+            shutil.rmtree(self.queue.root / first)
+            self.now[0] += 1
+
     def test_the_same_request_twice_is_one_job_until_it_finishes(self):
         first = self.build()
         self.assertEqual(self.build()["job_id"], first["job_id"])
@@ -1382,6 +1418,13 @@ class CoherentDeadlineHarnessTests(unittest.TestCase):
         log.symlink_to(outside)
         (log.parent.parent / "linked").symlink_to(self.root, target_is_directory=True)
         (self.root / "verify-2.stdout").write_text("someone else's")
+        self.assertEqual(self.queue.result(queued["job_id"])["failed_checks"][0]["logs"], [])
+        # Nor when the whole folder leads somewhere else.
+        log.unlink()
+        log.write_text("moved")
+        moved = self.root / "moved"
+        log.parent.parent.rename(moved)
+        log.parent.parent.symlink_to(moved, target_is_directory=True)
         self.assertEqual(self.queue.result(queued["job_id"])["failed_checks"][0]["logs"], [])
 
     def test_a_job_without_a_patch_reports_none(self):
