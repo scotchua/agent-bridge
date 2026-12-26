@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -61,10 +62,17 @@ def record_path(home: str) -> str:
     return os.path.join(home, ".agent-bridge", "onboarding", "guided-setup.json")
 
 
+def checksum(record: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def save_record(home: str, record: dict[str, Any]) -> None:
-    """Keep two copies, so one damaged file does not lock anyone out."""
+    """Keep two copies, so one damaged file does not lock anyone out.
+
+    Each carries a checksum, so any damage shows, whatever it looks like.
+    """
     for path in (record_path(home), record_path(home) + ".copy"):
-        store.atomic_write_json(path, record)
+        store.atomic_write_json(path, {**record, "checksum": checksum(record)})
 
 
 def load_record(home: str) -> dict[str, Any]:
@@ -76,7 +84,7 @@ def load_record(home: str) -> dict[str, Any]:
             continue
         except (OSError, ValueError):
             record = None
-        if isinstance(record, dict) and isinstance(record.get("answers"), dict):  # All notes hold these.
+        if isinstance(record, dict) and record.pop("checksum", None) == checksum(record):
             return record
         damaged = True
     if damaged:
