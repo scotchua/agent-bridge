@@ -200,7 +200,9 @@ class ExecutorSelectionTests(unittest.TestCase):
         return orchestration_config.load(path)
 
     def test_jobs_per_provider_config_accepts_only_known_providers_and_integer_limits(self):
-        self.assertEqual(self._config().execution_jobs_per_provider, {})
+        self.assertEqual(self._config().execution_jobs_per_provider, {"claude": 3, "codex": 3, "gemini": 3})
+        self.assertEqual(self._config(execution_jobs_per_provider={"codex": 1}).execution_jobs_per_provider,
+                         {"claude": 3, "codex": 1, "gemini": 3})
         settings = {"codex": 3, "claude": 2, "gemini": 1}
         self.assertEqual(self._config(execution_jobs_per_provider=settings).execution_jobs_per_provider,
                          settings)
