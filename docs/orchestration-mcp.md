@@ -594,6 +594,11 @@ author provider. If no stage author is available, a single
 `Co-Authored-By: claude|codex|gemini|local` trailer across the reviewed
 commits is required; unknown or conflicting provenance refuses dispatch.
 
+Codex takes at most 1,048,576 characters in one request. A review whose brief
+and diff are longer is refused as `review_too_large` before it is queued. Split
+the commits into consecutive ranges, review each one, and tell each reviewer
+what the other parts hold.
+
 ## Gemini implementation dispatch and Antigravity session discovery
 
 `execution_dispatch` also accepts `provider="gemini"` with `model` aliases

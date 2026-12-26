@@ -148,7 +148,7 @@ class MCPMutationTests(unittest.TestCase):
                 "stage_revision": 1, "provider": "codex", "repo": str(self.root),
                 "base": "base", "head": "head", "model": "invented-model"}
         with mock.patch.object(mcp, "_commit", return_value="a" * 40), \
-             mock.patch.object(mcp.codex_review, "compute_range", return_value={}):
+             mock.patch.object(mcp.codex_review, "compute_range", return_value={"diff": b""}):
             result = tools["review_dispatch"]["handler"](args)
         self.assertEqual(result, {"ok": False,
                                   "error": "review_dispatch_refused:author_and_reviewer_same_provider"})

@@ -96,6 +96,29 @@ class CodexReviewTests(unittest.TestCase):
                     author_provider="claude", codex_bin=fake, task_root=Path(self.temp.name) / "jobs",
                     codex_home=Path(self.temp.name) / "home")
 
+    def test_review_too_large_for_codex_says_so_and_starts_nothing(self) -> None:
+        brief = Path(self.temp.name) / "brief.md"
+        brief.write_text("review")
+        fake = Path(self.temp.name) / "fake-codex"
+        fake.write_text("#!/bin/sh\ntouch \"$0.ran\"\n")
+        fake.chmod(0o700)
+        with mock.patch.object(codex_review, "CODEX_MAX_INPUT_CHARACTERS", 100), \
+                self.assertRaisesRegex(codex_review.ReviewTooLarge, "Codex takes at most 100. Split"):
+            codex_review.run_review(
+                brief=brief, repo=self.repo, base=self.base, classification="synthetic",
+                author_provider="claude", codex_bin=fake, task_root=Path(self.temp.name) / "jobs",
+                codex_home=Path(self.temp.name) / "home")
+        self.assertFalse(Path(str(fake) + ".ran").exists())
+        receipt = json.loads(next((Path(self.temp.name) / "jobs").glob("*/receipt.json")).read_text())
+        self.assertEqual((receipt["status"], receipt["error"]), ("failed", "ReviewTooLarge"))
+        self.assertIn("Split the commits", receipt["error_detail"])
+
+    def test_the_size_limit_counts_characters_not_bytes(self) -> None:
+        with mock.patch.object(codex_review, "CODEX_MAX_INPUT_CHARACTERS", 4):
+            codex_review.check_codex_size("éé".encode(), "éé".encode())
+            with self.assertRaises(codex_review.ReviewTooLarge):
+                codex_review.check_codex_size("éé".encode(), b"abc")
+
     def test_receipt_location_rejects_job_id_with_separator(self) -> None:
         with self.assertRaisesRegex(codex_review.TaskError, "job id is invalid"):
             codex_review._receipt_from_location(None, "../review-job", self.repo / "tasks")

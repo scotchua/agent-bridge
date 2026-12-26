@@ -10,6 +10,7 @@ from unittest.mock import patch
 from test_execution_dispatcher import FakeExecutor
 from test_gemini_execution import _git, _init_repo
 from agent_bridge import config, drift, model_resolver, operator_settings
+from agent_bridge.execution import codex_review
 from agent_bridge.orchestration import autoroute, mcp
 from agent_bridge.orchestration.execution_queue import ExecutionQueue, reserve_nothing
 
@@ -250,6 +251,20 @@ class DispatchTests(unittest.TestCase):
 
     def dispatch(self, **kwargs):
         return self.tools["execution_dispatch"]["handler"]({**self.args, **kwargs})
+
+    def test_a_review_too_large_for_codex_is_refused_before_it_is_queued(self):
+        send = {**self.args, "head": "HEAD", "stage": "review"}
+        for classification in ("synthetic", "client_derived"):
+            entry = json.loads(self.policy.read_text())
+            entry["repos"][self.args["repo"]]["classification"] = classification
+            self.policy.write_text(json.dumps(entry))
+            with self.subTest(classification), \
+                    patch.object(mcp, "_execution_route_classifications", return_value=frozenset({classification})), \
+                    patch.object(codex_review, "CODEX_MAX_INPUT_CHARACTERS", 60):
+                refused = self.tools["review_dispatch"]["handler"](send)
+                self.assertEqual(refused["error"], "review_dispatch_refused:review_too_large")
+                self.assertIn("Split the commits into smaller ranges", refused["detail"])
+        self.assertEqual(list(self.queue.root.glob("*/request.json")), [])
 
     def test_auto_retry_survives_catalog_change(self):
         first = self.dispatch(idempotency_key="retry")
