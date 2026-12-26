@@ -125,9 +125,11 @@ _BACKEND_EXCEPTION_NAMES = frozenset({
     "FileNotFoundError", "KeyError", "IndexError", "UnicodeError",
     "UnicodeDecodeError", "JSONDecodeError", "TimeoutExpired",
 })
+#: The settings changed after this worker started; a restarted one has them.
+RESTART_NEEDED = "gemma_config_restart_required"
 _BACKEND_FIXED_REASONS = {
     "BackendSelectionError": frozenset({
-        "gemma_config_reload_failed", "gemma_config_restart_required",
+        "gemma_config_reload_failed", RESTART_NEEDED,
     }),
 }
 _WORKER_VALUE_REASONS = frozenset({
@@ -938,7 +940,14 @@ class LocalQueue:
         try:
             # An optional backend hook binds the health check and execution to
             # one operator config read. Never put this snapshot in the payload.
-            snapshot = prepare(row["job_id"]) if prepare is not None else None
+            try:
+                snapshot = prepare(row["job_id"]) if prepare is not None else None
+            except Exception as exc:
+                if _failure_text(exc) != RESTART_NEEDED:
+                    raise
+                # Nothing is wrong with the job: this worker started before the
+                # settings changed. It waits for one that has the new settings.
+                return self._put_back(row["job_id"], owner, RESTART_NEEDED)
             if row["classification"] == "client_derived":
                 reason = (self._client_data_health_refusal() if snapshot is None
                           else self._client_data_health_refusal(snapshot))
@@ -1001,6 +1010,21 @@ class LocalQueue:
                        (outcome, now, result_blob, error, self._normalized(disposition), row["job_id"]))
             db.execute("COMMIT")
         return self.result(row["job_id"])
+
+    def _put_back(self, job_id: str, owner: str, reason: str) -> dict[str, Any]:
+        """Return a claimed job that never started to its place in the queue."""
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
+            db.execute("UPDATE jobs SET status='cancelled',updated_at=?,lease_owner=NULL,lease_until=NULL,"
+                       "error='cancel_requested',disposition_json=? "
+                       "WHERE job_id=? AND status='running' AND lease_owner=? AND cancel_requested",
+                       (now, self._normalized({"outcome": "cancelled"}), job_id, owner))
+            db.execute("UPDATE jobs SET status='queued',updated_at=?,lease_owner=NULL,lease_until=NULL,error=? "
+                       "WHERE job_id=? AND status='running' AND lease_owner=?",
+                       (now, "deferred:" + reason, job_id, owner))
+            db.execute("COMMIT")
+        return self.status(job_id)
 
     def state_report(self) -> dict[str, Any]:
         with self._db() as db:

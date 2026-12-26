@@ -227,7 +227,8 @@ Any Ollama model the installed delegate supports can sit behind this backend; th
 `local_model_thinking` to `low`, `medium` or `high`. Leave it out to ask the model
 not to reason, as before. It needs a delegate that accepts `--think-level`, and
 the receipt must name the same level or the result is refused. Changing it needs
-a worker restart and a new calibration.
+a worker restart and a new calibration. Jobs that are waiting stay in the queue
+until the restart, then run at the level they were asked for.
 
 Configuration is server-owned. No request can select a backend or model. The
 receipt directory must already exist as a private ordinary directory, and all

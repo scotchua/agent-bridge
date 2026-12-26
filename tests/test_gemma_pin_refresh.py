@@ -128,9 +128,13 @@ class GemmaPinRefreshTests(unittest.TestCase):
                     with self.assertRaisesRegex(BackendSelectionError, "^" + expected + "$"):
                         service.queue.backend.run({"job_id": "test"}, 1)
                     result = self.job(service)
-                    self.assertEqual(result["status"], "failed")
-                    self.assertEqual(result["error"], expected)
-                    self.assertEqual(failure_code(result["error"]), expected)
+                    if expected == "gemma_config_restart_required":
+                        # The job waits for a worker that has the new settings.
+                        self.assertEqual((result["status"], result["error"]), ("queued", "deferred:" + expected))
+                        service.queue.cancel(result["job_id"])
+                    else:
+                        self.assertEqual((result["status"], result["error"]), ("failed", expected))
+                        self.assertEqual(failure_code(result["error"]), expected)
                     self.assertEqual(service.queue.backend._job_snapshots, {})
                     run.assert_not_called()
                 # A failed read is never cached; a corrected file is usable.
@@ -232,10 +236,44 @@ class GemmaPinRefreshTests(unittest.TestCase):
                     with self.assertRaisesRegex(BackendSelectionError, "^gemma_config_restart_required$"):
                         service.queue.backend.run({"job_id": "direct"}, 1)
                     result = self.job(service)
-                    self.assertEqual(result["status"], "failed")
-                    self.assertEqual(result["error"], "gemma_config_restart_required")
+                    self.assertEqual((result["status"], result["error"]),
+                                     ("queued", "deferred:gemma_config_restart_required"))
                     run.assert_not_called()
                 self.assertEqual(service.queue.backend._job_snapshots, {})
+                service.queue.cancel(result["job_id"])
+
+    def test_a_job_waiting_while_the_level_changes_runs_after_the_restart(self):
+        self.doc["local_model_thinking"] = "low"
+        self.write()
+        old = self.service()
+        send = {"task_type": "summarize", "input": "synthetic text", "params": {}, "priority": "interactive",
+                "classification": "internal_nonclient", "caller": "codex", "purpose": "test"}
+        job = old.queue.submit(**send)["job_id"]
+        self.doc["local_model_thinking"] = "high"
+        self.write()
+        with mock.patch.object(SubprocessBackend, "run", return_value={"output": "ok"}) as run:
+            for _ in range(2):  # The old worker may look at it more than once.
+                self.assertEqual(old.once()["last_result"]["status"], "queued")
+            run.assert_not_called()
+            self.assertEqual(old.queue.submit(**send)["job_id"], job)
+            done = self.service().once()["last_result"]
+            self.assertEqual((done["job_id"], done["status"]), (job, "complete"))
+            # It still runs at the level it was asked for.
+            self.assertEqual(run.call_args.args[0].get("thinking"), "low")
+
+    def test_a_cancelled_job_is_not_put_back(self):
+        service = self.service()
+        self.doc["local_model_thinking"] = "low"
+        self.write()
+        queue, real = service.queue, service.queue.backend.prepare_job
+
+        def cancel_first(job_id):
+            queue.cancel(job_id)
+            return real(job_id)
+
+        with mock.patch.object(queue.backend, "prepare_job", side_effect=cancel_first):
+            result = self.job(service)
+        self.assertEqual((result["status"], result["error"]), ("cancelled", "cancel_requested"))
 
     def test_only_exact_content_free_reload_diagnostics_are_recorded(self):
         for reason in ("gemma_config_reload_failed", "gemma_config_restart_required"):
