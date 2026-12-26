@@ -1050,6 +1050,25 @@ class CoherentDeadlineHarnessTests(unittest.TestCase):
                            "permission_to_merge", "permission_to_push"):
             self.assertIs(result[permission], False)
 
+    def test_a_failed_check_says_which_one_and_where_its_log_is(self):
+        text = self.harness.read_text(encoding="utf-8")
+        self.harness.write_text(text.replace(
+            "time.sleep(a.timeout * 0.8)\n",
+            "job = a.tasks_dir / 'job'; job.mkdir(); (job / 'verify-1.stderr').write_text('')\n"
+            "(job / 'verify-2.stderr').write_text('No module named x'); (job / 'verify-2.stdout').write_text('')\n"
+            "print(json.dumps({'ok': False, 'status': 'verification_failed', 'verification': [\n"
+            "    {'argv': json.loads(c), 'returncode': n} for n, c in enumerate(a.verify_json)]})); raise SystemExit(3)\n"),
+            encoding="utf-8")
+        queued = self._submit(verify_argv=[["git", "diff", "--check"], ["pytest", "-q", "a b.py"]])
+        self.queue.run_once("worker-1")
+        result = self.queue.result(queued["job_id"])
+        self.assertEqual((result["state"], result["error"]), ("failed", "verification_failed"), result)
+        self.assertIn("1 of 2 checks failed", result["error_detail"])
+        self.assertNotIn("patch was kept", result["error_detail"])
+        log = self.queue.root / queued["job_id"] / "harness" / "job" / "verify-2.stderr"
+        self.assertEqual(result["failed_checks"], [
+            {"command": "pytest -q 'a b.py'", "exit_code": 1, "logs": [str(log)]}])
+
     def test_a_job_without_a_patch_reports_none(self):
         queued = self._submit()
         self.queue.run_once("worker-1")

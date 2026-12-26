@@ -580,6 +580,11 @@ For automatic choices it identifies the tier that supplied the model.
 Design work and named-risk work never step below standard; if neither top nor
 standard has an eligible candidate, admission fails with `auto_model_unavailable`.
 
+When a build finishes but a check fails, `execution_result` returns the error
+`verification_failed` and `failed_checks`: each failed command, its exit code
+and its log files. A check that also fails without the patch is a problem with
+the check or this computer, not with the build.
+
 ## Read-only Codex & Gemini review
 
 `review_dispatch` queues an independent review (`provider="codex"` or

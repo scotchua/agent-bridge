@@ -18,6 +18,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1193,6 +1194,23 @@ def outcome_is_success(outcome: Mapping[str, Any]) -> bool:
                 or not isinstance(row.get("returncode"), int) or row["returncode"] != 0):
             return False
     return outcome.get("harness_status") == HARNESS_COMPLETE
+
+
+def _failed_checks(harness: Any, folder: Path) -> list[dict[str, Any]]:
+    """The checks that failed after a build, each with the log that says why."""
+    if not isinstance(harness, Mapping) or harness.get("harness_status") != HARNESS_VERIFICATION_FAILED:
+        return []
+    failed = []
+    rows = harness.get("verification")
+    for number, row in enumerate(rows if isinstance(rows, list) else [], 1):
+        if not isinstance(row, Mapping) or row.get("returncode") == 0 or not isinstance(row.get("argv"), list):
+            continue
+        logs = [str(path) for name in ("stderr", "stdout")
+                for path in sorted(folder.glob(f"*/verify-{number}.{name}"))
+                if path.is_file() and path.stat().st_size]
+        failed.append({"command": shlex.join(map(str, row["argv"])), "exit_code": row.get("returncode"),
+                       "logs": logs})
+    return failed
 
 
 def require_private_queue(path: Path, *, platform: Any = None,
@@ -2467,6 +2485,15 @@ class ExecutionQueue:
             answer["patch"] = {"path": harness["patch_path"],
                                "bytes": harness.get("patch_bytes"),
                                "sha256": harness.get("patch_sha256")}
+        failed_checks = _failed_checks(harness, directory / "harness")
+        if failed_checks and receipt["state"] == "failed" and not receipt.get("error"):
+            answer["error"] = HARNESS_VERIFICATION_FAILED
+            answer["error_detail"] = (
+                f"The build finished, but {len(failed_checks)} of {len(harness['verification'])} checks failed. "
+                + ("The patch was kept. " if "patch" in answer else "")
+                + "Read the logs in failed_checks. If a check also fails without the patch, "
+                  "correct the check and send the build again.")
+            answer["failed_checks"] = failed_checks
         if receipt.get("provider") == "gemini":
             acked = receipt.get("acknowledged_at", receipt.get("submitted_at"))
             if isinstance(acked, (int, float)) and not isinstance(acked, bool) and "acknowledgment" not in answer:
