@@ -332,11 +332,38 @@ def questionnaire(ask: Callable[[str], str] = input) -> dict[str, Any]:
                              "client_derived_routes": (["peer", "execution"] if allow_client else [])})
 
 
+#: The guided setup's own notes. They have a second copy beside them, and each
+#: carries a checksum, so any damage shows, whatever it looks like.
+GUIDED_NOTES = "guided-setup.json"
+
+
+def notes_checksum(record: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def read_notes(path: str) -> dict[str, Any]:
+    """The guided setup's notes, from the first undamaged copy. Every command reads them here."""
+    damaged = False
+    for copy in (path, path + ".copy"):
+        try:
+            record = store.read_json(copy)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            record = None
+        if isinstance(record, dict) and record.pop("checksum", None) == notes_checksum(record):
+            return record
+        damaged = True
+    if damaged:
+        raise ValueError("Agent Bridge's setup notes can't be read, so nothing was changed. If it was already on, "
+                         f"it still is. Restore this file from a backup, then run this again: {path}")
+    raise FileNotFoundError(path)
+
+
 def load_answers(path: str) -> dict[str, Any]:
-    raw = store.read_json(path)
-    if isinstance(raw, dict) and set(raw) == {"answers", "checksum", "folder", "python", "settings"}:
-        raw = raw["answers"]  # The guided setup's own notes.
-    return validate_answers(raw)
+    if os.path.basename(path) == GUIDED_NOTES:
+        return validate_answers(read_notes(path).get("answers"))
+    return validate_answers(store.read_json(path))
 
 
 def settings_bytes(overlay: dict[str, Any]) -> bytes:
@@ -767,8 +794,8 @@ def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None
                     keep_earlier: bool = False) -> list[str]:
     """Write every update atomically, or put back what was written.
 
-    A file another program changed since is left as it is. The others are put
-    back, unless ``keep_earlier``: then everything written before that file
+    A file another program changed since, or that can't be opened any more, is
+    left as it is. The others are put back, unless ``keep_earlier``: then everything written before that file
     stays too, because it may depend on it. Setup needs that: a registration it
     cannot take back must keep the privacy choices it runs under.
 
@@ -794,18 +821,24 @@ def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None
             started.append(path)  # Before the write: Ctrl-C can arrive once the file is in place.
             store.atomic_write_bytes(path, content, owner_only=path not in shared_paths)
     except BaseException:  # Ctrl-C included
+        stuck = []
         for path in reversed(started):
-            current = _bytes(path)
-            if current == originals[path]:
-                continue
-            if current != updates[path]:
-                if keep_earlier:
-                    break
-                continue
-            if originals[path] is None:
-                os.unlink(path)
-            else:
-                store.atomic_write_bytes(path, originals[path], owner_only=path not in shared_paths)
+            try:
+                current = _bytes(path)
+                if current == originals[path]:
+                    continue
+                ours = current == updates[path]
+                if ours and originals[path] is None:
+                    os.unlink(path)
+                elif ours:
+                    store.atomic_write_bytes(path, originals[path], owner_only=path not in shared_paths)
+            except (OSError, ValueError):  # It can't be read or written now. The others still can.
+                stuck.append(path)
+                ours = False
+            if not ours and keep_earlier:
+                break
+        if stuck:
+            print("These files could not be put back, so check them: " + ", ".join(stuck), file=sys.stderr)
         raise
     return backups
 
