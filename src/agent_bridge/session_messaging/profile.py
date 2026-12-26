@@ -30,6 +30,12 @@ PRIVATE_FOLDERS = (
     '.local/share/keyrings', '.mozilla', '.pki', '.password-store', 'snap', '.var/app')
 
 
+def private_paths(home, repo, state, socket):
+    """All that setup never shares and a wake never opens."""
+    # The checkout's config folder holds the settings these checks protect.
+    return (*(Path(home) / name for name in PRIVATE_FOLDERS), Path(repo) / 'config', Path(state), Path(socket).parent)
+
+
 def check_shared_folders(folders):
     """The operator's list of folders a Claude wake may read and share."""
     if not isinstance(folders, (list, tuple)) or not all(

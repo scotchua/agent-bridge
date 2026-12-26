@@ -404,8 +404,8 @@ class IdentityBroker:
                                 name='session-start')
         work.start()
         work.join(NOTICE_SECONDS)
-        if work.is_alive() and not wake.is_set():
-            work.join()
+        while work.is_alive() and not wake.is_set():
+            work.join(0.05)
         return answer[0] if answer else (False, wake.is_set())
 
     def _start(self, hook_pid, session_id, wake=None):
@@ -628,7 +628,8 @@ class IdentityBroker:
             old = self.registry.lookup_session_by_pid(process.pid)
             same = old is not None and old.provider_start == process.start
             if same and old.session_id == note.session_id:
-                self.registry.drop_announcement(note)
+                # It left this session and came back: reopened, so opted out.
+                self.registry.reopened(note, old)
                 continue
             # Also removes the announcement, in the same transaction.
             self._enter(name, chain, note.session_id, note.hook_pid)
@@ -736,6 +737,17 @@ class IdentityBroker:
         return 'unknown'
 
     def session_ownership(self, target, enumerate_pids):
+        """'open', 'closed' or 'unknown'. One process that cannot be judged
+        never hides another that has the target open."""
+        state = self._ownership(target, enumerate_pids)
+        if state != 'unknown':
+            return state
+        try:
+            return 'open' if self._held_open(target, enumerate_pids) else state
+        except Exception:
+            return state
+
+    def _ownership(self, target, enumerate_pids):
         """A closed session requires a verified record and a clean provider scan.
 
         The target's row is not checked live: a closed session has no live
@@ -899,10 +911,7 @@ class IdentityBroker:
             # a running wake, must not hide that it is open.
             if self._holds(self.providers[target.provider], target.provider_pid, target_session):
                 return 'open'
-            state = self.session_ownership(target, enumerate_pids)
-            if state == 'unknown' and self._held_open(target, enumerate_pids):
-                return 'open'
-            return state
+            return self.session_ownership(target, enumerate_pids)
         except Exception:
             return 'unknown'
 
@@ -911,8 +920,9 @@ class IdentityBroker:
         scan stops at the first process it cannot judge; this one goes on."""
         provider = self.providers[target.provider]
         for pid in enumerate_pids():
+            # No path: a program that an update removed, or one that cannot be read.
             path = self.processes.executable(pid)
-            if path is not None and provider.matches(path) and self._holds(provider, pid, target.session_id):
+            if (path is None or provider.matches(path)) and self._holds(provider, pid, target.session_id):
                 return True
         return False
 

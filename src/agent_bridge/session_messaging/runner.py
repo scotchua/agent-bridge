@@ -199,10 +199,11 @@ class ProcessRunner:
     def __init__(self, tree, *, spawn=spawn_wake, reap=reap, clock=time.monotonic,
                  branches, transcripts, executables, egress, home,
                  hooks=hook_socket, sleep=time.sleep, filter_accounts_usage=False, policy_identity='', audit=None,
-                 kill=os.kill, shared=(), grants=None):
+                 kill=os.kill, shared=(), grants=None, private=()):
         self.kill = kill
         # Windows: where the lasting read rules on folders are recorded.
         self.grants = grants
+        self.private = private  # beside PRIVATE_FOLDERS: where the bridge keeps its own
         self.shared = shared  # folders a Claude wake may read and share
         # Set by the launcher: records, right before a process is created,
         # that one may exist from now on.
@@ -254,7 +255,7 @@ class ProcessRunner:
         cwd = Path(session.cwd)
         home = self.home
         protected = self._protected_paths()
-        excluded = (*protected, *(home / name for name in PRIVATE_FOLDERS), self.branches.root.parent)
+        excluded = (*protected, *(home / name for name in PRIVATE_FOLDERS), *self.private, self.branches.root.parent)
         if not cwd.is_absolute() or not cwd.is_dir():
             raise ValueError('Wake session needs an absolute directory')
         cwd = cwd.resolve()

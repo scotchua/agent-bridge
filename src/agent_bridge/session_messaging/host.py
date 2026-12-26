@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from . import account, install_paths, linux_sandbox, safe_edit
-from .profile import PRIVATE_FOLDERS, check_shared_folders
+from .profile import check_shared_folders, private_paths
 
 # Set by the assistant programs in the shells they run.
 AGENT_ENV = ('CLAUDECODE', 'CODEX_SANDBOX', 'GEMINI_CLI')
@@ -199,9 +199,7 @@ class Host:
         if any(same(folder, above) for above in (self.home, *self.home.parents)):
             raise safe_edit.Refused(f'{folder} is your home folder or above it')
         # The home-folder refusal does not cover these.
-        protected = [self.home / name for name in PRIVATE_FOLDERS]
-        # The checkout's config folder holds the settings this check protects.
-        protected += [self.repo / 'config', self.state_dir(block), self.socket(block).parent]
+        protected = private_paths(self.home, self.repo, self.state_dir(block), self.socket(block))
         for private in protected:
             # Also where a link leads: the data is as private there.
             for target in {Path(private), Path(os.path.realpath(private))}:

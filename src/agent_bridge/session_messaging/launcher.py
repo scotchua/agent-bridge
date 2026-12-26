@@ -294,7 +294,7 @@ def _coordinator(broker, root, cfg, enabled):
     from .claude_config import verify_real_config
     from .egress import Policy, proxy
     from .lifecycle import Lifecycle
-    from .profile import check_shared_folders
+    from .profile import check_shared_folders, private_paths
     from .provenance import ProvenanceGate
     from .runner import ProcessRunner
     from .tracker import WakeProcessTree, enumerate_pids, read_env
@@ -359,6 +359,7 @@ def _coordinator(broker, root, cfg, enabled):
                                egress=egress, home=home, filter_accounts_usage=True, audit=audit,
                                shared=check_shared_folders(
                                    enabled.get('claude', {}).get('shared_folders', [])),
+                               private=private_paths(home, config.REPO_ROOT, root, cfg.get('socket') or root / 'socket'),
                                policy_identity=json.dumps(
                                    {name: entry.get('egress') for name, entry in enabled.items()}, sort_keys=True))
         for name, entry in enabled.items():

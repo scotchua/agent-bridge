@@ -460,6 +460,42 @@ class BuiltBrokerTests(TemporaryHome):
                 thread.join()
         self.assertEqual(answers, [{'ok': False, 'wake_running': True}])
 
+    def test_a_wake_found_late_is_still_told_in_time(self):
+        self.claude(10, 'target')
+        self.broker.cancel_sink = lambda session: None
+        slow, held, answers = threading.Event(), threading.Event(), []
+        self.broker.wake_lease = lambda session: slow.wait(5)
+        ask = threading.Thread(target=lambda: (answers.append(
+            self.broker.dispatch(11, {'action': 'start_hook', 'session_id': 'target'})), held.set()))
+        with patch.object(broker_module, 'NOTICE_SECONDS', 0.1), self.broker.lock:
+            ask.start()
+            self.assertFalse(held.wait(0.3))
+            slow.set()
+            self.assertTrue(held.wait(2))
+        ask.join()
+        for thread in threading.enumerate():
+            if thread.name == 'session-start':
+                thread.join()
+        self.assertEqual(answers, [{'ok': False, 'wake_running': True}])
+
+    def test_a_chat_that_is_signed_out_reads_nothing(self):
+        self.claude(10, 'mine')
+        self.claude(20, 'sender')
+        ask = lambda pid, action, **args: self.broker.dispatch(pid, {'action': action, 'arguments': args})
+        for pid in (11, 21):
+            self.assertTrue(ask(pid, 'register_session')['ok'])
+        target = self.broker.registry.lookup_session('mine')
+        self.broker.switches = None  # not off
+        with patch.object(self.broker, '_open_now', lambda session: 'closed'):
+            sent = ask(21, 'send_session_message', target='mine', body='hello', classification='internal',
+                       thread='t', kind='notice')
+        self.assertTrue(ask(11, 'read_session_inbox')['messages'])
+        self.broker.registry.opt_out(target)
+        self.assertFalse(ask(11, 'read_session_inbox')['ok'])
+        self.assertFalse(ask(11, 'read_session_thread', thread='t', message_id=sent['message_id'])['ok'])
+        self.assertTrue(ask(11, 'register_session')['ok'])
+        self.assertIn('hello', ask(11, 'read_session_thread', thread='t', message_id=sent['message_id'])['message'])
+
     def test_the_cancel_is_written_before_the_hook_is_answered(self):
         broker, state = self.broker, Path(self.cfg['state_dir'])
         self.claude(10, 'target')
@@ -542,7 +578,13 @@ class BuiltBrokerTests(TemporaryHome):
         with patch('agent_bridge.session_messaging.tracker.enumerate_pids', order):
             self.assertEqual(self.broker._open_now('target'), 'unknown')
             self.write(30, 'target')  # reopened, and its hook is not here yet
-            self.assertEqual(self.broker.session_ownership(target, order), 'unknown')
+            self.assertEqual(self.broker._ownership(target, order), 'unknown')
+            self.assertEqual(self.broker.session_ownership(target, order), 'open')
+            self.assertEqual(self.broker._open_now('target'), 'open')
+            # Also when an update removed its program, which Linux reports so.
+            self.host[30] = dataclasses.replace(self.host[30], executable='/bin/claude (deleted)')
+            paths = self.broker.processes.executable
+            self.broker.processes.executable = lambda pid: None if pid == 30 else paths(pid)
             self.assertEqual(self.broker._open_now('target'), 'open')
 
     def test_a_resume_is_announced_before_the_slow_look(self):
@@ -1120,8 +1162,10 @@ class ResumeAnnouncementTests(TemporaryHome):
         self.assertEqual(set(self.sunk), {'before'})
         self.assertEqual([note.session_id for note in self.broker.registry.announcements()], ['before'])
         self.write(20, 'before')
+        self.assertTrue(self.broker.registry.is_opted_in('before'))
         self.assertEqual(self.broker.identity(21).session_id, 'before')
         self.assertEqual(self.broker.registry.announcements(), [])
+        self.assertFalse(self.broker.registry.is_opted_in('before'))  # reopened
 
     def test_new_process_resuming_is_announced(self):
         self.claude(30)

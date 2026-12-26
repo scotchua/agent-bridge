@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 import tempfile
+import time
 import threading
 import unittest
 import sqlite3
@@ -114,6 +115,46 @@ class WakeTests(unittest.TestCase):
         self.adapter.wait = lambda handle, timeout: (ran.append(1), ('reply_posted', 'late', [None]))[1]
         result = self.deliver()
         self.assertEqual((result.outcome, result.reply_id), ('cancelled', None))
+
+    def test_no_reply_once_messaging_is_off(self):
+        def off(handle, timeout):
+            self.switches.set_global(False)
+            return 'reply_posted', 'late', [None]
+        self.adapter.wait = off
+        result = self.deliver()
+        self.assertEqual((result.outcome, result.reply_id), ('cancelled', None))
+
+    def test_who_has_the_chat_open_is_asked_under_the_reply_lock(self):
+        from agent_bridge.session_messaging.lifecycle import CancelGate
+        self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
+        held, ran, asked = [], [], []
+        enter, leave = CancelGate.__enter__, CancelGate.__exit__
+
+        def ownership(target):
+            asked.append(bool(ran and held))
+            return 'closed'
+        self.coordinator.ownership = ownership
+        self.adapter.wait = lambda handle, timeout: (ran.append(1), ('reply_posted', 'hi', [None]))[1]
+        with patch.object(CancelGate, '__enter__', lambda gate: (enter(gate), held.append(1))[0]), \
+                patch.object(CancelGate, '__exit__', lambda gate, *args: (held.clear(), leave(gate, *args))[1]):
+            self.assertEqual(self.deliver().outcome, 'reply_posted')
+        self.assertTrue(asked[-1])
+
+    def test_a_takeover_during_the_start_keeps_the_message_from_the_provider(self):
+        from agent_bridge.session_messaging.lifecycle import request_cancel
+        path = self.coordinator.cancel_path = Path(self.lifecycle.path).parent/'cancel.db'
+        self.coordinator.cancel_poll = 0.01
+        launched, waited = self.lifecycle.launched, []
+
+        def slow(wake):
+            request_cancel(path, 'target', wake=wake)
+            time.sleep(0.1)  # the watcher looks meanwhile
+            return launched(wake)
+        self.lifecycle.launched = slow
+        self.adapter.wait = lambda handle, timeout: (waited.append(1), ('reply_posted', 'late', [None]))[1]
+        result = self.deliver()
+        self.assertEqual((result.outcome, result.reply_id, waited), ('refused', None, []))
+        self.assertFalse(self.delivered())  # it goes back in the queue
 
     def test_a_reply_and_a_takeover_never_cross(self):
         """A takeover is either seen by the reply gate, or written after the reply."""

@@ -131,7 +131,7 @@ class RunnerTests(unittest.TestCase):
         branches.create('synthetic-wake')
         self.addCleanup(branches.delete, 'synthetic-wake')
         process_runner = child.runner(branches=branches, home=self.home, transcripts=self.transcripts,
-                                      executables=self.executables)
+                                      executables=self.executables, private=getattr(self, 'private', ()))
         if provider == 'codex':
             adapter = CodexAdapter(self.root / 'branch', 'synthetic-model', runner=process_runner)
             ceiling = 'read-only'
@@ -202,6 +202,23 @@ class RunnerTests(unittest.TestCase):
             with self.subTest(name):
                 self.project = self.home / 'AppData' / 'Local' / name / 'work'
                 self.project.mkdir(parents=True)
+                child = FakeChild(fixture('claude'))
+                with self.assertRaisesRegex(ValueError, 'overlaps protected state'):
+                    self.launch('claude', child)
+                self.assertEqual(child.launches, [])
+                WakeBranchStore(self.root / 'state' / 'wakes').delete('synthetic-wake')
+
+    def test_a_wake_never_runs_where_the_bridge_keeps_its_own(self):
+        # The checkout may have moved into a folder that was shared before.
+        from agent_bridge.session_messaging.profile import private_paths
+        own = self.project / 'agent-bridge'
+        for name in ('config', 'state', 'socket'):
+            with self.subTest(name):
+                (own / name).mkdir(parents=True, exist_ok=True)
+                places = {key: self.root / 'elsewhere' / key for key in ('repo', 'state', 'socket')}
+                places.update({'config': {'repo': own}, 'state': {'state': own / 'state'},
+                               'socket': {'socket': own / 'socket' / 'broker.sock'}}[name])
+                self.private = private_paths(self.home, **places)
                 child = FakeChild(fixture('claude'))
                 with self.assertRaisesRegex(ValueError, 'overlaps protected state'):
                     self.launch('claude', child)
