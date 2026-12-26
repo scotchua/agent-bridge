@@ -8,7 +8,7 @@ merges, or injects work into a desktop conversation.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
 import functools
@@ -18,6 +18,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -66,6 +67,7 @@ PROVIDERS_FOR_CALLER = {
 }
 EXECUTION_PROVIDERS = ("claude", "codex", "gemini", "aider")
 BRIEF_SNAPSHOT = "brief.snapshot"
+MAX_BRIEF_BYTES = 100_000
 WAIT_AT_LAUNCH = frozenset({"execution_stage_ledger_unavailable", "active_session_conflict",
                             "project_policy_unavailable"})
 LAUNCH_RETRY_SECONDS = 60
@@ -86,6 +88,11 @@ _SELECTION_FIELDS = ("model_selection", "work_profile", "tier", "step_down_reaso
 DEFAULT_VERIFY_TIMEOUT_SECONDS = 300
 DEFAULT_CLEANUP_TIMEOUT_SECONDS = 60
 DEFAULT_JOB_OVERHEAD_SECONDS = 300
+#: Written in a request only when given.
+OPTIONAL_IDENTITY = ("resume_session_id", "parent_job_id", "target_branch", "exception_id")
+#: What automatic selection decides. Two requests that both leave the choice to
+#: the bridge are the same request, also when the choice comes out differently.
+AUTOMATIC_CHOICE = frozenset({"model", "model_resolved", "tier", "step_down_reason", "effort"})
 MAX_GENERATION_TIMEOUT_SECONDS = 7200
 MAX_VERIFY_TIMEOUT_SECONDS = 3600
 MAX_CLEANUP_TIMEOUT_SECONDS = 300
@@ -504,9 +511,8 @@ class SubprocessHarnessExecutor:
 
     def __init__(self, harnesses: Harnesses, *, client_derived_routes: frozenset[str] = frozenset(),
                  capture_limit_bytes: int = HARNESS_CAPTURE_MAX_BYTES, state_root: str | None = None):
-        # Construction stays portable so Windows MCP clients can submit and
-        # inspect queue work. Actual execution is rejected in __call__ until a
-        # Windows execution worker exists and has been tested.
+        # Construction stays portable so Windows MCP clients can inspect queue
+        # work. Dispatch and the worker both refuse on Windows.
         for name in ("codex", "claude", "python"):
             path = getattr(harnesses, name)
             if not path.is_absolute() or not path.is_file():
@@ -555,7 +561,7 @@ class SubprocessHarnessExecutor:
             if req_harness is None or not req_harness.is_absolute() or not req_harness.is_file():
                 raise ExecutionAdmissionError("gemini_harness_unavailable")
         slot = claim.receipt["provider_slot"] if claim is not None else 1
-        if provider == "claude" and slot == 1 and not claude_config.is_ready(
+        if provider == "claude" and not claude_config.is_ready(
                 self.harnesses.claude_config_dir):
             # Checked before the platform check, on every platform. A missing
             # or wrong store is the operator's setup problem and is reported
@@ -609,8 +615,6 @@ class SubprocessHarnessExecutor:
             except (ValueError, OSError) as exc:
                 raise ExecutionAdmissionError("execution_slot_home_unavailable") from exc
         if provider == "codex":
-            if slot != 1:
-                argv += ["--codex-home", str(home / ".agent-bridge" / "codex-home")]
             if not is_review:
                 argv += ["--classification", request["classification"],
                          "--model", request["model"], "--reasoning-effort", request["effort"],
@@ -634,8 +638,7 @@ class SubprocessHarnessExecutor:
             # default store; an unisolated lane is the recurring login-loss
             # bug, and a store that is not the lane's own is not a store this
             # dispatcher may point a subscription login at.
-            directory = (self.harnesses.claude_config_dir if slot == 1
-                         else claude_config.canonical_config_dir(home))
+            directory = self.harnesses.claude_config_dir
             if not claude_config.is_ready(directory, home=home):
                 raise ExecutionAdmissionError("claude_config_dir_unavailable")
             argv += ["--classification", request["classification"],
@@ -835,9 +838,8 @@ HARNESS_COMPLETE = "complete"
 #: The complete outcome vocabulary, shared by every executor.
 #:
 #: There is exactly one semantic schema for an execution outcome, and every
-#: executor speaks it: the POSIX ``SubprocessHarnessExecutor`` reading a
-#: harness receipt, and the Windows ``WindowsWslExecutor`` translating a guest
-#: response. Two executors with two different notions of "done" is how a
+#: executor speaks it, starting with the POSIX ``SubprocessHarnessExecutor``
+#: reading a harness receipt. Two executors with two different notions of "done" is how a
 #: verification failure became a completed job once already; a single
 #: vocabulary, enforced at the point the queue records a state, is what stops
 #: it becoming one again.
@@ -848,8 +850,9 @@ HARNESS_ABORTED = "aborted"
 HARNESS_STATUSES = frozenset({HARNESS_COMPLETE, HARNESS_VERIFICATION_FAILED,
                               HARNESS_NO_PATCH, HARNESS_FAILED, HARNESS_ABORTED})
 
-#: How an execution harness arrived at its status.  These are fixed queue and
-#: Windows-runtime diagnostics, not provider text.  Status reports expose
+#: How an execution harness arrived at its status.  These are fixed
+#: diagnostics, not provider text; the guest and runtime ones are retired and
+#: kept so older records stay readable.  Status reports expose
 #: only this vocabulary so an executor cannot turn a status poll into a route
 #: for arbitrary harness output.
 PUBLIC_HARNESS_VERDICTS = frozenset({
@@ -1193,6 +1196,28 @@ def outcome_is_success(outcome: Mapping[str, Any]) -> bool:
                 or not isinstance(row.get("returncode"), int) or row["returncode"] != 0):
             return False
     return outcome.get("harness_status") == HARNESS_COMPLETE
+
+
+def _failed_checks(harness: Any, folder: Path) -> list[dict[str, Any]]:
+    """The checks that failed after a build, each with the log that says why."""
+    if not isinstance(harness, Mapping) or harness.get("harness_status") != HARNESS_VERIFICATION_FAILED:
+        return []
+    failed = []
+    root = folder.parent.resolve() / folder.name  # Not where a linked folder leads.
+    rows = harness.get("verification")
+    for number, row in enumerate(rows if isinstance(rows, list) else [], 1):
+        if (not isinstance(row, Mapping) or not isinstance(row.get("argv"), list)
+                or outcome_is_success({"returncode": 0, "harness_ok": True,
+                                       "harness_status": HARNESS_COMPLETE, "verification": [row]})):
+            continue
+        logs = [str(path) for name in ("stderr", "stdout")
+                for path in sorted(folder.glob(f"*/verify-{number}.{name}"))
+                # A build can leave links behind; only a real file of this job's own is named.
+                if not path.is_symlink() and path.resolve().is_relative_to(root)
+                and path.is_file() and path.stat().st_size]
+        failed.append({"command": shlex.join(map(str, row["argv"])), "exit_code": row.get("returncode"),
+                       "logs": logs})
+    return failed
 
 
 def require_private_queue(path: Path, *, platform: Any = None,
@@ -1624,7 +1649,7 @@ class ExecutionQueue:
         comparison.setdefault("tier", identity["tier"])
         comparison.setdefault("verification_default", "explicit" if previous.get("verify_argv") else "none")
         if comparison.get("model_selection") == "auto" and identity.get("model_selection") == "auto":
-            identity = {k: v for k, v in identity.items() if k not in {"model", "model_resolved", "tier", "step_down_reason", "effort"}}
+            identity = {k: v for k, v in identity.items() if k not in AUTOMATIC_CHOICE}
         if any(comparison.get(name) != value for name, value in identity.items()):
             raise ExecutionAdmissionError("idempotency_conflict")
         return job_id
@@ -1649,8 +1674,26 @@ class ExecutionQueue:
                 "owner_id": request.get("owner_id"), "route": request.get("provider"),
                 "revision": request.get("stage_revision"), "assignment": request.get("stage_assignment")}
 
+    @staticmethod
+    def _has_no_stage(request: Mapping[str, Any]) -> bool:
+        return all(request.get(name) is None for name in
+                   ("item_id", "stage", "owner_id", "stage_revision", "stage_assignment"))
+
+    def _too_old_to_start(self, request: Mapping[str, Any]) -> bool:
+        """Also when the request no longer says when it was sent."""
+        submitted = request.get("submitted_at")
+        if isinstance(submitted, bool) or not isinstance(submitted, (int, float)):
+            return True
+        now = self.clock()
+        return not now - MAX_QUEUED_JOB_AGE_SECONDS < submitted <= now
+
     def _require_live_stage_binding(self, request: Mapping[str, Any], *, launch: bool = False) -> None:
         """Recheck the binding, extending numbered assignments at launch."""
+        if self._has_no_stage(request):
+            # Nothing to own, but yesterday's request must not start by surprise.
+            if launch and self._too_old_to_start(request):
+                raise ExecutionAdmissionError("queued_job_expired")
+            return
         if self._stage_router is None:
             if self._require_stage_binding:
                 raise ExecutionAdmissionError("execution_stage_ledger_unavailable")
@@ -1719,7 +1762,8 @@ class ExecutionQueue:
         try:
             admission = (self._stage_router.execution_admission(
                              receipt=directory / "receipt.json", **self._stage_binding(request))
-                         if self._stage_router is not None else nullcontext())
+                         if self._stage_router is not None and not self._has_no_stage(request)
+                         else nullcontext())
             with admission:
                 if request.get("provider") == "gemini":
                     # None explicitly marks a new conversation. Older receipts
@@ -1734,7 +1778,8 @@ class ExecutionQueue:
     def submit(self, *, caller: str, provider: str, repo: str, brief: str,
                base: str, classification: str, model: str = "auto", effort: str = "auto",
                work_profile: object = _OMITTED, reserved_models: tuple[str, ...] = (),
-               item_id: str, stage: str, owner_id: str, stage_revision: int,
+               item_id: str | None = None, stage: str | None = None,
+               owner_id: str | None = None, stage_revision: int | None = None,
                stage_assignment: int | None = None,
                verify_argv: list[list[str]] | None = None,
                timeout_seconds: int = 900, paid_fallback: bool = False,
@@ -1785,12 +1830,21 @@ class ExecutionQueue:
         if not brief_path.is_file() or brief_path.is_symlink():
             raise ExecutionAdmissionError("brief_invalid")
         brief_bytes = brief_path.read_bytes()
-        if not brief_bytes or len(brief_bytes) > 100_000:
+        if not brief_bytes or len(brief_bytes) > MAX_BRIEF_BYTES:
             raise ExecutionAdmissionError("brief_size_invalid")
         try:
-            brief_bytes.decode("utf-8")
+            brief_text = brief_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ExecutionAdmissionError("brief_not_utf8") from exc
+        if (kind == "execution" and exception_id is None and provider in {"claude", "codex", "gemini"}
+                and classification in send_binding.CLIENT_DERIVED):
+            # The harness scans everything it sends and would refuse this
+            # brief too, after a wait and without saying where to look.
+            found = send_binding.identifier_note(brief_text)
+            if found:
+                raise ExecutionAdmissionError(
+                    f"brief_has_identifiers: the brief looks like it holds an identifier ({found}). "
+                    "Nothing was sent. Take it out and send the build again.")
         if provider == "aider" and model == "auto":
             raise ExecutionAdmissionError("auto_model_unavailable")
         if provider == "aider":
@@ -1899,11 +1953,13 @@ class ExecutionQueue:
                     except ExecutionAdmissionError:
                         suggestion = None
                 raise ExecutionAdmissionError("model_unavailable", suggested_model=suggestion)
-        item_id = self._clean_text(item_id, "item_id")
-        stage = self._clean_text(stage, "stage")
-        owner_id = self._clean_text(owner_id, "owner_id")
-        if isinstance(stage_revision, bool) or not isinstance(stage_revision, int) or stage_revision < 0:
-            raise ExecutionAdmissionError("stage_revision_invalid")
+        # A job may come with a stage from the ledger, or with none at all.
+        if any(value is not None for value in (item_id, stage, owner_id, stage_revision, stage_assignment)):
+            item_id = self._clean_text(item_id, "item_id")
+            stage = self._clean_text(stage, "stage")
+            owner_id = self._clean_text(owner_id, "owner_id")
+            if isinstance(stage_revision, bool) or not isinstance(stage_revision, int) or stage_revision < 0:
+                raise ExecutionAdmissionError("stage_revision_invalid")
         if (stage_assignment is not None
                 and (isinstance(stage_assignment, bool)
                      or not isinstance(stage_assignment, int)
@@ -2069,6 +2125,28 @@ class ExecutionQueue:
                 existing = self._idempotent_job(caller, key, identity)
                 if existing is not None:
                     return self.status(existing)
+        # Reviews and non-POSIX workers keep their existing admission shape;
+        # only POSIX execution jobs receive a private pinned source here.
+        pin_source = kind == "execution" and _posix_job_sources_enabled()
+        same: dict[str, Any] | None = None
+        # Without a pinned source the start may be a name that moves, so only a
+        # full commit id says that two requests start at the same place.
+        fixed_start = pin_source or re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", base) is not None
+        if not key and item_id is None and fixed_start:
+            # Sent twice while the first is still waiting or running: one job.
+            # Checked again under a lock when the job is published.
+            same = {**dict.fromkeys(OPTIONAL_IDENTITY), **identity,
+                    "check_active_sessions": bool(check_active_sessions)}
+            if choice_fields["model_selection"] == "auto":
+                same = {name: value for name, value in same.items() if name not in AUTOMATIC_CHOICE}
+            if pin_source:
+                try:
+                    same["base_commit"] = job_source.resolve_commit(repo_path, base)
+                except job_source.JobSourceError as exc:
+                    raise ExecutionAdmissionError(f"job_source_refused:{exc.reason}") from None
+            existing = self._live_twin(same)
+            if existing is not None:
+                return self.status(existing)
 
         if provider == "gemini" and kind == "execution" and check_active_sessions:
             if not self._resolver_state_root:
@@ -2084,11 +2162,11 @@ class ExecutionQueue:
                 agy_bin=agy_bin,
             )
             if conflict is not None:
+                existing = self._live_twin(same)  # The conflict may be this very request.
+                if existing is not None:
+                    return self.status(existing)
                 raise ExecutionAdmissionError("active_session_conflict", details=conflict)
 
-        # Reviews and non-POSIX workers keep their existing admission shape;
-        # only POSIX execution jobs receive a private pinned source here.
-        pin_source = kind == "execution" and _posix_job_sources_enabled()
         if pin_source:
             reservation = (caller, key) if key else None
             directory: Path | None = None
@@ -2107,7 +2185,7 @@ class ExecutionQueue:
                                 raise ExecutionAdmissionError("idempotency_conflict")
                             self._admission_condition.wait()
                     if provider == "gemini" and kind == "execution" and check_active_sessions:
-                        self._refuse_queued_gemini_conflict(str(repo_path), item_id, resume_session_id)
+                        self._refuse_queued_gemini_conflict(str(repo_path), item_id)
                     job_id = random_hex_id(32, prefix="/", suffix="/harness/")
                     directory = self.root / job_id
                     directory.mkdir(mode=0o700)
@@ -2132,7 +2210,12 @@ class ExecutionQueue:
                            "check_active_sessions": bool(check_active_sessions),
                            "paid_fallback": False, "idempotency_key": key,
                            "submitted_at": self.clock()}
-                with self._admission_condition:
+                if same is not None:
+                    same["base_commit"] = manifest["commit"]  # What this job really starts at.
+                with self._admission_condition, self._one_submission(same) as existing:
+                    if existing is not None:
+                        self._discard_unadmitted_source(directory)
+                        return self.status(existing)
                     _atomic_json(directory / "job-source-manifest.json", manifest)
                     self._publish_job(directory, request, {
                         **choice_fields,
@@ -2163,13 +2246,13 @@ class ExecutionQueue:
                             self._admission_condition.notify_all()
             return self.status(job_id)
 
-        with self._lock:
+        with self._lock, self._one_submission(same) as existing:
             if key:
                 existing = self._idempotent_job(caller, key, identity)
-                if existing is not None:
-                    return self.status(existing)
+            if existing is not None:
+                return self.status(existing)
             if provider == "gemini" and kind == "execution" and check_active_sessions:
-                self._refuse_queued_gemini_conflict(str(repo_path), item_id, resume_session_id)
+                self._refuse_queued_gemini_conflict(str(repo_path), item_id)
             job_id = random_hex_id(32, prefix="/", suffix="/harness/")
             directory = self.root / job_id
             directory.mkdir(mode=0o700)
@@ -2201,11 +2284,39 @@ class ExecutionQueue:
         resolve = getattr(harnesses, "provider_executable", None)
         return resolve("gemini") if resolve is not None else None
 
+    @contextmanager
+    def _one_submission(self, same: Mapping[str, Any] | None) -> Iterator[str | None]:
+        """Yield the live twin, if any, while no other program can publish one."""
+        if same is None:
+            yield None
+            return
+        with store.file_lock(str(self.root / ".submission.lock")):
+            yield self._live_twin(same)
+
+    def _live_twin(self, identity: Mapping[str, Any] | None) -> str | None:
+        """A queued or running job for exactly this request, sent without a key."""
+        if identity is None:
+            return None
+        with self._lock:
+            for directory, receipt in self._jobs():
+                if receipt.get("state") not in ("queued", "running"):  # A tuple: a damaged state can be a list.
+                    continue
+                request = self._receipt_for_scan(directory / "request.json")
+                if (request is not None and request.get("idempotency_key") is None
+                        and receipt.get("provider") == request.get("provider")
+                        and all(request.get(name) == value for name, value in identity.items())
+                        and (receipt["state"] == "running" or not self._too_old_to_start(request))):
+                    try:
+                        self.status(directory.name)
+                    except (ExecutionAdmissionError, OSError, KeyError, TypeError, ValueError):
+                        continue  # Its record is damaged, so it can't answer for this request.
+                    return directory.name
+        return None
+
     def _refuse_queued_gemini_conflict(
         self,
         repo_path: str,
-        item_id: str,
-        resume_session_id: str | None,
+        item_id: str | None,
     ) -> None:
         repo_real = os.path.realpath(repo_path) if os.path.exists(repo_path) else repo_path
         for entry in os.scandir(self.root):
@@ -2217,7 +2328,7 @@ class ExecutionQueue:
             if not rpath.is_file() or not qpath.is_file():
                 continue
             rec = self._receipt_for_scan(rpath)
-            if rec is None or rec.get("state") not in {"queued", "running"}:
+            if rec is None or rec.get("state") not in ("queued", "running"):
                 continue
             if rec.get("provider") != "gemini":
                 continue
@@ -2226,9 +2337,9 @@ class ExecutionQueue:
                 continue
             req_repo = req.get("repo")
             req_repo_real = os.path.realpath(req_repo) if isinstance(req_repo, str) and os.path.exists(req_repo) else req_repo
-            same_session = resume_session_id and req.get("resume_session_id") == resume_session_id
-            same_stage = req_repo_real == repo_real and req.get("item_id") == item_id
-            if same_session or same_stage:
+            # Another follow-up to the same conversation is not refused here:
+            # claim_next runs them one after the other.
+            if item_id is not None and req_repo_real == repo_real and req.get("item_id") == item_id:
                 raise ExecutionAdmissionError(
                     "active_session_conflict",
                     details={"reason": "queued_or_running_job_exists", "job_id": directory.name, "state": rec.get("state")},
@@ -2402,7 +2513,7 @@ class ExecutionQueue:
                     continue
                 dependency = dependencies.get(provider)
                 if not dependency and provider == "gemini":
-                    dependency = self.slot_holds.get((provider, self._pinned_slot(directory, receipt)))
+                    dependency = self.slot_holds.get((provider, self._pinned_slot(directory, receipt) or 1))
                 changed = False
                 if dependency:
                     if receipt.get("waiting_on_dependency") != dependency:
@@ -2467,6 +2578,14 @@ class ExecutionQueue:
             answer["patch"] = {"path": harness["patch_path"],
                                "bytes": harness.get("patch_bytes"),
                                "sha256": harness.get("patch_sha256")}
+        failed_checks = _failed_checks(harness, directory / "harness")
+        if failed_checks and receipt["state"] == "failed" and not receipt.get("error"):
+            answer["error"] = HARNESS_VERIFICATION_FAILED
+            answer["error_detail"] = (
+                f"The build finished{' and its patch was kept' if 'patch' in answer else ''}, but "
+                f"{len(failed_checks)} of {len(harness['verification'])} checks failed; the logs in "
+                "failed_checks say why.")
+            answer["failed_checks"] = failed_checks
         if receipt.get("provider") == "gemini":
             acked = receipt.get("acknowledged_at", receipt.get("submitted_at"))
             if isinstance(acked, (int, float)) and not isinstance(acked, bool) and "acknowledgment" not in answer:
@@ -2565,33 +2684,65 @@ class ExecutionQueue:
             self.fail_claim(claim, error=type(exc).__name__)
             return self.status(claim.directory.name)
 
-    def _occupied_slots(self, jobs: list[tuple[Path, dict]]) -> set[tuple[str, int]]:
-        # A surviving child can still write its CLI store. Quarantine
-        # that store independently of the active job count.
-        return {(row.get("provider"), row.get("provider_slot", 1))
-                for directory, row in jobs if row.get("state") == "running" or (
-                    row.get("state") in TERMINAL and row.get("provider") != "aider"
-                    and self._has_process_record(directory)
-                    and self._process_unresolved(directory, row))}
+    def _conversation(self, directory: Path) -> str | None:
+        """The conversation a queued follow-up continues."""
+        request = self._receipt_for_scan(directory / "request.json")
+        name = request.get("resume_session_id") if request is not None else None
+        return name if isinstance(name, str) else None  # A damaged one must not stop the other jobs.
+
+    def _busy(self, jobs: list[tuple[Path, dict]]) -> tuple[Counter[str], set[str | None]]:
+        """Jobs that may still have a process, by provider, and their conversations.
+
+        A child that outlived its job counts until it is gone, also when the
+        job's receipt can no longer be read. A job from before processes were
+        recorded shows no way to tell: it holds its conversation for a day,
+        longer than any job may run, but no place in the count.
+
+        None stands for a job whose request cannot be read: it may be using any
+        conversation, so every follow-up waits for it.
+        """
+        occupied: Counter[str] = Counter()
+        talking: set[str | None] = set()
+        recent = self.clock() - MAX_QUEUED_JOB_AGE_SECONDS
+        readable = {directory for directory, _ in jobs}
+        unreadable = [(directory, {}) for directory in self.root.iterdir() if directory not in readable]
+        for directory, row in jobs + unreadable:
+            state, recorded = row.get("state"), self._has_process_record(directory)
+            if state == "queued" or state in TERMINAL and row.get("provider") == "aider" or not row and not recorded:
+                continue
+            counts = state == "running" or recorded and self._process_unresolved(directory, row)
+            stopped = row.get("finished_at", row.get("started_at"))
+            if not counts and (type(stopped) not in (int, float) or stopped < recent
+                               or not self._process_unresolved(directory, row)):
+                continue
+            request = self._receipt_for_scan(directory / "request.json")
+            provider = row.get("provider") or (request or {}).get("provider")
+            if counts:
+                occupied[provider] += 1
+            if request is None and provider in (None, "gemini"):
+                talking.add(None)
+            harness = row.get("harness")
+            for name in ((request or {}).get("resume_session_id"),
+                         harness.get("gemini_session_id") if isinstance(harness, Mapping) else None):
+                if isinstance(name, str):
+                    talking.add(name)
+        return occupied, talking
+
+    def _has_room(self, provider: str, running: int, occupied: int) -> bool:
+        return running < self.jobs_per_provider.get(provider, 1) and occupied < 3
 
     def slots_to_probe(self, providers: set[str]) -> dict[str, set[int]]:
-        """Snapshot free stores. Login probes run outside the claim lock."""
+        """Sign-ins a queued job could use now. Login probes run outside the claim lock."""
         with self._lock:
             jobs = list(self._jobs())
-            occupied = self._occupied_slots(jobs)
-            candidates = {}
-            for provider in providers:
-                free = [n for n in range(1, 4) if (provider, n) not in occupied]
-                running = sum(row.get("provider") == provider and row.get("state") == "running"
-                              for _, row in jobs)
-                count = max(0, self.jobs_per_provider.get(provider, 1) - running)
-                limit = self.jobs_per_provider.get(provider, 1)
-                candidates[provider] = set(free[:count]) | {n for n in free if count and n <= limit}
-                if provider == "gemini":
-                    candidates[provider].update(
-                        slot for directory, row in jobs
-                        if row.get("provider") == provider and row.get("state") == "queued"
-                        and (slot := self._pinned_slot(directory, row)) in free)
+            occupied, _ = self._busy(jobs)
+            running = Counter(row.get("provider") for _, row in jobs if row.get("state") == "running")
+            candidates = {provider: {1} if self._has_room(provider, running[provider], occupied[provider])
+                          else set() for provider in providers}
+            if candidates.get("gemini"):
+                candidates["gemini"].update(
+                    self._pinned_slot(directory, row) or 1 for directory, row in jobs
+                    if row.get("provider") == "gemini" and row.get("state") == "queued")
             return candidates
 
     def _owning_slot(self, directory: Path) -> int | None:
@@ -2636,7 +2787,7 @@ class ExecutionQueue:
             jobs = list(self._jobs())
             running = Counter(row.get("provider") for _, row in jobs
                               if row.get("state") == "running" and row.get("provider") in EXECUTION_PROVIDERS)
-            occupied = self._occupied_slots(jobs)
+            occupied, talking = self._busy(jobs)
             now = self.clock()
             if os.name == "nt" and running:
                 return None
@@ -2649,20 +2800,24 @@ class ExecutionQueue:
                         and 0 < receipt.get("ledger_retries", 0) <= LEDGER_ORDERED_RETRIES):
                     in_order.add(provider)
                     continue
-                if (receipt.get("state") != "queued" or provider not in EXECUTION_PROVIDERS
-                        or receipt.get("waiting_on_dependency") or running[provider] >= self.jobs_per_provider.get(provider, 1)
+                if receipt.get("state") != "queued":
+                    continue
+                # Whatever keeps a follow-up waiting, the ones sent after it to
+                # the same conversation wait too.
+                conversation = self._conversation(selected) if provider == "gemini" else None
+                taken = conversation is not None and (conversation in talking or None in talking)
+                if conversation is not None:
+                    talking.add(conversation)
+                if (taken or provider not in EXECUTION_PROVIDERS
+                        or receipt.get("waiting_on_dependency")
+                        or not self._has_room(provider, running[provider], occupied[provider])
                         or receipt.get("retry_at", 0) > now
                         or (allowed_providers is not None and provider not in allowed_providers)):
                     continue
-                # Allocate under the same queue lock as the receipt transition.
-                # A continuation must use the store that owns its conversation,
-                # even if the operator subsequently lowers the concurrency limit.
-                pinned = self._pinned_slot(selected, receipt) if provider == "gemini" else None
-                slots = (pinned,) if pinned is not None else range(1, 4)
+                # A follow-up must use the store that owns its conversation.
+                slot = (self._pinned_slot(selected, receipt) if provider == "gemini" else None) or 1
                 ready = self.ready_slots.get(provider)
-                slot = next((n for n in slots if (provider, n) not in occupied
-                             and (ready is None or n in ready)), None)
-                if slot is None:
+                if ready is not None and slot not in ready:
                     continue
                 if (selected / "claim.lock").exists() or self._has_process_record(selected):
                     self._reconcile_interrupted(selected, receipt)
@@ -2734,7 +2889,8 @@ class ExecutionQueue:
             self._refuse_reserved_model(request.get("model"))
             self._refuse_reserved_model(request.get("model_resolved", request.get("model")))
             if request.get("stage_assignment") is None:
-                self._require_live_stage_binding(request)
+                # Before the conversation check, which can put the job back in line.
+                self._require_live_stage_binding(request, launch=self._has_no_stage(request))
             if (request.get("provider") == "gemini"
                     and request.get("kind") == "execution"
                     and request.get("check_active_sessions", True)

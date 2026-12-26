@@ -17,6 +17,9 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge.orchestration import execution_queue as eq
 from git_fixture import make_git_repo
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 class QueueMutationTests(unittest.TestCase):

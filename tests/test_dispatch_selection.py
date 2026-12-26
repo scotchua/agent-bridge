@@ -7,11 +7,16 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import platform_support
 from test_execution_dispatcher import FakeExecutor
 from test_gemini_execution import _git, _init_repo
 from agent_bridge import config, drift, model_resolver, operator_settings
+from agent_bridge.execution import codex_review
 from agent_bridge.orchestration import autoroute, mcp
 from agent_bridge.orchestration.execution_queue import ExecutionQueue, reserve_nothing
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 def catalog(**models):
@@ -250,6 +255,33 @@ class DispatchTests(unittest.TestCase):
 
     def dispatch(self, **kwargs):
         return self.tools["execution_dispatch"]["handler"]({**self.args, **kwargs})
+
+    def test_a_review_too_large_for_codex_is_refused_before_it_is_queued(self):
+        send = {**self.args, "head": "HEAD", "stage": "review"}
+        for classification in ("synthetic", "client_derived"):
+            entry = json.loads(self.policy.read_text())
+            entry["repos"][self.args["repo"]]["classification"] = classification
+            self.policy.write_text(json.dumps(entry))
+            with self.subTest(classification), \
+                    patch.object(mcp, "_execution_route_classifications", return_value=frozenset({classification})), \
+                    patch.object(codex_review, "CODEX_MAX_INPUT_CHARACTERS", 60):
+                refused = self.tools["review_dispatch"]["handler"](send)
+                self.assertEqual(refused["error"], "review_dispatch_refused:review_too_large")
+                self.assertIn("Split the commits into smaller ranges", refused["detail"])
+        self.assertEqual(list(self.queue.root.glob("*/request.json")), [])
+
+    def test_only_a_brief_the_queue_would_take_is_read_to_measure_it(self):
+        folder = Path(self.args["brief"]).parent
+        good, large = folder / "good.md", folder / "large.md"
+        good.write_bytes(b"x" * 100_000)
+        large.write_bytes(b"x" * 100_001)
+        self.assertEqual(len(mcp._brief_to_measure(str(good))), 100_000)
+        for refused in (str(large), str(folder), str(folder / "missing"), "good.md", None):
+            with self.subTest(refused):
+                self.assertEqual(mcp._brief_to_measure(refused), b"")
+        platform_support.require_symlinks(self)
+        (folder / "link.md").symlink_to(good)
+        self.assertEqual(mcp._brief_to_measure(str(folder / "link.md")), b"")
 
     def test_auto_retry_survives_catalog_change(self):
         first = self.dispatch(idempotency_key="retry")

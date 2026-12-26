@@ -48,6 +48,9 @@ from agent_bridge.orchestration import (  # noqa: E402
 from agent_bridge.localq.spool import LocalQueue  # noqa: E402
 from agent_bridge.localq.intake import AutomaticIntake  # noqa: E402
 from test_claude_task import requires_confinement  # noqa: E402
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 FAKE_AGY_SCRIPT = """#!/usr/bin/env python3

@@ -234,7 +234,7 @@ class ReadWindowTests(unittest.TestCase):
     getattr fallback is 0, contributing nothing there), so a symlink placed
     at the name between an earlier os.path.islink check and read_window's
     own os.open was followed silently. The fix mirrors
-    windows_privacy.read_private_file / windows_delegation.read_brief:
+    windows_privacy.read_private_file:
     lstat the name first and refuse a link there, then require the
     descriptor os.open actually produces to be that same object
     (st_dev/st_ino) before any byte is read."""
@@ -267,9 +267,8 @@ class ReadWindowTests(unittest.TestCase):
         """Simulates the TOCTOU window read_window's two-step check exists
         for: os.lstat reports one object's identity, but the descriptor
         os.open actually opens is a different one. Detected, not prevented
-        -- the same residual risk windows_privacy.read_private_file and
-        windows_delegation.read_brief carry and state for the identical
-        reason, and the reason this comparison happens before any byte is
+        -- the same residual risk windows_privacy.read_private_file
+        carries and states for the identical reason, and the reason this comparison happens before any byte is
         read rather than only afterward."""
         path = self.base / "app.log"
         path.write_text("x" * 100, encoding="utf-8")
@@ -754,6 +753,21 @@ class ReadinessTests(unittest.TestCase):
         self._write_heartbeat()
         result = self._readiness(self._enabled_policy())
         self.assertEqual(result.code, "executor_not_running")
+
+    def test_a_measurement_counts_only_at_its_own_thinking_level(self):
+        for measured, running, ready in ((None, None, True), ("low", "low", True), (None, "high", False),
+                                         ("low", "high", False), ("low", None, False)):
+            with self.subTest(measured=measured, running=running):
+                self._write_calibration()
+                self._write_heartbeat()
+                for path, level in ((localfirst.calibration_path(str(self.state)), measured),
+                                    (localfirst.heartbeat_path(str(self.local_queue)), running)):
+                    store.atomic_write_json(path, {**store.read_json(path), **({"thinking": level} if level else {})})
+                result = self._readiness(self._enabled_policy(), load=autoroute.Load(ratio=0.1, known=True))
+                self.assertEqual(result.ready, ready, result)
+                if not ready:
+                    self.assertEqual(result.code, "calibration_worker_changed")
+                    self.assertIn("thinking level", result.reason)
 
     def test_resource_deferred_dict_shape(self):
         self._write_calibration()

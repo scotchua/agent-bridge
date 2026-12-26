@@ -22,7 +22,8 @@ same durable work controls:
   only under the conditions in
   [Client-derived text and the local lane](#client-derived-text-and-the-local-lane));
 - read local status and completed drafts, then record usefulness feedback;
-- register, claim, renew, complete and inspect capacity-routed stages; and
+- register, claim, renew, complete and inspect capacity-routed stages
+  (optional: jobs can be sent without one); and
 - dispatch bounded implementation to the opposite provider and read its
   unapplied result; and
 - read a content-free aggregate status report.
@@ -164,7 +165,8 @@ set. It exposes no document text, task id or content hash. This is auditable
 instruction/tool enforcement for desktop chats; only supported CLI hook
 surfaces can be hard-gated before a read or edit.
 
-Coordinator chores default to the local lane even below the general size floor:
+Chats use the local lane when the user asks for local work, or when the gate asks
+for a local digest. Two kinds of short text are accepted below the general size floor:
 use `log_triage` for test/CI output (preserve pass/fail and failing test names),
 and `summarize` for execution receipts, Codex last messages, or a short PR body,
 commit message or checkpoint draft from a diff stat and bullet facts. The latter
@@ -174,7 +176,7 @@ this change after classification, risk, backend capability and quality checks.
 Every work call still creates or consumes an exact checkpoint. Local results
 remain drafts to review and rate with `work_feedback`.
 
-If the coordinator handles one of these chores in cloud, it must call
+If local work was asked for and the coordinator does it in cloud instead, it calls
 `work_chore_waiver` with the same checkpoint and one fixed reason:
 `local_unavailable`, `local_refused`, `local_failed`, `local_timeout`,
 `quality_rejected`, `operator_requested_cloud`, or `requires_judgment`.
@@ -221,6 +223,14 @@ is not yet available for this adapter. This route is intentionally narrow:
 - timeout and cancellation terminate the adapter process group on POSIX; and
 - refusal or failure has no Qwen, Apple or cloud fallback.
 
+Any Ollama model the installed delegate supports can sit behind this backend; the
+`gemma` in the setting names is historical. If the model reasons in levels, set
+`local_model_thinking` to `low`, `medium` or `high`. Leave it out to ask the model
+not to reason, as before. It needs a delegate that accepts `--think-level`, and
+the receipt must name the same level or the result is refused. Changing it needs
+a worker restart and a new calibration. Jobs that are waiting stay in the queue
+until the restart, then run at the level they were asked for.
+
 Configuration is server-owned. No request can select a backend or model. The
 receipt directory must already exist as a private ordinary directory, and all
 configured files must be absolute, existing, regular and non-symlink paths.
@@ -264,39 +274,26 @@ an unreadable stage ledger the job is retried every 5 seconds and keeps its
 place in the lane. After three such retries it also waits 60 seconds and lets
 other jobs proceed.
 
-Set `execution_jobs_per_provider` in the orchestration configuration to
-control simultaneous jobs. For example, `{"codex": 3, "gemini": 2}` permits
-three Codex jobs, two Gemini jobs and one each for Claude and Aider. Each
-value must be an integer from 1 through 3 and defaults to 1. Windows runs
-one job in total. Restart the worker after changing the limits.
+Up to three jobs run at once for each of Claude, Codex and Gemini, and one for
+Aider. They all use the sign-in you already have, so there is nothing to set
+up. To allow fewer, set `execution_jobs_per_provider` in the orchestration
+configuration, for example `{"codex": 1}`, and restart the worker. Each value
+is an integer from 1 through 3. Aider always runs one. On Windows, no jobs run
+in the background; asking another model works there.
 
-Slot 1 keeps the existing login. Before enabling slots 2 or 3, provision
-the same authorized subscription independently in each extra CLI home.
-Use `~/.agent-bridge/execution-slots/<provider>/<number>` as the CLI's
-`HOME` for that sign-in only. Create these directories with mode `0700`.
-Keep the worker's own account home unchanged. The worker creates missing
-directories empty and never copies tokens or session files. It checks each
-free store before claiming work. If no eligible store can prove login,
-queued work stays on a dependency hold.
+Gemini follow-ups to one conversation run one at a time, in the order they were
+sent. If a job was cut off and nobody can tell whether its program stopped, the
+next follow-up waits for up to a day; a new conversation can start right away.
+Earlier versions asked for a separate sign-in for each extra Gemini job, under
+`~/.agent-bridge/execution-slots/gemini`. New work no longer uses those
+folders. They are read only to follow up on a conversation that started there.
 
-* Codex uses `CODEX_HOME=$HOME/.agent-bridge/codex-home` relative to each
-  CLI home. Slot 1 still shares this store with consultation. All slots use
-  the same verified launcher and promotion lock.
-* Claude uses `CLAUDE_CONFIG_DIR=$HOME/.agent-bridge/claude-home` under each
-  CLI home and disables session persistence. If configured, each harness
-  reads the same subscription setup token from the account keychain.
-* Gemini uses `agy login` in each CLI home. The bridge's locked session
-  registry records which slot owns a conversation. Follow-ups wait for that
-  store even if the concurrency limit later drops.
-* Aider uses a fresh home and history per job. Its existing spend lock
-  serializes paid generation and metering for the shared key.
+Aider uses a fresh home and history per job. Its existing spend lock
+serializes paid generation and metering for the shared key.
 
 Every job has private worktrees and a short private temporary folder, removed
-when the job's processes are gone. A process whose exit cannot
-be confirmed keeps its store unavailable. Independent jobs can use a free
-store, which also needs a working login. Slot selection isolates the CLI
-paths supplied by the bridge. Vendor use of system keychains, background
-services or files outside these paths has not been verified offline.
+when the job's processes are gone. A process whose exit cannot be confirmed
+keeps counting toward its provider's three until it is gone.
 
 Dispatch and `execution_status` report a queued job's one-based
 `lane_position`, `running_ahead`, `queued_ahead`, `wait_seconds` and
@@ -307,7 +304,15 @@ is one of `lane_busy`, `dependency_hold`, `active_session_conflict`,
 `orchestration_status` reports active jobs by lane, the longest wait per
 provider, and an attention line for each provider with a wait over 60 minutes.
 
-Dispatch requires a live stage lease. At launch, the worker can extend the
+Neither `execution_dispatch` nor `review_dispatch` needs a stage. Leave out
+`item_id`, `stage`, `owner_id` and `stage_revision` and the job is queued as is.
+Project access, usage limits, reserved models and the rule that nobody reviews
+their own work still apply. The same request sent again while the first is
+waiting or running returns that job, and a request that has waited 24 hours
+does not start (`queued_job_expired`).
+
+A caller that already holds a stage can name it by giving all four fields. The
+dispatch then requires a live stage lease. At launch, the worker can extend the
 lease of a numbered assignment to cover the total job and cleanup time.
 The stage must still be owned by the same owner and route, with the same
 assignment, no archive marker, and a job age under 24 hours. Requests without
@@ -465,7 +470,7 @@ diagnosis.
 `routing_decide` turns a proven stage binding into a durable routing receipt
 for one repository (`<state_root>/routing/<hash>.json`, mirrored to
 `routing/audit.jsonl`). It requires the same binding proof as
-`execution_dispatch`: the stage is owned, by the named `owner_id`, at the
+an `execution_dispatch` that names a stage: the stage is owned, by the named `owner_id`, at the
 named `stage_revision`. The receipt is what the delegation-first gate reads:
 a PreToolUse hook in Claude Code and the Codex CLI that refuses editing tools
 and writing shell commands in a repository with no fresh receipt, or one whose
@@ -580,6 +585,15 @@ For automatic choices it identifies the tier that supplied the model.
 Design work and named-risk work never step below standard; if neither top nor
 standard has an eligible candidate, admission fails with `auto_model_unavailable`.
 
+A client-derived build whose brief looks like it holds an identifier is refused
+as `brief_has_identifiers` before it is queued, with the kind and the line but
+never the value.
+
+When a build finishes but a check fails, `execution_result` returns the error
+`verification_failed` and `failed_checks`: each failed command, its exit code
+and its log files. A check that also fails without the patch is a problem with
+the check or this computer, not with the build.
+
 ## Read-only Codex & Gemini review
 
 `review_dispatch` queues an independent review (`provider="codex"` or
@@ -589,10 +603,16 @@ or subscription `agy --sandbox --json-schema` with a read-only sandbox/hook
 gate and network/shell tools disabled, then records the range, blob ids, diff
 and prompt hashes in its receipt. Repository content, including instructions in
 a changed file, is untrusted data. The reviewer must differ from the stage's
-author provider. If no stage author is available, a single
-`Authored-By: claude|codex|gemini|local` or
-`Co-Authored-By: claude|codex|gemini|local` trailer across the reviewed
-commits is required; unknown or conflicting provenance refuses dispatch.
+author provider. If no stage author is available, the reviewed commits say who
+wrote them: Claude, Codex or Gemini counts when it is the name after "authored
+by" or "co-authored by", in any layout. When the commits do not say, or name
+more than one, give `author_provider`. A reviewer that any of the
+commits names is refused either way.
+
+Codex takes at most 1,048,576 characters in one request. A review whose brief
+and diff are longer is refused as `review_too_large` before it is queued. Split
+the commits into consecutive ranges, review each one, and tell each reviewer
+what the other parts hold.
 
 ## Gemini implementation dispatch and Antigravity session discovery
 

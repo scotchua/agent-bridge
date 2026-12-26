@@ -165,6 +165,19 @@ def identifier_classes(text: str) -> tuple[str, ...]:
     return tuple(sorted(name for name, pattern in _PATTERNS if _found(name, pattern, text)))
 
 
+def identifier_note(text: str, limit: int = 5) -> str:
+    """Which classes ``text`` holds and on which lines, without the values."""
+    notes = []
+    for name, pattern in _PATTERNS:
+        if not _found(name, pattern, text):
+            continue
+        lines = sorted({len(re.findall(r"\r\n|\r|\n", text[:match.start()])) + 1 for match in pattern.finditer(text)
+                        if name != "account" or not _is_plain_date(text, match)})
+        shown = ", ".join(map(str, lines[:limit])) + (" and more" if len(lines) > limit else "")
+        notes.append(f"{name} on line {shown}" if len(lines) == 1 else f"{name} on lines {shown}")
+    return "; ".join(sorted(notes))
+
+
 # Review scans the decoded user turn and locates the diff using its outer
 # framing. NUL masks preserve offsets and cannot bridge identifier patterns.
 _REVIEW_TOKEN = re.compile(

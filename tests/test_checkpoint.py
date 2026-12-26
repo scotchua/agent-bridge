@@ -461,6 +461,30 @@ class AssistantFacingCheckpointToolTests(unittest.TestCase):
                 self.assertIsNotNone(reply["job_id"])
                 self.assertIsNotNone(reply["checkpoint_id"])
 
+    def test_the_same_call_at_another_thinking_level_is_new_work(self):
+        def ask(level, **extra):
+            self.queue.thinking = level
+            tools = self.build("codex")
+            text = "eligible operating line\n" * 12
+            if extra.pop("own_checkpoint", False):
+                minted = tools["work_checkpoint"]["handler"]({
+                    "task_id": "unit-1", "task_type": "summarize", "classification": "internal_nonclient",
+                    "input_bytes": len(text), "nonblank_lines": 12})
+                self.assertTrue(minted["ok"], minted)
+                extra["checkpoint_id"] = minted["checkpoint_id"]
+            reply = tools["work_route_local"]["handler"]({
+                "task_type": "summarize", "input": text, "priority": "interactive",
+                "classification": "internal_nonclient", **extra})
+            self.assertTrue(reply["ok"], reply)
+            return reply["job_id"]
+
+        plain, low, high = ask(None), ask("low"), ask("high")
+        self.assertEqual(len({plain, low, high}), 3)
+        self.assertEqual([ask(None), ask("low"), ask("high")], [plain, low, high])
+        self.assertEqual([ask(level, own_checkpoint=True) for level in (None, "low", "high")], [plain, low, high])
+        # A key the caller chose still means the same request.
+        self.assertEqual(ask("low", idempotency_key="mine"), ask("high", idempotency_key="mine"))
+
     def test_purpose_and_caller_cannot_be_spoofed_by_the_caller(self):
         tools = self.build("codex")
         reply = tools["work_route_local"]["handler"]({

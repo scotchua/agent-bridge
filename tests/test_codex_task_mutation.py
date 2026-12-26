@@ -49,7 +49,7 @@ class RequireConfinementTests(unittest.TestCase):
         backend = object()
         with mock.patch.object(task.hostenv, "confinement", return_value=backend) as selected:
             self.assertIs(task._require_confinement("synthetic"), backend)
-        selected.assert_called_once_with("synthetic")
+        selected.assert_called_once_with("synthetic", client_derived_opt_in=False)
 
 
 class AtomicJsonTests(unittest.TestCase):

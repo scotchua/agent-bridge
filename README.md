@@ -12,11 +12,8 @@
 > setup has not been walked on a Windows machine with both CLIs signed in (see
 > [INSTALL.md](INSTALL.md#windows)). Automatic cross-provider execution does not
 > work on Windows or Linux: its persistent execution worker is macOS-only and
-> `onboard` refuses it elsewhere. Windows automatic delegation
-> is under development and must not be presented as installed or verified.
-> The provisioning command in this tree refuses to enable it, and that refusal
-> is computed from the absence of a verification record on the machine, not
-> from a platform name somebody has to remember to change later.
+> `onboard` refuses it elsewhere. On Windows you can ask another model, but not
+> have it build.
 
 Connect Claude and Codex so you can say **“ask the other assistant”** without
 copying messages between them. Either assistant can coordinate the work, ask
@@ -773,14 +770,14 @@ confirmation.
 | `docs/AUTHORITY.md` | Standing-authority library and macOS action-only service (staged actions, receipts, grants). Not a production installer; execution refuses until trusted adapters exist. |
 | `src/agent_bridge/authority/` | The standing-authority code described in `docs/AUTHORITY.md`. |
 | `docs/audits/` | Dated audit and investigation records, kept as history (see its README). |
-| `setup_bridge.py` | Portable launcher. Subcommands: `setup` (plugin), `onboard`, `upgrade`, `windows-setup`, `doctor`, `local-status`, `local-quality`, `restart-worker`, `serve-peer`, `serve-local`, `serve-orchestration`. |
+| `setup_bridge.py` | Portable launcher. Subcommands: `setup` (plugin), `onboard`, `upgrade`, `doctor`, `local-status`, `local-quality`, `restart-worker`, `serve-peer`, `serve-local`, `serve-orchestration`. |
 | `examples/onboarding-answers.json` | Example setup-answer schema, not preapproved choices. |
 | `src/agent_bridge/` | Broker, MCP servers, onboarding and local worker. |
 | `src/agent_bridge/orchestration/` | Durable stage routing, automatic route selection, the gate, the audit, and the cross-provider execution queue. |
 | `config/broker.json` | Machine-neutral defaults. |
 | `tests/` | Offline tests, including onboarding and local-worker coverage. |
 | `canaries/run_canaries.py` | Live checks required before activation. |
-| `bin/` | Setup, MCP and administration wrappers: `agent-bridge-setup`, `-mcp`, `-admin`, `-gate-hook`, `-orchestration`, `-execution-worker`, `-capacity-feed`, `-reliability-report`, `-orchestration-verify`, `-plugin-setup`, `-plugin-mcp` and `-windows-setup` (`.cmd` twins for Windows where supported), plus the sourced `agent-bridge-python` helper. |
+| `bin/` | Setup, MCP and administration wrappers: `agent-bridge-setup`, `-mcp`, `-admin`, `-gate-hook`, `-orchestration`, `-execution-worker`, `-capacity-feed`, `-reliability-report`, `-orchestration-verify`, `-plugin-setup` and `-plugin-mcp` (`.cmd` twins for Windows where supported), plus the sourced `agent-bridge-python` helper. |
 
 Bridge state defaults to `~/.agent-bridge`. Keep setup answers, live results
 and consultation records in private locations outside the checkout.

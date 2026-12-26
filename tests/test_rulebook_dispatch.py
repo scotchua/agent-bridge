@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from test_codex_task import requires_confinement
 from test_gemini_execution import FAKE_AGY_SCRIPT, _git, _init_repo
 from agent_bridge import config, send_binding
 from agent_bridge.backends import gemini_backend
@@ -20,6 +21,9 @@ from agent_bridge.orchestration.execution_queue import (
 )
 from agent_bridge.rulebook import attach, cli, init
 from agent_bridge.random_id import random_hex_id
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 FAKE_PROVIDER = r'''#!/usr/bin/env python3
@@ -346,6 +350,7 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(flagged["byte_length"], 0)
 
     def test_execution(self):
+        requires_confinement(self)
         self.exercise("execution")
 
     def test_codex_execution(self):

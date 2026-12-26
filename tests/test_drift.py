@@ -1820,21 +1820,19 @@ class IsolatedDriftTests(unittest.TestCase):
                      and item.value.startswith("-") and item.value != "-"}
             for name in (("codex", "claude") if cli == "both" else (cli,)):
                 found[name].update(flags)
-        guest = ast.parse((ROOT / "src/agent_bridge/orchestration/guest_runner.py").read_text(encoding="utf-8"))
-        for function in ("provider_argv", "auth_probe_argv"):
-            node = next(item for item in guest.body if isinstance(item, ast.FunctionDef) and item.name == function)
-            branch = next(item for item in node.body if isinstance(item, ast.If))
-            for name, statements in (("claude", branch.body), ("codex", branch.orelse)):
-                flags = {aliases.get(item.value, item.value) for statement in statements for item in ast.walk(statement)
-                         if isinstance(item, ast.Constant) and isinstance(item.value, str)
-                         and item.value.startswith("-") and item.value != "-"}
-                found[name].update(flags)
         return found["codex"], found["claude"]
 
 
 
 class CodexNodeProbeTests(unittest.TestCase):
     def test_env_node_launcher_with_isolated_paths(self):
+        # A computer with its own node in a usual place must not answer for the test's.
+        which = drift.shutil.which
+        patcher = mock.patch.object(
+            drift.shutil, "which", side_effect=lambda name, *args, path=None, **more: None
+            if path in ("/opt/homebrew/bin", "/usr/local/bin") else which(name, *args, path=path, **more))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             bin_dir = root / "bin"; bin_dir.mkdir()

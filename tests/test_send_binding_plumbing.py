@@ -22,6 +22,9 @@ from harness import Sandbox  # noqa: E402
 from agent_bridge import broker, mcp_server, send_binding  # noqa: E402
 from agent_bridge.errors import BrokerError, ErrorCategory  # noqa: E402
 from agent_bridge.execution import claude_task, codex_task  # noqa: E402
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 BAD_IDS = ("", "has space", "a/b", "../x", "x" * 65, "dot.json")
 

@@ -206,11 +206,14 @@ def assert_state_root_secure(cfg: Config) -> dict[str, Any]:
     Returns a small report for diagnostics. Raises if the filesystem cannot
     hold the permissions this tool documents.
     """
+    return assert_folder_secure(cfg.state_root)
+
+
+def assert_folder_secure(folder: str) -> dict[str, Any]:
+    """The same check for any folder that will hold private files."""
     from .platform import platform
 
-    from .platform import platform
-
-    root = store.secure_mkdir(cfg.state_root)
+    root = store.secure_mkdir(folder)
     probe_path = os.path.join(root, ".permission-probe")
     try:
         store.atomic_write_bytes(probe_path, b"probe\n")

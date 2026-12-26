@@ -555,6 +555,16 @@ class LogTests(StateCase):
                 self.refused(sb.REFUSED_LOG, self.bind)
                 self.assertEqual(Path(self.log).read_bytes(), damaged)
 
+    def test_identifier_note_names_kinds_and_lines_but_no_values(self):
+        text = "a@example.invalid\n" * 7 + "2026-12-25\n" + "Card 1111 2222 3333 4444\n"
+        self.assertEqual(sb.identifier_note(text),
+                         "account on line 9; email on lines 1, 2, 3, 4, 5 and more")
+        for ending in ("\r", "\r\n"):
+            self.assertEqual(sb.identifier_note(f"one{ending}{ending}a@example.invalid"), "email on line 3")
+        for sample in (text, "nothing here", "2026-12-25", "123-45-6789", "+1 (555) 010-0000"):
+            with self.subTest(sample):
+                self.assertEqual(bool(sb.identifier_note(sample)), bool(sb.identifier_classes(sample)))
+
     def test_non_finite_logged_value_refuses_without_poisoning_log(self):
         self.refused(sb.REFUSED_LOG, self.bind, now=1.7e308, ttl_seconds=1.7e308)
         self.assertFalse(Path(self.log).exists())

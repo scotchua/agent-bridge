@@ -39,7 +39,7 @@ all now checked by the script, so a Windows run verifies the fixes there:
 
  • **The gate's own `bin/agent-bridge-gate-hook.cmd` launcher**, which has
    never been executed on any host. The Windows smoke test in CI runs
-   `agent-bridge-windows-setup.cmd`, a different launcher. Seven checks drive
+   `agent-bridge-setup.cmd`, a different launcher. Seven checks drive
    it: a report, an allow, a deny, the chosen route editing, exit code, a
    foreign working directory, and argument forwarding.
  • **The installed command string being one `cmd.exe` can actually run.** This

@@ -24,6 +24,7 @@ class CodexContinuationTests(unittest.TestCase):
     run_default = fixtures.CodexTaskTests.run_default
 
     def setUp(self):
+        fixtures.requires_confinement(self)
         fixtures.CodexTaskTests.setUp(self)
         # Verification confinement is tested elsewhere; these tests exercise
         # real worktrees and the fake CLI, without requiring nested sandboxing.

@@ -17,6 +17,9 @@ sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'tests'))
 from agent_bridge.orchestration import gate
 from platform_support import require_symlinks
+import building_host
+
+setUpModule = building_host.available
 
 
 def _git_env() -> dict[str, str]:

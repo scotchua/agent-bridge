@@ -96,6 +96,51 @@ class CodexReviewTests(unittest.TestCase):
                     author_provider="claude", codex_bin=fake, task_root=Path(self.temp.name) / "jobs",
                     codex_home=Path(self.temp.name) / "home")
 
+    def test_review_too_large_for_codex_says_so_and_starts_nothing(self) -> None:
+        brief = Path(self.temp.name) / "brief.md"
+        brief.write_text("review")
+        fake = Path(self.temp.name) / "fake-codex"
+        fake.write_text("#!/bin/sh\ntouch \"$0.ran\"\n")
+        fake.chmod(0o700)
+        with mock.patch.object(codex_review, "CODEX_MAX_INPUT_CHARACTERS", 100), \
+                self.assertRaisesRegex(codex_review.ReviewTooLarge, "Codex takes at most 100. Split"):
+            codex_review.run_review(
+                brief=brief, repo=self.repo, base=self.base, classification="synthetic",
+                author_provider="claude", codex_bin=fake, task_root=Path(self.temp.name) / "jobs",
+                codex_home=Path(self.temp.name) / "home")
+        self.assertFalse(Path(str(fake) + ".ran").exists())
+        receipt = json.loads(next((Path(self.temp.name) / "jobs").glob("*/receipt.json")).read_text())
+        self.assertEqual((receipt["status"], receipt["error"]), ("failed", "ReviewTooLarge"))
+        self.assertIn("Split the commits", receipt["error_detail"])
+
+    def test_a_review_too_large_keeps_identifiers_in_file_names_out_of_its_record(self) -> None:
+        (self.repo / "123-45-6789.txt").write_text("x")
+        self.git("add", ".")
+        self.git("commit", "-m", "named after a client")
+        brief = Path(self.temp.name) / "brief.md"
+        brief.write_text("review")
+        fake = Path(self.temp.name) / "fake-codex"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o700)
+        with mock.patch.object(codex_review, "CODEX_MAX_INPUT_CHARACTERS", 100), \
+                mock.patch.object(codex_review.operator_settings, "client_derived_routes",
+                                  return_value=frozenset({"execution"})), \
+                self.assertRaises(codex_review.ReviewTooLarge):
+            codex_review.run_review(
+                brief=brief, repo=self.repo, base=self.base, classification="client_derived",
+                author_provider="claude", codex_bin=fake,
+                dispatch_record={"kind": "review", "classification": "client_derived", "client_derived_admitted": True},
+                task_root=Path(self.temp.name) / "jobs", codex_home=Path(self.temp.name) / "home")
+        receipt = next((Path(self.temp.name) / "jobs").glob("*/receipt.json")).read_text()
+        self.assertIn("ReviewTooLarge", receipt)
+        self.assertNotIn("123-45-6789", receipt)
+
+    def test_the_size_limit_counts_characters_not_bytes(self) -> None:
+        with mock.patch.object(codex_review, "CODEX_MAX_INPUT_CHARACTERS", 4):
+            codex_review.check_codex_size("éé".encode(), "éé".encode())
+            with self.assertRaises(codex_review.ReviewTooLarge):
+                codex_review.check_codex_size("éé".encode(), b"abc")
+
     def test_receipt_location_rejects_job_id_with_separator(self) -> None:
         with self.assertRaisesRegex(codex_review.TaskError, "job id is invalid"):
             codex_review._receipt_from_location(None, "../review-job", self.repo / "tasks")
@@ -113,13 +158,18 @@ class CodexReviewTests(unittest.TestCase):
         self.assertEqual({item["path"] for item in review["paths"]}, {"one.txt", "two.txt"})
         self.assertTrue(all(item["head_blob"] for item in review["paths"]))
 
-    def test_out_of_range_finding_is_refused_unless_context(self) -> None:
+    def test_out_of_range_finding_is_kept_and_marked_as_context(self) -> None:
         bad = {"verdict": "changes_required", "findings": [{"severity": "high", "file": "old.py", "line": 1,
                "claim": "bad", "failure_scenario": "bad", "evidence": "bad"}]}
-        with self.assertRaises(codex_review.TaskError):
-            codex_review.validate_findings(bad, {"one.txt"})
-        bad["findings"][0]["context"] = True
-        self.assertTrue(codex_review.validate_findings(bad, {"one.txt"})["findings"][0]["context"])
+        for label in ({}, {"context": False}, {"context": True}):
+            finding = {**bad["findings"][0], **label}
+            kept = codex_review.validate_findings({**bad, "findings": [finding]}, {"one.txt"})
+            self.assertEqual(kept, {"verdict": "changes_required", "findings": [{**finding, "context": True}]})
+            self.assertEqual(codex_review.validate_findings(kept, {"one.txt"}), kept)
+            self.assertEqual(codex_review.validate_findings({**bad, "findings": [finding]}, {"old.py"})
+                             ["findings"][0]["context"], label.get("context", False))
+            with self.assertRaisesRegex(codex_review.TaskError, "verdict conflicts"):
+                codex_review.validate_findings({"verdict": "approve", "findings": [finding]}, {"one.txt"})
 
     def test_prompt_keeps_adversarial_text_inside_untrusted_diff(self) -> None:
         prompt = codex_review.build_prompt("trusted brief", {"base": self.base, "head": self.head,

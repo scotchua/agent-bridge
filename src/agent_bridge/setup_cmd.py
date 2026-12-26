@@ -11,8 +11,11 @@ only the machine-local overlay after version-bound canary evidence passes.
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -39,6 +42,13 @@ EXTRA_LOOKUP = {
         "/usr/local/bin/agy",
     ],
 }
+
+
+#: Where winget leaves each program, below its Packages folder. The Codex
+#: package holds helper programs too, so only the exact names count.
+WINGET_FILES = {"claude": [("Anthropic.ClaudeCode_*", "claude.exe")],
+                "codex": [("OpenAI.Codex_*", f"codex-{cpu}-pc-windows-msvc.exe")
+                          for cpu in ("x86_64", "aarch64")]}
 
 
 #: Directories whose contents are periodically cleaned by the OS, or created
@@ -91,6 +101,16 @@ def find_all(peer: str) -> list[str]:
         add(on_path)
     for candidate in EXTRA_LOOKUP.get(peer, []):
         add(os.path.expanduser(candidate))
+    # winget unpacks Codex as codex-<cpu>-pc-windows-msvc.exe, and an ordinary
+    # Windows account gets no "codex" command for it.
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        # Claude is here too, because a window opened before the install does
+        # not see its command yet.
+        for pattern in WINGET_FILES.get(peer, []):
+            for candidate in sorted(glob.glob(os.path.join(
+                    glob.escape(local), "Microsoft", "WinGet", "Packages", *pattern))):
+                add(candidate)
     # nvm installs are easy to miss and are often where a working CLI lives.
     nvm = os.path.expanduser("~/.nvm/versions/node")
     if os.path.isdir(nvm):
@@ -98,6 +118,39 @@ def find_all(peer: str) -> list[str]:
             add(os.path.join(nvm, version, "bin",
                              preflight.DEFAULT_EXECUTABLE_NAMES[peer]))
     return found
+
+
+#: One command that installs each CLI, from the vendor's own Windows package.
+WINGET_IDS = {"claude": "Anthropic.ClaudeCode", "codex": "OpenAI.Codex"}
+INSTALL_PAGES = {"claude": "https://code.claude.com/docs/en/setup",
+                 "codex": "https://developers.openai.com/codex/cli",
+                 "gemini": "https://antigravity.google/download"}
+
+
+def install_help(peer: str, windows: bool) -> list[str]:
+    """What to type when a CLI is missing."""
+    if not windows or peer not in WINGET_IDS:
+        return [f"NOT FOUND. Install it from {INSTALL_PAGES[peer]}, then run this again."]
+    return ["NOT FOUND. To install it, run:",
+            f"  winget install --id {WINGET_IDS[peer]} --exact",
+            "If that seems stuck, look for a permission box waiting in the taskbar.",
+            "Then open a new terminal window and run this again."]
+
+
+def login_help(peer: str, path: str, codex_home: str, windows: bool) -> list[str]:
+    """The sign-in command for the shell people use on this system."""
+    words = {"claude": "auth login"}.get(peer, "login")
+    if windows:
+        def quote(text: str) -> str:
+            # PowerShell ends the text at a curly quote as well.
+            return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", text) + "'"
+        command = f"& {quote(path)} {words}"
+        if peer != "codex":
+            return [command]
+        return [f"$env:CODEX_HOME = {quote(os.path.normpath(codex_home))}", command,
+                "Remove-Item Env:CODEX_HOME"]
+    command = f"{shlex.quote(path)} {words}"
+    return [f"CODEX_HOME={shlex.quote(codex_home)} {command}" if peer == "codex" else command]
 
 
 def version_of(path: str) -> str:
@@ -125,6 +178,21 @@ def codex_signed_in(path: str, codex_home: str) -> bool | None:
     state = auth_status("codex", path, scrubbed_env(
         {"CODEX_HOME": os.path.expanduser(codex_home)}))["state"]
     return {"signed_in": True, "not_signed_in": False}.get(state)
+
+
+def uses_plan(peer: str, path: str, codex_home: str) -> bool:
+    """Whether the CLI reports a plan sign-in. Anything unclear is not a plan."""
+    from .health import auth_status
+    from .runner import scrubbed_env
+    extra = {"CODEX_HOME": os.path.expanduser(codex_home)} if peer == "codex" else None
+    status = auth_status(peer, path, scrubbed_env(extra))
+    if peer == "codex":
+        return status.get("authMethod") == "chatgpt"
+    if (status.get("state") != "signed_in" or status.get("apiProvider") != "firstParty"
+            or status.get("authMethod") == "api_key"):
+        return False  # A stored plan token does not help while Claude itself reports a paid route.
+    return status.get("credential_source") == "setup_token" or (
+        status.get("authMethod") == "claude.ai" and "subscriptionType" in status)
 
 
 def gemini_signed_in(path: str, cfg: config.Config) -> bool | None:
@@ -185,8 +253,14 @@ def _configured_versions(cfg: config.Config) -> dict[str, list[str]]:
             for peer in peers}
 
 
-def validate_promotion(candidate: config.Config, results: dict[str, Any]) -> None:
-    """Refuse evidence that is not a complete, version-bound PASS."""
+def validate_promotion(candidate: config.Config, results: dict[str, Any], *,
+                       accept_short: bool = False) -> None:
+    """Refuse evidence that is not a complete, version-bound PASS.
+
+    Only the guided setup accepts the short live check.
+    """
+    if not isinstance(results, dict):
+        raise ValueError("canary results must be an object")
     if results.get("verdict") != "PASS":
         raise ValueError("canary results verdict is not PASS")
     expected_hash = config.effective_config_sha256(candidate.raw)
@@ -208,28 +282,43 @@ def validate_promotion(candidate: config.Config, results: dict[str, Any]) -> Non
                 or sorted(set(values)) != allowed):
             raise ValueError(f"canary results are not bound to the {peer} version")
 
-    validate_canary_evidence(results, peers=tuple(configured))
+    validate_canary_evidence(results, peers=tuple(configured), accept_short=accept_short)
 
 
 CANARY_VERIFICATION_PROFILE = "full-both-peers-v1"
-
-MINIMUM_CANARY_CONTROLS = {
-    "reachability_probes": 2,
-    "one_turn_calls": 20,
-    "three_turn_conversations": 6,
-    "three_turn_calls": 18,
-    "schema_pressure_calls": 2,
-    "timeout_canaries": 2,
-}
+#: Every kind of control in the full check, each once per direction. It proves
+#: each service answers, keeps a conversation, and is stopped when it hangs. It
+#: does not measure how often a service gives an unusable answer.
+SHORT_CANARY_PROFILE = "short-setup-v2"  # v1 let an unanswered first question pass.
+#: Fewest separate questions and three-question conversations per direction.
+CANARY_REPEATS = {CANARY_VERIFICATION_PROFILE: (10, 3), SHORT_CANARY_PROFILE: (1, 1)}
 
 
-def validate_canary_evidence(results: dict[str, Any], *, peers: tuple[str, ...] = ("claude", "codex")) -> None:
+def canary_minimums(profile: str, directions: int) -> dict[str, int]:
+    one_turn, three_turn = CANARY_REPEATS[profile]
+    per_direction = {
+        "reachability_probes": 1,
+        "one_turn_calls": one_turn,
+        "three_turn_conversations": three_turn,
+        "three_turn_calls": three_turn * 3,
+        "schema_pressure_calls": 1,
+        "timeout_canaries": 1,
+    }
+    return {name: count * directions for name, count in per_direction.items()}
+
+
+MINIMUM_CANARY_CONTROLS = canary_minimums(CANARY_VERIFICATION_PROFILE, 2)
+
+
+def validate_canary_evidence(results: dict[str, Any], *, peers: tuple[str, ...] = ("claude", "codex"),
+                             accept_short: bool = False) -> None:
     """Require full both-peer controls and successful underlying evidence.
 
     This checks a local report for completeness, not authenticity against a
     malicious local user who can manufacture the report or edit this program.
     """
-    if results.get("verification_profile") != CANARY_VERIFICATION_PROFILE:
+    profile = results.get("verification_profile")
+    if profile != CANARY_VERIFICATION_PROFILE and not (accept_short and profile == SHORT_CANARY_PROFILE):
         raise ValueError("canary results use an unsupported verification profile")
     requested = results.get("controls_requested")
     executed = results.get("controls_executed")
@@ -240,15 +329,8 @@ def validate_canary_evidence(results: dict[str, Any], *, peers: tuple[str, ...] 
     directions = tuple(f"{source}->{target}" for source in peers for target in peers if source != target)
     if len(directions) < 2:
         raise ValueError("canary evidence requires at least two peer directions")
-    per_direction = {
-        "reachability_probes": 1,
-        "one_turn_calls": 10,
-        "three_turn_conversations": 3,
-        "three_turn_calls": 9,
-        "schema_pressure_calls": 1,
-        "timeout_canaries": 1,
-    }
-    minimum = {name: count * len(directions) for name, count in per_direction.items()}
+    minimum = canary_minimums(profile, len(directions))
+    least_singles, least_conversations = CANARY_REPEATS[profile]
     if set(requested) != set(minimum) or set(executed) != set(requested):
         raise ValueError("canary results do not name every required control")
     for name, required in minimum.items():
@@ -293,7 +375,8 @@ def validate_canary_evidence(results: dict[str, Any], *, peers: tuple[str, ...] 
                 turns[turn[2]] = row
             else:
                 raise ValueError("unknown canary control kind")
-        if len(singles) < 10 or len(conversations) < 3 or len(pressures) != 1:
+        if (len(singles) < least_singles or len(conversations) < least_conversations
+                or len(pressures) != 1):
             raise ValueError("canary evidence does not cover both peers fully")
         for turns in conversations.values():
             if set(turns) != {"1", "2", "3"}:
@@ -319,6 +402,15 @@ def validate_canary_evidence(results: dict[str, Any], *, peers: tuple[str, ...] 
         raise ValueError("canary counts disagree with the underlying evidence")
 
 
+def candidate_overlay(candidate: config.Config) -> dict[str, Any]:
+    """The local settings that activating this candidate writes."""
+    base = store.read_json(config.DEFAULT_CONFIG_PATH)
+    overlay = _overlay_from_effective(base, candidate.raw)
+    if config.merge(base, overlay) != candidate.raw:
+        raise ValueError("candidate cannot be represented by a local overlay")
+    return overlay
+
+
 def promote_candidate(candidate_path: str, results_path: str,
                       destination: str | None = None) -> dict[str, Any]:
     """Atomically activate only the overlay from a version-bound candidate."""
@@ -330,10 +422,7 @@ def promote_candidate(candidate_path: str, results_path: str,
         raise ValueError("canary results must be an object")
     validate_promotion(candidate, results)
 
-    base = store.read_json(config.DEFAULT_CONFIG_PATH)
-    overlay = _overlay_from_effective(base, candidate.raw)
-    if config.merge(base, overlay) != candidate.raw:
-        raise ValueError("candidate cannot be represented by a local overlay")
+    overlay = candidate_overlay(candidate)
     store.atomic_write_json(destination or config.local_config_path(), overlay)
     return overlay
 
@@ -391,6 +480,8 @@ def main(argv: list[str] | None = None) -> int:
     store.secure_mkdir(codex_home)
     chosen: dict[str, dict[str, Any]] = {}
     problems: list[str] = []
+    logins: list[str] = []
+    windows = sys.platform == "win32"
 
     print("agent-bridge setup\n" + "=" * 60)
 
@@ -399,8 +490,10 @@ def main(argv: list[str] | None = None) -> int:
     from .errors import BrokerError, hint as error_hint
     try:
         perms = preflight.assert_state_root_secure(active)
-        print(f"\nstate root: {perms['state_root']}  "
-              f"(dir {perms['directory_mode']}, files {perms['file_mode']})")
+        # Windows reports an access-list check, not the mode bits of Mac and Linux.
+        kept = (f"dir {perms['directory_mode']}, files {perms['file_mode']}"
+                if "directory_mode" in perms else "readable only by you and this PC's administrators")
+        print(f"\nstate root: {perms['state_root']}  ({kept})")
     except BrokerError as exc:
         print(f"\nSTATE ROOT PROBLEM\n  {error_hint(exc.category)}")
         problems.append("state root does not keep owner-only permissions")
@@ -410,7 +503,8 @@ def main(argv: list[str] | None = None) -> int:
         candidates = [os.path.expanduser(forced)] if forced else find_all(peer)
         print(f"\n{peer}:")
         if not candidates:
-            print(f"  NOT FOUND. Install the {peer} CLI, then re-run this.")
+            for line in install_help(peer, windows):
+                print(f"  {line}")
             problems.append(f"{peer} CLI not found")
             continue
 
@@ -443,6 +537,7 @@ def main(argv: list[str] | None = None) -> int:
             problems.append(
                 f"{peer}: no install is confirmed signed in "
                 f"(picked {preferred[0]})")
+            logins.append(peer)
         if len(rows) > 1:
             print(f"  -> {len(rows)} installs found; pinning {preferred[0]}")
         if not is_durable(preferred[0]):
@@ -470,10 +565,10 @@ def main(argv: list[str] | None = None) -> int:
         print("\nBefore this will work:")
         for item in problems:
             print(f"  - {item}")
-        print("\n  claude:  <path> auth login")
-        print(f"  codex:   CODEX_HOME={codex_home} <path> login")
-        if active.peer_enabled("gemini"):
-            print("  gemini: <path> login")
+        for peer in logins:
+            print(f"\nTo sign {peer} in, run:")
+            for line in login_help(peer, chosen[peer]["executable"], codex_home, windows):
+                print(f"  {line}")
 
     if args.candidate and not problems:
         try:

@@ -1,9 +1,11 @@
 """Offline tests for durable cross-provider implementation dispatch."""
 
+import concurrent.futures
 import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -23,7 +25,7 @@ from agent_bridge.capacity_router import CapacityObservation, RoutingError, Stag
 from agent_bridge.execution import job_source
 from agent_bridge.localq.spool import FakeBackend, LocalQueue, ResourceSnapshot
 from agent_bridge import admin, operator_settings
-from agent_bridge.orchestration import autodecide, autoroute, gate, mcp
+from agent_bridge.orchestration import autodecide, autoroute, delegation, execution_queue, gate, mcp
 from agent_bridge.orchestration.execution_queue import (
     UNEXPECTED_FAILURE_DETAIL, ExecutionAdmissionError, ExecutionQueue, _atomic_json,
     _harness_summary, _harness_summary_file, outcome_is_success, Harnesses, SubprocessHarnessExecutor,
@@ -33,6 +35,17 @@ from agent_bridge.orchestration.execution_queue import LAUNCH_RETRY_SECONDS
 from agent_bridge.orchestration.server import Server
 from git_fixture import commit_all, git_env, head_commit, make_git_repo
 from sqlite_teardown import cleanup_temporary_directory
+
+
+_REAL_IS_WINDOWS = delegation.is_windows
+
+
+def setUpModule():
+    # Dispatch refuses outright on Windows (WindowsDispatchTests). The other
+    # tests are about the dispatch rules themselves and run on every runner.
+    patcher = mock.patch.object(delegation, "is_windows", return_value=False)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class FakeExecutor:
@@ -289,6 +302,21 @@ class ExecutionDispatcherTests(unittest.TestCase):
         self.assertTrue(close.called)
         self.assertFalse(target.exists())
         self.assertEqual(list(target.parent.glob(".pending-*")), [])
+
+    def test_a_client_brief_with_an_identifier_is_refused_at_once_with_its_line(self):
+        send = dict(classification="client_derived", client_derived_admitted=True)
+        self.queue.client_derived_routes = frozenset({"execution"})
+        self.brief.write_text("Build it.\nDate 2026-12-25.\nAccount 1234 5678 9012\n", encoding="utf-8")
+        with self.assertRaises(ExecutionAdmissionError) as refused:
+            self.submit(**send)
+        self.assertRegex(str(refused.exception), r"^brief_has_identifiers: .*\(account on line 3\)")
+        self.assertNotRegex(str(refused.exception), r"\d{4}")
+        self.assertEqual(self.queue.state_report(), {})
+        self.assertEqual(self.submit()["state"], "queued")  # Not client work: unchanged.
+        approved = self.submit(**send, exception_id="approved-once")
+        self.assertEqual(approved["state"], "queued")  # The harness checks the approval.
+        self.brief.write_text("Build it.\nDate 2026-12-25.\n", encoding="utf-8")
+        self.assertEqual(self.submit(**send)["state"], "queued")
 
     def test_classification_and_paths_fail_closed(self):
         with self.assertRaisesRegex(ExecutionAdmissionError, "classification_not_eligible"):
@@ -626,6 +654,329 @@ class ExecutionDispatcherTests(unittest.TestCase):
         self.assertEqual(report, {
             "blocked": 1, "complete": 1, "queue_health_receipt_unreadable": 1})
         self.assertNotIn("private brief text", json.dumps(report))
+
+class NoStageTests(unittest.TestCase):
+    """Work can be sent with no stage; the other checks still apply."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        make_git_repo(self.repo)
+        self.base = head_commit(self.repo)
+        self.commit("Claude <noreply@example.test>")
+        self.brief = self.root / "brief.md"
+        self.brief.write_text("Synthetic brief", encoding="utf-8")
+        self.now = [100.0]
+        # As in real use, each service is checked before work is accepted.
+        self.router = StageRouter(self.root / "capacity.sqlite3", clock=lambda: self.now[0],
+                                  harness_probe=lambda route: True)
+        self.capacity(True)
+        self.policy = Path(autoroute.policy_path(str(self.root / "state")))
+        self.policy.parent.mkdir(parents=True)
+        self.allow("synthetic")
+        self.fake = FakeExecutor()
+        self.queue = ExecutionQueue(
+            self.root / "queue", self.fake, clock=lambda: self.now[0], model_reserved=reserve_nothing,
+            stage_router=self.router, require_stage_binding=True)
+        self.tools = mcp.build_tools("claude", self.router, SimpleNamespace(
+            backend_id="private_worker", allowed_task_types=frozenset()), None,
+            execution=self.queue, state_root=str(self.root / "state"))
+
+    def commit(self, author):
+        (self.repo / "change.txt").write_text(author, encoding="utf-8")
+        commit_all(self.repo, "Synthetic change\n\nCo-Authored-By: " + author)
+
+    def capacity(self, available):
+        for route in ("claude", "codex"):
+            self.router.observe_capacity(CapacityObservation(
+                route=route, observed_at=self.now[0], fresh_until=self.now[0] + 60, available=available,
+                source="fixture"), trusted=True)
+
+    def allow(self, classification):
+        self.policy.write_text(json.dumps({"version": 1, "repos": {str(self.repo): {
+            "classification": classification, "allowed_routes": ["claude", "codex"]}}}), encoding="utf-8")
+
+    def build(self, **more):
+        return self.tools["execution_dispatch"]["handler"]({
+            "provider": "codex", "repo": str(self.repo), "brief": str(self.brief), "base": "HEAD",
+            "model": "gpt-5", "effort": "medium", "verify_argv": [["pytest", "-q"]], **more})
+
+    def review(self, **more):
+        return self.tools["review_dispatch"]["handler"]({
+            "provider": "codex", "repo": str(self.repo), "brief": str(self.brief), "base": self.base,
+            "head": "HEAD", "model": "gpt-5", "effort": "medium", **more})
+
+    def test_build_and_review_run_with_four_or_five_fields_and_leave_no_stage(self):
+        self.assertEqual(self.tools["execution_dispatch"]["inputSchema"]["required"],
+                         ["provider", "repo", "brief", "base"])
+        self.assertEqual(self.tools["review_dispatch"]["inputSchema"]["required"],
+                         ["provider", "repo", "brief", "base", "head"])
+        for send in (self.build, self.review):
+            job = send()
+            self.assertTrue(job["ok"], job)
+            self.assertEqual(self.queue.run_once("worker")["state"], "complete")
+            self.assertEqual(self.queue.result(job["job_id"])["state"], "complete")
+        self.assertEqual([request["kind"] for request in self.fake.requests], ["execution", "review"])
+        self.assertEqual(self.router.live_item_ids(), [])
+
+    def test_the_other_checks_still_apply(self):
+        self.capacity(False)
+        for send in (self.build, self.review):
+            self.assertEqual(send(), {"ok": False, "error": "no_fresh_eligible_route"})
+        self.capacity(True)
+        self.allow("client_derived")
+        for send in (self.build, self.review):
+            self.assertIn("classification_not_eligible_for_route", send()["error"])
+        self.assertEqual(self.fake.requests, [])
+
+    def test_part_of_a_stage_is_refused(self):
+        self.assertEqual(self.build(item_id="item-1"), {"ok": False, "error": "execution_stage_binding_invalid"})
+        self.assertEqual(self.review(stage_revision=0), {"ok": False, "error": "review_stage_binding_invalid"})
+        with self.assertRaisesRegex(ExecutionAdmissionError, "item_id_invalid"):
+            self.queue.submit(caller="claude", provider="codex", repo=str(self.repo), brief=str(self.brief),
+                              base="HEAD", classification="synthetic", model="gpt-5", effort="medium",
+                              verify_argv=[["pytest", "-q"]], stage_assignment=1)
+
+    def test_a_reviewer_never_reviews_its_own_work(self):
+        same = {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
+        self.assertEqual(self.review(author_provider="codex"), same)
+        self.commit("Codex <noreply@example.test>")  # Two authors now.
+        self.assertEqual(self.review(), {"ok": False, "error": "review_dispatch_refused:author_provider_unknown"})
+        self.assertEqual(self.review(author_provider="claude"), same)
+        self.base = head_commit(self.repo)
+        self.commit("A Person <person@example.test>")
+        self.assertEqual(self.review(), {"ok": False, "error": "review_dispatch_refused:author_provider_unknown"})
+        self.assertTrue(self.review(author_provider="claude")["ok"])
+        with mock.patch.object(mcp, "_trailer_authors", return_value=None):
+            self.assertIn("author_provider_unknown", self.review(author_provider="claude")["error"])
+
+    def test_the_commits_decide_who_wrote_them(self):
+        differs = {"ok": False, "error": "review_dispatch_refused:author_provider_differs_from_commits"}
+        self.assertEqual(self.review(author_provider="local"), differs)
+        self.assertTrue(self.review(author_provider="claude")["ok"])
+        same = {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
+        for author in ("\n  Codex <noreply@example.test>", "\n\tCodex\n\t<noreply@example.test>",
+                       "Codex <noreply@example.test>\n\n* A later part of a squash merge",
+                       "A Person <person@example.test>\n\n    Quoted subject\n    Co-Authored-By: Codex <c@example.test>",
+                       "Claude\n  Co-Authored-By:\n    Codex <c@example.test>",
+                       "Claude\n> Co-Authored-By:\n>\n> Codex", "Claude Co-Authored-By:\nCodex",
+                       "Claude <a@example.test>, authored by\r\n\t**OpenAI Codex**", "Claude and Codex"):
+            self.base = head_commit(self.repo)
+            self.commit(author)
+            with self.subTest(author):
+                # Named alone it is the author; next to Claude the caller has to say.
+                self.assertEqual(self.review(), same if "Claude" not in author else {
+                    "ok": False, "error": "review_dispatch_refused:author_provider_unknown"})
+                self.assertEqual(self.review(author_provider="claude"), same)
+        # A name that is not the author's leaves the review free to run.
+        for author in ("Claude <a@example.test>\n\nCodex reads this file.", "Claude, reviewed by Codex",
+                       "Claude (after a Codex report)"):
+            self.base = head_commit(self.repo)
+            self.commit(author)
+            with self.subTest(author):
+                self.assertTrue(self.review()["ok"])
+        self.base = head_commit(self.repo)
+        self.commit("A Person\n\n    Subject\n    Co-Authored-By: Codex\n\nAuthored-By: Claude")
+        self.assertEqual(self.review(), {"ok": False, "error": "review_dispatch_refused:author_provider_unknown"})
+
+    def test_git_settings_and_crossed_branches_hide_no_author(self):
+        same = {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test",
+                                   "-c", "user.email=test@example.invalid", *args], check=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode().strip()
+
+        self.base = head_commit(self.repo)
+        self.commit("Codex <noreply@example.test>")
+        git("config", "i18n.logOutputEncoding", "UTF-16LE")
+        self.assertEqual(self.review(), same)
+        git("config", "--unset", "i18n.logOutputEncoding")
+        # Two branches that merged each other have two merge bases. The review
+        # covers what changed since the one it compares with, so its commits count.
+        start = git("rev-parse", "HEAD")
+        tree = git("rev-parse", "HEAD^{tree}")
+
+        def made(message, *parents):
+            return git("commit-tree", tree, "-m", message, *(part for each in parents for part in ("-p", each)))
+
+        one = made("One\n\nCo-Authored-By: Codex <c@example.test>", start)
+        two = made("Two\n\nCo-Authored-By: Codex <c@example.test>", start)
+        self.base = made("Left\n\nCo-Authored-By: Claude <c@example.test>", one, two)
+        head = made("Right\n\nCo-Authored-By: Claude <c@example.test>", two, one)
+        self.assertEqual(self.review(head=head, author_provider="claude"), same)
+
+    def test_a_damaged_record_never_answers_a_new_request(self):
+        for name, key, value in (("request.json", "submitted_at", 10 ** 400), ("receipt.json", "provider", "claude")):
+            first = self.build()["job_id"]
+            path = self.queue.root / first / name
+            path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), key: value}), encoding="utf-8")
+            with self.subTest(key):
+                self.assertNotEqual(self.build()["job_id"], first)
+            shutil.rmtree(self.queue.root / first)
+            self.now[0] += 1
+
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
+    def test_the_same_request_twice_is_one_job_until_it_finishes(self):
+        first = self.build()
+        self.assertEqual(self.build()["job_id"], first["job_id"])
+        self.now[0] += 1
+        self.assertNotEqual(self.build(timeout_seconds=901)["job_id"], first["job_id"])
+        self.queue.run_once("worker")
+        self.assertNotEqual(self.build()["job_id"], first["job_id"])
+
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
+    def test_the_same_request_from_two_programs_at_once_is_one_job(self):
+        for send in (self.build, self.review):
+            with self.subTest(send.__name__):
+                real, both = self.queue._live_twin, threading.Barrier(2, timeout=30)
+                looked = threading.local()
+
+                def look(same):
+                    found = real(same)
+                    if not getattr(looked, "once", False):
+                        looked.once = True
+                        both.wait()  # Neither sees the other on the first look.
+                    return found
+
+                with mock.patch.object(self.queue, "_live_twin", side_effect=look), \
+                        concurrent.futures.ThreadPoolExecutor(2) as pool:
+                    jobs = [job.result(60) for job in [pool.submit(send), pool.submit(send)]]
+                self.assertTrue(all(job["ok"] for job in jobs), jobs)
+                self.assertEqual(len({job["job_id"] for job in jobs}), 1)
+        self.assertEqual(len([path for path in self.queue.root.iterdir() if path.is_dir()
+                              and (path / "request.json").is_file()]), 2)
+
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
+    def test_a_start_that_moves_while_two_programs_ask_is_still_one_job(self):
+        real, moved = job_source.prepare_job_source, threading.Barrier(2, timeout=30)
+
+        def prepare(*args):
+            if moved.wait() == 0:
+                self.commit("Claude <noreply@example.test> again")
+            moved.wait()
+            return real(*args)
+
+        with mock.patch.object(job_source, "prepare_job_source", side_effect=prepare), \
+                concurrent.futures.ThreadPoolExecutor(2) as pool:
+            jobs = [job.result(60) for job in [pool.submit(self.build), pool.submit(self.build)]]
+        self.assertEqual(len({job["job_id"] for job in jobs}), 1, jobs)
+        request = json.loads((self.queue.root / jobs[0]["job_id"] / "request.json").read_text(encoding="utf-8"))
+        self.assertEqual(request["base_commit"], head_commit(self.repo))
+
+    def test_without_a_pinned_source_only_a_full_commit_can_match(self):
+        with mock.patch.object(execution_queue, "_posix_job_sources_enabled", return_value=False):
+            send = {"caller": "claude", "provider": "codex", "repo": str(self.repo), "brief": str(self.brief),
+                    "classification": "synthetic", "model": "gpt-5", "effort": "medium",
+                    "verify_argv": [["pytest", "-q"]]}
+            for base, count in (("HEAD", 2), (self.base, 1)):
+                with self.subTest(base):
+                    self.assertEqual(len({self.queue.submit(base=base, **send)["job_id"] for _ in range(2)}), count)
+
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
+    def test_a_different_automatic_choice_is_still_the_same_request(self):
+        jobs = []
+        for chosen in ("gpt-5", "gpt-5-other"):
+            with mock.patch.object(execution_queue.model_resolver, "auto_model",
+                                   return_value=(chosen, "standard", None)), \
+                    mock.patch.object(execution_queue.model_resolver, "resolve_for_lane",
+                                      return_value=(chosen, SimpleNamespace(action="requested", model=chosen))):
+                jobs.append(self.build(model="auto", effort="auto"))
+        self.assertTrue(all(job["ok"] for job in jobs), jobs)
+        self.assertEqual(jobs[1]["job_id"], jobs[0]["job_id"])
+        self.assertNotEqual(self.build(model="gpt-5")["job_id"], jobs[0]["job_id"])
+
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
+    def test_a_different_start_or_option_is_another_job(self):
+        first = self.build()
+        self.assertNotEqual(self.build(target_branch="other")["job_id"], first["job_id"])
+        self.assertEqual(self.build()["job_id"], first["job_id"])
+        self.commit("Claude <noreply@example.test> again")  # HEAD is now another commit.
+        self.assertNotEqual(self.build()["job_id"], first["job_id"])
+
+    def test_leaving_an_option_out_does_not_find_a_job_that_has_it(self):
+        with_branch = self.build(target_branch="other")
+        self.assertNotEqual(self.build()["job_id"], with_branch["job_id"])
+
+    def test_a_damaged_receipt_does_not_stop_other_requests(self):
+        path = self.queue.root / self.build()["job_id"] / "receipt.json"
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "state": ["queued"]}),
+                        encoding="utf-8")
+        self.assertTrue(self.build(timeout_seconds=901)["ok"])
+        path.write_text('{"state": "queued"}', encoding="utf-8")
+        again = self.build()
+        self.assertTrue(again["ok"], again)
+        self.assertNotEqual(again["job_id"], path.parent.name)
+
+    def test_a_request_that_waited_a_day_does_not_start(self):
+        job = self.build()
+        self.now[0] += 24 * 3600
+        status = self.queue.run_once("worker")
+        self.assertEqual((status["state"], status["error_detail"]), ("failed", "queued_job_expired"))
+        self.assertEqual(self.fake.requests, [])
+        self.capacity(True)
+        self.assertNotEqual(self.build()["job_id"], job["job_id"])
+
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
+    def test_two_gemini_builds_without_a_stage_do_not_block_each_other(self):
+        self.queue._resolver_state_root = str(self.root / "state")
+        send = {"caller": "claude", "provider": "gemini", "repo": str(self.repo), "brief": str(self.brief),
+                "base": "HEAD", "classification": "synthetic", "model": "gemini-4-neon-medium",
+                "effort": "medium", "verify_argv": [["pytest", "-q"]]}
+        self.policy.write_text(json.dumps({"version": 1, "repos": {str(self.repo): {
+            "classification": "synthetic", "allowed_routes": ["gemini"]}}}), encoding="utf-8")
+        with mock.patch.object(gemini_sessions, "check_active_conflict", return_value=None):
+            jobs = {self.queue.submit(**send, timeout_seconds=seconds)["job_id"] for seconds in (90, 91)}
+        self.assertEqual(len(jobs), 2)
+        # The same follow-up from two programs: the slower one gets the first one's job.
+        follow_up = {**send, "resume_session_id": "11111111-2222-4333-8444-555555555555"}
+        known = {"repo": str(self.repo), "classification": "synthetic"}
+        with mock.patch.object(gemini_sessions, "check_active_conflict", return_value=None) as check, \
+                mock.patch.object(gemini_sessions, "get_session", return_value=known):
+            first = self.queue.submit(**follow_up)
+            real, looks = self.queue._live_twin, []
+
+            def look(same):
+                looks.append(same)
+                return None if len(looks) == 1 else real(same)
+
+            for conflict in (None, {"reason": "running"}):
+                looks.clear()
+                check.return_value = conflict
+                with self.subTest(conflict=conflict), mock.patch.object(self.queue, "_live_twin", side_effect=look):
+                    self.assertEqual(self.queue.submit(**follow_up)["job_id"], first["job_id"])
+            # A different follow-up waits for the first; one that ran elsewhere still refuses.
+            with self.assertRaisesRegex(ExecutionAdmissionError, "active_session_conflict"):
+                self.queue.submit(**follow_up, timeout_seconds=92)
+            check.return_value = None
+            self.now[0] += 1
+            second = self.queue.submit(**follow_up, timeout_seconds=92)["job_id"]
+            self.assertNotEqual(second, first["job_id"])
+            # Held by an open conversation, it still ends after a day instead of waiting forever.
+            check.return_value = {"reason": "running"}
+            self.now[0] += 24 * 3600
+            for job_id in jobs:
+                shutil.rmtree(self.queue.root / job_id)
+            self.queue.run_once("worker")
+            status = self.queue.status(first["job_id"])
+            self.assertEqual((status["state"], status["error_detail"]), ("failed", "queued_job_expired"))
+
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
+    def test_a_waiting_job_that_can_no_longer_start_is_not_the_answer_to_a_new_request(self):
+        first = self.build()["job_id"]
+        self.assertEqual(self.build()["job_id"], first)
+        path = self.queue.root / first / "request.json"
+        request = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({name: value for name, value in request.items() if name != "submitted_at"}),
+                        encoding="utf-8")
+        second = self.build()["job_id"]
+        self.assertNotEqual(second, first)
+        self.now[0] += 24 * 3600
+        self.capacity(True)
+        self.assertNotIn(self.build()["job_id"], {first, second})
+
 
 class StageBindingRecheckTests(unittest.TestCase):
     """The worker, not only dispatch, proves stage ownership at spawn time."""
@@ -1049,6 +1400,40 @@ class CoherentDeadlineHarnessTests(unittest.TestCase):
         for permission in ("permission_to_apply", "permission_to_commit",
                            "permission_to_merge", "permission_to_push"):
             self.assertIs(result[permission], False)
+
+    def test_a_failed_check_says_which_one_and_where_its_log_is(self):
+        text = self.harness.read_text(encoding="utf-8")
+        self.harness.write_text(text.replace(
+            "time.sleep(a.timeout * 0.8)\n",
+            "job = a.tasks_dir / 'job'; job.mkdir(); (job / 'verify-1.stderr').write_text('')\n"
+            "(job / 'verify-2.stderr').write_text('No module named x'); (job / 'verify-2.stdout').write_text('')\n"
+            "print(json.dumps({'ok': False, 'status': 'verification_failed', 'verification': [\n"
+            "    {'argv': json.loads(c), 'returncode': n} for n, c in enumerate(a.verify_json)]})); raise SystemExit(3)\n"),
+            encoding="utf-8")
+        queued = self._submit(verify_argv=[["git", "diff", "--check"], ["git", "diff", "--check", "a b.py"]])
+        self.queue.run_once("worker-1")
+        result = self.queue.result(queued["job_id"])
+        self.assertEqual((result["state"], result["error"]), ("failed", "verification_failed"), result)
+        self.assertIn("1 of 2 checks failed", result["error_detail"])
+        self.assertNotIn("patch was kept", result["error_detail"])
+        log = self.queue.root / queued["job_id"] / "harness" / "job" / "verify-2.stderr"
+        self.assertEqual(result["failed_checks"], [
+            {"command": "git diff --check 'a b.py'", "exit_code": 1, "logs": [str(log)]}])
+        platform_support.require_symlinks(self)
+        outside = self.root / "another-job.txt"
+        outside.write_text("someone else's")
+        log.unlink()
+        log.symlink_to(outside)
+        (log.parent.parent / "linked").symlink_to(self.root, target_is_directory=True)
+        (self.root / "verify-2.stdout").write_text("someone else's")
+        self.assertEqual(self.queue.result(queued["job_id"])["failed_checks"][0]["logs"], [])
+        # Nor when the whole folder leads somewhere else.
+        log.unlink()
+        log.write_text("moved")
+        moved = self.root / "moved"
+        log.parent.parent.rename(moved)
+        log.parent.parent.symlink_to(moved, target_is_directory=True)
+        self.assertEqual(self.queue.result(queued["job_id"])["failed_checks"][0]["logs"], [])
 
     def test_a_job_without_a_patch_reports_none(self):
         queued = self._submit()
@@ -1478,6 +1863,30 @@ class ExecutionDispatchClassificationTests(unittest.TestCase):
             "stage": "implement", "owner_id": "owner-1", "stage_revision": owned["revision"]})
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"], "execution_dispatch_unavailable:no_state_root")
+
+
+class WindowsDispatchTests(unittest.TestCase):
+    """Both build requests refuse on Windows before anything is read or queued."""
+
+    def test_dispatch_and_review_refuse_with_one_plain_sentence(self):
+        execution = mock.MagicMock()
+        router = mock.MagicMock()
+        tools = mcp.build_tools("claude", router, mock.MagicMock(), None,
+                                execution=execution, state_root="unused")
+        for name in ("execution_dispatch", "review_dispatch"):
+            with self.subTest(name), \
+                 mock.patch.object(delegation, "is_windows", return_value=True):
+                self.assertEqual(tools[name]["handler"]({"provider": "codex"}), {
+                    "ok": False,
+                    "error": "Building isn't available on Windows, but asking another model works."})
+        execution.submit.assert_not_called()
+        router.require_live_execution_binding.assert_not_called()
+
+    def test_the_platform_check_reads_the_platform(self):
+        real = _REAL_IS_WINDOWS
+        self.assertTrue(real("win32"))
+        self.assertFalse(real("darwin"))
+        self.assertFalse(real("linux"))
 
 
 class ExplicitProjectAccessTests(unittest.TestCase):

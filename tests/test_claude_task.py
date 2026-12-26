@@ -51,6 +51,9 @@ from agent_bridge.execution import claude_task
 from agent_bridge.execution.claude_task import (
     TaskError, _command, _env, _git, _relevant_paths, _remove, _run,
     _result_detail, _sandboxed, _source_state, _with_result_detail, main, run_task)
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 

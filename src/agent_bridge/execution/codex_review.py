@@ -27,6 +27,7 @@ except ImportError:  # Direct invocation by the worker.
     from agent_bridge import operator_settings, send_binding
     from agent_bridge.execution import codex_promotion, codex_task
 
+from agent_bridge.orchestration import delegation
 from agent_bridge.random_id import random_hex_id
 
 
@@ -166,6 +167,31 @@ def build_prompt(brief: str, review: Mapping[str, Any], *,
     return header + review["diff"] + f"\n</{delimiter}>\n".encode("ascii")
 
 
+#: Codex refuses a longer input outright, whichever model is used.
+CODEX_MAX_INPUT_CHARACTERS = 1_048_576
+
+
+class ReviewTooLarge(TaskError):
+    """More than Codex takes in one request; sending it would only fail."""
+
+    def __init__(self, characters: int):
+        super().__init__(f"This review is {characters:,} characters and Codex takes at most "
+                         f"{CODEX_MAX_INPUT_CHARACTERS:,}. Split the commits into smaller ranges and "
+                         "review each one.")
+
+
+def check_codex_size(*parts: bytes) -> None:
+    characters = sum(len(part.decode("utf-8", "replace")) for part in parts)
+    if characters > CODEX_MAX_INPUT_CHARACTERS:
+        raise ReviewTooLarge(characters)
+
+
+def check_codex_range(repo: Path, review: Mapping[str, Any], brief: bytes, *, client_derived: bool) -> None:
+    """The same limit before a job is queued. The harness checks the exact text again."""
+    diff = _text_diff(repo, review, codex_task._env())[0] if client_derived else review["diff"]
+    check_codex_size(brief, diff)
+
+
 class ReviewSendRefused(TaskError):
     def __init__(self, refusal: send_binding.SendRefused, job: Path):
         super().__init__(f"review send refused: {refusal.reason}")
@@ -183,14 +209,19 @@ class ReviewSendRefused(TaskError):
         receipt.update(self.result(), identifier_locations=self.locations)
         if self.review_sha256:
             receipt["review_sha256"] = self.review_sha256
-        receipt["repo"] = send_binding.safe_review_path(receipt["repo"])
-        receipt["paths"] = [
-            {**item, "path": send_binding.safe_review_path(item["path"])} for item in receipt["paths"]
+        _hide_identifiers_in_paths(receipt)
+
+
+def _hide_identifiers_in_paths(receipt: dict[str, Any]) -> None:
+    """For a review refused before its text was checked and sent."""
+    receipt["repo"] = send_binding.safe_review_path(receipt["repo"])
+    receipt["paths"] = [
+        {**item, "path": send_binding.safe_review_path(item["path"])} for item in receipt["paths"]
+    ]
+    if "omitted_binary_paths" in receipt:
+        receipt["omitted_binary_paths"] = [
+            send_binding.safe_review_path(path) for path in receipt["omitted_binary_paths"]
         ]
-        if "omitted_binary_paths" in receipt:
-            receipt["omitted_binary_paths"] = [
-                send_binding.safe_review_path(path) for path in receipt["omitted_binary_paths"]
-            ]
 
 
 def prepare_review_send(body: bytes, provider: str, classification: str, job: Path, routes):
@@ -242,9 +273,9 @@ def validate_findings(value: object, changed_paths: set[str]) -> dict[str, Any]:
         context = finding.get("context", False)
         if not isinstance(context, bool):
             raise TaskError("review finding context is invalid")
-        if finding["file"] not in changed_paths and not context:
-            raise TaskError("review finding names a file outside the reviewed range")
-        clean.append({**finding, "context": context})
+        # A finding in an unchanged file is context whether or not the reviewer
+        # said so. It counts the same, and one missing label never costs the review.
+        clean.append({**finding, "context": context or finding["file"] not in changed_paths})
     if value["verdict"] == "approve" and any(item["severity"] != "low" for item in clean):
         raise TaskError("review verdict conflicts with findings")
     if value["verdict"] == "changes_required" and not clean:
@@ -353,6 +384,7 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
         receipt["omitted_binary_paths"] = omitted
     cleanup = False
     try:
+        check_codex_size(prompt)
         routes = operator_settings.client_derived_routes(legacy=[client_derived_routes]) if client_derived else ()
         release_send = prepare_review_send(prompt, "codex", classification, job, routes)
         codex_task._atomic_json(job / "receipt.json", receipt)
@@ -418,6 +450,8 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
         pending = exc
     except Exception as exc:
         receipt.update(status="failed", error=type(exc).__name__, error_detail=str(exc) if isinstance(exc, TaskError) else None)
+        if isinstance(exc, ReviewTooLarge):
+            _hide_identifiers_in_paths(receipt)
         pending = exc
     else:
         pending = None
@@ -575,6 +609,10 @@ def main(argv: list[str] | None = None) -> int:
     verify.add_argument("--dispositions", required=True, type=Path)
     verify.add_argument("--chain", action="append", default=[], type=Path)
     args = parser.parse_args(argv)
+    if args.command == "run" and delegation.is_windows():
+        print(json.dumps({"ok": False, "error": "TaskError",
+                          "error_detail": delegation.BUILD_UNAVAILABLE_ON_WINDOWS}, sort_keys=True))
+        return 1
     try:
         if args.command == "verify":
             result = review_verify(repo=args.repo, base=args.base, head=args.head, receipt=args.receipt,

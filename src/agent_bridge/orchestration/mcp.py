@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -25,8 +26,8 @@ from ..localq import gemma_child, quality
 from ..localq.intake import CHORE_WAIVER_REASONS, KNOWN_FLAGS, AutomaticIntake
 from ..localq.spool import (ALLOWED_CLASSIFICATIONS, FEEDBACK_REASONS, MECHANICAL_TASKS, AdmissionError, JobNotFound,
                             LocalQueue, QueueCaps, UNSUPPORTED_KIND_REASON)
-from . import autodecide, autoroute, gate, localfirst
-from .execution_queue import ExecutionAdmissionError, ExecutionQueue
+from . import autodecide, autoroute, delegation, gate, localfirst
+from .execution_queue import MAX_BRIEF_BYTES, ExecutionAdmissionError, ExecutionQueue
 from ..execution import codex_review, gemini_sessions
 from .. import config, operator_settings, revision
 
@@ -73,24 +74,28 @@ def _trailer_author(repo: str, base: str, head: str) -> str | None:
     Commit bodies are untrusted provenance claims, so disagreement is unknown,
     not a convenient choice.  Stage provenance, when present, takes priority.
     """
+    providers = _trailer_authors(repo, base, head)
+    return next(iter(providers)) if providers is not None and len(providers) == 1 else None
+
+
+def _trailer_authors(repo: str, base: str, head: str) -> set[str] | None:
+    """Every provider the commits name, or None when they cannot be read."""
     try:
-        output = subprocess.run(["git", "-C", repo, "log", "--format=%B", f"{base}..{head}"],
+        output = subprocess.run(["git", "-C", repo, "-c", "i18n.logOutputEncoding=UTF-8", "log",
+                                 "--format=%B%x00", f"{base}..{head}"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 check=True, timeout=30, shell=False).stdout.decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
         return None
     providers = set()
-    for line in output.splitlines():
-        key, separator, value = line.partition(":")
-        if separator and key.strip().lower() in {"co-authored-by", "authored-by"}:
-            # Real Git trailers contain a display name and often an e-mail
-            # address ("Claude Opus 5.5 <...>").  Human co-authors convey no
-            # provider provenance, so ignore them rather than making an
-            # otherwise unambiguous provider look unknown.
-            candidate = value.strip().split(maxsplit=1)[0].casefold() if value.strip() else ""
-            if candidate in {"claude", "codex", "gemini"}:
-                providers.add(candidate)
-    return next(iter(providers)) if len(providers) == 1 else None
+    for message in output.split("\0"):
+        # The name after any "authored by" counts, however the message is laid
+        # out. Following Git's trailer layout let odd spacing hide a name. One
+        # name too many only means the caller must say who wrote the change.
+        for name in re.findall(r"authored[\W_]*by[\W_]*(?=([^\r\n<,;(]*))", message, re.IGNORECASE):
+            providers.update({"claude", "codex", "gemini"}.intersection(
+                re.findall(r"[^\W\d_]+", name.casefold())))
+    return providers
 
 
 def _execution_route_classifications(policy: autoroute.Policy, execution: ExecutionQueue,
@@ -100,6 +105,16 @@ def _execution_route_classifications(policy: autoroute.Policy, execution: Execut
             route or "", operator_settings.client_derived_routes(legacy=[execution.client_derived_routes]))
     except autoroute.PolicyError as exc:
         raise RoutingError(str(exc)) from exc
+
+
+def _brief_to_measure(brief: Any) -> bytes:
+    """The brief's text, or nothing for one the queue is about to refuse anyway."""
+    path = Path(str(brief))
+    if not path.is_absolute() or path.is_symlink() or not path.is_file() \
+            or path.stat().st_size > MAX_BRIEF_BYTES:
+        return b""
+    with path.open("rb") as source:
+        return source.read(MAX_BRIEF_BYTES)
 
 
 def _commit(repo: str, revision: str) -> str | None:
@@ -260,6 +275,9 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
     }, ["item_id", "stage", "owner_id", "expected_revision"])
     status = _schema(identity, ["item_id", "stage"])
     empty = _schema({}, [])
+    # Asking again after the thinking level changed is new work, not a repeat.
+    level = getattr(queue, "thinking", None)
+    at_level = f":thinking={level}" if level else ""
 
     def route_local(args: dict[str, Any]) -> dict[str, Any]:
         # This call retires no dispatch intent, and cannot: it carries no
@@ -318,7 +336,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     task_id=task_id, task_type=merged.get("task_type"),
                     classification=merged.get("classification"), caller=caller,
                     input_bytes=input_bytes, nonblank_lines=nonblank, risk_flags=flags,
-                    idempotency_key=caller_idempotency_key or task_id)
+                    idempotency_key=caller_idempotency_key or task_id + at_level)
             except (AdmissionError, TypeError, ValueError) as exc:
                 return {"ok": False, "error": str(exc) or type(exc).__name__}
             merged["checkpoint_id"] = checkpoint["checkpoint_id"]
@@ -445,7 +463,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         # operator-owned, but retaining it here keeps any future digest task
         # template from silently sharing an unrelated result.
         instruction_sha256 = hashlib.sha256(instruction.encode("utf-8")).hexdigest()
-        idem = idempotency_key or f"digest:{caller}:{task_type}:{window_sha256}:{instruction_sha256}"
+        idem = idempotency_key or f"digest:{caller}:{task_type}:{window_sha256}:{instruction_sha256}{at_level}"
         # Every purpose="work" call requires a checkpoint now. This mints
         # and consumes its own, keyed by the same deterministic identity
         # (``idem``) already derived above from the window and instruction
@@ -567,7 +585,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         else:
             params, task_input = {}, text
         nonblank = sum(1 for line in task_input.splitlines() if line.strip())
-        idem = f"{task_type}:{caller}:{preflight_sha}"
+        idem = f"{task_type}:{caller}:{preflight_sha}{at_level}"
         try:
             checkpoint = intake.checkpoint(task_id=idem, task_type=task_type,
                 classification=repo_policy.classification, caller=caller,
@@ -641,8 +659,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         "work_checkpoint_no_eligible_unit": {
             "description": ("Record, append-only, that a search for local mechanical work found "
                             "no eligible unit. Distinct from a refusal: no content was declared "
-                            "and none is invented. Do not use this when logs, execution results or "
-                            "facts for a change draft exist: checkpoint and route those chores. "
+                            "and none is invented. Only needed when local work was asked for. "
                             "Counted separately by work_checkpoint_audit."),
             "inputSchema": no_eligible_unit_schema,
             "handler": lambda args: call(intake.checkpoint, {
@@ -657,10 +674,9 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             "handler": lambda args: call(intake.audit, {}),
         },
         "work_route_local": {
-            "description": (f"Default for coordinator chores even when short: {log_triage_chore}"
-                            "summarize for execution receipts, "
-                            "Codex last messages, and short PR/commit/checkpoint drafts from diff stats "
-                            "and bullet facts. Other mechanical work retains its size floor. "
+            "description": (f"Send bounded mechanical text to the local model when the user asks for local work: "
+                            f"{log_triage_chore}summarize for a short factual summary. "
+                            "Those two may be short; other kinds keep a size floor. "
                             "Pass a prior work_checkpoint checkpoint_id for the same unit, or omit it and this call "
                             "creates the checkpoint automatically. Keep true classification and risk flags. "
                             "Certified backend contracts and opt-ins still apply. Review local output; "
@@ -670,8 +686,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         },
         "work_chore_waiver": {
             "description": ("Record an explicit cloud-done coordinator chore against its checkpoint. "
-                            "Required when handling a log summary, execution result summary or "
-                            "fact-based change draft in cloud. Records accounting only; grants no "
+                            "Needed only when local work was asked for and a log summary, execution "
+                            "result summary or fact-based change draft is done in cloud instead. Records accounting only; grants no "
                             "cloud permission and never invokes a fallback. Unrouted checkpoints "
                             "without a waiver appear as unaccounted in local-status --work-split."),
             "inputSchema": _schema({
@@ -760,6 +776,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     or current["revision"] != args.get("stage_revision")
                     or router.superseded(current["item_id"], current["stage"])):
                 raise RoutingError("execution_stage_binding_invalid")
+            if gate.handoff_has_no_builder(caller, current["owner_route"]):
+                raise RoutingError(delegation.BUILD_UNAVAILABLE_ON_WINDOWS)
             # The same lock the gate holds while it decides, so a hand-made
             # receipt never lands between the gate's decision and its read.
             with gate.decision_lock(state_root, args.get("repo")):
@@ -803,6 +821,22 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 "difficulty": {"type": "string", "enum": list(config.DIFFICULTIES)},
             }, ["kind", "difficulty"]),
         }
+        stage_fields = {
+            "item_id": {"type": "string",
+                        "description": "Leave out item_id, stage, owner_id and stage_revision unless you "
+                                       "already hold a stage; then give all four."},
+            "stage": {"type": "string"}, "owner_id": {"type": "string"},
+            "stage_revision": {"type": "integer", "minimum": 0},
+        }
+
+        def held_stage(args: dict[str, Any]) -> dict[str, Any]:
+            """The stage this request names, or {} when it names none."""
+            if all(args.get(name) is None for name in stage_fields):
+                return {}
+            return router.require_live_execution_binding(
+                args.get("item_id"), args.get("stage"), owner_id=args.get("owner_id"),
+                route=args.get("provider"), revision=args.get("stage_revision"))
+
         dispatch = _schema({
             "provider": {"type": "string", "enum": ["claude", "codex", "gemini", "aider"]},
             "repo": {"type": "string"}, "brief": {"type": "string"},
@@ -822,11 +856,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             "total_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 14400},
             "paid_fallback": {"type": "boolean"},
             "idempotency_key": {"type": "string", "maxLength": 256},
-            "item_id": {"type": "string"}, "stage": {"type": "string"},
-            "owner_id": {"type": "string"},
-            "stage_revision": {"type": "integer", "minimum": 0},
-        }, ["provider", "repo", "brief", "base",
-            "item_id", "stage", "owner_id", "stage_revision"])
+            **stage_fields,
+        }, ["provider", "repo", "brief", "base"])
 
         def dispatch_execution(args: dict[str, Any]) -> dict[str, Any]:
             # classification is deliberately not a caller-supplied field (it
@@ -847,13 +878,13 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             # after a stage is claimed, and the gate's own read/write checks
             # already re-verify live rather than trust a receipt at face
             # value (gate.judge's stage re-check is the same reasoning).
+            if delegation.is_windows():
+                return {"ok": False, "error": delegation.BUILD_UNAVAILABLE_ON_WINDOWS}
             if state_root is None:
                 return {"ok": False, "error": "execution_dispatch_unavailable:no_state_root"}
             try:
                 provider = args.get("provider")
-                current = router.require_live_execution_binding(
-                    args.get("item_id"), args.get("stage"), owner_id=args.get("owner_id"),
-                    route=provider, revision=args.get("stage_revision"))
+                current = held_stage(args)
                 try:
                     policy = autoroute.load_policy(state_root)
                 except (OSError, ValueError, autoroute.PolicyError) as exc:
@@ -921,7 +952,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 return {"ok": False, "error": str(exc) or type(exc).__name__}
             if result.get("error") == "model_unavailable":
                 result["error"] = "execution_dispatch_refused:model_unavailable"
-            if result.get("ok") and state_root is not None:
+            if result.get("ok") and state_root is not None and current:
                 # The gate wrote a dispatch intent when it routed this
                 # repository away from its caller. The job now exists, so the
                 # intent is met: retiring it here is what keeps the audit's
@@ -1001,6 +1032,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             },
             "execution_dispatch": {
                 "description": "Queue implementation on a bounded subscription harness or explicitly on paid aider (non-client only). "
+                               "No stage is needed. "
                                "No paid fallback, apply, commit, push or merge. The classification dispatched "
                                "comes from the operator's project access policy, never "
                                "a caller-supplied value; a repository or route the policy does not admit is "
@@ -1026,20 +1058,20 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             **selection_fields,
             "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200},
             "idempotency_key": {"type": "string", "maxLength": 256},
-            "item_id": {"type": "string"}, "stage": {"type": "string"},
-            "owner_id": {"type": "string"}, "stage_revision": {"type": "integer", "minimum": 0},
-        }, ["provider", "repo", "brief", "base", "head",
-            "item_id", "stage", "owner_id", "stage_revision"])
+            "author_provider": {"type": "string", "enum": ["claude", "codex", "gemini", "local"],
+                                "description": "Who wrote the change. Only needed when its commits do not say."},
+            **stage_fields,
+        }, ["provider", "repo", "brief", "base", "head"])
 
         def dispatch_review(args: dict[str, Any]) -> dict[str, Any]:
+            if delegation.is_windows():
+                return {"ok": False, "error": delegation.BUILD_UNAVAILABLE_ON_WINDOWS}
             if state_root is None:
                 return {"ok": False, "error": "review_dispatch_unavailable:no_state_root"}
             try:
                 provider = args.get("provider")
                 try:
-                    current = router.require_live_execution_binding(
-                        args.get("item_id"), args.get("stage"), owner_id=args.get("owner_id"),
-                        route=provider, revision=args.get("stage_revision"))
+                    current = held_stage(args)
                 except RoutingError as exc:
                     if str(exc) == "execution_stage_binding_invalid":
                         raise RoutingError("review_stage_binding_invalid") from None
@@ -1069,10 +1101,29 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 # evidence range can be computed.  The harness computes it
                 # again from those immutable SHA values before invoking Codex.
                 try:
-                    codex_review.compute_range(Path(args["repo"]), base_sha, head_sha)
+                    review_range = codex_review.compute_range(Path(args["repo"]), base_sha, head_sha)
+                    if provider == "codex":
+                        codex_review.check_codex_range(
+                            Path(args["repo"]), review_range, _brief_to_measure(args.get("brief")),
+                            client_derived=repo_policy.classification == "client_derived")
+                except codex_review.ReviewTooLarge as exc:
+                    return {"ok": False, "error": "review_dispatch_refused:review_too_large", "detail": str(exc)}
                 except (OSError, ValueError, codex_review.TaskError):
                     return {"ok": False, "error": "review_dispatch_refused:range_invalid"}
-                author = author or _trailer_author(args["repo"], args["base"], args["head"])
+                if author is None:
+                    signed = _trailer_authors(args["repo"], review_range["merge_base"], head_sha)
+                    named = args.get("author_provider")
+                    if named is not None and signed is not None:
+                        # Naming somebody else never hides what the commits say.
+                        if provider in {named, *signed}:
+                            return {"ok": False,
+                                    "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
+                        if signed and named not in signed:
+                            return {"ok": False,
+                                    "error": "review_dispatch_refused:author_provider_differs_from_commits"}
+                        author = named
+                    elif signed is not None and len(signed) == 1:
+                        author = next(iter(signed))
                 if author is None:
                     return {"ok": False, "error": "review_dispatch_refused:author_provider_unknown"}
                 if author == provider:
@@ -1080,6 +1131,9 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 reserved = autoroute.reserved_model_match(args.get("model"), policy.reserved_models)
                 if args.get("model") != "auto" and reserved is not None:
                     return {"ok": False, "error": f"review_dispatch_refused:model_reserved_to_operator:{reserved}"}
+                if not current:
+                    # Claiming a stage checks this; a request without one has not.
+                    router.require_execution_presence(provider)
                 if hasattr(router, "_db") and hasattr(router, "_ceiling_enforced"):
                     with router._db() as db:
                         if provider in router._ceiling_enforced(db, router.clock()):
@@ -1126,7 +1180,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
 
         tools.update({
             "review_dispatch": {
-                "description": "Queue a read-only Codex or Gemini review of an explicit commit range. The author provider must differ from the reviewer and is taken from the stage or commit trailers.",
+                "description": "Queue a read-only Codex or Gemini review of an explicit commit range. The author provider must differ from the reviewer and is taken from the commits, or from author_provider when they do not say. No stage is needed.",
                 "inputSchema": review_dispatch_schema, "handler": dispatch_review,
             },
             "review_result": {

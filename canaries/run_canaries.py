@@ -11,6 +11,7 @@ failures by category, orphan count, and whether every continuation used the
 intended session ID.  A single success proves nothing; the rates are the point.
 
   ./canaries/run_canaries.py --direction both
+  ./canaries/run_canaries.py --direction both --short
   ./canaries/run_canaries.py --direction codex-to-claude --one-turn 3
 """
 from __future__ import annotations
@@ -300,7 +301,7 @@ ENVIRONMENT_FAILURES = frozenset({
 
 
 def reachability_probe(cfg: config.Config, caller: str, timeout: float,
-                       *, peer: str | None = None) -> str | None:
+                       *, peer: str | None = None, must_answer: bool = False) -> str | None:
     """Return an environment error category if the peer is not usable yet.
 
     Runs one trivial consultation.  Without this, an unauthenticated peer
@@ -327,11 +328,23 @@ def reachability_probe(cfg: config.Config, caller: str, timeout: float,
         time.sleep(0.5)
     category = status.get("error_category")
     if status.get("status") == "complete":
+        if must_answer:
+            result = registry.read_result(cfg, started["job_id"])
+            reply = result.get("response") if isinstance(result, dict) else None
+            if not isinstance(reply, dict):
+                print("NO ANSWER (its reply was not saved, or cannot be read)")
+                return "no_answer"
+            if reply.get("status") != "answer":
+                print("NO ANSWER (it declined or asked for more)")
+                return "no_answer"
         print("ok")
         return None
     if category in ENVIRONMENT_FAILURES:
         print(f"UNUSABLE ({category})")
         return str(category)
+    if must_answer:  # The short check asks too little afterwards to make up for it.
+        print(f"NO ANSWER ({category or 'too slow'})")
+        return str(category or "no_answer")
     print(f"reachable but first call failed ({category}); continuing")
     return None
 
@@ -387,8 +400,8 @@ def report(rows: list[dict[str, Any]], timeouts: list[dict[str, Any]],
         if continuations and not all(c["session_id_as_intended"] for c in continuations):
             exit_code = 1
     for direction, reason in sorted((blocked or {}).items()):
-        print(f"\nBLOCKED {direction}: {reason}. No live calls were made in this "
-              "direction, so nothing about it is verified.")
+        print(f"\nBLOCKED {direction}: {reason}. The check stopped at its first "
+              "question in this direction, so nothing about it is verified.")
         exit_code = 1
     for row in timeouts:
         ok = row["status"] == "timed_out" and row["orphans"] == 0
@@ -464,7 +477,8 @@ def executed_controls(rows: list[dict[str, Any]],
 
 
 def result_verdict(exit_code: int, timeout_skipped: bool,
-                   requested: dict[str, int], executed: dict[str, int]) -> str:
+                   requested: dict[str, int], executed: dict[str, int],
+                   profile: str = setup_cmd.CANARY_VERIFICATION_PROFILE) -> str:
     if exit_code != 0:
         return "FAIL"
     if timeout_skipped:
@@ -472,7 +486,7 @@ def result_verdict(exit_code: int, timeout_skipped: bool,
     if executed != requested:
         return "FAIL"
     if any(type(requested.get(name)) is not int or requested[name] < minimum
-           for name, minimum in setup_cmd.MINIMUM_CANARY_CONTROLS.items()):
+           for name, minimum in setup_cmd.canary_minimums(profile, 2).items()):
         return "INCOMPLETE"
     return "PASS"
 
@@ -484,9 +498,11 @@ def result_record(cfg: config.Config, args: argparse.Namespace,
     requested = requested_controls(callers, args.one_turn, args.three_turn)
     executed = executed_controls(rows, timeouts, reachability_probes)
     skipped = ["timeout_canary"] if args.skip_timeout_canary else []
+    profile = (setup_cmd.SHORT_CANARY_PROFILE if args.short
+               else setup_cmd.CANARY_VERIFICATION_PROFILE)
     result = {
         "created_at": store.utc_now(),
-        "verification_profile": setup_cmd.CANARY_VERIFICATION_PROFILE,
+        "verification_profile": profile,
         "effective_config_sha256": config.effective_config_sha256(cfg.raw),
         "configured_versions": configured_versions(cfg),
         "observed_versions": observed_versions(rows, cfg),
@@ -494,8 +510,9 @@ def result_record(cfg: config.Config, args: argparse.Namespace,
         "controls_executed": executed,
         "skipped_controls": skipped,
         "verdict": result_verdict(
-            exit_code, args.skip_timeout_canary, requested, executed),
+            exit_code, args.skip_timeout_canary, requested, executed, profile),
         "runner_arguments": {
+            "short": args.short,
             "direction": args.direction,
             "one_turn": args.one_turn,
             "three_turn": args.three_turn,
@@ -508,7 +525,8 @@ def result_record(cfg: config.Config, args: argparse.Namespace,
     }
     if result["verdict"] == "PASS":
         try:
-            setup_cmd.validate_canary_evidence(result, peers=tuple(configured_versions(cfg)))
+            setup_cmd.validate_canary_evidence(
+                result, peers=tuple(configured_versions(cfg)), accept_short=args.short)
         except ValueError as exc:
             result["verdict"] = "FAIL"
             result["verification_error"] = str(exc)
@@ -541,14 +559,20 @@ def main() -> int:
     parser.add_argument(
         "--config", default=None,
         help="Complete effective config or local overlay to merge with defaults.")
-    parser.add_argument("--one-turn", type=int, default=10)
-    parser.add_argument("--three-turn", type=int, default=3)
+    parser.add_argument("--short", action="store_true",
+                        help="The guided setup's check: every kind of control, once per direction.")
+    parser.add_argument("--one-turn", type=int, default=None, help="Default 10, or 1 with --short.")
+    parser.add_argument("--three-turn", type=int, default=None, help="Default 3, or 1 with --short.")
     parser.add_argument("--job-timeout", type=float, default=600.0)
     parser.add_argument("--skip-timeout-canary", action="store_true")
     parser.add_argument(
         "--out", required=True,
         help="Required durable path for the version-bound result artifact.")
     args = parser.parse_args()
+    one_turn, three_turn = setup_cmd.CANARY_REPEATS[
+        setup_cmd.SHORT_CANARY_PROFILE if args.short else setup_cmd.CANARY_VERIFICATION_PROFILE]
+    args.one_turn = one_turn if args.one_turn is None else args.one_turn
+    args.three_turn = three_turn if args.three_turn is None else args.three_turn
     store.set_umask()
     if not setup_cmd.is_durable(args.out):
         parser.error("--out must be outside temporary directories")
@@ -576,11 +600,13 @@ def main() -> int:
         peer = broker.resolve_peer(caller, wanted, cfg=cfg)
         print(f"\n### {caller} -> {peer}")
         probes_executed += 1
-        problem = reachability_probe(cfg, caller, args.job_timeout, peer=peer)
+        problem = reachability_probe(cfg, caller, args.job_timeout, peer=peer,
+                                     **({"must_answer": True} if args.short else {}))
         if problem:
             blocked[f"{caller}->{peer}"] = problem
+            fix = "Authenticate it, then re-run." if problem in ENVIRONMENT_FAILURES else "Run this again."
             print(f"  SKIPPING the {caller}->{peer} matrix: {peer} is not usable "
-                  f"({problem}). Authenticate it, then re-run.")
+                  f"({problem}). {fix}")
             continue
         canary = Canary(cfg, caller, args.job_timeout, peer=peer)
         for index in range(args.one_turn):
