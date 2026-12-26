@@ -40,13 +40,13 @@ def probe_active_wake(path, session):
         return FAILED_PROBE
 
 
-def cancel_probed_wake(cancel_path, lifecycle_path, session, wake, clock=time.time):
+def cancel_probed_wake(cancel_path, session, wake, seen):
     """S1R-3: write the request for exactly the wake the hook was told about.
-    Without a probed wake id it falls back to cancel_active_wake."""
-    if not isinstance(wake, str):
-        return cancel_active_wake(cancel_path, lifecycle_path, session, clock)
+    When the probe could not read which, it is for any wake there was at
+    ``seen``, the time of the probe, and never for a later one."""
+    wake = wake if isinstance(wake, str) else None
     with closing(_cancel_db(cancel_path)) as db, db:
-        db.execute('INSERT INTO cancel_requests_v2 VALUES (?, ?, ?)', (session, wake, clock()))
+        db.execute('INSERT INTO cancel_requests_v2 VALUES (?, ?, ?)', (session, wake, seen))
     return True
 
 

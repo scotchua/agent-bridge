@@ -117,6 +117,8 @@ def claude_store(processes):
         process = processes.get(record.provider_pid)
         return (process is not None and process.pid == record.provider_pid
                 and process.start == record.provider_start
+                # The program that was verified. Linux marks one an update removed.
+                and process.executable.removesuffix(' (deleted)') == record.launch_path
                 and claude_session(process) == session_id)
     return store
 

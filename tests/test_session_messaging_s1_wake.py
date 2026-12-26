@@ -108,6 +108,14 @@ class WakeTests(unittest.TestCase):
         self.assertFalse(cancel_active_wake(self.coordinator.cancel_path, self.lifecycle.path, 'target'))
         self.assertFalse(take_cancel_request(self.coordinator.cancel_path, 'target'))
 
+    def test_an_unreadable_probe_never_cancels_a_later_wake(self):
+        from agent_bridge.session_messaging.lifecycle import FAILED_PROBE, cancel_probed_wake, take_cancel_request
+        path = Path(self.lifecycle.path).parent/'cancel.db'
+        cancel_probed_wake(path, 'target', FAILED_PROBE, 100)
+        self.assertFalse(take_cancel_request(path, 'target', 'later', 101))
+        cancel_probed_wake(path, 'target', FAILED_PROBE, 100)
+        self.assertTrue(take_cancel_request(path, 'target', 'running', 99))
+
     def test_broker_write_waits_for_the_launch_gate(self):
         """S1R-3: a request the broker writes while the gate decides is seen by the watcher."""
         from agent_bridge.session_messaging.lifecycle import cancel_active_wake

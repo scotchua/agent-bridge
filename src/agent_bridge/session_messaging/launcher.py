@@ -227,18 +227,16 @@ def build_broker(cfg, local_first_min_bytes, *, include_wakes=True):
     from .lifecycle import FAILED_PROBE, cancel_probed_wake, probe_active_wake
     # S1R-3: the hook's warning comes from a fast read-only probe, and the
     # request names the wake that probe saw. The broker calls the lease and
-    # the sink in turn under its own lock, so the probed id is handed across.
-    probed = {}
+    # then the sink in one thread, so what was probed is handed across there.
+    probed = threading.local()
     def lease(session_id):
         wake = probe_active_wake(root / 'lifecycle.db', session_id)
-        if wake is None:
-            probed.pop(session_id, None)  # no sink call follows; keep nothing
-            return False
-        probed[session_id] = wake
-        return True
+        probed.found = (session_id, wake, time.time())
+        return wake is not None
     def write_cancel(session_id):
-        wake = probed.pop(session_id, FAILED_PROBE)
-        threading.Thread(target=cancel_probed_wake, args=(root / 'cancel.db', root / 'lifecycle.db', session_id, wake),
+        probe, probed.found = getattr(probed, 'found', None), None
+        wake, seen = probe[1:] if probe and probe[0] == session_id else (FAILED_PROBE, time.time())
+        threading.Thread(target=cancel_probed_wake, args=(root / 'cancel.db', session_id, wake, seen),
                          daemon=True, name='session-cancel-write').start()
     # Setup's opt-in: accept the installed Claude versions as they are now, so
     # an update needs no hand edit. This admits registration only; a wake still

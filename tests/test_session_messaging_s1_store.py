@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -196,6 +197,16 @@ class SessionStoreTests(TemporaryHome):
         self.assertFalse(store('one', SessionRecord('claude', 'one', 50, 51, '/bin/claude', '/work', START)))
         self.assertFalse(store('one', SessionRecord('claude', 'one', 50, 51, '/bin/claude', '/work', later.start)))
 
+    def test_another_program_in_the_same_process_is_not_the_verified_one(self):
+        self.write()
+        table = {50: process()}
+        store, record = claude_store(table), SessionRecord('claude', 'one', 50, 51, '/bin/claude', '/work', START)
+        self.assertTrue(store('one', record))
+        table[50] = dataclasses.replace(process(), executable='/bin/claude (deleted)')  # Linux, after an update
+        self.assertTrue(store('one', record))
+        table[50] = dataclasses.replace(process(), executable='/tmp/claude')
+        self.assertFalse(store('one', record))
+
     def test_no_session_id_never_matches(self):
         store = claude_store({50: process()})
         record = SessionRecord('claude', 'one', 50, 51, '/bin/claude', '/work', START)
@@ -205,7 +216,7 @@ class SessionStoreTests(TemporaryHome):
     def test_only_claude_gets_the_builtin_check(self):
         self.write()
         providers, _, _ = configured_providers(PROVIDER_CONFIG, {}, {50: process()})
-        record = SessionRecord('codex', 'one', 50, 51, '/bin/codex', '/work', START)
+        record = SessionRecord('codex', 'one', 50, 51, '/bin/claude', '/work', START)
         self.assertFalse(providers['codex'].store('one', record))
         self.assertIsNone(providers['codex'].session_of)
         self.assertTrue(providers['claude'].store('one', record))
@@ -404,7 +415,8 @@ class BuiltBrokerTests(TemporaryHome):
 
         class Waits:  # Claude ends while the request waits; its file stays
             def __enter__(_):
-                self.host.pop(10, None)
+                if self.host.pop(10, None):
+                    cancelled.clear()  # what was asked for while it was open
                 return lock.__enter__()
 
             def __exit__(_, *args):
@@ -412,6 +424,19 @@ class BuiltBrokerTests(TemporaryHome):
         broker.lock = Waits()
         self.assertFalse(broker.dispatch(11, {'action': 'register_session'})['ok'])
         self.assertEqual(cancelled, [])
+
+    def test_a_wake_gives_way_while_another_session_holds_the_lock(self):
+        for request in ({'action': 'start_hook', 'session_id': 'target'}, {'action': 'register_session'}):
+            with self.subTest(request['action']):
+                self.claude(10, 'target')
+                gave_way = threading.Event()
+                self.broker.wake_lease = lambda session: True
+                self.broker.cancel_sink = lambda session: gave_way.set()
+                asks = threading.Thread(target=self.broker.dispatch, args=(11, request))
+                with self.broker.lock:
+                    asks.start()
+                    self.assertTrue(gave_way.wait(5))
+                asks.join()
 
     def test_a_program_that_changed_does_not_read_as_an_open_chat(self):
         target = self.register_closed_target()
@@ -436,7 +461,10 @@ class BuiltBrokerTests(TemporaryHome):
 
         def look(path):
             # Its hook has noted its wake, and is still looking itself.
-            self.broker._note_start('claude', self.host[20], 21, 'other')
+            hook = threading.Thread(target=self.broker._start, args=(21, 'other'))
+            self.broker.look_first = None
+            hook.start()
+            hook.join()
             del self.host[10]
         self.broker.look_first = look
         self.assertEqual(self.broker.dispatch(11, {'action': 'start_hook', 'session_id': 'mine'}), {'ok': False})
@@ -960,7 +988,7 @@ class ResumeAnnouncementTests(TemporaryHome):
             return announce(note)
         with patch.object(self.broker.registry, 'announce', slow):
             self.resume()
-        self.assertEqual(seen, ['target'])
+        self.assertEqual(set(seen), {'target'})
 
     def test_a_wake_that_starts_while_the_note_is_written_gives_way(self):
         announce, running = self.broker.registry.announce, []
@@ -975,7 +1003,7 @@ class ResumeAnnouncementTests(TemporaryHome):
         self.broker.cancel_sink = lambda session: stopped.append(running[0])
         with patch.object(self.broker.registry, 'announce', lambda note: (running.__setitem__(0, 'second'), announce(note))):
             self.assertEqual(self.resume(), {'ok': False, 'wake_running': True})
-        self.assertEqual(stopped, ['first', 'second'])
+        self.assertEqual((set(stopped), stopped[-1]), ({'first', 'second'}, 'second'))
 
     def test_a_later_wake_stays_when_whoever_opened_the_chat_has_left(self):
         announce = self.broker.registry.announce
@@ -993,7 +1021,15 @@ class ResumeAnnouncementTests(TemporaryHome):
                     return announce(note)
                 with patch.object(self.broker.registry, 'announce', slow):
                     self.assertFalse(self.hook(20, 'target'))
-                self.assertEqual(stopped, ['first'])
+                self.assertNotIn('second', stopped)
+                self.assertIn('first', stopped)
+
+    def test_a_note_ends_when_another_program_runs_in_its_process(self):
+        self.resume()
+        self.assertEqual(self.ownership(), 'open')
+        self.host[20] = dataclasses.replace(self.host[20], executable='/bin/zsh')
+        self.ownership()
+        self.assertEqual(self.broker.registry.announcements(), [])
 
     def test_a_refused_sign_up_leaves_the_registered_chat_alone(self):
         def look(path):
@@ -1104,7 +1140,7 @@ class ResumeAnnouncementTests(TemporaryHome):
         self.write(20, 'elsewhere')  # a wake for 'before' may start now
         self.write(20, 'before')
         self.assertFalse(self.hook(20, 'before'))
-        self.assertEqual(self.sunk, ['before'])
+        self.assertEqual(set(self.sunk), {'before'})
 
     def test_session_left_by_a_live_process_can_be_resumed_elsewhere(self):
         self.claude(30, 'before')
