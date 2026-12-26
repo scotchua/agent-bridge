@@ -90,16 +90,19 @@ class Registry:
             if row is None or row[0] != run:
                 db.execute("INSERT OR REPLACE INTO registry_meta VALUES ('run', ?)", (run,))
 
-    def announce(self, note):
+    def announce(self, note, opened=False):
         """Keep the latest announcement of each process. Past the cap, only
         processes that have ended lose theirs: dropping a live one would let a
         wake start beside a person. There is one row a process, so the table
-        stays bounded by the processes that are running."""
+        stays bounded by the processes that are running. ``opened`` also ends
+        the session's earlier sign-up, in the same transaction."""
         if not isinstance(note.session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', note.session_id):
             return False
         with database.connect(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('INSERT OR REPLACE INTO announcements(provider,session_id,provider_pid,hook_pid,provider_start,announced) VALUES (?, ?, ?, ?, ?, ?)', tuple(note.__dict__.values()))
+            if opened:
+                db.execute('UPDATE sessions SET opted_in=0 WHERE provider=? AND session_id=?', (note.provider, note.session_id))
             pids = [row[0] for row in db.execute('SELECT provider_pid FROM announcements')]
             if len(pids) > ANNOUNCEMENT_CAP:
                 db.executemany('DELETE FROM announcements WHERE provider_pid=?',

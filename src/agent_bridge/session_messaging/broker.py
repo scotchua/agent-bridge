@@ -440,7 +440,7 @@ class IdentityBroker:
 
     def _note_start(self, name, process, hook_pid, session_id, unsure=False):
         """Announce an unconfirmed session and cancel its wake. True if refused.
-        ``unsure``: its earlier sign-up may stand, which the note then ends."""
+        ``unsure``: its earlier sign-up may stand, which the note ends too."""
         provider = self.providers[name]
         if provider.session_of is not None:
             # Before any refusal that follows: a person may be opening this
@@ -448,7 +448,7 @@ class IdentityBroker:
             # way. This grants nothing, so an unverified launch counts too.
             try:
                 if unsure or self._session_of(provider, process) != session_id:
-                    self._announce(name, process, hook_pid, session_id)
+                    self._announce(name, process, hook_pid, session_id, opened=unsure)
                     if unsure:
                         self._refuse('invalid', session_id)
                         return True
@@ -611,7 +611,7 @@ class IdentityBroker:
                 except Exception:
                     self.registry.audit.append('registration_refuse', hashlib.sha256(session_id.encode()).hexdigest(), 'invalid')
 
-    def _announce(self, name, process, hook_pid, session_id):
+    def _announce(self, name, process, hook_pid, session_id, opened=False):
         """Note a session the record does not name yet. This grants nothing: it
         holds wakes for that session back and cancels a running one."""
         from .registry import Announcement
@@ -621,7 +621,8 @@ class IdentityBroker:
         # way at once. And after it, for one that started while it was written.
         self._probe_wake(name, process, session_id)
         try:
-            self.registry.announce(Announcement(name, session_id, process.pid, hook_pid, process.start, self.clock()))
+            self.registry.announce(Announcement(name, session_id, process.pid, hook_pid, process.start, self.clock()),
+                                   opened=opened)
         finally:
             # Whoever opened it may have left meanwhile; then a later wake stays.
             now = self.processes.get(process.pid)

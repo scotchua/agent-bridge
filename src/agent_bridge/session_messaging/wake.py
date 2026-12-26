@@ -389,7 +389,13 @@ class WakeCoordinator:
                     self.ledger.record_call(wake_id, target.provider, (0, 0))
                     run_started = False
                     raise _TakenOver  # the cleanup puts the message back
-                self.lifecycle.handing_over(wake_id)
+                try:
+                    self.lifecycle.handing_over(wake_id)
+                except Exception:
+                    # No input went out, so nothing was used either.
+                    self.ledger.record_call(wake_id, target.provider, (0, 0))
+                    run_started = False
+                    raise
             try:
                 child, handle = handle, None
                 adapter_outcome, reply, usages = self.adapter.wait(child, self.timeout)

@@ -504,6 +504,13 @@ class BuiltBrokerTests(TemporaryHome):
                 self.assertFalse(answer['ok'])
                 self.assertIn('register_session', answer['error'])
         self.broker.registry.opt_in(mine)
+
+        def refuse(*given):
+            self.broker.registry.opt_out(mine)
+            return SimpleNamespace(accepted=False, digest='', reason='secret')
+        with patch.object(messages, '_screen', refuse):
+            self.assertFalse(ask(11, 'read_session_thread', thread='t', message_id=sent)['ok'])
+        self.broker.registry.opt_in(mine)
         self.assertEqual([row['id'] for row in ask(11, 'read_session_inbox')['messages']], [sent])  # still unread
 
     def test_a_chat_that_is_signed_out_reads_nothing(self):
@@ -1118,9 +1125,9 @@ class ResumeAnnouncementTests(TemporaryHome):
     def test_the_wake_gives_way_before_the_note_is_written(self):
         announce, seen = self.broker.registry.announce, []
 
-        def slow(note):
+        def slow(note, **named):
             seen.extend(self.sunk)
-            return announce(note)
+            return announce(note, **named)
         with patch.object(self.broker.registry, 'announce', slow):
             self.resume()
         self.assertEqual(set(seen), {'target'})
@@ -1128,7 +1135,7 @@ class ResumeAnnouncementTests(TemporaryHome):
     def test_a_wake_that_starts_while_the_note_is_written_gives_way(self):
         announce, running = self.broker.registry.announce, []
         self.broker.wake_lease = lambda session: bool(running)
-        with patch.object(self.broker.registry, 'announce', lambda note: (running.append(1), announce(note))):
+        with patch.object(self.broker.registry, 'announce', lambda note, **named: (running.append(1), announce(note, **named))):
             self.assertEqual(self.resume(), {'ok': False, 'wake_running': True})
         self.assertEqual(self.sunk, ['target'])
 
@@ -1136,7 +1143,7 @@ class ResumeAnnouncementTests(TemporaryHome):
         announce, running, stopped = self.broker.registry.announce, ['first'], []
         self.broker.wake_lease = lambda session: bool(running)
         self.broker.cancel_sink = lambda session: stopped.append(running[0])
-        with patch.object(self.broker.registry, 'announce', lambda note: (running.__setitem__(0, 'second'), announce(note))):
+        with patch.object(self.broker.registry, 'announce', lambda note, **named: (running.__setitem__(0, 'second'), announce(note, **named))):
             self.assertEqual(self.resume(), {'ok': False, 'wake_running': True})
         self.assertEqual((set(stopped), stopped[-1]), ({'first', 'second'}, 'second'))
 
@@ -1150,10 +1157,10 @@ class ResumeAnnouncementTests(TemporaryHome):
                 self.broker.wake_lease = lambda session: bool(running)
                 self.broker.cancel_sink = lambda session: stopped.append(running[0])
 
-                def slow(note):
+                def slow(note, **named):
                     running[0] = 'second'
                     leave()
-                    return announce(note)
+                    return announce(note, **named)
                 with patch.object(self.broker.registry, 'announce', slow):
                     self.assertFalse(self.hook(20, 'target'))
                 self.assertNotIn('second', stopped)
@@ -1223,6 +1230,8 @@ class ResumeAnnouncementTests(TemporaryHome):
         registry, failing = self.broker.registry, sqlite3.OperationalError('busy')
         with patch.object(registry, 'opened', side_effect=failing):
             self.assertFalse(self.open_again(21, 'before')['ok'])
+        self.assertFalse(registry.is_opted_in('before'))  # so closing it now keeps nothing
+        registry.opt_in(registry.lookup_session('before'))
         with patch.object(registry, 'reopened', side_effect=failing):
             self.assertIsNone(self.broker.identity(21))
         self.assertEqual(self.broker.identity(21).session_id, 'before')

@@ -179,6 +179,10 @@ class MessageStore:
             if not row or row[1] is None:
                 return None
             result = self._screen(row[1], row[2], json.loads(row[3]))
+            # The last word on whether the reader may have it: a sign-out from
+            # here on comes after the read. One before it changes nothing.
+            if allowed is not None and not allowed():
+                return None
             if not result.accepted:
                 db.execute('UPDATE messages SET body=NULL, reason=? WHERE id=?', (result.reason, message_id))
                 self.audit.append('message_refuse', result.digest, result.reason)
@@ -189,10 +193,6 @@ class MessageStore:
                 raise MessageTooLarge('message too large')
             if not mark:
                 return text  # wake preparation; mark_delivered follows at launch
-            # The last word on whether the reader may have it: a sign-out from
-            # here on comes after the read.
-            if allowed is not None and not allowed():
-                return None
             db.execute('UPDATE messages SET delivered=COALESCE(delivered,?), wake_mark=NULL WHERE id=?', (self.clock(), message_id))
         self.audit.append('message_deliver', result.digest)
         return text

@@ -194,6 +194,15 @@ class WakeTests(unittest.TestCase):
         self.messages.recover_undelivered(self.lifecycle.was_started)  # at the next start
         self.assertEqual((waited, self.delivered()), ([], False))
 
+    def test_a_failed_handover_goes_back_and_leaves_messaging_on(self):
+        waited = []
+        self.adapter.wait = lambda handle, timeout: waited.append(1)
+        with patch.object(self.lifecycle, 'handing_over', side_effect=sqlite3.OperationalError('busy')):
+            self.assertEqual(self.deliver().outcome, 'refused')
+        self.assertEqual((waited, self.delivered()), ([], False))
+        self.assertTrue(self.switches.is_enabled('target'))
+        self.assertIn(self.mid, [row[0] for row in self.messages.pending_wakes()])  # not held
+
     def test_a_reply_and_a_takeover_never_cross(self):
         """A takeover is either seen by the reply gate, or written after the reply."""
         from agent_bridge.session_messaging.lifecycle import request_cancel
