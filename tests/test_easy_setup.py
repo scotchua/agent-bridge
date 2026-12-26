@@ -424,6 +424,15 @@ class SecondRunTests(unittest.TestCase):
 
         with mock.patch.object(store, "read_json", locked):
             self.assertIn("answers", easy_setup.load_record(self.pc.home))
+        good = json.loads(notes.read_text())
+        for damaged in ({"answers": {}}, {**good, "answers": {}}, {**good, "settings": []},
+                        {k: v for k, v in good.items() if k != "settings"},
+                        {k: v for k, v in good.items() if k != "checksum"}, {**good, "checksum": None}):
+            with self.subTest(damaged):
+                notes.write_text(json.dumps(damaged))
+                self.assertIn("Done.", self.pc.go())
+                self.assertEqual(self.pc.ran, [])
+                self.assertEqual(json.loads(notes.read_text()), good)
         notes.write_text("[]")
         Path(str(notes) + ".copy").write_text("")
         self.refused("Restore this file from a backup")
@@ -458,7 +467,7 @@ class SecondRunTests(unittest.TestCase):
 
     def test_a_moved_folder_says_where_to_put_it_back(self):
         record = easy_setup.load_record(self.pc.home)
-        store.atomic_write_json(easy_setup.record_path(self.pc.home), {**record, "folder": "/gone/agent-bridge"})
+        easy_setup.save_record(self.pc.home, {**record, "folder": "/gone/agent-bridge"})
         self.refused("Put it, or a new copy, here")
 
     def test_settings_changed_by_hand_are_left_alone(self):
@@ -468,14 +477,14 @@ class SecondRunTests(unittest.TestCase):
     def test_another_python_hands_over_to_the_first_one(self):
         with tempfile.NamedTemporaryFile() as first:
             record = easy_setup.load_record(self.pc.home)
-            store.atomic_write_json(easy_setup.record_path(self.pc.home), {**record, "python": first.name})
+            easy_setup.save_record(self.pc.home, {**record, "python": first.name})
             self.pc.go()
             self.assertEqual(self.pc.kinds(), ["restart"])
             self.assertEqual(self.pc.ran[0][0][0], first.name)
             with mock.patch.dict(os.environ, {easy_setup.RESTARTED: self.pc.ran[0][1]["env"][easy_setup.RESTARTED]}):
                 self.pc.go()
             self.assertNotIn("restart", self.pc.kinds())
-            store.atomic_write_json(easy_setup.record_path(self.pc.home), {**record, "python": first.name})
+            easy_setup.save_record(self.pc.home, {**record, "python": first.name})
         self.refused("is gone")
 
 
