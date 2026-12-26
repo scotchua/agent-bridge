@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_bridge.localq import (AdmissionError, FakeBackend, LocalQueue, QueueCaps,
                                  ResourceSnapshot)
-from agent_bridge.localq import mcp
+from agent_bridge.localq import mcp, spool
 from agent_bridge.localq.spool import SubprocessBackend
 from agent_bridge.bounded_capture import capture_process
 
@@ -91,6 +91,39 @@ class LocalQueueTests(unittest.TestCase):
         second = self.submit(params={"a": 1, "b": 2})
         self.assertEqual(first["job_id"], second["job_id"])
         self.assertTrue(second["deduplicated"])
+
+    def test_another_thinking_level_is_new_work(self):
+        def queue(level):
+            return LocalQueue(self.temp.name, sampler=self.sampler, backend=self.backend,
+                              caps=self.caps, clock=self.clock, thinking=level)
+
+        plain = self.submit()
+        self.assertEqual(self.queue.run_once("runner")["status"], "complete")
+        jobs = {None: plain["job_id"]}
+        for level in ("low", "high"):
+            self.queue = queue(level)
+            fresh = self.submit(idempotency_key="key-" + level)
+            self.assertFalse(fresh["deduplicated"])
+            self.assertEqual(self.queue.run_once("runner")["status"], "complete")
+            jobs[level] = fresh["job_id"]
+        self.assertEqual(len(set(jobs.values())), 3)
+        self.assertEqual(len(self.backend.calls), 3)
+        for level, job_id in jobs.items():
+            self.queue = queue(level)
+            self.assertEqual(self.submit()["job_id"], job_id)
+        # Sending the same request again still finds its own job, whatever the level is now.
+        self.assertEqual(self.submit(idempotency_key="key-low")["job_id"], jobs["low"])
+        with self.assertRaisesRegex(AdmissionError, "idempotency_key_conflict"):
+            self.submit(idempotency_key="key-low", input="other")
+
+    def test_thinking_failures_keep_their_reason(self):
+        for reason in ("local_model_thinking_unavailable", "local_model_thinking_ignored"):
+            for detail in (reason, "classify_failed:" + reason, "extract_document_0_failed:" + reason):
+                with self.subTest(detail=detail):
+                    suffix = spool._child_failure_suffix(json.dumps(
+                        {"ok": False, "error": "GemmaRefusal", "error_detail": detail}))
+                    self.assertIn(detail, suffix)
+                    self.assertEqual(spool.failure_code("RuntimeError: child exited unsuccessfully" + suffix), reason)
 
     def test_pressure_stale_and_bulk_battery_are_refused(self):
         self.sampler.snapshot = ResourceSnapshot(self.clock(), "high", "normal", True, 120)

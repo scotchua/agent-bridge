@@ -160,6 +160,8 @@ def main(argv: list[str] | None = None) -> int:
         },
         # Mirror the installed delegate's documented CLI contract: callers
         # pass a raw identity and the delegate stores only its SHA-256 binding.
+        "request_options": [{"num_ctx": 32768, "think": args.think_level or False,
+                             "schema": args.task == "extract", "prompt_version": "0" * 64}],
         "parent_task_id": hashlib.sha256(args.parent_task_id.encode("utf-8")).hexdigest(),
         "attempt_id": None,
         "output_sha256": hashlib.sha256(output).hexdigest(),

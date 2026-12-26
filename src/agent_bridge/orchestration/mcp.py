@@ -668,8 +668,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         },
         "work_chore_waiver": {
             "description": ("Record an explicit cloud-done coordinator chore against its checkpoint. "
-                            "Required when handling a log summary, execution result summary or "
-                            "fact-based change draft in cloud. Records accounting only; grants no "
+                            "Needed only when local work was asked for and a log summary, execution "
+                            "result summary or fact-based change draft is done in cloud instead. Records accounting only; grants no "
                             "cloud permission and never invokes a fallback. Unrouted checkpoints "
                             "without a waiver appear as unaccounted in local-status --work-split."),
             "inputSchema": _schema({

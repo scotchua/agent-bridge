@@ -158,6 +158,9 @@ class ConfigAndSelectionTests(unittest.TestCase):
         other = {**config_doc(self.root, self.fx, "private_worker"), "local_model_thinking": "low"}
         with self.assertRaisesRegex(OrchestrationConfigError, "configuration_must_be_absent"):
             load(self.write(other))
+        for value in (None, "xhigh"):
+            with self.assertRaisesRegex(OrchestrationConfigError, "local_model_thinking_invalid"):
+                load(self.write({**other, "local_model_thinking": value}))
 
     @unittest.skipUnless(os.name == "posix", "certified Gemma backend requires POSIX process groups")
     def test_the_queue_passes_the_level_only_when_it_is_set(self):
@@ -186,6 +189,10 @@ class ConfigAndSelectionTests(unittest.TestCase):
         service = Service.for_config(cfg, root=str(self.root / "service"), sampler=Sampler())
         self.assertEqual(service.queue.allowed_task_types, frozenset({"summarize"}))
         self.assertEqual(service.queue.backend_id, "gemma_certified")
+        self.assertIsNone(service.queue.thinking)
+        leveled = load(self.write({**config_doc(self.root, self.fx), "local_model_thinking": "low"}))
+        self.assertEqual(Service.for_config(leveled, root=str(self.root / "leveled"),
+                                            sampler=Sampler()).queue.thinking, "low")
 
     @unittest.skipUnless(os.name == "posix", "certified Gemma backend requires POSIX process groups")
     def test_live_digest_uses_certified_gemma_call_shape(self):
@@ -934,6 +941,17 @@ class GemmaInvokeTests(unittest.TestCase):
         for asked, recorded in (("low", False), ("low", True), ("low", "high"), (None, "low")):
             with self.subTest(asked=asked, recorded=recorded):
                 self.override({"effective_options": {**self._full_options("summarize"), "think": recorded}})
+                with self.assertRaisesRegex(gemma_child.GemmaReceiptError, "receipt_invalid"):
+                    self.invoke("Synthetic text", thinking=asked)
+
+    def test_a_request_sent_at_another_level_is_refused(self):
+        def sent(level):
+            return {"num_ctx": 32768, "think": level, "schema": False, "prompt_version": "0" * 64}
+
+        for asked, requests in (("low", [sent("low"), sent("high")]), ("low", [sent(False)]), (None, [sent("low")]),
+                                (None, [sent(0)]), ("low", []), ("low", None), ("low", ["low"]), (None, [{}])):
+            with self.subTest(asked=asked, requests=requests):
+                self.override({"request_options": requests})
                 with self.assertRaisesRegex(gemma_child.GemmaReceiptError, "receipt_invalid"):
                     self.invoke("Synthetic text", thinking=asked)
 

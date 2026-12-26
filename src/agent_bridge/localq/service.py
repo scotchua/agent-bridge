@@ -39,7 +39,7 @@ class Service:
                  backend: Backend | None = None, caps: QueueCaps | None = None,
                  allowed_task_types: "frozenset[str] | None" = None,
                  backend_id: str = "private_worker", client_data_health_gate: Any | None = None,
-                 state_root: str | Path | None = None):
+                 state_root: str | Path | None = None, thinking: str | None = None):
         """Build the queue for one local backend.
 
         ``worker``/``worker_state`` build the default private-worker
@@ -62,7 +62,7 @@ class Service:
         self.queue = LocalQueue(self.root, sampler=self.sampler, backend=backend,
                                 caps=caps or QueueCaps(), allowed_task_types=allowed_task_types,
                                 backend_id=backend_id, client_data_health_gate=client_data_health_gate,
-                                state_root=state_root)
+                                state_root=state_root, thinking=thinking)
         self.state_path = self.root / "runtime-state.json"
         self._last_loop_error = self._load_last_loop_error()
 
@@ -118,6 +118,7 @@ class Service:
                   sampler=sampler, backend=backend, caps=caps, allowed_task_types=allowed,
                   backend_id=str(getattr(cfg, "local_backend", "private_worker")),
                   client_data_health_gate=health_gate,
+                  thinking=getattr(cfg, "local_model_thinking", None),
                   state_root=Path(queue_root).parent if root is not None else cfg.state_root)
 
     def once(self, hold: str | None = None) -> dict:

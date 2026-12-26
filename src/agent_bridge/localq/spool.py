@@ -162,7 +162,8 @@ _GEMMA_REFUSAL_REASONS = frozenset({
     "gemma_summary_input_too_short", "gemma_summary_budget_refused",
     "gemma_delegate_invalid_result", "gemma_delegate_internal_error",
     "classify_line_count_mismatch", "log_triage_output_invalid",
-    "summary_empty_output",
+    "summary_empty_output", "local_model_thinking_unavailable",
+    "local_model_thinking_ignored",
 })
 _GEMMA_RECEIPT_REASONS = frozenset({
     "receipt_validator_unloadable", "receipt_validator_contract_missing",
@@ -406,6 +407,10 @@ class SubprocessBackend:
 CLIENT_ONLY_DEPENDENCIES = frozenset({"gemma_model"})
 
 
+#: The levels a result can have been produced at (see ``local_model_thinking``).
+THINKING_LEVELS = ("low", "medium", "high")
+
+
 class LocalQueue:
     """SQLite/WAL queue with content-addressed JSON blobs and one lease owner."""
 
@@ -414,8 +419,9 @@ class LocalQueue:
                  clock: Callable[[], float] = time.time,
                  allowed_task_types: "frozenset[str] | None" = None,
                  backend_id: str = "private_worker", client_data_health_gate: Any | None = None,
-                 state_root: str | Path | None = None):
+                 state_root: str | Path | None = None, thinking: str | None = None):
         self.root = Path(root)
+        self.thinking = thinking
         self.state_root = Path(state_root) if state_root is not None else self.root.parent
         self.blobs = self.root / "blobs"
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -614,14 +620,19 @@ class LocalQueue:
         if (self.backend_id == "gemma_certified" and task_type in {"summarize", "classify", "log_triage"}
                 and len(normalized.encode("utf-8")) > QueueCaps().max_input_bytes):
             raise AdmissionError("input_too_large")
-        content_key = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        # The same work at another thinking level is new work. With no level set
+        # the key is unchanged, so earlier results are still found.
+        keys = {level: hashlib.sha256(
+            (normalized if level is None else f"{normalized}\nthinking={level}").encode("utf-8")).hexdigest()
+                for level in {None, self.thinking, *THINKING_LEVELS}}
+        content_key = keys[self.thinking]
         idem = idempotency_key or content_key
         if not isinstance(idem, str) or not idem or len(idem) > 256:
             raise AdmissionError("idempotency_key_invalid")
         with self._db() as db:
             existing = db.execute("SELECT * FROM jobs WHERE idem_key=? OR content_key=?", (idem, content_key)).fetchone()
         if existing is not None:
-            if existing["idem_key"] == idem and existing["content_key"] != content_key:
+            if existing["idem_key"] == idem and existing["content_key"] not in keys.values():
                 raise AdmissionError("idempotency_key_conflict")
             return self._public(existing, deduplicated=True)
         if self.quality_disabled(task_type):
@@ -652,7 +663,7 @@ class LocalQueue:
             with self._db() as db:
                 existing = db.execute("SELECT * FROM jobs WHERE idem_key=? OR content_key=?", (idem, content_key)).fetchone()
             if existing is not None:
-                if existing["idem_key"] == idem and existing["content_key"] != content_key:
+                if existing["idem_key"] == idem and existing["content_key"] not in keys.values():
                     raise AdmissionError("idempotency_key_conflict")
                 return self._public(existing, deduplicated=True)
             raise

@@ -135,6 +135,7 @@ class ProtocolMutationTests(unittest.TestCase):
         self.assertNotIn("log_triage", instructions)
         self.assertIn("true classification: summarize for a short factual summary", instructions)
         self.assertIn("only when the user asks for local work", instructions)
+        self.assertIn("If the gate asks for a local digest, make the one call it names.", instructions)
 
     def test_handle_ping_result_is_empty_object(self):
         self.assertEqual(self.server.handle(request("ping"))["result"], {})

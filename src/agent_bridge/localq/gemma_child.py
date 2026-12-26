@@ -488,6 +488,13 @@ def _invoke_validated(text: str, job_id: str, delegate_path: Path,
         raise GemmaReceiptError("receipt_model_digest_mismatch")
     if record.get("output_hash_kind") != "stdout":
         raise GemmaReceiptError("receipt_output_hash_kind_invalid")
+    # The options say what was asked for; each request says what the model was sent.
+    requests = record.get("request_options")
+    level = thinking or False
+    if (not isinstance(requests, list) or not requests
+            or any(not isinstance(request, dict) or type(request.get("think")) is not type(level)
+                   or request["think"] != level for request in requests)):
+        raise GemmaReceiptError("receipt_invalid")
     try:
         output_text = output.decode("utf-8")
     except UnicodeDecodeError as exc:

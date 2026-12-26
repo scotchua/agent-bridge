@@ -197,6 +197,9 @@ def _gemma_paths(raw: dict[str, Any]) -> dict[str, Any]:
     local_backend = raw.get("local_backend", "private_worker")
     if not isinstance(local_backend, str) or local_backend not in ("private_worker", "gemma_certified"):
         raise OrchestrationConfigError("local_backend_unsupported")
+    thinking = raw.get("local_model_thinking")
+    if "local_model_thinking" in raw and thinking not in THINKING_LEVELS:
+        raise OrchestrationConfigError("local_model_thinking_invalid")
     supplied = [raw.get(name) for name in _GEMMA_REQUIRED_FIELDS]
     if local_backend != "gemma_certified":
         # Never partially configured for a backend that is not selected:
@@ -239,9 +242,6 @@ def _gemma_paths(raw: dict[str, Any]) -> dict[str, Any]:
     if not math.isfinite(timeout) or timeout < GEMMA_CERTIFIED_MIN_TIMEOUT_SECONDS:
         # Never silently shorten the delegate's own certified budget.
         raise OrchestrationConfigError("gemma_timeout_seconds_below_certified_budget")
-    thinking = raw.get("local_model_thinking")
-    if "local_model_thinking" in raw and thinking not in THINKING_LEVELS:
-        raise OrchestrationConfigError("local_model_thinking_invalid")
     pilot_tasks = raw.get("gemma_pilot_tasks", [])
     if (not isinstance(pilot_tasks, list)
             or any(not isinstance(task, str) or task not in {"extract", "classify", "log_triage"}
