@@ -10,7 +10,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
-import json
 import os
 import shutil
 import subprocess
@@ -59,11 +58,7 @@ def on_a_plan(peer: str, codex_home: str) -> tuple[str | None, bool]:
 
 def record_path(home: str) -> str:
     """This setup's own notes, apart from the answers file of the manual route."""
-    return os.path.join(home, ".agent-bridge", "onboarding", "guided-setup.json")
-
-
-def checksum(record: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
+    return os.path.join(home, ".agent-bridge", "onboarding", onboard.GUIDED_NOTES)
 
 
 def save_record(home: str, record: dict[str, Any]) -> None:
@@ -72,25 +67,16 @@ def save_record(home: str, record: dict[str, Any]) -> None:
     Each carries a checksum, so any damage shows, whatever it looks like.
     """
     for path in (record_path(home), record_path(home) + ".copy"):
-        store.atomic_write_json(path, {**record, "checksum": checksum(record)})
+        store.atomic_write_json(path, {**record, "checksum": onboard.notes_checksum(record)})
 
 
 def load_record(home: str) -> dict[str, Any]:
-    damaged = False
-    for path in (record_path(home), record_path(home) + ".copy"):
-        try:
-            record = store.read_json(path)
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
-            record = None
-        if isinstance(record, dict) and record.pop("checksum", None) == checksum(record):
-            return record
-        damaged = True
-    if damaged:
-        raise Stop("Agent Bridge's setup notes can't be read, so nothing was changed. If it was already on, it "
-                   f"still is. Restore this file from a backup, then run this again: {record_path(home)}")
-    return {}
+    try:
+        return onboard.read_notes(record_path(home))
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        raise Stop(str(exc)) from None
 
 
 def settings_now() -> str | None:
