@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import queue as events
@@ -205,7 +206,7 @@ class LaneTests(unittest.TestCase):
         self.join_worker(thread, results)
 
     @unittest.skipUnless(os.name == "posix", "POSIX execution stores")
-    def test_harnesses_select_distinct_private_cli_homes_and_scratch(self):
+    def test_simultaneous_jobs_share_the_sign_in_and_have_their_own_scratch(self):
         home = self.root / "account"
         store_dir = eq.claude_config.canonical_config_dir(home)
         store_dir.mkdir(mode=0o700, parents=True)
@@ -241,22 +242,19 @@ print(json.dumps({"ok": True, "status": "complete"}))
             scratches = set()
             for provider in ("codex", "claude", "gemini"):
                 self.queue.jobs_per_provider = {provider: 3}
-                for slot in (1, 2, 3):
-                    review = slot == 2 and provider != "claude"
+                for number in (1, 2, 3):
+                    review = number == 2 and provider != "claude"
                     self.submit(provider, **({"kind": "review", "head": "HEAD",
                                               "author_provider": "claude", "verify_argv": []}
                                              if review else {}))
                 claims = [self.queue.claim_next("worker") for _ in range(3)]
-                self.assertEqual([c.receipt["provider_slot"] for c in claims], [1, 2, 3])
+                self.assertEqual([c.receipt["provider_slot"] for c in claims], [1, 1, 1])
                 for claim in reversed(claims):
                     result = self.queue.execute_claim(claim)
                     self.assertEqual(result["state"], "complete", result)
                     env = eq._read_json(claim.directory / "cli.json")
-                    slot = claim.receipt["provider_slot"]
-                    expected = (home if slot == 1 else
-                                home / ".agent-bridge" / "execution-slots" / provider / str(slot))
                     self.assertEqual(env["account"], str(home))
-                    self.assertEqual(env["HOME"], str(expected))
+                    self.assertEqual(env["HOME"], str(home))
                     for key in ("TMPDIR", "TMP", "TEMP"):
                         scratch = Path(env[key])
                         self.assertEqual(scratch.parent, Path("/tmp").resolve())
@@ -265,19 +263,41 @@ print(json.dumps({"ok": True, "status": "complete"}))
                     scratches.add(env["TMPDIR"])
                     if provider != "gemini":
                         key = "CLAUDE_CONFIG_DIR" if provider == "claude" else "CODEX_HOME"
-                        self.assertEqual(env[key], str(expected / ".agent-bridge" / f"{provider}-home"))
-                    if slot != 1:
-                        self.assertEqual(expected.stat().st_mode & 0o777, 0o700)
+                        self.assertEqual(env[key], str(home / ".agent-bridge" / f"{provider}-home"))
             self.assertEqual(len(scratches), 9)
+            self.assertFalse((home / ".agent-bridge" / "execution-slots").exists())
 
     @unittest.skipUnless(os.name == "posix", "POSIX execution stores")
-    def test_slot_home_refuses_a_link_into_another_store(self):
+    def test_only_an_existing_private_gemini_home_is_used_for_an_old_conversation(self):
         with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
-            second = eq.slot_home.prepare("codex", 2)
-            third = eq.slot_home.provider_home("codex", 3)
-            third.symlink_to(second, target_is_directory=True)
+            for provider in ("codex", "claude"):
+                self.assertEqual(eq.slot_home.prepare(provider, 1), self.root)
+                with self.assertRaisesRegex(ValueError, "execution_slot_invalid"):
+                    eq.slot_home.prepare(provider, 2)
+            with self.assertRaises(OSError):
+                eq.slot_home.prepare("gemini", 2)
+            second = eq.slot_home.provider_home("gemini", 2)
+            self.assertFalse(second.exists())
+            for folder in (*reversed(second.relative_to(self.root).parents[:-1]), second.relative_to(self.root)):
+                (self.root / folder).mkdir(mode=0o700)
+            self.assertEqual(eq.slot_home.prepare("gemini", 2), second)
+            eq.slot_home.provider_home("gemini", 3).symlink_to(second, target_is_directory=True)
             with self.assertRaisesRegex(ValueError, "execution_slot_home_unavailable"):
-                eq.slot_home.prepare("codex", 3)
+                eq.slot_home.prepare("gemini", 3)
+
+    def finished_conversation(self, *, old_lane=None, session="test-session", recorded=True):
+        """A finished Gemini job, as if an earlier version ran it in an extra lane."""
+        parent = self.submit("gemini")
+        executor, self.queue.executor = self.queue.executor, lambda *_: {**COMPLETE, "gemini_session_id": session}
+        claim = self.queue.claim_next("worker")
+        self.assertEqual(claim.directory.name, parent)
+        if old_lane is not None:
+            claim.receipt["provider_slot"] = old_lane
+        with (contextlib.nullcontext() if recorded else
+              mock.patch.object(gemini_sessions, "record_session", side_effect=OSError)):
+            self.queue.execute_claim(claim)
+        self.queue.executor = executor
+        return parent
 
     def drop_resume_slot(self, job):
         """Make a job look like one sent by a session older than lanes."""
@@ -288,75 +308,49 @@ print(json.dumps({"ok": True, "status": "complete"}))
             eq._atomic_json(path, record)
 
     @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
-    def test_new_gemini_job_from_an_older_session_uses_any_free_slot(self):
+    def test_new_gemini_job_from_an_older_session_uses_the_one_sign_in(self):
         self.queue.jobs_per_provider = {"gemini": 2}
         jobs = [self.submit("gemini") for _ in range(2)]
         for job in jobs:
             self.drop_resume_slot(job)
         claims = [self.queue.claim_next("worker") for _ in jobs]
         self.assertEqual([claim.directory.name for claim in claims], jobs)
-        self.assertEqual([claim.receipt["provider_slot"] for claim in claims], [1, 2])
+        self.assertEqual([claim.receipt["provider_slot"] for claim in claims], [1, 1])
 
     @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
-    def test_gemini_follow_up_from_an_older_session_keeps_the_first_slot(self):
+    def test_gemini_follow_up_from_an_older_session_runs_beside_other_work(self):
         self.queue.jobs_per_provider = {"gemini": 2}
-        parent = self.submit("gemini")
-        self.queue.executor = lambda *_: {**COMPLETE, "gemini_session_id": "test-session"}
-        self.queue.execute_claim(self.queue.claim_next("worker"))
-        self.queue.executor = self.send
+        parent = self.finished_conversation()
         self.submit("gemini")
-        running = self.queue.claim_next("worker")
-        self.assertEqual(running.receipt["provider_slot"], 1)
+        self.queue.claim_next("worker")
         child = self.submit("gemini", parent_job_id=parent)
         self.drop_resume_slot(child)
-        self.assertIsNone(self.queue.claim_next("worker"))
-        self.queue.execute_claim(running)
         claim = self.queue.claim_next("worker")
         self.assertEqual(claim.directory.name, child)
         self.assertEqual(claim.receipt["provider_slot"], 1)
+        self.assertEqual(self.queue.execute_claim(claim)["state"], "complete")
 
     @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
-    def test_gemini_follow_up_from_an_older_session_uses_the_owning_slot(self):
-        for recorded in (True, False):
-            for by_parent in (True, False):
-                if not recorded and not by_parent:
-                    continue  # submit refuses an explicit session with no record
-                with self.subTest(recorded=recorded, by_parent=by_parent):
-                    session = f"session-{recorded}-{by_parent}"
-                    self.queue.jobs_per_provider = {"gemini": 2}
-                    self.submit("gemini")
-                    parent = self.submit("gemini")
-                    self.drop_resume_slot(parent)
-                    first = self.queue.claim_next("worker")
-                    second = self.queue.claim_next("worker")
-                    self.assertEqual(second.receipt["provider_slot"], 2)
-                    self.queue.executor = lambda *_: {**COMPLETE, "gemini_session_id": session}
-                    with (contextlib.nullcontext() if recorded else
-                          mock.patch.object(gemini_sessions, "record_session", side_effect=OSError)):
-                        self.queue.execute_claim(second)
-                    self.queue.executor = self.send
-                    self.queue.execute_claim(first)
-                    child = self.submit("gemini", **({"parent_job_id": parent} if by_parent
-                                                     else {"resume_session_id": session}))
+    def test_gemini_follow_up_to_an_old_lane_uses_that_lanes_home(self):
+        for recorded, by_parent, older_sender in itertools.product((True, False), repeat=3):
+            if not recorded and not by_parent:
+                continue  # submit refuses an explicit session with no record
+            with self.subTest(recorded=recorded, by_parent=by_parent, older_sender=older_sender):
+                session = f"session-{recorded}-{by_parent}-{older_sender}"
+                parent = self.finished_conversation(old_lane=2, session=session, recorded=recorded)
+                child = self.submit("gemini", **({"parent_job_id": parent} if by_parent
+                                                 else {"resume_session_id": session}))
+                if older_sender:
                     self.drop_resume_slot(child)
-                    self.queue.jobs_per_provider = {"gemini": 1}
-                    self.assertIn(2, self.queue.slots_to_probe({"gemini"})["gemini"])
-                    claim = self.queue.claim_next("worker")
-                    self.assertEqual(claim.directory.name, child)
-                    self.assertEqual(claim.receipt["provider_slot"], 2)
-                    self.assertEqual(self.queue.execute_claim(claim)["state"], "complete")
+                self.assertEqual(self.queue.slots_to_probe({"gemini"}), {"gemini": {1, 2}})
+                claim = self.queue.claim_next("worker")
+                self.assertEqual(claim.directory.name, child)
+                self.assertEqual(claim.receipt["provider_slot"], 2)
+                self.assertEqual(self.queue.execute_claim(claim)["state"], "complete")
 
     @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
     def test_a_follow_up_claimed_in_the_wrong_slot_does_not_launch(self):
-        self.queue.jobs_per_provider = {"gemini": 2}
-        self.submit("gemini")
-        parent = self.submit("gemini")
-        first = self.queue.claim_next("worker")
-        second = self.queue.claim_next("worker")
-        self.queue.executor = lambda *_: {**COMPLETE, "gemini_session_id": "test-session"}
-        self.queue.execute_claim(second)
-        self.queue.executor = self.send
-        self.queue.execute_claim(first)
+        parent = self.finished_conversation(old_lane=2)
         child = self.submit("gemini", parent_job_id=parent)
         self.drop_resume_slot(child)
         with mock.patch.object(gemini_sessions, "get_session", side_effect=OSError):
@@ -390,25 +384,6 @@ print(json.dumps({"ok": True, "status": "complete"}))
                 self.queue.executor.assert_not_called()
 
     @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
-    def test_a_follow_up_with_no_known_owner_does_not_wait_for_a_broken_sign_in(self):
-        self.queue.jobs_per_provider = {"gemini": 3}
-        parent = self.submit("gemini")
-        self.queue.executor = lambda *_: {**COMPLETE, "gemini_session_id": "test-session"}
-        self.queue.execute_claim(self.queue.claim_next("worker"))
-        self.queue.executor = self.send
-        child = self.submit("gemini", parent_job_id=parent)
-        self.drop_resume_slot(child)
-        self.queue.slot_holds = {("gemini", 1): "gemini_login"}
-        self.queue.ready_slots = {"gemini": {2, 3}}
-        self.queue.executor = mock.Mock()
-        with mock.patch.object(gemini_sessions, "get_session", side_effect=OSError):
-            self.queue.hold_dependencies({})
-            claim = self.queue.claim_next("worker")
-            self.assertEqual(claim.directory.name, child)
-            self.assertEqual(self.queue.execute_claim(claim)["state"], "failed")
-        self.queue.executor.assert_not_called()
-
-    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
     def test_a_follow_up_to_a_conversation_from_before_lanes_uses_the_first_slot(self):
         parent = self.submit("gemini")
         self.queue.executor = lambda *_: {**COMPLETE, "gemini_session_id": "test-session"}
@@ -422,56 +397,88 @@ print(json.dumps({"ok": True, "status": "complete"}))
             self.assertEqual(self.queue.execute_claim(claim)["state"], "complete")
 
     @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
-    def test_gemini_resume_waits_for_its_original_slot_and_reuses_it(self):
-        self.queue.jobs_per_provider = {"gemini": 2}
-        self.submit("gemini")
-        parent = self.submit("gemini")
-        first = self.queue.claim_next("worker")
-        second = self.queue.claim_next("worker")
-        self.queue.executor = lambda *_: {**COMPLETE, "gemini_session_id": "test-session"}
-        self.queue.execute_claim(second)
-        self.queue.executor = self.send
-        self.submit("gemini")
-        occupied = self.queue.claim_next("worker")
-        self.queue.execute_claim(first)
+    def test_a_conversation_has_one_job_at_a_time_and_other_work_goes_ahead(self):
+        self.queue.jobs_per_provider = {"gemini": 3}
+        parent = self.finished_conversation()
         child = self.submit("gemini", parent_job_id=parent)
         explicit = self.submit("gemini", resume_session_id="test-session")
         other = self.submit("gemini")
-        free = self.queue.claim_next("worker")
-        self.assertEqual(free.directory.name, other)
+        first, second = self.queue.claim_next("worker"), self.queue.claim_next("worker")
+        self.assertEqual([first.directory.name, second.directory.name], [child, other])
         self.assertIsNone(self.queue.claim_next("worker"))
-        self.queue.execute_claim(occupied)
-        self.queue.execute_claim(free)
-        self.queue.jobs_per_provider = {"gemini": 1}
-        for job in (child, explicit):
-            continuation = self.queue.claim_next("worker")
-            self.assertEqual(continuation.directory.name, job)
-            self.assertEqual(continuation.receipt["provider_slot"], 2)
-            self.assertEqual(self.queue.execute_claim(continuation)["state"], "complete")
+        self.assertEqual(self.queue.execute_claim(first)["state"], "complete")
+        last = self.queue.claim_next("worker")
+        self.assertEqual(last.directory.name, explicit)
+        self.assertEqual(self.queue.execute_claim(last)["state"], "complete")
+
+    def test_a_second_follow_up_is_queued_not_refused(self):
+        parent = self.finished_conversation()
+        with mock.patch.object(eq.gemini_sessions, "check_active_conflict", return_value=None):
+            for start in (False, True):
+                with self.subTest(running=start):
+                    first = self.submit("gemini", parent_job_id=parent, item_id=f"first-{start}",
+                                        check_active_sessions=True)
+                    if start:
+                        self.assertEqual(self.queue.claim_next("worker").receipt["state"], "running")
+                    second = self.submit("gemini", parent_job_id=parent, item_id=f"second-{start}",
+                                         check_active_sessions=True)
+                    self.assertNotEqual(second, first)
+                    self.assertEqual(self.queue.status(second)["state"], "queued")
+            with self.assertRaisesRegex(eq.ExecutionAdmissionError, "active_session_conflict"):
+                self.submit("gemini", parent_job_id=parent, item_id="second-True", check_active_sessions=True)
+
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
+    def test_follow_ups_wait_for_a_running_job_whose_request_cannot_be_read(self):
+        self.queue.jobs_per_provider = {"gemini": 3}
+        parent = self.finished_conversation()
+        running = self.submit("gemini", parent_job_id=parent)
+        self.assertEqual(self.queue.claim_next("worker").directory.name, running)
+        waiting = self.submit("gemini", resume_session_id="test-session")
+        other = self.submit("gemini")
+        (self.queue.root / running / "request.json").write_text("{damaged", encoding="utf-8")
+        self.assertEqual(self.queue.claim_next("worker").directory.name, other)
+        self.assertIsNone(self.queue.claim_next("worker"))
+        self.assertEqual(self.queue.status(waiting)["state"], "queued")
+
+    @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
+    def test_a_follow_up_waits_for_a_process_its_conversation_left_behind(self):
+        self.queue.jobs_per_provider = {"gemini": 3}
+        parent = self.finished_conversation()
+        child = self.submit("gemini", parent_job_id=parent)
+        self.assertEqual(self.queue.status(child)["state"], "queued")
+        eq._atomic_json(self.queue.root / parent / eq.HARNESS_PROCESS_FILENAME, {"pgid": 42})
+        with mock.patch.object(self.queue, "_process_unresolved", return_value=True):
+            self.assertIsNone(self.queue.claim_next("worker"))
+        with mock.patch.object(self.queue, "_process_unresolved", return_value=False):
+            self.assertEqual(self.queue.claim_next("worker").directory.name, child)
 
     @unittest.skipUnless(os.name == "posix", "POSIX execution stores")
-    def test_readiness_probes_the_free_store_and_holds_an_unsigned_slot(self):
-        self.queue.jobs_per_provider = {"gemini": 2}
+    def test_one_sign_in_check_covers_every_job_and_an_old_lane_is_checked_by_itself(self):
+        self.queue.jobs_per_provider = {"gemini": 3}
+        parent = self.finished_conversation(old_lane=2)
         self.queue.executor = self.fake_harness("raise AssertionError('not a live test')")
-        first, second = self.submit("gemini"), self.submit("gemini")
-        primary = self.queue.claim_next("worker")
-        self.assertEqual(primary.directory.name, first)
+        old = self.submit("gemini", parent_job_id=parent)
+        new = [self.submit("gemini") for _ in range(2)]
+        home = self.root / ".agent-bridge" / "execution-slots" / "gemini" / "2"
+        for folder in (home.parents[2], home.parents[1], home.parent, home):
+            folder.mkdir(mode=0o700, exist_ok=True)
+        checked = []
+
+        def auth(_peer, _executable, env):
+            checked.append(env["HOME"])
+            return {"state": "unknown" if env["HOME"] == str(home) else "signed_in"}
+
         with (mock.patch.dict(os.environ, {"HOME": str(self.root)}),
               mock.patch.object(ew, "_provider_executable", return_value=sys.executable),
-              mock.patch.object(ew.health, "auth_status", return_value={"state": "unknown"}) as auth,
+              mock.patch.object(ew.health, "auth_status", side_effect=auth),
               mock.patch.object(drift, "quick_check", return_value={}),
               mock.patch.object(drift, "report_attention"),
               mock.patch.object(drift, "requalify_on_detect")):
-            self.assertEqual(ew._check_dependencies("fixture", self.cfg, self.queue, {"gemini"}), set())
-            self.assertIsNone(self.queue.claim_next("worker"))
-            self.assertEqual(self.queue.status(second)["wait_reason"], "dependency_hold")
-            self.assertEqual(auth.call_count, 1)
-            self.assertEqual(auth.call_args.args[2]["HOME"], str(eq.slot_home.provider_home("gemini", 2)))
-            auth.return_value = {"state": "signed_in"}
             self.assertEqual(ew._check_dependencies("fixture", self.cfg, self.queue, {"gemini"}), {"gemini"})
-            claim = self.queue.claim_next("worker")
-            self.assertEqual(claim.directory.name, second)
-            self.assertEqual(claim.receipt["provider_slot"], 2)
+            self.assertEqual(checked, [str(self.root), str(home)])
+            self.assertEqual(self.queue.status(old)["wait_reason"], "dependency_hold")
+            self.assertEqual([self.queue.claim_next("worker").directory.name for _ in new], new)
+            self.assertIsNone(self.queue.claim_next("worker"))
 
     def test_full_attention_reports_while_idle_and_ignores_scoped_result(self):
         full = {"attention": ["Codex warning"], "blocking_changed": ["codex"]}
@@ -772,7 +779,7 @@ print(json.dumps({"ok": True, "status": "complete"}))
         self.assertEqual(recovered.lane_status()["codex"], "free")
         self.assertEqual(recovered.status(old)["attention"], "orphaned_harness_unresolved")
         self.assertEqual(recovered.run_once("new-worker")["job_id"], waiting)
-        self.assertEqual(recovered.result(waiting)["provider_slot"], 2)
+        self.assertEqual(recovered.result(waiting)["provider_slot"], 1)
         self.assertIsNone(recovered.run_once("new-worker"))
 
     def test_once_claims_only_the_oldest_job_across_lanes(self):
@@ -1185,33 +1192,18 @@ print(json.dumps({"ok": True, "status": "complete"}))
         eq.ExecutionQueue(self.queue.root, self.send, model_reserved=eq.reserve_nothing)
         self.assertFalse(scratch.exists())
 
-    @unittest.skipIf(os.name != "posix", "POSIX execution stores")
-    def test_second_claude_slot_does_not_need_the_first_ones_store(self):
-        home = self.root / "account"
-        store_dir = eq.claude_config.canonical_config_dir(home)
-        store_dir.mkdir(mode=0o700, parents=True)
-        with mock.patch.dict(os.environ, {"HOME": str(home), "AGENT_BRIDGE_DISABLE_CLAUDE_TOKEN": "1"}):
-            self.queue.executor = self.fake_harness(
-                'print(\'{"ok":true,"status":"complete"}\')\n', claude_config_dir=store_dir)
-            self.queue.jobs_per_provider = {"claude": 2}
-            self.submit("claude")
-            self.submit("claude")
-            first, second = (self.queue.claim_next("worker") for _ in range(2))
-            store_dir.rmdir()
-            self.assertEqual(self.queue.execute_claim(second)["state"], "complete")
-            self.assertEqual(self.queue.execute_claim(first)["state"], "failed")
-
     @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
-    def test_a_signed_out_slot_does_not_hide_a_signed_in_one(self):
+    def test_a_signed_out_provider_starts_nothing_and_a_full_one_is_not_checked(self):
         self.queue.jobs_per_provider = {"codex": 2}
         for _ in range(3):
             self.submit()
-        # Slots 1 and 2 were unusable when this job started, so it took slot 3.
-        self.queue.ready_slots = {"codex": {3}}
-        self.assertEqual(self.queue.claim_next("worker").receipt["provider_slot"], 3)
-        self.assertEqual(self.queue.slots_to_probe({"codex"}), {"codex": {1, 2}})
-        self.queue.ready_slots = {"codex": {2}}
-        self.assertEqual(self.queue.claim_next("worker").receipt["provider_slot"], 2)
+        self.queue.ready_slots = {"codex": set()}
+        self.assertIsNone(self.queue.claim_next("worker"))
+        self.assertEqual(self.queue.slots_to_probe({"codex"}), {"codex": {1}})
+        self.queue.ready_slots = {"codex": {1}}
+        for _ in range(2):
+            self.assertIsNotNone(self.queue.claim_next("worker"))
+        self.assertIsNone(self.queue.claim_next("worker"))
         self.assertEqual(self.queue.slots_to_probe({"codex"}), {"codex": set()})
 
     @unittest.skipIf(os.name != "posix", "POSIX subprocess harness")

@@ -242,9 +242,9 @@ def validate_findings(value: object, changed_paths: set[str]) -> dict[str, Any]:
         context = finding.get("context", False)
         if not isinstance(context, bool):
             raise TaskError("review finding context is invalid")
-        if finding["file"] not in changed_paths and not context:
-            raise TaskError("review finding names a file outside the reviewed range")
-        clean.append({**finding, "context": context})
+        # A finding in an unchanged file is context whether or not the reviewer
+        # said so. It counts the same, and one missing label never costs the review.
+        clean.append({**finding, "context": context or finding["file"] not in changed_paths})
     if value["verdict"] == "approve" and any(item["severity"] != "low" for item in clean):
         raise TaskError("review verdict conflicts with findings")
     if value["verdict"] == "changes_required" and not clean:

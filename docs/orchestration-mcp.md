@@ -264,39 +264,24 @@ an unreadable stage ledger the job is retried every 5 seconds and keeps its
 place in the lane. After three such retries it also waits 60 seconds and lets
 other jobs proceed.
 
-Set `execution_jobs_per_provider` in the orchestration configuration to
-control simultaneous jobs. For example, `{"codex": 3, "gemini": 2}` permits
-three Codex jobs, two Gemini jobs and one each for Claude and Aider. Each
-value must be an integer from 1 through 3 and defaults to 1. Windows runs
-one job in total. Restart the worker after changing the limits.
+Up to three jobs run at once for each of Claude, Codex and Gemini, and one for
+Aider. They all use the sign-in you already have, so there is nothing to set
+up. To allow fewer, set `execution_jobs_per_provider` in the orchestration
+configuration, for example `{"codex": 1}`, and restart the worker. Each value
+is an integer from 1 through 3. Aider always runs one. Windows runs one job in
+total.
 
-Slot 1 keeps the existing login. Before enabling slots 2 or 3, provision
-the same authorized subscription independently in each extra CLI home.
-Use `~/.agent-bridge/execution-slots/<provider>/<number>` as the CLI's
-`HOME` for that sign-in only. Create these directories with mode `0700`.
-Keep the worker's own account home unchanged. The worker creates missing
-directories empty and never copies tokens or session files. It checks each
-free store before claiming work. If no eligible store can prove login,
-queued work stays on a dependency hold.
+A Gemini follow-up waits while another job is using the same conversation.
+Earlier versions asked for a separate sign-in for each extra Gemini job, under
+`~/.agent-bridge/execution-slots/gemini`. New work no longer uses those
+folders. They are read only to follow up on a conversation that started there.
 
-* Codex uses `CODEX_HOME=$HOME/.agent-bridge/codex-home` relative to each
-  CLI home. Slot 1 still shares this store with consultation. All slots use
-  the same verified launcher and promotion lock.
-* Claude uses `CLAUDE_CONFIG_DIR=$HOME/.agent-bridge/claude-home` under each
-  CLI home and disables session persistence. If configured, each harness
-  reads the same subscription setup token from the account keychain.
-* Gemini uses `agy login` in each CLI home. The bridge's locked session
-  registry records which slot owns a conversation. Follow-ups wait for that
-  store even if the concurrency limit later drops.
-* Aider uses a fresh home and history per job. Its existing spend lock
-  serializes paid generation and metering for the shared key.
+Aider uses a fresh home and history per job. Its existing spend lock
+serializes paid generation and metering for the shared key.
 
 Every job has private worktrees and a short private temporary folder, removed
-when the job's processes are gone. A process whose exit cannot
-be confirmed keeps its store unavailable. Independent jobs can use a free
-store, which also needs a working login. Slot selection isolates the CLI
-paths supplied by the bridge. Vendor use of system keychains, background
-services or files outside these paths has not been verified offline.
+when the job's processes are gone. A process whose exit cannot be confirmed
+keeps counting toward its provider's three until it is gone.
 
 Dispatch and `execution_status` report a queued job's one-based
 `lane_position`, `running_ahead`, `queued_ahead`, `wait_seconds` and
