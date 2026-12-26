@@ -15,16 +15,17 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
-from . import config, onboard, packaged, packaged_setup, python_runtime, setup_cmd, store
-from .backends.gemini_backend import BANNED_GEMINI_ENV_KEYS
+from . import config, onboard, packaged, packaged_setup, preflight, python_runtime, setup_cmd, store
+from .errors import BrokerError
 from .onboard import together
 
 NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini"}
-#: With one of these set, a sign-in could use a paid key instead of the plan.
-PAID_KEYS = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
-             "OPENAI_API_KEY", "CODEX_API_KEY", *BANNED_GEMINI_ENV_KEYS}
+#: Settings like these could make a sign-in use a paid key, or save it where the
+#: bridge does not look. The rest stays, because the web browser may need it.
+NOT_FOR_SIGN_IN = ("ANTHROPIC_", "CLAUDE", "OPENAI_", "CODEX_", "AWS_", "GOOGLE_", "GEMINI_", "AGY_", "GCLOUD_",
+                   "CLOUDSDK_", "AZURE_", "CLOUD_ML_", "VERTEX_")
 SETUP_FILE = "Set up Agent Bridge.cmd" if os.name == "nt" else "Set up Agent Bridge.command"
 RESTARTED = "AGENT_BRIDGE_SETUP_RESTARTED"
 
@@ -66,17 +67,28 @@ def record_path(home: str) -> str:
     return os.path.join(home, ".agent-bridge", "onboarding", "guided-setup.json")
 
 
+def save_record(home: str, record: dict[str, Any]) -> None:
+    """Keep two copies, so one damaged file does not lock anyone out."""
+    for path in (record_path(home), record_path(home) + ".copy"):
+        store.atomic_write_json(path, record)
+
+
 def load_record(home: str) -> dict[str, Any]:
-    try:
-        record = store.read_json(record_path(home))
-    except FileNotFoundError:
-        return {}
-    except ValueError:
-        record = None
-    if not isinstance(record, dict):
-        raise Stop(f"Agent Bridge's notes are damaged, so nothing was changed. Delete this file, "
-                   f"then run this again: {record_path(home)}")
-    return record
+    damaged = False
+    for path in (record_path(home), record_path(home) + ".copy"):
+        try:
+            record = store.read_json(path)
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            record = None
+        if isinstance(record, dict):
+            return record
+        damaged = True
+    if damaged:
+        raise Stop("Agent Bridge's setup notes are damaged, so nothing was changed. If it was already on, it "
+                   f"still is. Restore this file from a backup, then run this again: {record_path(home)}")
+    return {}
 
 
 def settings_now() -> str | None:
@@ -90,6 +102,9 @@ def settings_now() -> str | None:
 
 def refuse_existing_setup(home: str, record: dict[str, Any]) -> None:
     """Stop before any cost when another setup already owns this computer."""
+    if os.environ.get(config.CONFIG_ENV):
+        raise Stop("Agent Bridge is already set up another way on this computer, so nothing was changed. "
+                   f"Its settings come from {config.CONFIG_ENV}. Remove that, then run this again.")
     if record.get("settings"):
         folder = str(record.get("folder"))
         if os.path.realpath(folder) != os.path.realpath(config.REPO_ROOT):
@@ -106,7 +121,7 @@ def refuse_existing_setup(home: str, record: dict[str, Any]) -> None:
     codex_toml = onboard._read_text(onboard._paths(home)["codex_toml"])
     if (settings_now() or os.path.exists(packaged.config_path(home)) or packaged_setup.find_competing_registration(home)
             or "claude-peer" in tomllib.loads(codex_toml).get("mcp_servers", {})
-            or "agent-bridge" in gemini or any(map(onboard._looks_managed_command, gemini.values()))):
+            or any(map(onboard._looks_managed_command, gemini.values()))):
         raise Stop("Agent Bridge is already set up another way on this computer, so nothing was changed. "
                    "If something is wrong, ask Claude or Codex to check Agent Bridge.")
 
@@ -119,7 +134,7 @@ def restart_with_its_python(record: dict[str, Any], run: Callable[..., Any]) -> 
     if not os.path.isfile(str(python)):
         raise Stop(f"The Python that Agent Bridge uses is gone: {python}\nInstall that version of Python "
                    "again, then run this again. Nothing was changed.")
-    done = run([python, "-P", os.path.join(config.REPO_ROOT, "setup_bridge.py"), "start"],
+    done = run([python, "-I", os.path.join(config.REPO_ROOT, "setup_bridge.py"), "start"],
                check=False, env={**os.environ, RESTARTED: "1"})
     return int(done.returncode)
 
@@ -132,6 +147,14 @@ def wants_gemini(record: dict[str, Any], ask: Callable[[str], str]) -> bool | No
     last = (record.get("answers") or {}).get("gemini")
     return yes("Do you also want to use Google's Gemini?", ask,
                last["enabled"] if last else bool(installed("gemini")))
+
+
+def refuse_other_gemini_entry(home: str) -> None:
+    servers = onboard.gemini_servers(home)
+    if "agent-bridge" in servers and servers["agent-bridge"] != onboard._command("gemini", config.REPO_ROOT):
+        raise Stop("Gemini already has a different connection named agent-bridge, so nothing was changed. Run this "
+                   "again and answer no to Gemini, or first remove that connection from this file: "
+                   + onboard._paths(home)["gemini_json"])
 
 
 def install_missing(peers: tuple[str, ...], ask: Callable[[str], str], run: Callable[..., Any]) -> None:
@@ -154,9 +177,19 @@ def install_missing(peers: tuple[str, ...], ask: Callable[[str], str], run: Call
                        "then run this again.")
 
 
+def keep_private(codex_home: str) -> None:
+    """The sign-in and the settings go here, so check first that only this person can read them."""
+    for folder in (config.load().state_root, codex_home):
+        try:
+            preflight.assert_folder_secure(folder)
+        except BrokerError:
+            raise Stop("Other people who use this computer may be able to read this folder, so nothing was "
+                       "signed in. Ask whoever looks after this computer to make it readable only by you, "
+                       f"then run this again: {folder}") from None
+
+
 def sign_in(peers: tuple[str, ...], codex_home: str, ask: Callable[[str], str],
             run: Callable[..., Any]) -> None:
-    store.secure_mkdir(codex_home)
     for peer in peers:
         name = NAMES[peer]
         plan_words = "" if peer == "gemini" else " with a plan"
@@ -170,8 +203,9 @@ def sign_in(peers: tuple[str, ...], codex_home: str, ask: Callable[[str], str],
             yours = "" if peer == "gemini" else " with your plan"
             if not yes(f"\nNext, sign in to {name}{yours}. A web page will open.{extra} Open it now?", ask):
                 raise Stop(f"{name} is not signed in{plan_words} yet. Run this again when you are ready.")
-            env = {key: value for key, value in os.environ.items() if key not in PAID_KEYS}
-            words = ["auth", "login"] if peer == "claude" else ["login"]
+            env = {key: value for key, value in os.environ.items()
+                   if not key.upper().startswith(NOT_FOR_SIGN_IN)}
+            words = ["auth", "login", "--claudeai"] if peer == "claude" else ["login"]
             if peer == "codex":
                 env["CODEX_HOME"] = codex_home
             run([path or installed(peer)[0], *words], check=False, env=env)
@@ -183,7 +217,8 @@ def sign_in(peers: tuple[str, ...], codex_home: str, ask: Callable[[str], str],
 def choices(home: str, record: dict[str, Any], gemini: bool | None,
             ask: Callable[[str], str]) -> dict[str, Any]:
     saved = onboard.validate_answers(record["answers"]) if record.get("answers") else None
-    third = {} if gemini is None else {"gemini": {"enabled": gemini}}
+    # Where Gemini isn't offered, a yes from before must not stay.
+    third = ({"gemini": {"enabled": bool(gemini)}} if gemini is not None or "gemini" in (saved or {}) else {})
     names = together([peer.title() for peer in onboard.chosen_peers(third)])
     # Adding Gemini shows work to one more company, so the whole question is asked again.
     if saved and not (gemini and "gemini" not in onboard.chosen_peers(saved)):
@@ -208,7 +243,7 @@ def choices(home: str, record: dict[str, Any], gemini: bool | None,
         "client_derived_routes": [], **third})
 
 
-def live_check(candidate_path: str, results_path: str, already_on: bool, peers: tuple[str, ...],
+def live_check(candidate_path: str, results_path: str, already_on: bool,
                ask: Callable[[str], str], run: Callable[..., Any]) -> None:
     candidate = config.load_effective(candidate_path)
     state = "Your earlier setup was not changed." if already_on else "Setup is not finished yet."
@@ -223,6 +258,7 @@ def live_check(candidate_path: str, results_path: str, already_on: bool, peers: 
     if passed():
         print("The live check already passed.")
         return
+    peers = list(setup_cmd._configured_versions(candidate))  # What the check itself will ask.
     counts = setup_cmd.canary_minimums(setup_cmd.SHORT_CANARY_PROFILE, len(peers) * (len(peers) - 1))
     questions = sum(counts[kind] for kind in ("reachability_probes", "one_turn_calls",
                                               "three_turn_calls", "schema_pressure_calls"))
@@ -238,9 +274,6 @@ def live_check(candidate_path: str, results_path: str, already_on: bool, peers: 
 
 
 def setup(home: str, ask: Callable[[str], str] = input, run: Callable[..., Any] = subprocess.run) -> int:
-    folder = os.path.join(home, ".agent-bridge")
-    candidate_path = os.path.join(folder, "candidates", "effective.json")
-    results_path = os.path.join(folder, "canary-results", "latest.json")
     if not setup_cmd.is_durable(config.REPO_ROOT):
         raise Stop("This folder is in a temporary place. Move it to your home folder, then run this again.")
     record = load_record(home)
@@ -248,34 +281,63 @@ def setup(home: str, ask: Callable[[str], str] = input, run: Callable[..., Any] 
     restarted = restart_with_its_python(record, run)
     if restarted is not None:
         return restarted
+    with only_window(home):
+        return finish(home, ask, run)
+
+
+@contextlib.contextmanager
+def only_window(home: str) -> Iterator[None]:
+    """Two windows would share one plan, so an answer in one could start the other's live check."""
+    held = store.file_lock(os.path.join(home, ".agent-bridge", "onboarding", "guided-setup.lock"), timeout=1)
+    try:
+        held.__enter__()
+    except TimeoutError:
+        raise Stop("Another Agent Bridge setup window is open. Finish or close that one, then run this again.") from None
+    try:
+        yield
+    finally:
+        held.__exit__(None, None, None)
+
+
+def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int:
+    folder = os.path.join(home, ".agent-bridge")
+    candidate_path = os.path.join(folder, "candidates", "guided.json")  # Never the manual route's file.
+    record = load_record(home)  # Another window may just have finished.
+    refuse_existing_setup(home, record)
     already_on = bool(record.get("settings")) and settings_now() is not None
     python_runtime.record(home=home)
     gemini = wants_gemini(record, ask)
+    if gemini:
+        refuse_other_gemini_entry(home)
     peers = onboard.chosen_peers({"gemini": {"enabled": bool(gemini)}})
     install_missing(peers, ask, run)
     codex_home = os.path.expanduser(str(config.load().peer("codex").get("codex_home", "~/.agent-bridge/codex-home")))
+    keep_private(codex_home)
     sign_in(peers, codex_home, ask, run)
     answers = choices(home, record, gemini, ask)
     if not already_on:
         record = {**record, "answers": answers}
-        store.atomic_write_json(record_path(home), record)
+        save_record(home, record)
     onboard.stage(answers, candidate_path, home=home)
+    # Each set of settings keeps its own result, so trying another one never costs the first its pass.
+    fingerprint = config.effective_config_sha256(config.load_effective(candidate_path).raw)
+    results_path = os.path.join(folder, "canary-results", f"guided-{fingerprint}.json")
     # Everything that could refuse at the end is asked now, before the live check is paid for.
     onboard.check_apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home)
-    live_check(candidate_path, results_path, already_on, peers, ask, run)
+    live_check(candidate_path, results_path, already_on, ask, run)
     planned = onboard.settings_bytes(setup_cmd.candidate_overlay(config.load_effective(candidate_path)))
     notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
     # Written first, with both fingerprints, so a window closed halfway can still be continued.
-    store.atomic_write_json(record_path(home), {**notes, "settings": [
+    save_record(home, {**notes, "settings": [
         sha for sha in (settings_now(), hashlib.sha256(planned).hexdigest()) if sha]})
     try:
         with contextlib.redirect_stdout(io.StringIO()):  # its report is for the manual route
             onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home,
                           accept_short=True)
     except Exception:
-        store.atomic_write_json(record_path(home), record)
+        save_record(home, record)
         raise
-    store.atomic_write_json(record_path(home), {**notes, "settings": [settings_now()]})
+    save_record(home, {**notes, "settings": [settings_now()]})
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""
     print(f"\nDone. Quit and reopen {apps}, then ask Claude:\n"

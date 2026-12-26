@@ -96,7 +96,7 @@ class OnboardingTests(unittest.TestCase):
             results_doc = {"verdict": "PASS", "effective_config_sha256": config.effective_config_sha256(staged.raw), "configured_versions": {"claude": [], "codex": []}, "observed_versions": {"claude": [], "codex": []}, "controls_requested": {"timeout_canaries": 1}, "controls_executed": {"timeout_canaries": 1}}
             store.atomic_write_json(results, results_doc)
             # The promotion validator insists on pins; patch it and promotion so this remains offline.
-            with mock.patch.object(setup_cmd, "validate_promotion"), mock.patch.object(setup_cmd, "promote_candidate", return_value={}), mock.patch.object(setup_cmd, "is_durable", return_value=True), mock.patch.object(config, "local_config_path", return_value=os.path.join(tmp,"local.json")):
+            with mock.patch.object(setup_cmd, "validate_promotion"), mock.patch.object(setup_cmd, "candidate_overlay", return_value={}), mock.patch.object(setup_cmd, "is_durable", return_value=True), mock.patch.object(config, "local_config_path", return_value=os.path.join(tmp,"local.json")):
                 onboard.apply(onboard.validate_answers(answers()), candidate, results, str(ROOT), home=home)
                 onboard.apply(onboard.validate_answers(answers()), candidate, results, str(ROOT), home=home)
                 shared = Path(onboard._paths(home)["shared"])
@@ -258,7 +258,7 @@ class ReviewRegressionTests(unittest.TestCase):
                 originals[path] = Path(path).read_bytes()
             with mock.patch.object(config, "load", return_value=active), \
                  mock.patch.object(config, "local_config_path", return_value=paths["active"]), \
-                 mock.patch.object(setup_cmd, "promote_candidate") as promote:
+                 mock.patch.object(setup_cmd, "candidate_overlay") as promote:
                 with self.assertRaisesRegex(ValueError, "not PASS"):
                     onboard.apply(choices, candidate, results, str(ROOT), home=home)
                 promote.assert_not_called()

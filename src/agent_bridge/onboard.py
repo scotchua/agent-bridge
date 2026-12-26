@@ -13,7 +13,6 @@ import os
 import re
 import sys
 import time
-import tempfile
 import tomllib
 from typing import Any, Callable
 
@@ -189,6 +188,11 @@ def chosen_peers(answers: dict[str, Any]) -> tuple[str, ...]:
     return ("claude", "codex", "gemini") if gemini else ("claude", "codex")
 
 
+def refuse_gemini_on_windows(answers: dict[str, Any]) -> None:
+    if os.name == "nt" and "gemini" in chosen_peers(answers):
+        raise ValueError("Gemini isn't part of the Windows setup yet; leave it out of the answers")
+
+
 def together(words: list[str]) -> str:
     return " and ".join(filter(None, (", ".join(words[:-1]), words[-1])))
 
@@ -361,6 +365,7 @@ def stage(answers: dict[str, Any], candidate_path: str, root: str = config.REPO_
     if answers["privacy"]["mode"] == "custom" and any(
             "synthetic" not in labels for labels in answers["privacy"]["peers"].values()):
         raise ValueError("custom privacy excluding synthetic cannot complete the required full canaries; change the explicit choice before staging")
+    refuse_gemini_on_windows(answers)
     active = config.load()
     # A new isolated Codex home must exist before its CLI can report login.
     store.secure_mkdir(os.path.expanduser(str(active.peer("codex").get("codex_home", "~/.agent-bridge/codex-home"))))
@@ -371,6 +376,8 @@ def stage(answers: dict[str, Any], candidate_path: str, root: str = config.REPO_
     overlay["peers"] = {**overlay.get("peers", {}),
                         **{peer: {**overlay.get("peers", {}).get(peer, {}), **_peer_pin(peer, active)}
                            for peer in chosen_peers(answers)}}
+    if "gemini" in chosen_peers(answers):
+        overlay["peers"]["gemini"]["enabled"] = True
     candidate = setup_cmd.write_candidate(candidate_path, overlay, active)
     plan = {"answers_sha256": _sha(answers), "effective_config_sha256": config.effective_config_sha256(candidate.raw),
             "directions": answers["directions"], "targets": answers["targets"],
@@ -772,7 +779,7 @@ def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None
                 raise ValueError(f"configuration changed during installation: {path}")
             store.atomic_write_bytes(path, content, owner_only=path not in shared_paths)
             written.append(path)
-    except (OSError, ValueError):
+    except BaseException:  # Ctrl-C included
         for path in reversed(written):
             if _bytes(path) == updates[path]:
                 if originals[path] is None:
@@ -819,10 +826,9 @@ def _json_registration_update(path: str, name: str, command: dict[str, Any],
     servers = raw.get("mcpServers", {})
     if not isinstance(servers, dict):
         raise ValueError(f"{path} has a non-object mcpServers setting")
-    existing = servers.get(name)
-    if existing is not None and existing != command:
-        raise ValueError(f"{path} already has an unmanaged mcpServers.{name}; refusing to overwrite it")
-    if existing == command:
+    if name in servers:  # Even an empty entry is someone's choice.
+        if servers[name] != command:
+            raise ValueError(f"{path} already has an unmanaged mcpServers.{name}; refusing to overwrite it")
         return None
     raw["mcpServers"] = {**servers, name: command}
     return (json.dumps(raw, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
@@ -989,6 +995,17 @@ def _looks_managed_command(value: Any) -> bool:
         item in {"serve-peer", "serve-local", "serve-orchestration"} for item in args)
 
 
+def _starts_this_bridge(value: Any, root: str) -> bool:
+    """Whether an entry in a client's own list runs a program from this folder, however it is written."""
+    if not isinstance(value, dict):
+        return False
+    args = value.get("args")
+    words = [value.get("command"), *(args if isinstance(args, list) else [])]
+    inside = os.path.realpath(root) + os.sep
+    paths = [os.path.expanduser(word) for word in words if isinstance(word, str)]
+    return any(os.path.isabs(path) and os.path.realpath(path).startswith(inside) for path in paths)
+
+
 def gemini_servers(home: str) -> dict[str, Any]:
     """Gemini's own list of servers, to look at only. One that can't be read counts as empty."""
     try:
@@ -1022,6 +1039,7 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     if os.path.realpath(root) != os.path.realpath(config.REPO_ROOT):
         raise ValueError("apply must use the checkout whose setup_bridge.py is running")
     root = os.path.realpath(root)
+    refuse_gemini_on_windows(answers)
     plan_path = candidate_path + ".onboarding-plan.json"
     recorded = store.read_json(plan_path)
     candidate = config.load_effective(candidate_path)
@@ -1043,6 +1061,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
                     raise ValueError("candidate privacy choices no longer match answers; stage again")
         elif candidate.raw.get(key) != expected.get(key):
             raise ValueError("candidate privacy choices no longer match answers; stage again")
+    if "gemini" in answers and candidate.peer_enabled("gemini") != answers["gemini"]["enabled"]:
+        raise ValueError("candidate Gemini setting no longer matches answers; stage again")
     if not check_only:
         if not isinstance(results, dict):
             raise ValueError("canary results must be a JSON object")
@@ -1054,8 +1074,13 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
         raise ValueError("Claude Desktop configuration directory is absent; install and open Desktop first")
     # Gemini's list is touched only when Gemini is chosen, or to take our own entry out again.
     gemini = "gemini" in chosen_peers(answers)
-    drop_gemini = (answers.get("gemini") == {"enabled": False} and not os.path.islink(paths["gemini_json"])
+    no_gemini = answers.get("gemini") == {"enabled": False}
+    drop_gemini = (no_gemini and not os.path.islink(paths["gemini_json"])
                    and gemini_servers(home).get("agent-bridge") == _command("gemini", root))
+    if no_gemini and any(_starts_this_bridge(value, root) for name, value in gemini_servers(home).items()
+                         if not (drop_gemini and name == "agent-bridge")):
+        raise ValueError("Gemini can still start Agent Bridge, and its list was changed or moved, so it can't be "
+                         f"taken out safely. Remove Agent Bridge from this file first: {paths['gemini_json']}")
     originals = {path: _bytes(path) for key, path in paths.items()
                  if key != "gemini_json" or gemini or drop_gemini}
     active_path = config.local_config_path()
@@ -1243,19 +1268,15 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
 
     if check_only:
         return
-    # Ask the existing promotion gate to produce the exact overlay in a
-    # temporary destination; live activation is part of the guarded write set.
-    fd, scratch = tempfile.mkstemp(prefix="promotion-", suffix=".json")
-    os.close(fd)
-    try:
-        overlay = setup_cmd.promote_candidate(candidate_path, results_path, destination=scratch,
-                                              accept_short=accept_short)
-    finally:
-        if os.path.exists(scratch):
-            os.unlink(scratch)
-    active_bytes = settings_bytes(overlay)
+    # From the candidate checked above, never read again: another setup may
+    # have replaced the file since.
+    active_bytes = settings_bytes(setup_cmd.candidate_overlay(candidate))
     if originals[active_path] != active_bytes:
         updates[active_path] = active_bytes
+    # The privacy choices go in before anything that can start the bridge, so
+    # stopping halfway never leaves it running with the shipped defaults.
+    first = [path for path in (active_path, paths["operator_settings"]) if path in updates]
+    updates = {path: updates[path] for path in [*first, *(p for p in updates if p not in first)]}
     backups = _commit_updates(updates, originals, shared_paths=_host_owned_paths(paths))
     delegation_report = None
     if delegation_choice["enabled"]:

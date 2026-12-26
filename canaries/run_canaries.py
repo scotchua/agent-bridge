@@ -301,7 +301,7 @@ ENVIRONMENT_FAILURES = frozenset({
 
 
 def reachability_probe(cfg: config.Config, caller: str, timeout: float,
-                       *, peer: str | None = None) -> str | None:
+                       *, peer: str | None = None, must_answer: bool = False) -> str | None:
     """Return an environment error category if the peer is not usable yet.
 
     Runs one trivial consultation.  Without this, an unauthenticated peer
@@ -333,6 +333,9 @@ def reachability_probe(cfg: config.Config, caller: str, timeout: float,
     if category in ENVIRONMENT_FAILURES:
         print(f"UNUSABLE ({category})")
         return str(category)
+    if must_answer:  # The short check asks too little afterwards to make up for it.
+        print(f"NO ANSWER ({category or 'too slow'})")
+        return str(category or "no_answer")
     print(f"reachable but first call failed ({category}); continuing")
     return None
 
@@ -588,11 +591,13 @@ def main() -> int:
         peer = broker.resolve_peer(caller, wanted, cfg=cfg)
         print(f"\n### {caller} -> {peer}")
         probes_executed += 1
-        problem = reachability_probe(cfg, caller, args.job_timeout, peer=peer)
+        problem = reachability_probe(cfg, caller, args.job_timeout, peer=peer,
+                                     **({"must_answer": True} if args.short else {}))
         if problem:
             blocked[f"{caller}->{peer}"] = problem
+            fix = "Authenticate it, then re-run." if problem in ENVIRONMENT_FAILURES else "Run this again."
             print(f"  SKIPPING the {caller}->{peer} matrix: {peer} is not usable "
-                  f"({problem}). Authenticate it, then re-run.")
+                  f"({problem}). {fix}")
             continue
         canary = Canary(cfg, caller, args.job_timeout, peer=peer)
         for index in range(args.one_turn):

@@ -379,7 +379,7 @@ class ApplyHarness(unittest.TestCase):
     def _apply_patches(self, tmp):
         return (
             mock.patch.object(setup_cmd, "validate_promotion"),
-            mock.patch.object(setup_cmd, "promote_candidate", return_value={}),
+            mock.patch.object(setup_cmd, "candidate_overlay", return_value={}),
             mock.patch.object(setup_cmd, "is_durable", return_value=True),
             mock.patch.object(setup_cmd, "find_all", return_value=[]),
             mock.patch.object(config, "local_config_path", return_value=os.path.join(tmp, "local.json")),
@@ -1000,7 +1000,7 @@ class WindowsApplyRefusalTests(unittest.TestCase):
                                "continuous_service_verified": False,
                                "resource_sampler": "n/a", "registration_and_config": "supported"}
             with mock.patch.object(setup_cmd, "validate_promotion"), \
-                 mock.patch.object(setup_cmd, "promote_candidate", return_value={}), \
+                 mock.patch.object(setup_cmd, "candidate_overlay", return_value={}), \
                  mock.patch.object(setup_cmd, "is_durable", return_value=True), \
                  mock.patch.object(setup_cmd, "find_all", return_value=[]), \
                  mock.patch.object(config, "local_config_path", return_value=os.path.join(tmp, "local.json")), \
