@@ -290,6 +290,21 @@ class ExecutionDispatcherTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual(list(target.parent.glob(".pending-*")), [])
 
+    def test_a_client_brief_with_an_identifier_is_refused_at_once_with_its_line(self):
+        send = dict(classification="client_derived", client_derived_admitted=True)
+        self.queue.client_derived_routes = frozenset({"execution"})
+        self.brief.write_text("Build it.\nDate 2026-12-25.\nAccount 1234 5678 9012\n", encoding="utf-8")
+        with self.assertRaises(ExecutionAdmissionError) as refused:
+            self.submit(**send)
+        self.assertRegex(str(refused.exception), r"^brief_has_identifiers: .*\(account on line 3\)")
+        self.assertNotRegex(str(refused.exception), r"\d{4}")
+        self.assertEqual(self.queue.state_report(), {})
+        self.assertEqual(self.submit()["state"], "queued")  # Not client work: unchanged.
+        approved = self.submit(**send, exception_id="approved-once")
+        self.assertEqual(approved["state"], "queued")  # The harness checks the approval.
+        self.brief.write_text("Build it.\nDate 2026-12-25.\n", encoding="utf-8")
+        self.assertEqual(self.submit(**send)["state"], "queued")
+
     def test_classification_and_paths_fail_closed(self):
         with self.assertRaisesRegex(ExecutionAdmissionError, "classification_not_eligible"):
             self.submit(classification="client_derived")
@@ -1049,6 +1064,25 @@ class CoherentDeadlineHarnessTests(unittest.TestCase):
         for permission in ("permission_to_apply", "permission_to_commit",
                            "permission_to_merge", "permission_to_push"):
             self.assertIs(result[permission], False)
+
+    def test_a_failed_check_says_which_one_and_where_its_log_is(self):
+        text = self.harness.read_text(encoding="utf-8")
+        self.harness.write_text(text.replace(
+            "time.sleep(a.timeout * 0.8)\n",
+            "job = a.tasks_dir / 'job'; job.mkdir(); (job / 'verify-1.stderr').write_text('')\n"
+            "(job / 'verify-2.stderr').write_text('No module named x'); (job / 'verify-2.stdout').write_text('')\n"
+            "print(json.dumps({'ok': False, 'status': 'verification_failed', 'verification': [\n"
+            "    {'argv': json.loads(c), 'returncode': n} for n, c in enumerate(a.verify_json)]})); raise SystemExit(3)\n"),
+            encoding="utf-8")
+        queued = self._submit(verify_argv=[["git", "diff", "--check"], ["git", "diff", "--check", "a b.py"]])
+        self.queue.run_once("worker-1")
+        result = self.queue.result(queued["job_id"])
+        self.assertEqual((result["state"], result["error"]), ("failed", "verification_failed"), result)
+        self.assertIn("1 of 2 checks failed", result["error_detail"])
+        self.assertNotIn("patch was kept", result["error_detail"])
+        log = self.queue.root / queued["job_id"] / "harness" / "job" / "verify-2.stderr"
+        self.assertEqual(result["failed_checks"], [
+            {"command": "git diff --check 'a b.py'", "exit_code": 1, "logs": [str(log)]}])
 
     def test_a_job_without_a_patch_reports_none(self):
         queued = self._submit()

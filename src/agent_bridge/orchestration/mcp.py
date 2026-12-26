@@ -1069,7 +1069,15 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                 # evidence range can be computed.  The harness computes it
                 # again from those immutable SHA values before invoking Codex.
                 try:
-                    codex_review.compute_range(Path(args["repo"]), base_sha, head_sha)
+                    review_range = codex_review.compute_range(Path(args["repo"]), base_sha, head_sha)
+                    if provider == "codex":
+                        brief_path = Path(str(args.get("brief")))
+                        codex_review.check_codex_range(
+                            Path(args["repo"]), review_range,
+                            brief_path.read_bytes() if brief_path.is_file() else b"",
+                            client_derived=repo_policy.classification == "client_derived")
+                except codex_review.ReviewTooLarge as exc:
+                    return {"ok": False, "error": "review_dispatch_refused:review_too_large", "detail": str(exc)}
                 except (OSError, ValueError, codex_review.TaskError):
                     return {"ok": False, "error": "review_dispatch_refused:range_invalid"}
                 author = author or _trailer_author(args["repo"], args["base"], args["head"])

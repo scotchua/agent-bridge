@@ -58,7 +58,7 @@ _SAFE_EXECUTION_CODES = frozenset({
     "auto_model_unavailable", "dispatch_config_invalid", "work_profile_invalid",
     # A moving base name changed between reading its checks and pinning it.
     "base_moved_during_admission",
-    "brief_changed_after_admission", "brief_invalid", "brief_not_utf8",
+    "brief_changed_after_admission", "brief_has_identifiers", "brief_invalid", "brief_not_utf8",
     "brief_size_invalid", "classification_not_eligible",
     "claude_config_dir_unavailable", "claude_verification_required",
     "cleanup_timeout_invalid", "client_derived_dispatch_not_admitted",

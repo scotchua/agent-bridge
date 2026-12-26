@@ -18,6 +18,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1192,6 +1193,25 @@ def outcome_is_success(outcome: Mapping[str, Any]) -> bool:
     return outcome.get("harness_status") == HARNESS_COMPLETE
 
 
+def _failed_checks(harness: Any, folder: Path) -> list[dict[str, Any]]:
+    """The checks that failed after a build, each with the log that says why."""
+    if not isinstance(harness, Mapping) or harness.get("harness_status") != HARNESS_VERIFICATION_FAILED:
+        return []
+    failed = []
+    rows = harness.get("verification")
+    for number, row in enumerate(rows if isinstance(rows, list) else [], 1):
+        if (not isinstance(row, Mapping) or not isinstance(row.get("argv"), list)
+                or outcome_is_success({"returncode": 0, "harness_ok": True,
+                                       "harness_status": HARNESS_COMPLETE, "verification": [row]})):
+            continue
+        logs = [str(path) for name in ("stderr", "stdout")
+                for path in sorted(folder.glob(f"*/verify-{number}.{name}"))
+                if path.is_file() and path.stat().st_size]
+        failed.append({"command": shlex.join(map(str, row["argv"])), "exit_code": row.get("returncode"),
+                       "logs": logs})
+    return failed
+
+
 def require_private_queue(path: Path, *, platform: Any = None,
                          root: Path | None = None) -> None:
     """Establish and read back an owner-only ACL, or refuse to use the path.
@@ -1785,9 +1805,18 @@ class ExecutionQueue:
         if not brief_bytes or len(brief_bytes) > 100_000:
             raise ExecutionAdmissionError("brief_size_invalid")
         try:
-            brief_bytes.decode("utf-8")
+            brief_text = brief_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ExecutionAdmissionError("brief_not_utf8") from exc
+        if (kind == "execution" and exception_id is None and provider in {"claude", "codex", "gemini"}
+                and classification in send_binding.CLIENT_DERIVED):
+            # The harness scans everything it sends and would refuse this
+            # brief too, after a wait and without saying where to look.
+            found = send_binding.identifier_note(brief_text)
+            if found:
+                raise ExecutionAdmissionError(
+                    f"brief_has_identifiers: the brief looks like it holds an identifier ({found}). "
+                    "Nothing was sent. Take it out and send the build again.")
         if provider == "aider" and model == "auto":
             raise ExecutionAdmissionError("auto_model_unavailable")
         if provider == "aider":
@@ -2463,6 +2492,15 @@ class ExecutionQueue:
             answer["patch"] = {"path": harness["patch_path"],
                                "bytes": harness.get("patch_bytes"),
                                "sha256": harness.get("patch_sha256")}
+        failed_checks = _failed_checks(harness, directory / "harness")
+        if failed_checks and receipt["state"] == "failed" and not receipt.get("error"):
+            answer["error"] = HARNESS_VERIFICATION_FAILED
+            answer["error_detail"] = (
+                f"The build finished, but {len(failed_checks)} of {len(harness['verification'])} checks failed. "
+                + ("The patch was kept. " if "patch" in answer else "")
+                + "Read the logs in failed_checks. If a check also fails without the patch, "
+                  "correct the check and send the build again.")
+            answer["failed_checks"] = failed_checks
         if receipt.get("provider") == "gemini":
             acked = receipt.get("acknowledged_at", receipt.get("submitted_at"))
             if isinstance(acked, (int, float)) and not isinstance(acked, bool) and "acknowledgment" not in answer:

@@ -565,6 +565,15 @@ For automatic choices it identifies the tier that supplied the model.
 Design work and named-risk work never step below standard; if neither top nor
 standard has an eligible candidate, admission fails with `auto_model_unavailable`.
 
+A client-derived build whose brief looks like it holds an identifier is refused
+as `brief_has_identifiers` before it is queued, with the kind and the line but
+never the value.
+
+When a build finishes but a check fails, `execution_result` returns the error
+`verification_failed` and `failed_checks`: each failed command, its exit code
+and its log files. A check that also fails without the patch is a problem with
+the check or this computer, not with the build.
+
 ## Read-only Codex & Gemini review
 
 `review_dispatch` queues an independent review (`provider="codex"` or
@@ -578,6 +587,11 @@ author provider. If no stage author is available, a single
 `Authored-By: claude|codex|gemini|local` or
 `Co-Authored-By: claude|codex|gemini|local` trailer across the reviewed
 commits is required; unknown or conflicting provenance refuses dispatch.
+
+Codex takes at most 1,048,576 characters in one request. A review whose brief
+and diff are longer is refused as `review_too_large` before it is queued. Split
+the commits into consecutive ranges, review each one, and tell each reviewer
+what the other parts hold.
 
 ## Gemini implementation dispatch and Antigravity session discovery
 
