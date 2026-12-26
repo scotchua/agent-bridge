@@ -1826,6 +1826,13 @@ class IsolatedDriftTests(unittest.TestCase):
 
 class CodexNodeProbeTests(unittest.TestCase):
     def test_env_node_launcher_with_isolated_paths(self):
+        # A computer with its own node in a usual place must not answer for the test's.
+        which = drift.shutil.which
+        patcher = mock.patch.object(
+            drift.shutil, "which", side_effect=lambda name, *args, path=None, **more: None
+            if path in ("/opt/homebrew/bin", "/usr/local/bin") else which(name, *args, path=path, **more))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             bin_dir = root / "bin"; bin_dir.mkdir()

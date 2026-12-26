@@ -785,8 +785,9 @@ class NoStageTests(unittest.TestCase):
         same = {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
 
         def git(*args):
-            return subprocess.run(["git", "-C", str(self.repo), *args], check=True, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE).stdout.decode().strip()
+            return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test",
+                                   "-c", "user.email=test@example.invalid", *args], check=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode().strip()
 
         self.base = head_commit(self.repo)
         self.commit("Codex <noreply@example.test>")
@@ -817,6 +818,7 @@ class NoStageTests(unittest.TestCase):
             shutil.rmtree(self.queue.root / first)
             self.now[0] += 1
 
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
     def test_the_same_request_twice_is_one_job_until_it_finishes(self):
         first = self.build()
         self.assertEqual(self.build()["job_id"], first["job_id"])
@@ -825,6 +827,7 @@ class NoStageTests(unittest.TestCase):
         self.queue.run_once("worker")
         self.assertNotEqual(self.build()["job_id"], first["job_id"])
 
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
     def test_the_same_request_from_two_programs_at_once_is_one_job(self):
         for send in (self.build, self.review):
             with self.subTest(send.__name__):
@@ -846,6 +849,7 @@ class NoStageTests(unittest.TestCase):
         self.assertEqual(len([path for path in self.queue.root.iterdir() if path.is_dir()
                               and (path / "request.json").is_file()]), 2)
 
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
     def test_a_start_that_moves_while_two_programs_ask_is_still_one_job(self):
         real, moved = job_source.prepare_job_source, threading.Barrier(2, timeout=30)
 
@@ -871,6 +875,7 @@ class NoStageTests(unittest.TestCase):
                 with self.subTest(base):
                     self.assertEqual(len({self.queue.submit(base=base, **send)["job_id"] for _ in range(2)}), count)
 
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
     def test_a_different_automatic_choice_is_still_the_same_request(self):
         jobs = []
         for chosen in ("gpt-5", "gpt-5-other"):
@@ -883,6 +888,7 @@ class NoStageTests(unittest.TestCase):
         self.assertEqual(jobs[1]["job_id"], jobs[0]["job_id"])
         self.assertNotEqual(self.build(model="gpt-5")["job_id"], jobs[0]["job_id"])
 
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
     def test_a_different_start_or_option_is_another_job(self):
         first = self.build()
         self.assertNotEqual(self.build(target_branch="other")["job_id"], first["job_id"])
@@ -913,6 +919,7 @@ class NoStageTests(unittest.TestCase):
         self.capacity(True)
         self.assertNotEqual(self.build()["job_id"], job["job_id"])
 
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
     def test_two_gemini_builds_without_a_stage_do_not_block_each_other(self):
         self.queue._resolver_state_root = str(self.root / "state")
         send = {"caller": "claude", "provider": "gemini", "repo": str(self.repo), "brief": str(self.brief),
@@ -956,6 +963,7 @@ class NoStageTests(unittest.TestCase):
             status = self.queue.status(first["job_id"])
             self.assertEqual((status["state"], status["error_detail"]), ("failed", "queued_job_expired"))
 
+    @unittest.skipIf(os.name == "nt", "Windows jobs have no pinned source")
     def test_a_waiting_job_that_can_no_longer_start_is_not_the_answer_to_a_new_request(self):
         first = self.build()["job_id"]
         self.assertEqual(self.build()["job_id"], first)
