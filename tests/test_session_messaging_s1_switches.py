@@ -71,6 +71,19 @@ class SwitchTests(unittest.TestCase):
             switches.set_global(True, 'approved')
             self.assertFalse(switches.is_enabled('inside'))
 
+    def test_off_during_the_folder_rule_counts(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'db'
+            switches = Switches(path, Audit(path), approval_verifier=lambda ref: True)
+            for off in (lambda: switches.set_global(False), lambda: switches.set_session('s', False)):
+                switches.set_global(True, 'approved')
+                switches.set_session('s', True, 'approved')
+                for ruling in (True, None):
+                    switches.folder_rule = lambda session: ruling
+                    self.assertTrue(switches.is_enabled('s'))
+                switches.folder_rule = lambda session: (off(), True)[1]
+                self.assertFalse(switches.is_enabled('s'))
+
     def test_only_an_opted_in_claude_session_inside_an_allowed_folder(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve()
