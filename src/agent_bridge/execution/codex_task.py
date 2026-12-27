@@ -547,6 +547,15 @@ def _ignored_files(tree:Path,env)->list[bytes]:
     if r.returncode: raise TaskError("git prerequisite failed")
     return [raw for raw in r.stdout.split(b"\0") if raw]
 
+def _leftovers(tree:Path,env)->list[bytes]:
+    """The ignored files for a receipt to name. Not being able to list them,
+    such as when there are far too many, never costs the finished work."""
+    try:
+        _drop_caches(tree,env)
+        return _ignored_files(tree,env)
+    except TaskError:
+        return [b"(the ignored files could not be listed)"]
+
 def _ignored_artifact_paths(files:list[bytes],env,skip=frozenset(),redact=runner.redact_child_output)->list[str]:
     """Return a bounded, private-receipt-safe list of these ignored paths.
 
@@ -574,10 +583,11 @@ def _patch(tree:Path,base:str,env,receipt:dict[str,Any]|None=None):
     Those are usually build leftovers, so they never cost the finished work.
     The receipt names them, in case one was meant to be part of it. Without a
     receipt they refuse the job: a replayed patch must not lean on them."""
-    _drop_caches(tree,env)
-    ignored=_ignored_artifact_paths(_ignored_files(tree,env),env)
-    if ignored and receipt is None: raise TaskError("Codex produced ignored untracked files")
-    if receipt is not None:
+    if receipt is None:
+        _drop_caches(tree,env)
+        if _ignored_files(tree,env): raise TaskError("Codex produced ignored untracked files")
+    else:
+        ignored=_ignored_artifact_paths(_leftovers(tree,env),env)
         receipt.pop("ignored_artifact_paths",None)
         if ignored: receipt["ignored_artifact_paths"]=ignored
     add=_run(_git_argv("add","-N","--","."),cwd=tree,env=env,timeout=30)
@@ -959,7 +969,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
             _git(gen,"read-tree",base_sha,env=snapshot_env)
             try: diff=_patch(gen,base_sha,snapshot_env,receipt)
             except NoPatchError: diff=b""
-            previous_ignored=_ignored_files(gen,snapshot_env)
+            previous_ignored=_leftovers(gen,snapshot_env)
             previous_patch=diff
             digest=hashlib.sha256(diff).digest()
             flat_rounds=flat_rounds+1 if digest==previous_hash else 0
@@ -977,8 +987,8 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
             elif (gen/".git").read_bytes()!=marker: raise TaskError("Codex altered git metadata")
             if not timed_out_patch: raise NoPatchError("provider reported success but produced no patch")
             # The cut-off round's leftovers go with the worktree too, so name them.
-            _drop_caches(gen,env)
-            left_out=_ignored_artifact_paths(list(dict.fromkeys(previous_ignored+_ignored_files(gen,env))),env)
+            # The saved patch's own index knows which files are in that patch.
+            left_out=_ignored_artifact_paths(list(dict.fromkeys(previous_ignored+_leftovers(gen,snapshot_env))),env)
             if left_out: receipt["ignored_artifact_paths"]=left_out
         patch=timed_out_patch if timed_out_patch is not None else _patch(gen,base_sha,env,receipt); pp=job/"changes.patch"; pp.write_bytes(patch); os.chmod(pp,0o600)
         _remove(repo,gen,env,cleanup_timeout,git_dir=pinned_git_dir if manifest is not None else None)

@@ -497,16 +497,27 @@ def _ignored_files(tree:Path,env)->list[bytes]:
     if r.returncode: raise TaskError("git prerequisite failed")
     return [raw for raw in r.stdout.split(b"\0") if raw]
 
+def _leftovers(tree:Path,env)->list[bytes]:
+    """The ignored files for a receipt to name. Not being able to list them,
+    such as when there are far too many, never costs the finished work."""
+    try:
+        _drop_caches(tree,env)
+        return _ignored_files(tree,env)
+    except TaskError:
+        return [b"(the ignored files could not be listed)"]
+
 def _patch(tree:Path,base:str,env,receipt:dict[str,Any]|None=None,redact=runner.redact_child_output):
     """The work as a patch. Git leaves files it ignores out of it.
 
     With a receipt, it names those files and the finished work is kept.
     Without one, they refuse the job, as Aider and the replayed patch need."""
-    _drop_caches(tree,env)
-    from agent_bridge.execution.codex_task import _ignored_artifact_paths
-    ignored=_ignored_artifact_paths(_ignored_files(tree,env),env,redact=redact)
-    if ignored and receipt is None: raise TaskError("Claude produced ignored untracked files")
-    if ignored: receipt["ignored_artifact_paths"]=ignored
+    if receipt is None:
+        _drop_caches(tree,env)
+        if _ignored_files(tree,env): raise TaskError("Claude produced ignored untracked files")
+    else:
+        from agent_bridge.execution.codex_task import _ignored_artifact_paths
+        ignored=_ignored_artifact_paths(_leftovers(tree,env),env,redact=redact)
+        if ignored: receipt["ignored_artifact_paths"]=ignored
     add=_run(_git_argv("add","-N","--","."),cwd=tree,env=env,timeout=30)
     if add.returncode: raise TaskError("could not stage intent-to-add entries")
     r=_run(_git_argv("diff","--binary","--no-ext-diff","--no-textconv",base),cwd=tree,env=env,timeout=60)

@@ -1746,7 +1746,7 @@ class GeminiContinuationTests(unittest.TestCase):
         requires_confinement(self)
 
     def run_scenario(self, expression, limit=6, timeout=60, expire=False, behavior=None,
-                     classification="synthetic", queue_id=None, task_parent=None, leftovers=()):
+                     classification="synthetic", queue_id=None, task_parent=None, leftovers=(), then_ignored=""):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo, base = _init_repo(root)
@@ -1761,6 +1761,14 @@ class GeminiContinuationTests(unittest.TestCase):
             script = FAKE_AGY_SCRIPT.replace("__LOG_PATH__", str(log))
             script = script.replace('workspace_line = message.splitlines()[0]', 'workspace_line = "Current execution worktree: " + os.path.realpath(os.getcwd())')
             script = script.replace('"response": "Edited app.py successfully.\\nBRIDGE-STATUS: complete",', '"response": ' + expression + ',')
+            if then_ignored:  # The first round adds this file, the next one an ignore rule for it.
+                script = script.replace('if conv_id:\n    content =', f"""for name in [".gitignore" if conv_id else {then_ignored!r}]:
+    path = os.path.join(current_worktree, name)
+    assert _run_pretool("write_file", {{"Path": path}}).get("decision") == "allow"
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write({then_ignored!r} + "\\n")
+if conv_id:
+    content =""", 1)
             agy = root / "fake-agy"
             agy.write_text(script)
             agy.chmod(0o700)
@@ -1946,6 +1954,12 @@ class GeminiContinuationTests(unittest.TestCase):
                                                          leftovers=("app.map", "made-up-key.map"))
                     self.assertEqual(receipt["ignored_artifact_paths"],
                                      ["app.map", "[redacted].map"] + (["late.map"] if behavior else []))
+
+    def test_a_file_in_the_kept_patch_is_not_named_as_left_out(self):
+        receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'", behavior="print_timeout",
+                                             then_ignored="build.out")
+        self.assertEqual((receipt["stop_reason"], receipt["modified_paths"]), ("timeout", ["app.py", "build.out"]))
+        self.assertNotIn("ignored_artifact_paths", receipt)
 
     def test_a_credential_in_a_file_name_stays_out_of_every_failure(self):
         with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "made-up-key"}):
