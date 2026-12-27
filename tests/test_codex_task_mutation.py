@@ -136,14 +136,19 @@ class PatchTests(unittest.TestCase):
              mock.patch.object(task, "_run", side_effect=[ignored, add, diff]):
             self.assertEqual(task._patch(SYNTHETIC_ROOT / "tree", "HEAD", {}), b"synthetic diff")
 
-    def test_unexpected_ignored_file_refuses_with_bounded_relative_path(self):
-        ignored = b"generated/unexpected.cache\0"
-        listing = SimpleNamespace(returncode=0, stdout=ignored)
+    def test_a_later_round_without_leftovers_clears_the_earlier_list(self):
+        def result(stdout):
+            return SimpleNamespace(returncode=0, stdout=stdout)
+
+        receipt = {}
         with mock.patch.object(task, "_drop_caches"), \
-             mock.patch.object(task, "_run", return_value=listing):
-            with self.assertRaises(task.TaskError) as caught:
-                task._patch(SYNTHETIC_ROOT / "tree", "HEAD", {})
-        self.assertEqual(caught.exception.ignored_artifact_paths, ["generated/unexpected.cache"])
+             mock.patch.object(task, "_run", side_effect=[
+                 result(b"generated/unexpected.cache\0"), result(b""), result(b"one"),
+                 result(b""), result(b""), result(b"two")]):
+            self.assertEqual(task._patch(SYNTHETIC_ROOT / "tree", "HEAD", {}, receipt), b"one")
+            self.assertEqual(receipt, {"ignored_artifact_paths": ["generated/unexpected.cache"]})
+            self.assertEqual(task._patch(SYNTHETIC_ROOT / "tree", "HEAD", {}, receipt), b"two")
+        self.assertEqual(receipt, {})
 
     def test_ignored_path_list_is_bounded(self):
         entries = [f"cache-{number}".encode() for number in range(task.MAX_IGNORED_ARTIFACT_PATHS + 1)]

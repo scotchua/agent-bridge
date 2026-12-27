@@ -1061,6 +1061,10 @@ def _harness_summary(stdout: bytes, *, expected_binding: object = None) -> dict[
                 return _unreadable("receipt_verification_invalid")
             verification["verification"] = [{"argv": command, "returncode": row["returncode"]}
                                               for command, row in zip(commands, rows)]
+        # Files git ignores are not in the patch. Say so next to it.
+        names = parsed.get("ignored_artifact_paths")
+        left_out = [text for name in (names[:20] if isinstance(names, list) else [])
+                    if (text := _clean_diagnostic(name))]
         raw_sid = _valid_gemini_session_id(parsed.get("gemini_session_id"))
         if raw_sid is None and isinstance(parsed.get("response_metadata"), Mapping):
             raw_sid = _valid_gemini_session_id(parsed["response_metadata"].get("session_id"))
@@ -1076,6 +1080,7 @@ def _harness_summary(stdout: bytes, *, expected_binding: object = None) -> dict[
                                               "verified": verified}
         return {"harness_ok": parsed.get("ok") is True and status == HARNESS_COMPLETE,
                 "harness_status": status, "harness_verdict": "read", **diagnostics,
+                **({"files_left_out_of_patch": left_out} if left_out else {}),
                 **review_receipt, **patch_info, **verification, **session_info}
     return _unreadable("receipt_absent")
 

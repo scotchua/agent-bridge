@@ -445,16 +445,21 @@ class ClaudeTaskTests(unittest.TestCase):
                      classification="synthetic", model="fake", effort="low",
                      verify_argv=[["git", "diff", "--check"]])
 
-    def test_refuses_ignored_untracked_model_output(self):
+    def test_leftover_ignored_file_is_named_and_the_work_is_kept(self):
+        requires_confinement(self)
         (self.repo / ".gitignore").write_text("ignored.tmp\n")
         subprocess.run(["git", "add", ".gitignore"], cwd=self.repo, check=True)
         subprocess.run(["git", "commit", "-qm", "ignore fixture"], cwd=self.repo, check=True)
         self.fake.write_text("#!/bin/sh\ncase \"$*\" in *\"--version\"*) echo fake; exit;; *\"auth status\"*) printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"team\"}\\n'; exit;; esac\nprintf hidden > ignored.tmp\nprintf 'after\\n' > value.txt\nprintf '{\"result\":\"done\",\"is_error\":false}\\n'\n")
-        with self.assertRaises(TaskError):
-            run_task(brief=self.brief, repo=self.repo, task_root=self.root / "tasks",
-                     claude_bin=self.fake, claude_config_dir=self.store,
-                     classification="synthetic", model="fake", effort="low",
-                     verify_argv=[["git", "diff", "--check"]])
+        result = run_task(brief=self.brief, repo=self.repo, task_root=self.root / "tasks",
+                          claude_bin=self.fake, claude_config_dir=self.store,
+                          classification="synthetic", model="fake", effort="low",
+                          verify_argv=[["git", "diff", "--check"]])
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["ignored_artifact_paths"], ["ignored.tmp"])
+        patch = Path(result["patch"]).read_text()
+        self.assertIn("value.txt", patch)
+        self.assertNotIn("ignored.tmp", patch)
 
 
 

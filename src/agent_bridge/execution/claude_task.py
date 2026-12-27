@@ -474,10 +474,10 @@ def _drop_caches(tree:Path,env)->None:
     `git ls-files --others --ignored` names only untracked files, so nothing
     git tracks is ever touched; its NUL-delimited output is read as exact
     bytes (never stripped). Each file must match a generated-artifact shape;
-    anything else in a cache directory stays and still refuses the job.
+    anything else in a cache directory stays and is reported by _patch.
     Removal goes through no-follow directory handles, and only regular files
-    are unlinked. Platforms without dir_fd support skip cleanup, leaving the
-    unchanged refusal in force."""
+    are unlinked. Platforms without dir_fd support skip cleanup, leaving
+    the files for _patch to report."""
     if (not hasattr(os,"O_NOFOLLOW") or os.unlink not in os.supports_dir_fd
             or os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd
             or os.stat not in os.supports_follow_symlinks): return
@@ -491,10 +491,16 @@ def _drop_caches(tree:Path,env)->None:
         try: _unlink_beneath(tree,rel)
         except OSError: continue
 
-def _patch(tree:Path,base:str,env):
+def _patch(tree:Path,base:str,env,receipt:dict[str,Any]|None=None):
+    """The work as a patch. Git leaves files it ignores out of it.
+
+    With a receipt, it names those files and the finished work is kept.
+    Without one, they refuse the job, as Aider and the replayed patch need."""
     _drop_caches(tree,env)
-    ignored=_git(tree,"ls-files","--others","--ignored","--exclude-standard",env=env)
-    if ignored: raise TaskError("Claude produced ignored untracked files")
+    from agent_bridge.execution.codex_task import _ignored_artifact_paths
+    ignored=_ignored_artifact_paths(tree,env)
+    if ignored and receipt is None: raise TaskError("Claude produced ignored untracked files")
+    if ignored: receipt["ignored_artifact_paths"]=ignored
     add=_run(_git_argv("add","-N","--","."),cwd=tree,env=env,timeout=30)
     if add.returncode: raise TaskError("could not stage intent-to-add entries")
     r=_run(_git_argv("diff","--binary","--no-ext-diff","--no-textconv",base),cwd=tree,env=env,timeout=60)
@@ -840,7 +846,7 @@ def run_task(*,brief:Path,repo:Path,task_root:Path,claude_bin:Path,claude_config
             _worktree_checkpoint(gen,pinned_git_dir,base_sha,"generation_worktree_before_patch",source_checks,env,
                                   marker_bytes=marker)
         elif (gen/".git").read_bytes()!=marker: raise TaskError("Claude altered git metadata")
-        patch=runner.redact_child_output(_patch(gen,base_sha,env),env)
+        patch=runner.redact_child_output(_patch(gen,base_sha,env,receipt),env)
         pp=job/"changes.patch"; pp.write_bytes(patch); os.chmod(pp,0o600)
         _remove(repo,gen,env,cleanup_timeout,git_dir=pinned_git_dir if manifest is not None else None)
         if manifest is not None:

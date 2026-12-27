@@ -1103,7 +1103,7 @@ def run_task(
         receipt["modified_paths"] = _verify_modified_paths(gen, gate_log, gate_nonce, env)
         if timed_out_patch is not None:
             receipt["modified_paths"] = previous_paths
-        patch = _redact_output(timed_out_patch if timed_out_patch is not None else claude_task._patch(gen, base_sha, env), env)
+        patch = _redact_output(timed_out_patch if timed_out_patch is not None else claude_task._patch(gen, base_sha, env, receipt), env)
         if patch and gate_count == 0:
             raise TaskError("Gemini PreToolUse gate recorded zero invocations for edited worktree")
         pp = job / "changes.patch"
