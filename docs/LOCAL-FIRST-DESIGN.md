@@ -367,7 +367,8 @@ orchestration MCP server is connected: its executor is a background thread
 of that server (`orchestration/server.py`). A client that has the hook but no
 orchestration connection would be denied the read, submit the digest, and
 wait forever for a job nothing will run. Reading the service's own heartbeat
-file, written on every `once()`, is the honest test, and it costs one `stat`.
+file is the honest test, and it costs one `stat`. A finished job writes it at
+once; idle services share it and refresh it about every 20 seconds.
 
 `resource_deferred` is read from the same heartbeat rather than sampled
 fresh, so it may be up to `executor_liveness_seconds` old. That is stated in

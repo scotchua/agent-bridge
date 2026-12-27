@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -14,7 +15,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from agent_bridge.localq.runtime import (MIN_MEMORY_FREE_PERCENT, MacSampler,
                                          system_runner,
                                          foundation_thermal_state, thermal_level_name)
-from agent_bridge.localq.service import Service
+from agent_bridge.localq.service import IDLE_REFRESH_SECONDS, Service
+from agent_bridge.orchestration.autoroute import LocalFirstConfig
 from agent_bridge.localq.spool import ResourceSnapshot
 from agent_bridge.localq import worker_child
 
@@ -217,6 +219,86 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(first["backend_id"], "private_worker")
             self.assertEqual(restarted["queue"]["state"], "local_queue")
             self.assertEqual(saved["sampler"], {"fixture": True})
+
+    def _idle_services(self, temporary, *backend_ids):
+        root = Path(temporary) / "spool"
+        worker, state = Path(temporary) / "worker.py", Path(temporary) / "worker-state"
+        worker.write_text("# fixture", encoding="utf-8")
+        state.mkdir()
+        samples = []
+
+        class Sampler:
+            last_details = {}
+
+            def sample(self):
+                samples.append(1)
+                return ResourceSnapshot(time.time(), "normal", "normal", True, 100.0)
+
+        return samples, [Service(str(root), str(worker), str(state), sampler=Sampler(),
+                                 backend_id=backend_id) for backend_id in backend_ids]
+
+    def test_idle_services_sharing_a_queue_share_one_sample(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            samples, services = self._idle_services(temporary, *["same"] * 16)
+            for _ in range(3):
+                for instance in services:
+                    self.assertIsNone(instance.once()["last_result"])
+            self.assertEqual(len(samples), 1)
+            saved = json.loads(services[0].state_path.read_text(encoding="utf-8"))
+            with patch("agent_bridge.localq.service.time.time",
+                       return_value=saved["updated_at"] + IDLE_REFRESH_SECONDS):
+                services[1].once()
+            self.assertEqual(len(samples), 2)
+
+    @unittest.skipIf(os.name == "nt", "the sampling turn uses flock")
+    def test_only_one_idle_service_samples_at_a_time(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            samples, (first, second) = self._idle_services(temporary, "same", "same")
+            with first._sampling_turn() as mine:
+                self.assertTrue(mine)
+                self.assertIsNone(second.once()["last_result"])
+            self.assertEqual(samples, [])
+            second.once()
+            self.assertEqual(len(samples), 1)
+
+    def test_idle_refresh_stays_well_inside_the_liveness_limit(self):
+        self.assertLess(IDLE_REFRESH_SECONDS, LocalFirstConfig().executor_liveness_seconds / 2)
+
+    def test_services_that_disagree_do_not_sample_on_every_pass(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            samples, services = self._idle_services(temporary, "old", "new")
+            for _ in range(5):
+                for instance in services:
+                    instance.once()
+            self.assertEqual(len(samples), 2)
+
+    def test_a_hold_that_changes_back_is_published(self):
+        for first_sees_the_change in (True, False):
+            with self.subTest(first_sees_the_change=first_sees_the_change), \
+                    tempfile.TemporaryDirectory() as temporary:
+                _, (first, second) = self._idle_services(temporary, "same", "same")
+                first.once("gemma_model")
+                second.once()
+                if first_sees_the_change:
+                    first.once()
+                first.once("gemma_model")
+                saved = json.loads(first.state_path.read_text(encoding="utf-8"))
+                self.assertEqual((saved["queue"]["dependency_hold"] or {}).get("dependency"),
+                                 "gemma_model")
+
+    def test_a_new_hold_or_a_loop_error_is_published_at_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            samples, (instance,) = self._idle_services(temporary, "same")
+            instance.once()
+            instance.once("gemma_model")
+            saved = json.loads(instance.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["queue"]["dependency_hold"]["dependency"], "gemma_model")
+            instance.record_loop_error()
+            instance.once("gemma_model")
+            saved = json.loads(instance.state_path.read_text(encoding="utf-8"))
+            self.assertIn("queue", saved)
+            self.assertEqual(saved["loop_error"]["code"], "local_worker_loop_error")
+            self.assertEqual(len(samples), 3)
 
     def test_service_persists_only_fixed_loop_error_diagnostic(self):
         with tempfile.TemporaryDirectory() as temporary:

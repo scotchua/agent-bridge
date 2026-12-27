@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -10,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Iterator
 
 from .runtime import MacSampler
 from .spool import CLIENT_ONLY_DEPENDENCIES, Backend, LocalQueue, QueueCaps, SubprocessBackend
@@ -18,6 +19,11 @@ from . import worker_child
 
 
 LOOP_ERROR_CODE = "local_worker_loop_error"
+
+#: How long an idle service trusts the last shared state before it samples the
+#: machine again. Every open session runs one of these loops over one queue
+#: root, and a sample starts several system commands, so idle loops share it.
+IDLE_REFRESH_SECONDS = 20.0
 
 
 def atomic_state(path: Path, value: dict) -> None:
@@ -65,6 +71,7 @@ class Service:
                                 state_root=state_root)
         self.state_path = self.root / "runtime-state.json"
         self._last_loop_error = self._load_last_loop_error()
+        self._last_state: dict | None = None
 
     def _load_last_loop_error(self) -> dict[str, float | str] | None:
         """Retain only the fixed loop diagnostic from a prior service process."""
@@ -84,6 +91,7 @@ class Service:
         """Persist a fixed, content-free worker-loop failure diagnostic."""
         recorded_at = time.time()
         self._last_loop_error = {"code": LOOP_ERROR_CODE, "recorded_at": recorded_at}
+        self._last_state = None
         atomic_state(self.state_path, {"version": 1, "updated_at": recorded_at,
                                        "backend_id": self.backend_id, "last_result": None,
                                        "loop_error": self._last_loop_error})
@@ -132,14 +140,70 @@ class Service:
         result = None
         if hold is None or client_only:
             result = self.queue.run_once("localq-service", skip_client_derived=client_only)
+        held = {"dependency": hold, "client_derived_only": client_only} if hold else None
+        if result is not None:
+            return self._publish(result, held)
+        recent = self._recent_state(held)
+        if recent is None:
+            with self._sampling_turn() as mine:
+                # Another service may have published while this one waited to look.
+                recent = self._recent_state(held) if mine else {
+                    "version": 1, "backend_id": self.backend_id}
+                if recent is None:
+                    return self._publish(None, held)
+        return {**recent, "last_result": None}
+
+    @contextlib.contextmanager
+    def _sampling_turn(self) -> Iterator[bool]:
+        """Whether this idle service may sample now. One at a time per queue root."""
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover - supported POSIX deployments use flock
+            yield True
+            return
+        fd = os.open(self.root, os.O_RDONLY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+            else:
+                yield True
+        finally:
+            os.close(fd)
+
+    def _publish(self, result: dict | None, held: dict | None) -> dict:
         state = {"version": 1, "updated_at": time.time(), "backend_id": self.backend_id,
                  "last_result": result,
-                 "queue": {**self.queue.state_report(), "dependency_hold": (
-                     {"dependency": hold, "client_derived_only": client_only} if hold else None)},
+                 "queue": {**self.queue.state_report(), "dependency_hold": held},
                  "sampler": getattr(self.sampler, "last_details", {}),
                  "loop_error": self._last_loop_error}
         atomic_state(self.state_path, state)
+        self._last_state = state
         return state
+
+    def _recent_state(self, held: dict | None) -> dict | None:
+        """The state an idle pass can keep, or None when it is time to sample.
+
+        That is the shared one. When a service with another backend wrote it
+        (sessions started before and after a configuration change), it is this
+        process's own, or the two would sample on every pass to correct each
+        other.
+        """
+        try:
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(state, dict) and state.get("backend_id") != self.backend_id:
+            state = self._last_state
+        if not isinstance(state, dict):
+            return None
+        queue, updated_at = state.get("queue"), state.get("updated_at")
+        if (isinstance(queue, dict) and queue.get("dependency_hold") == held
+                and isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool)
+                and 0 <= time.time() - updated_at < IDLE_REFRESH_SECONDS):
+            return state
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
