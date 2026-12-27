@@ -1080,12 +1080,11 @@ def run_task(
                 break
             if not session_id:
                 raise TaskError("Gemini did not report a session id")
-            claude_task._drop_caches(gen, env)
             snapshot_env = {**env, "GIT_INDEX_FILE": str(job / "snapshot-index")}
             claude_task._git(gen, "read-tree", base_sha, env=snapshot_env)
             previous_patch, previous_paths = b"", round_paths
             harness_files = _guard_paths(gen, guard_state)
-            previous_ignored = [raw for raw in claude_task._ignored_files(gen, env)
+            previous_ignored = [raw for raw in claude_task._leftovers(gen, env)
                                 if os.fsdecode(raw) not in harness_files]
             if round_paths:
                 pathspecs = [":(literal)" + path for path in round_paths]
@@ -1124,9 +1123,10 @@ def run_task(
         if timed_out_patch is not None:
             receipt["modified_paths"] = previous_paths
             # The cut-off round's leftovers go with the worktree too, so name them.
-            claude_task._drop_caches(gen, env)
+            # The saved patch's own index knows which files are in that patch.
+            late = claude_task._leftovers(gen, snapshot_env)
             left_out = codex_task._ignored_artifact_paths(
-                list(dict.fromkeys(previous_ignored + claude_task._ignored_files(gen, env))), env, redact=_redact_output)
+                list(dict.fromkeys(previous_ignored + late)), env, redact=_redact_output)
             if left_out:
                 receipt["ignored_artifact_paths"] = left_out
         patch = _redact_output(timed_out_patch if timed_out_patch is not None else claude_task._patch(gen, base_sha, env, receipt, _redact_output), env)

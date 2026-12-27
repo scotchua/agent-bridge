@@ -134,7 +134,20 @@ class CacheDropTests(unittest.TestCase):
         for lane in LANES:
             with self.subTest(lane=lane.__name__), mock.patch.object(lane, "_drop_caches"), \
                     self.assertRaises(lane.TaskError):
-                lane._patch(self.tree / "pkg" / "..", self.base, {**lane._env(), "GIT_DIR": "/nowhere"}, {})
+                lane._patch(self.tree / "pkg" / "..", self.base, {**lane._env(), "GIT_DIR": "/nowhere"})
+
+    def test_leftovers_that_cannot_be_listed_never_cost_the_work(self):
+        for lane in LANES:
+            for step in ("_drop_caches", "_ignored_files"):
+                with self.subTest(lane=lane.__name__, step=step), \
+                        mock.patch.object(lane, step, side_effect=lane.TaskError("command output exceeded")):
+                    (self.tree / "pkg" / "mod.py").write_text("x = 5\n")
+                    receipt = {}
+                    self.assertIn(b"x = 5", lane._patch(self.tree, self.base, lane._env(), receipt))
+                    self.assertEqual(receipt["ignored_artifact_paths"], ["(the ignored files could not be listed)"])
+                    with self.assertRaises(lane.TaskError):  # A replayed patch is still checked.
+                        lane._patch(self.tree, self.base, lane._env())
+                self._reset()
 
     def test_unexpected_content_hidden_in_a_cache_directory_is_named(self):
         for lane in LANES:
