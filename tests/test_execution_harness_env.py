@@ -126,8 +126,9 @@ class CacheDropTests(unittest.TestCase):
     def test_without_a_receipt_to_name_them_ignored_files_still_refuse(self):
         (self.tree / "pkg" / "mod.py").write_text("x = 3\n")
         (self.tree / "secret.env").write_text("hidden\n")
-        with self.assertRaises(claude_task.TaskError):
-            claude_task._patch(self.tree, self.base, claude_task._env())
+        for lane in LANES:
+            with self.subTest(lane=lane.__name__), self.assertRaises(lane.TaskError):
+                lane._patch(self.tree, self.base, lane._env())
 
     def test_unexpected_content_hidden_in_a_cache_directory_is_named(self):
         for lane in LANES:
