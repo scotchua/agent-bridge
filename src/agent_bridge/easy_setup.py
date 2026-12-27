@@ -153,16 +153,18 @@ def use_this_folder(record: dict[str, Any], ask: Callable[[str], str]) -> None:
         raise Stop("Nothing was changed.")
 
 
-def turn_off_gemini(home: str, record: dict[str, Any]) -> dict[str, Any]:
-    """Make a no hold at once, whatever happens in the rest of setup. Returns the notes that go with it."""
-    path = config.local_config_path()
+def turn_off_gemini(home: str, record: dict[str, Any], folder: str | None = None) -> dict[str, Any]:
+    """Make a no hold at once, whatever happens in the rest of setup. Returns the notes that go with it.
+
+    When another folder is still the one in use, the no is written there."""
+    path = config.local_config_path(folder)
     overlay = store.read_json(path)
     overlay["peers"] = {**overlay.get("peers", {}), "gemini": {"enabled": False}}
     planned = onboard.settings_bytes(overlay)
     record = {**record, "answers": {**record["answers"], "gemini": {"enabled": False}}}
     # Both fingerprints first, so a window closed in between can still be continued.
     new = hashlib.sha256(planned).hexdigest()
-    save_record(home, {**record, "settings": [sha for sha in (settings_now(), new) if sha]})
+    save_record(home, {**record, "settings": [sha for sha in (settings_now(folder), new) if sha]})
     store.atomic_write_bytes(path, planned)
     record = {**record, "settings": [new]}
     save_record(home, record)
@@ -349,8 +351,8 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     gemini = wants_gemini(record, ask)
     if gemini:
         refuse_other_gemini_entry(home, first_time=not record.get("settings"), earlier=earlier)
-    elif gemini is False and already_on and not moved and config.load().peer_enabled("gemini"):
-        record = turn_off_gemini(home, record)
+    elif gemini is False and already_on and config.load(config.local_config_path(moved)).peer_enabled("gemini"):
+        record = turn_off_gemini(home, record, moved)
     peers = onboard.chosen_peers({"gemini": {"enabled": bool(gemini)}})
     install_missing(peers, ask, run)
     codex_home = os.path.expanduser(str(config.load().peer("codex").get("codex_home", "~/.agent-bridge/codex-home")))
@@ -360,6 +362,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     if not already_on:
         record = {**record, "answers": answers}
         save_record(home, record)
+    before = settings_now()
     onboard.stage(answers, candidate_path, home=home)
     # Each set of settings keeps its own result, so trying another one never costs the first its pass.
     fingerprint = config.effective_config_sha256(config.load_effective(candidate_path).raw)
@@ -369,7 +372,9 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     live_check(candidate_path, results_path, already_on, ask, run)
     planned = onboard.settings_bytes(setup_cmd.candidate_overlay(config.load_effective(candidate_path)))
     notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
-    before = settings_now()
+    if settings_now() != before:
+        raise Stop("The bridge's settings changed while setup was running, so nothing was changed now. "
+                   "Run this again.")
     # Written first, with both fingerprints, so a window closed halfway can still be continued.
     unfinished = {"earlier_python": earlier.python, "earlier_folder": earlier.folder}
     save_record(home, {**notes, **{key: value for key, value in unfinished.items() if value}, "settings": [

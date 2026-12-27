@@ -147,6 +147,19 @@ class Computer:
                 for path in Path(self.home).rglob("*") if path.is_file()}
 
 
+@contextlib.contextmanager
+def newer_copy(pc):
+    """A download in a folder of its own, with no settings yet."""
+    with tempfile.TemporaryDirectory() as other:
+        other = os.path.realpath(other)
+        Path(other, "setup_bridge.py").write_text("")
+        first, settings = config.REPO_ROOT, os.path.join(other, "local.json")
+        with mock.patch.object(config, "REPO_ROOT", other), mock.patch.object(
+                config, "local_config_path",
+                side_effect=lambda folder=None: pc.local if folder == first else settings):
+            yield other
+
+
 class FirstRunTests(unittest.TestCase):
     def test_new_windows_pc_goes_from_nothing_to_on_by_pressing_enter(self):
         pc = Computer(self, programs=(), signed=(), windows=True)
@@ -568,17 +581,8 @@ class SecondRunTests(unittest.TestCase):
         self.pc.check_passes = True
         self.assertIn("Done.", self.pc.go())
 
-    @contextlib.contextmanager
     def newer_copy(self):
-        """A download in a folder of its own, with no settings yet."""
-        with tempfile.TemporaryDirectory() as other:
-            other = os.path.realpath(other)
-            Path(other, "setup_bridge.py").write_text("")
-            first, settings = config.REPO_ROOT, os.path.join(other, "local.json")
-            with mock.patch.object(config, "REPO_ROOT", other), mock.patch.object(
-                    config, "local_config_path",
-                    side_effect=lambda folder=None: self.pc.local if folder == first else settings):
-                yield other
+        return newer_copy(self.pc)
 
     def folders(self):
         servers = [self.pc.codex_settings()["mcp_servers"], json.loads(self.app_lists()[1].read_text())["mcpServers"]]
@@ -627,6 +631,20 @@ class SecondRunTests(unittest.TestCase):
             self.assertEqual(self.folders(), {REPO})
         self.pc.version, self.pc.check_passes = "1.0", True
         self.assertIn("Done.", self.pc.go())
+
+    def test_settings_saved_during_the_live_check_are_kept(self):
+        self.pc.version = "2.0"
+        real = easy_setup.live_check
+
+        def check(*args):
+            real(*args)
+            Path(config.local_config_path()).write_text('{"mine": 1}')
+
+        with self.newer_copy(), mock.patch.object(easy_setup, "live_check", check):
+            with self.assertRaisesRegex(easy_setup.Stop, "changed while setup was running"):
+                self.pc.go()
+            self.assertEqual(Path(config.local_config_path()).read_text(), '{"mine": 1}')
+            self.assertEqual(self.folders(), {REPO})
 
     def test_a_newer_copy_after_removing_the_first_one(self):
         self.assertEqual(self.remove("--apply")[0], 0)
@@ -774,6 +792,19 @@ class GeminiTests(unittest.TestCase):
         pc.go("n", "y")
         self.assertEqual(pc.settings()["peers"]["gemini"]["allowed_source_classifications"],
                          ["public", "synthetic"])
+
+    def test_a_no_while_changing_folders_holds_in_the_first_one_too(self):
+        pc = with_gemini(self)
+        pc.go()
+        pc.version, pc.check_passes, pc.gemini_reply = "2.0", False, "n"
+        with newer_copy(pc):
+            with self.assertRaisesRegex(easy_setup.Stop, "earlier setup is still on"):
+                pc.go()
+            self.assertIsNotNone(config.load(pc.local).refuses_caller("gemini"))
+            pc.check_passes, pc.gemini_reply = True, ""  # Enter keeps the no.
+            self.assertIn("Done.", pc.go())
+            self.assertIn("[y/N]", pc.gemini_asked[-1])
+            self.assertFalse(config.load(config.local_config_path()).peer_enabled("gemini"))
 
     def test_not_chosen_leaves_gemini_alone(self):
         pc = Computer(self)
