@@ -1749,10 +1749,15 @@ class GeminiContinuationTests(unittest.TestCase):
         requires_confinement(self)
 
     def run_scenario(self, expression, limit=6, timeout=60, expire=False, behavior=None,
-                     classification="synthetic", queue_id=None, task_parent=None):
+                     classification="synthetic", queue_id=None, task_parent=None, leftovers=()):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo, base = _init_repo(root)
+            if leftovers:
+                (repo / ".gitignore").write_text("*.map\n.gemini/\n.agents/\n")
+                _git(repo, "add", ".gitignore")
+                _git(repo, "commit", "-qm", "ignore")
+                base = _git(repo, "rev-parse", "HEAD")
             brief = root / "brief.md"
             brief.write_text("Update app.py")
             log = root / "calls.jsonl"
@@ -1779,6 +1784,9 @@ class GeminiContinuationTests(unittest.TestCase):
                     self.assertLessEqual(kwargs['timeout'] - print_timeout, 15)
                     app = kwargs['cwd'] / 'app.py'
                     original = app.read_bytes()
+                    for name in leftovers:
+                        (kwargs['cwd'] / name).parent.mkdir(exist_ok=True)
+                        (kwargs['cwd'] / name).write_text('left over')
                     if any(arg.startswith('--conversation=') for arg in argv):
                         if behavior == 'unedited_timeout':
                             raise gemini_task.TaskError('command timed out after 1s')
@@ -1931,10 +1939,18 @@ class GeminiContinuationTests(unittest.TestCase):
         receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'", behavior='reverted_print_timeout')
         self.assertEqual((receipt['stop_reason'], receipt['modified_paths']), ('timeout', ['app.py']))
 
-    def test_time_limit_receipt_names_the_files_the_kept_round_left_out(self):
-        with mock.patch.object(gemini_task.codex_task, "_ignored_artifact_paths", side_effect=[["app.map"], []]):
-            receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'", behavior='timeout')
-        self.assertEqual((receipt['stop_reason'], receipt['ignored_artifact_paths']), ('timeout', ['app.map']))
+    def test_ignored_files_are_named_without_the_harness_files_or_a_credential(self):
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "made-up-key"}):
+            for text, behavior in (("'BRIDGE-STATUS: complete'", None), ("'BRIDGE-STATUS: incomplete'", "timeout")):
+                with self.subTest(behavior=behavior):
+                    receipt, _, _, _ = self.run_scenario(text, behavior=behavior,
+                                                         leftovers=("app.map", "made-up-key.map"))
+                    self.assertEqual(receipt["ignored_artifact_paths"], ["app.map", "[redacted].map"])
+
+    def test_an_ignore_rule_does_not_hide_a_protected_file(self):
+        for text in ("'BRIDGE-STATUS: complete'", "'BRIDGE-STATUS: incomplete'"):
+            with self.subTest(text=text), self.assertRaisesRegex(gemini_task.TaskError, "protected workspace path"):
+                self.run_scenario(text, leftovers=(".gemini/settings.json",))
 
     def test_tool_time_limit_never_counts_as_a_finished_first_round(self):
         with self.assertRaisesRegex(gemini_task.TaskError, r'^command timed out after 60s$'):

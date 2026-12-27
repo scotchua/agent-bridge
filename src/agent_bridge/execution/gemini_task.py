@@ -622,6 +622,19 @@ def _modified_worktree_paths(gen: Path, env: dict[str, str]) -> list[str]:
     return paths
 
 
+def _guard_paths(gen: Path, guard_state: dict[str, object] | None) -> set[str]:
+    """The two files the harness itself keeps in the worktree while Gemini runs."""
+    return {str(Path(guard_state[key]).relative_to(gen)) for key in ("agent_path", "hooks_path")} if guard_state else set()
+
+
+def _refuse_protected(rel: str) -> None:
+    parts = [p for p in _norm_rel(rel).split("/") if p and p != "."]
+    if any(p == ".git" for p in parts):
+        raise TaskError(f"Gemini edited forbidden git path: {rel}")
+    if parts and parts[0] in gemini_exec_tool_gate.FORBIDDEN_WRITE_TOP_ENTRIES:
+        raise TaskError(f"Gemini edited protected workspace path: {rel}")
+
+
 def _verify_modified_paths(
     gen: Path,
     gate_log: Path,
@@ -629,7 +642,11 @@ def _verify_modified_paths(
     env: dict[str, str],
     guard_state: dict[str, object] | None = None,
 ) -> list[str]:
-    guards = {str(Path(guard_state[key]).relative_to(gen)) for key in ("agent_path", "hooks_path")} if guard_state else set()
+    guards = _guard_paths(gen, guard_state)
+    # An ignore rule must not hide a protected file from this check.
+    for raw in codex_task._ignored_files(gen, env):
+        if os.fsdecode(raw) not in guards:
+            _refuse_protected(os.fsdecode(raw))
     modified = [p for p in _modified_worktree_paths(gen, env) if p not in guards]
     if not modified:
         return []
@@ -649,11 +666,7 @@ def _verify_modified_paths(
                             allowed_deletes.add(_norm_rel(p))
     for rel in modified:
         norm = _norm_rel(rel)
-        parts = [p for p in norm.split("/") if p and p != "."]
-        if any(p == ".git" for p in parts):
-            raise TaskError(f"Gemini edited forbidden git path: {rel}")
-        if parts and parts[0] in gemini_exec_tool_gate.FORBIDDEN_WRITE_TOP_ENTRIES:
-            raise TaskError(f"Gemini edited protected workspace path: {rel}")
+        _refuse_protected(rel)
         # Recursive deletion logs the directory target, whereas git reports
         # each removed file. Only delete tools authorize descendant removals,
         # and only when that descendant is actually absent.
@@ -1069,7 +1082,7 @@ def run_task(
             snapshot_env = {**env, "GIT_INDEX_FILE": str(job / "snapshot-index")}
             claude_task._git(gen, "read-tree", base_sha, env=snapshot_env)
             previous_patch, previous_paths = b"", round_paths
-            previous_ignored = codex_task._ignored_artifact_paths(gen, env)
+            previous_ignored = codex_task._ignored_artifact_paths(gen, env, _guard_paths(gen, guard_state), _redact_output)
             if round_paths:
                 pathspecs = [":(literal)" + path for path in round_paths]
                 added = claude_task._run(claude_task._git_argv("add", "-N", "--", *pathspecs), cwd=gen, env=snapshot_env, timeout=30)
@@ -1106,9 +1119,10 @@ def run_task(
         receipt["modified_paths"] = _verify_modified_paths(gen, gate_log, gate_nonce, env)
         if timed_out_patch is not None:
             receipt["modified_paths"] = previous_paths
-            if previous_ignored:
-                receipt["ignored_artifact_paths"] = previous_ignored
         patch = _redact_output(timed_out_patch if timed_out_patch is not None else claude_task._patch(gen, base_sha, env, receipt), env)
+        ignored = previous_ignored if timed_out_patch is not None else codex_task._ignored_artifact_paths(gen, env, redact=_redact_output)
+        if ignored:
+            receipt["ignored_artifact_paths"] = ignored
         if patch and gate_count == 0:
             raise TaskError("Gemini PreToolUse gate recorded zero invocations for edited worktree")
         pp = job / "changes.patch"

@@ -542,18 +542,23 @@ def _drop_caches(tree:Path,env)->None:
         try: _unlink_beneath(tree,rel)
         except OSError: continue
 
-def _ignored_artifact_paths(tree:Path,env)->list[str]:
+def _ignored_files(tree:Path,env)->list[bytes]:
+    """Every untracked file git ignores here, as git's own exact bytes."""
+    r=_run(_git_argv("ls-files","-z","--others","--ignored","--exclude-standard"),cwd=tree,env=env,timeout=30)
+    if r.returncode: raise TaskError("git prerequisite failed")
+    return [raw for raw in r.stdout.split(b"\0") if raw]
+
+def _ignored_artifact_paths(tree:Path,env,skip=frozenset(),redact=runner.redact_child_output)->list[str]:
     """Return a bounded, private-receipt-safe list of ignored relative paths.
 
     Git supplies only repository-relative names. Preserve ordinary names so
     an owner can identify the unexpected generator output, while bounding raw
     bytes before decoding so a malicious filename cannot grow a receipt. A
-    longer list ends by saying how many more there are.
+    longer list ends by saying how many more there are. ``skip`` holds files
+    the harness itself put there.
     """
-    r=_run(_git_argv("ls-files","-z","--others","--ignored","--exclude-standard"),cwd=tree,env=env,timeout=30)
-    if r.returncode: raise TaskError("git prerequisite failed")
     paths=[]
-    found=[raw for raw in r.stdout.split(b"\0") if raw]
+    found=[redact(raw,env) for raw in _ignored_files(tree,env) if os.fsdecode(raw) not in skip]
     shown=len(found) if len(found)<=MAX_IGNORED_ARTIFACT_PATHS else MAX_IGNORED_ARTIFACT_PATHS-1
     for raw in found[:shown]:
         clipped=raw[:MAX_IGNORED_ARTIFACT_PATH_BYTES]
@@ -568,9 +573,11 @@ def _patch(tree:Path,base:str,env,receipt:dict[str,Any]|None=None):
     """The work as a patch. Git leaves files it ignores out of it.
 
     Those are usually build leftovers, so they never cost the finished work.
-    The receipt names them, in case one was meant to be part of it."""
+    The receipt names them, in case one was meant to be part of it. Without a
+    receipt they refuse the job: a replayed patch must not lean on them."""
     _drop_caches(tree,env)
     ignored=_ignored_artifact_paths(tree,env)
+    if ignored and receipt is None: raise TaskError("Codex produced ignored untracked files")
     if receipt is not None:
         receipt.pop("ignored_artifact_paths",None)
         if ignored: receipt["ignored_artifact_paths"]=ignored

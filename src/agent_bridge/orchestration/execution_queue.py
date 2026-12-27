@@ -1071,6 +1071,7 @@ def _harness_summary(stdout: bytes, *, expected_binding: object = None) -> dict[
         names = parsed.get("ignored_artifact_paths")
         left_out = [text for name in (names[:20] if isinstance(names, list) else [])
                     if (text := _clean_diagnostic(name))]
+        left_out = [text[:-3] + "..." if len(text) == DIAGNOSTIC_LIMIT else text for text in left_out]
         raw_sid = _valid_gemini_session_id(parsed.get("gemini_session_id"))
         if raw_sid is None and isinstance(parsed.get("response_metadata"), Mapping):
             raw_sid = _valid_gemini_session_id(parsed["response_metadata"].get("session_id"))
