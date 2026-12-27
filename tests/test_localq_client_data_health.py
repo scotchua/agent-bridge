@@ -7,6 +7,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -448,6 +449,29 @@ class ClientDataHealthTests(unittest.TestCase):
         with mock.patch.object(client_data_health.os, "name", "nt"):
             ClientDataHealthGate._kill_group(proc)
         proc.kill.assert_called_once_with()
+
+    @unittest.skipUnless(os.name == "posix", "process groups")
+    def test_a_refused_group_stop_still_stops_the_child(self):
+        from agent_bridge.chat import hermes
+        from agent_bridge.localq import spool
+        stops = [ClientDataHealthGate._kill_group]
+        for module in (hermes, spool):
+            stops += [value.__dict__[name].__func__ for value in vars(module).values() if isinstance(value, type)
+                      and value.__module__ == module.__name__
+                      for name in ("_terminate_process_group", "_terminate_group") if name in value.__dict__]
+        self.assertEqual(len(stops), 3)
+        for stop in stops:
+            for finished in (True, False):
+                with self.subTest(stop=stop.__qualname__, finished=finished):
+                    proc = subprocess.Popen([sys.executable, "-c", "pass" if finished else "import time; time.sleep(60)"],
+                                            start_new_session=True)
+                    self.addCleanup(proc.wait)
+                    self.addCleanup(proc.kill)
+                    if finished:  # Finished, but not collected yet.
+                        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+                    with mock.patch("os.killpg", side_effect=PermissionError(1, "Operation not permitted")):
+                        stop(proc)
+                    self.assertEqual(proc.wait(timeout=10), 0 if finished else -signal.SIGKILL)
 
     def test_status_reaps_and_closes_on_reader_timeout(self):
         proc = mock.Mock()

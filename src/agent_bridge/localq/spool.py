@@ -394,6 +394,8 @@ class SubprocessBackend:
             os.killpg(proc.pid, sig)
         except ProcessLookupError:
             pass
+        except PermissionError:  # macOS says this when the group has already finished.
+            proc.send_signal(sig)
 
     def cancel(self, job_id: str) -> bool:
         """Terminate the isolated child process group for an active job."""

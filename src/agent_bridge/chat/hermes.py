@@ -102,6 +102,8 @@ class HermesAdapter:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            except PermissionError:  # macOS says this when the group has already finished.
+                process.kill()
 
     def _run_process(self, argv, prompt, job):
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
