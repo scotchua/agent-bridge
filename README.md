@@ -7,13 +7,13 @@
 > platform limits below before using it. This early release is intended to find
 > problems on fresh installations; it does not depend on a tester-count gate.
 
-> **Windows support boundary:** the consultation bridge and guided setup are
-> written for native Windows, and CI runs the offline suite there. The full live
-> setup has not been walked on a Windows machine with both CLIs signed in (see
-> [INSTALL.md](INSTALL.md#windows)). Automatic cross-provider execution does not
-> work on Windows or Linux: its persistent execution worker is macOS-only and
-> `onboard` refuses it elsewhere. On Windows you can ask another model, but not
-> have it build.
+> **Windows support boundary:** the easy setup was walked through by hand on one
+> Windows 11 PC with an Arm chip: setup, a first question, a restart, an update
+> and removal, with Claude and Codex. An Intel or AMD PC and Gemini on Windows
+> haven't been tried yet. On Windows you can ask another model, but not have it
+> build: automatic cross-provider execution doesn't work there or on Linux,
+> because its persistent execution worker is macOS-only and `onboard` refuses it
+> elsewhere.
 
 Connect Claude and Codex so you can say **“ask the other assistant”** without
 copying messages between them. Either assistant can coordinate the work, ask
@@ -56,6 +56,29 @@ The bridge records what was actually sent and returned, so “the other assistan
 agreed” can be checked against the exchange.
 
 ## Getting started
+
+### Easy setup
+
+**On a Mac:** press Command and Space, type `Terminal` and press Return. Paste
+this line and press Return:
+
+```
+curl -fsSL https://github.com/scotchua/agent-bridge/archive/refs/heads/main.tar.gz | tar xz && sh "agent-bridge-main/Set up Agent Bridge.command"
+```
+
+Use this line rather than a downloaded zip file. macOS blocks the setup file
+when a browser downloaded it.
+
+**On Windows:** [download the zip file](https://github.com/scotchua/agent-bridge/archive/refs/heads/main.zip),
+right-click it and choose **Extract All**. In the new folder, open
+**Set up Agent Bridge**.
+
+Setup says what is missing and where to get it, has you sign in once to each
+service, and asks before a short live check that uses your subscriptions. Then
+quit and reopen your apps and say, for example, "Ask Codex what it thinks of
+this plan." Keep the `agent-bridge-main` folder: the bridge runs from it.
+
+The two ways below are for people who want more control.
 
 ### Claude Code plugin, Claude to Codex
 
@@ -747,9 +770,9 @@ configuration are retained separately.
 
 ## Upgrading from an earlier version
 
-If you used "Set up Agent Bridge", download the newer version and open "Set up
-Agent Bridge" in its folder. It keeps your choices and asks before it takes the
-older folder's place.
+If you used the easy setup, do the same steps again: the same line on a Mac, a
+new download on Windows. Setup keeps your choices, and asks before a new folder
+takes an older one's place.
 
 Otherwise, from the repository, get the current files with `git pull`, then run
 `python setup_bridge.py upgrade`. The wizard checks what is already present,
