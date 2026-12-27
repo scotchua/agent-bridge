@@ -19,6 +19,7 @@ let queueKey = '';
 let generation = 0;
 let busy = false;
 let refreshing = false;
+let toolStates = {};
 let previewTimer, saveTimer, previewSequence = 0;
 const edits = new Map();
 const choices = new Map();
@@ -70,7 +71,13 @@ async function updatePlan() {
   try {
     const plan = await api('/preview', {text: $('request').value, choice: $('lead').value || null});
     if (sequence !== previewSequence) return;
-    setText('plan', names[plan.lead] + ' will lead ' + plan.reason + '. ' + names[plan.reviewer] + ' will review.');
+    const off = tool => toolStates[tool] && toolStates[tool].state !== 'ready';
+    const lead = names[plan.lead], reviewer = names[plan.reviewer];
+    setText('plan', $('workspace-private').checked ? 'Your work is marked private, so nothing is sent to a tool.'
+      : off(plan.lead) && off(plan.reviewer) ? lead + ' and ' + reviewer + " aren't ready yet."
+      : off(plan.lead) ? lead + " isn't ready, so " + reviewer + ' will write it. It will not be reviewed.'
+      : off(plan.reviewer) ? lead + ' will write it. ' + reviewer + " isn't ready, so it will not be reviewed."
+      : lead + ' will lead ' + plan.reason + '. ' + reviewer + ' will review.');
     setText('preview-prompt', plan.prompt);
   } catch (error) {
     if (sequence === previewSequence) report(error);
@@ -102,6 +109,7 @@ function listItem(item) {
   button.dataset.id = item.id;
   const source = item.kind === 'incoming' ? item.job + ' (' + (names[item.app] || item.app) + ')' : 'Your request';
   button.append(node('strong', item.title), node('span', source + ' · ' + date.format(item.created * 1000), 'soft'));
+  if (item.message) button.append(node('span', item.message, 'flag'));
   if (item.excerpt) button.append(node('span', item.excerpt, 'soft excerpt'));
   button.onclick = () => chooseItem(item.id);
   return button;
@@ -226,7 +234,7 @@ function renderItem(next) {
   $('item').hidden = !next;
   $('empty').hidden = Boolean(next);
   if (!next) return;
-  const {item, run, author, reviewers, revision, notes, pending_diff: pending, sent} = next;
+  const {item, run, author, reviewers, revision, notes, pending_diff: pending, sent, not_sent: notSent} = next;
   const working = item.status === 'working';
   const handled = item.status === 'handled';
   const incoming = item.kind === 'incoming';
@@ -235,8 +243,9 @@ function renderItem(next) {
   setText('title', item.title);
   renderLink(item.link);
 
-  const own = author === 'source' ? 'Draft from ' + item.job + '.'
-    : names[author] ? names[author] + ' wrote this.' : item.working_text ? 'You edited this.' : '';
+  const by = names[author] ? names[author] + (incoming ? ' revised it.' : ' wrote this.')
+    : author === 'person' && item.working_text ? 'You edited this.' : '';
+  const own = [incoming ? 'Draft from ' + item.job + '.' : '', by].filter(Boolean).join(' ');
   const used = notes.filter(note => note.used === 1).length;
   const noteCount = notes.length + (notes.length === 1 ? ' note' : ' notes');
   const noteSummary = notes.some(note => note.used === null) ? noteCount + '.' : noteCount + ', ' + used + ' used.';
@@ -271,14 +280,16 @@ function renderItem(next) {
 
   $('keep-private').setAttribute('aria-pressed', String(Boolean(item.keep_private)));
   $('approve').disabled = working || handled;
-  $('changes').disabled = working;
+  $('changes').disabled = working || Boolean(notSent);
   $('not-needed').disabled = handled;
   $('use-new-version').disabled = $('keep-mine').disabled = working;
   $('move').hidden = !unsorted;
   $('move').disabled = working;
-  $('unsorted').hidden = !unsorted;
+  setText('not-sent', notSent);
+  if (notSent && !$('change-form').hidden) toggle('changes', 'change-form');
   $('review').hidden = !incoming || handled;
-  $('review').disabled = working || unsorted;
+  $('review').disabled = working || Boolean(notSent);
+  $('try-again').disabled = $('finish').disabled = $('retry-request').disabled = Boolean(notSent);
   $('stop-showing').hidden = !incoming;
   $('stop-showing').disabled = working;
   $('try-again').hidden = handled || run?.status !== 'interrupted';
@@ -296,6 +307,10 @@ async function refresh(force = true) {
   queue = data.items;
   $('workspace-private').checked = Boolean(data.workspaces.find(workspace => workspace.id === 'my_work')?.private);
   $('workspace-private').disabled = false;
+  if ($('start').disabled !== $('workspace-private').checked) {
+    $('start').disabled = $('workspace-private').checked;
+    updatePlan();
+  }
   renderQueue();
   if (id === null) return;
   const row = queue.find(item => item.id === id);
@@ -328,6 +343,10 @@ async function poll() {
 async function toolStatus() {
   try {
     const {tools} = await api('/status');
+    if (JSON.stringify(tools) !== JSON.stringify(toolStates)) {
+      toolStates = tools;
+      planSoon();
+    }
     replaceWhenChanged('tools', tools, states => Object.entries(states).map(([tool, state]) => {
       const labels = {not_checked: 'not checked', signed_out: 'signed out', not_allowed: 'sharing off'};
       return node('p', names[tool] + ': ' + (labels[state.state] || state.state) + '. ' + state.next_step);

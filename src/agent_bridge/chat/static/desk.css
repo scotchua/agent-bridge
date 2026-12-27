@@ -66,6 +66,7 @@ textarea { display: block; width: 100%; resize: vertical; }
 .item-link { display: block; width: 100%; text-align: left; margin-bottom: 8px; overflow-wrap: anywhere; }
 .item-link[aria-current="true"] { border-color: var(--accent); background: var(--tint); }
 .item-link strong, .item-link span { display: block; }
+.flag { font-size: 14px; color: var(--cut-ink); }
 .excerpt { display: -webkit-box !important; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; white-space: pre-line; }
 .more { margin-bottom: 8px; }
 .item-panel { overflow-wrap: anywhere; }
@@ -75,4 +76,4 @@ textarea { display: block; width: 100%; resize: vertical; }
 ins { background: var(--tint); }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
 #run-message { white-space: pre-wrap; }
-.notice:not(:empty) { margin: 0 0 16px; }
+.notice:not(:empty) { position: sticky; top: 0; z-index: 1; margin: 0 0 16px; padding: 8px 0; background: var(--bg); }

@@ -42,6 +42,9 @@ def review_prompt(request, draft, instructions=''):
              'what the person gave in their request or requested changes?' if request else
              'Does the draft contain any facts, numbers, quotes or personal stories that look unsupported?')
     return ('Review the draft once. ' + check
+            + ' Do not flag common knowledge or ordinary advice only because it was not supplied; '
+            'flag it if it is wrong or misleading. Always flag personal stories, quotes, names, '
+            'statistics and claims about real people or organizations that nobody supplied.'
             + ' Put at most 8 notes in analysis, most important first. Each entry must be a JSON '
             'object encoded as a string with quote (exact words from the draft), problem and fix. '
             'If you have no notes, return an empty analysis list.'

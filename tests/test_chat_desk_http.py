@@ -83,6 +83,36 @@ class APITest(DeskTest):
         self.assertEqual(self.store.item(result['item_id'])['request'], 'Write a small guide.')
         self.assertTrue(all(not adapter.prompts for adapter in self.adapters.values()))
 
+    def test_page_is_told_why_an_item_is_not_sent(self):
+        item = self.receive('Text')
+        path = f"/items/{item['id']}"
+        rev = lambda: self.store.item(item['id'])['rev']
+        steps = [
+            (None, None, 'Unsorted'),
+            (path + '/move', {}, ''),
+            (path + '/keep-private', {'private': True}, 'Keep private'),
+            (path + '/keep-private', {'private': False}, ''),
+            ('/workspace', {'private': True}, 'at the top of the page'),
+        ]
+        for route, body, reason in steps:
+            with self.subTest(route=route, body=body):
+                if route:
+                    body = body if route == '/workspace' else {**body, 'rev': rev()}
+                    self.assertEqual(self.call(route, body)[0], 200)
+                said = self.call(path)[1]['not_sent']
+                self.assertEqual(bool(said), bool(reason))
+                self.assertIn(reason, said)
+                if reason:
+                    result = self.call(path + '/review', {'rev': rev()})[1]
+                    self.assertEqual((result['status'], result['message']), ('blocked', said))
+        self.assertTrue(all(not adapter.prompts for adapter in self.adapters.values()))
+
+    def test_returned_draft_says_so_in_the_list(self):
+        item = self.receive('Text')
+        self.call(f"/items/{item['id']}/approve", {'rev': item['rev']})
+        self.receive('New text')
+        self.assertEqual(self.call('/items')[1]['items'][0]['message'], 'Changed since you approved it')
+
     def test_invalid_types_do_not_save_or_send(self):
         for path, body in [('/items', {'text': 'Draft', 'choice': []}), ('/items', {'text': '\ud800'}),
                            ('/items', {'text': ''}), ('/workspace', {'private': 1})]:

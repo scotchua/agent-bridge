@@ -11,9 +11,8 @@ from .desk_rules import (
     COMPANIES, TOO_LONG, choose_lead, parse_review, parse_revision, parse_write,
     review_prompt, revise_prompt, write_prompt,
 )
-from .desk_store import _decision, _item, _one, _save_working, _update_item, _version, can_send
+from .desk_store import _decision, _item, _one, _save_working, _update_item, _version, why_not_sent
 
-_PRIVATE = 'This item is private or in Unsorted.'
 _INTERRUPTED = 'Interrupted. Try again.'
 _NO_REPLY = 'The tool did not reply. Check bridge setup and try again.'
 
@@ -70,8 +69,8 @@ class DeskRunner:
         return write_prompt(item['request'], item['working_text'] if kind == 'changes' else None, instructions)
 
     def _permission(self, item, tools):
-        if not can_send(item):
-            return {'status': 'blocked', 'message': _PRIVATE}
+        if reason := why_not_sent(item):
+            return {'status': 'blocked', 'message': reason}
         if any(tool not in item['ok_tools'] for tool in tools):
             return {'status': 'needs_ok', 'tools': [{'tool': tool, 'company': COMPANIES[tool]} for tool in tools]}
         return None
@@ -212,8 +211,8 @@ class DeskRunner:
                 active = _one(db, 'SELECT status FROM runs WHERE id=?', (run['id'],))
                 if active['status'] != 'running' or self._closed.is_set():
                     raise ValueError(_INTERRUPTED)
-                if not can_send(item):
-                    raise ValueError(_PRIVATE)
+                if reason := why_not_sent(item):
+                    raise ValueError(reason)
                 if tool not in item['ok_tools']:
                     raise ValueError('Agree to send to this tool first.')
                 step = db.execute('''INSERT INTO contributions(run, tool, role, prompt, prompt_sha256,

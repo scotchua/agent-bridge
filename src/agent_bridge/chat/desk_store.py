@@ -95,9 +95,15 @@ def fingerprint(text):
     return sha256_text(text.replace('\r\n', '\n').replace('\r', '\n').rstrip())
 
 
-def can_send(item):
-    """The item row must include the current workspace_private flag."""
-    return not (item['keep_private'] or item['workspace_private'] or item['workspace'] == UNSORTED)
+def why_not_sent(item):
+    """Return why this item can't go to a tool, or ''. The row must include workspace_private."""
+    if item['workspace'] == UNSORTED:
+        return 'Nothing in Unsorted is ever sent to a tool. Move this to My work first.'
+    if item['keep_private']:
+        return 'This item is marked Keep private, so it is never sent to a tool.'
+    if item['workspace_private']:
+        return 'Your work is marked private at the top of the page, so nothing is sent to a tool.'
+    return ''
 
 
 def _one(db, sql, args=()):

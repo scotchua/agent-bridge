@@ -7,7 +7,7 @@ from threading import Lock
 from time import monotonic
 
 from .desk_rules import COMPANIES, choose_lead
-from .desk_store import Changed, MY_WORK, UNSORTED
+from .desk_store import Changed, MY_WORK, UNSORTED, why_not_sent
 
 PREFIX = '/api/desk'
 BODY_LIMIT = 262_144
@@ -122,7 +122,7 @@ class DeskAPI:
             return self._status
 
     def queue(self):
-        fields = ('id', 'kind', 'app', 'job', 'title', 'status', 'created', 'rev')
+        fields = ('id', 'kind', 'app', 'job', 'title', 'status', 'created', 'rev', 'message')
         items = [
             {**{key: item[key] for key in fields},
              'excerpt': '\n'.join(item['working_text'].splitlines()[:2])}
@@ -147,7 +147,7 @@ class DeskAPI:
                                    versions[revised['result_version']]['text'])
         pending = versions.get(item['pending_version'])
         return {
-            'item': item, 'run': latest,
+            'item': item, 'run': latest, 'not_sent': why_not_sent(item),
             'author': base['author'] if base else 'person',
             'reviewers': list(dict.fromkeys(step['tool'] for step in steps
                                            if step['role'] == 'review' and step['status'] == 'replied'
