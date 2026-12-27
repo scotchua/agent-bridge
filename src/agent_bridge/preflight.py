@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import tomllib
 from typing import Any
 
@@ -214,7 +215,10 @@ def assert_folder_secure(folder: str) -> dict[str, Any]:
     from .platform import platform
 
     root = store.secure_mkdir(folder)
-    probe_path = os.path.join(root, ".permission-probe")
+    # Each check has a file of its own. Chats opened together all start here,
+    # and with one shared name they replaced and deleted each other's file.
+    probe_path = os.path.join(
+        root, f".permission-probe-{os.getpid()}-{threading.get_ident()}")
     try:
         store.atomic_write_bytes(probe_path, b"probe\n")
         verified, detail = platform.verify_owner_only_path(root, probe_path)
