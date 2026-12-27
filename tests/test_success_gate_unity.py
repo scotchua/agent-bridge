@@ -141,6 +141,17 @@ class HarnessReceiptReadingTests(unittest.TestCase):
         line = json.dumps({"ok": True, "status": "failed"}).encode()
         self.assertFalse(eq._harness_summary(line)["harness_ok"])
 
+    def test_files_left_out_of_the_patch_are_reported(self):
+        line = json.dumps({"ok": True, "status": "complete",
+                           "ignored_artifact_paths": ["app/a.tsbuildinfo", 7, "", "bad\nname"]}).encode()
+        summary = eq._harness_summary(line)
+        self.assertTrue(summary["harness_ok"])
+        self.assertEqual(summary["files_left_out_of_patch"], ["app/a.tsbuildinfo", "badname"])
+        for value in ([], None, "text", {"a": 1}):
+            line = json.dumps({"ok": True, "status": "complete",
+                               "ignored_artifact_paths": value}).encode()
+            self.assertNotIn("files_left_out_of_patch", eq._harness_summary(line))
+
     def test_a_status_outside_the_vocabulary_is_not_renamed(self):
         line = json.dumps({"ok": True, "status": "finished"}).encode()
         summary = eq._harness_summary(line)

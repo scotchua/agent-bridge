@@ -120,6 +120,32 @@ class ExecutionDispatcherTests(unittest.TestCase):
                                       verify_argv=[])
         self.assertEqual(claude_to_codex["provider"], "codex")
 
+    def test_sender_can_cancel_a_waiting_job_and_the_next_one_runs(self):
+        stale = self.submit()
+        wanted = self.submit(item_id="item-2", idempotency_key="wanted")
+        status = self.queue.cancel(stale["job_id"], caller="codex", owner_id="owner-1")
+        self.assertEqual((status["state"], status["error"]), ("failed", "cancelled_by_sender"))
+        self.assertEqual(self.queue.run_once("worker-1")["job_id"], wanted["job_id"])
+        self.assertIsNone(self.queue.run_once("worker-1"))
+        self.assertEqual(len(self.fake.requests), 1)
+        self.assertTrue((self.queue.root / stale["job_id"] / "request.json").exists())
+        with self.assertRaisesRegex(ExecutionAdmissionError, "already_started_or_finished"):
+            self.queue.cancel(stale["job_id"], caller="codex", owner_id="owner-1")
+
+    def test_cancel_leaves_other_senders_and_started_jobs_alone(self):
+        job = self.submit()
+        for caller, owner in (("claude", "owner-1"), ("codex", "owner-2")):
+            with self.assertRaisesRegex(ExecutionAdmissionError, "not_your_job"):
+                self.queue.cancel(job["job_id"], caller=caller, owner_id=owner)
+        self.assertEqual(self.queue.status(job["job_id"])["state"], "queued")
+        claim = self.queue.claim_next("worker-1")
+        with self.assertRaisesRegex(ExecutionAdmissionError, "already_started_or_finished"):
+            self.queue.cancel(job["job_id"], caller="codex", owner_id="owner-1")
+        self.assertEqual(self.queue.execute_claim(claim)["state"], "complete")
+        with self.assertRaisesRegex(ExecutionAdmissionError, "already_started_or_finished"):
+            self.queue.cancel(job["job_id"], caller="codex", owner_id="owner-1")
+        self.assertEqual(self.queue.status(job["job_id"])["state"], "complete")
+
     def submit_gemini(self):
         with mock.patch("agent_bridge.orchestration.execution_queue.gemini_sessions.check_active_conflict",
                         return_value=None):
@@ -533,7 +559,8 @@ class ExecutionDispatcherTests(unittest.TestCase):
         self.servers.append(server)
         names = {tool["name"] for tool in server.handle({"jsonrpc": "2.0", "id": 1,
                  "method": "tools/list"})["result"]["tools"]}
-        self.assertTrue({"execution_dispatch", "execution_status", "execution_result"} <= names)
+        self.assertTrue({"execution_dispatch", "execution_status", "execution_result",
+                         "execution_cancel"} <= names)
         response = server.tools["execution_dispatch"]["handler"]({
             "provider": "claude", "repo": str(self.repo), "brief": str(self.brief),
             "base": "HEAD", "classification": "synthetic", "model": "sonnet",
@@ -556,6 +583,12 @@ class ExecutionDispatcherTests(unittest.TestCase):
         server.stop()
         self.assertEqual(self.queue.status(response["job_id"])["state"], "queued")
         self.assertEqual(self.fake.requests, [])
+        cancel = server.tools["execution_cancel"]["handler"]
+        self.assertEqual(cancel({"job_id": response["job_id"], "owner_id": "someone-else"}),
+                         {"ok": False, "error": "execution_cancel_not_your_job"})
+        cancelled = cancel({"job_id": response["job_id"], "owner_id": "owner-1"})
+        self.assertTrue(cancelled["ok"])
+        self.assertEqual(cancelled["error"], "cancelled_by_sender")
 
     def test_status_only_queue_does_not_reconcile_or_execute(self):
         job = self.submit()

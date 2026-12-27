@@ -1067,6 +1067,10 @@ def _harness_summary(stdout: bytes, *, expected_binding: object = None) -> dict[
                 return _unreadable("receipt_verification_invalid")
             verification["verification"] = [{"argv": command, "returncode": row["returncode"]}
                                               for command, row in zip(commands, rows)]
+        # Files git ignores are not in the patch. Say so next to it.
+        names = parsed.get("ignored_artifact_paths")
+        left_out = [text for name in (names[:20] if isinstance(names, list) else [])
+                    if (text := _clean_diagnostic(name))]
         raw_sid = _valid_gemini_session_id(parsed.get("gemini_session_id"))
         if raw_sid is None and isinstance(parsed.get("response_metadata"), Mapping):
             raw_sid = _valid_gemini_session_id(parsed["response_metadata"].get("session_id"))
@@ -1082,6 +1086,7 @@ def _harness_summary(stdout: bytes, *, expected_binding: object = None) -> dict[
                                               "verified": verified}
         return {"harness_ok": parsed.get("ok") is True and status == HARNESS_COMPLETE,
                 "harness_status": status, "harness_verdict": "read", **diagnostics,
+                **({"files_left_out_of_patch": left_out} if left_out else {}),
                 **review_receipt, **patch_info, **verification, **session_info}
     return _unreadable("receipt_absent")
 
@@ -2560,6 +2565,29 @@ class ExecutionQueue:
             return set()
         return {provider for provider in providers
                 if running[provider] < self.jobs_per_provider.get(provider, 1)}
+
+    def cancel(self, job_id: str, *, caller: str, owner_id: str) -> dict[str, Any]:
+        """Take a waiting job out of line. It must be the caller's own and not started.
+
+        The worker claims a job under the same lock, so a job is either
+        cancelled or started, never both. Nothing is deleted.
+        """
+        directory = self._directory(job_id)
+        with self._lock, store.file_lock(self._receipt_lock_path):
+            request = _read_json(directory / "request.json")
+            if request.get("caller") != caller or request.get("owner_id") != owner_id:
+                raise ExecutionAdmissionError("execution_cancel_not_your_job")
+            receipt = _read_json(directory / "receipt.json")
+            if (receipt["state"] != "queued" or (directory / "claim.lock").exists()
+                    or self._has_process_record(directory)):
+                raise ExecutionAdmissionError("execution_cancel_already_started_or_finished")
+            receipt.pop("retry_at", None)
+            receipt.pop("waiting_on_dependency", None)
+            receipt.update(state="failed", error="cancelled_by_sender",
+                           error_detail="Cancelled before it started. To send it again, use a new idempotency_key.",
+                           finished_at=self.clock())
+            _atomic_json(directory / "receipt.json", receipt)
+        return self.status(job_id)
 
     def result(self, job_id: str) -> dict[str, Any]:
         directory = self._directory(job_id)
