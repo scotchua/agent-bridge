@@ -130,6 +130,12 @@ class CacheDropTests(unittest.TestCase):
             with self.subTest(lane=lane.__name__), self.assertRaises(lane.TaskError):
                 lane._patch(self.tree, self.base, lane._env())
 
+    def test_a_failed_scan_for_ignored_files_is_the_lanes_own_error(self):
+        for lane in LANES:
+            with self.subTest(lane=lane.__name__), mock.patch.object(lane, "_drop_caches"), \
+                    self.assertRaises(lane.TaskError):
+                lane._patch(self.tree / "pkg" / "..", self.base, {**lane._env(), "GIT_DIR": "/nowhere"}, {})
+
     def test_unexpected_content_hidden_in_a_cache_directory_is_named(self):
         for lane in LANES:
             for hidden in ("pkg/__pycache__/notes.txt", ".pytest_cache/v/exfil.json"):

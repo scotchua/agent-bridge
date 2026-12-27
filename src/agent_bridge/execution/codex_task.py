@@ -548,8 +548,8 @@ def _ignored_files(tree:Path,env)->list[bytes]:
     if r.returncode: raise TaskError("git prerequisite failed")
     return [raw for raw in r.stdout.split(b"\0") if raw]
 
-def _ignored_artifact_paths(tree:Path,env,skip=frozenset(),redact=runner.redact_child_output)->list[str]:
-    """Return a bounded, private-receipt-safe list of ignored relative paths.
+def _ignored_artifact_paths(files:list[bytes],env,skip=frozenset(),redact=runner.redact_child_output)->list[str]:
+    """Return a bounded, private-receipt-safe list of these ignored paths.
 
     Git supplies only repository-relative names. Preserve ordinary names so
     an owner can identify the unexpected generator output, while bounding raw
@@ -558,7 +558,7 @@ def _ignored_artifact_paths(tree:Path,env,skip=frozenset(),redact=runner.redact_
     the harness itself put there.
     """
     paths=[]
-    found=[redact(raw,env) for raw in _ignored_files(tree,env) if os.fsdecode(raw) not in skip]
+    found=[redact(raw,env) for raw in files if os.fsdecode(raw) not in skip]
     shown=len(found) if len(found)<=MAX_IGNORED_ARTIFACT_PATHS else MAX_IGNORED_ARTIFACT_PATHS-1
     for raw in found[:shown]:
         clipped=raw[:MAX_IGNORED_ARTIFACT_PATH_BYTES]
@@ -576,7 +576,7 @@ def _patch(tree:Path,base:str,env,receipt:dict[str,Any]|None=None):
     The receipt names them, in case one was meant to be part of it. Without a
     receipt they refuse the job: a replayed patch must not lean on them."""
     _drop_caches(tree,env)
-    ignored=_ignored_artifact_paths(tree,env)
+    ignored=_ignored_artifact_paths(_ignored_files(tree,env),env)
     if ignored and receipt is None: raise TaskError("Codex produced ignored untracked files")
     if receipt is not None:
         receipt.pop("ignored_artifact_paths",None)

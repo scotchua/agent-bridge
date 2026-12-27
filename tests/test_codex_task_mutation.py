@@ -152,19 +152,13 @@ class PatchTests(unittest.TestCase):
 
     def test_ignored_path_list_is_bounded(self):
         entries = [f"cache-{number}".encode() for number in range(task.MAX_IGNORED_ARTIFACT_PATHS + 1)]
-        listing = SimpleNamespace(returncode=0, stdout=b"\0".join(entries) + b"\0")
-        with mock.patch.object(task, "_run", return_value=listing):
-            paths = task._ignored_artifact_paths(SYNTHETIC_ROOT / "tree", {})
+        paths = task._ignored_artifact_paths(entries, {})
         self.assertEqual(len(paths), task.MAX_IGNORED_ARTIFACT_PATHS)
         self.assertEqual(paths[-2:], ["cache-18", "and 2 more"])
-        listing.stdout = b"\0".join(entries[:-1]) + b"\0"
-        with mock.patch.object(task, "_run", return_value=listing):
-            self.assertEqual(task._ignored_artifact_paths(SYNTHETIC_ROOT / "tree", {})[-1], "cache-19")
+        self.assertEqual(task._ignored_artifact_paths(entries[:-1], {})[-1], "cache-19")
 
     def test_ignored_path_diagnostic_escapes_control_characters(self):
-        listing = SimpleNamespace(returncode=0, stdout=b"unsafe\nname\0")
-        with mock.patch.object(task, "_run", return_value=listing):
-            paths = task._ignored_artifact_paths(SYNTHETIC_ROOT / "tree", {})
+        paths = task._ignored_artifact_paths([b"unsafe\nname"], {})
         self.assertEqual(paths, ["unsafe\\u000aname"])
 
 
