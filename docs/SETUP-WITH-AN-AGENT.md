@@ -176,14 +176,16 @@ between installed and verified. No fake Windows success, no invented savings.
 
 ## Removing the setup
 
-Use the same answer file, checkout and Python installation used for setup:
+Run these from the bridge's folder, with the Python installation used for setup:
 
 ```text
-python setup_bridge.py onboard uninstall --answers /absolute/private/answers.json
-python setup_bridge.py onboard uninstall --answers /absolute/private/answers.json --apply
+python setup_bridge.py onboard uninstall
+python setup_bridge.py onboard uninstall --apply
 ```
 
-The first command previews removal; the second applies it.
+The first command previews removal; the second applies it. Both find the
+choices saved during setup. If you kept your answers in a file of your own, add
+`--answers` and its full path. Quit and reopen Claude and Codex afterwards.
 It removes only entries and managed instruction blocks it can still identify
 as its own. If the user edited an installed entry, preserve it and report the
 conflict. Backups remain available; restoring a whole backup can erase later

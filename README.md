@@ -738,7 +738,8 @@ packages are required.
 
 ## Removing it
 
-Ask your assistant to follow the [removal instructions](docs/SETUP-WITH-AN-AGENT.md#removing-the-setup).
+Ask Claude or Codex: **"Remove Agent Bridge from this computer."** It follows the
+[removal instructions](docs/SETUP-WITH-AN-AGENT.md#removing-the-setup).
 Uninstall previews changes first and removes only registrations and instruction
 blocks it can still identify as its own. Edited entries are preserved and
 reported. Consultation history, provider logins, shared instructions and bridge

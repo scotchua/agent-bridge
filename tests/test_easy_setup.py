@@ -513,6 +513,35 @@ class SecondRunTests(unittest.TestCase):
         self.assertFalse(report.get("conflicts"), report)
         self.assertNotIn("claude-peer", self.pc.codex_settings().get("mcp_servers", {}))
 
+    def remove(self, *more):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = onboard.main(["uninstall", "--home", self.pc.home, *more])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_removing_it_needs_no_file_name(self):
+        code, said, _ = self.remove()
+        self.assertEqual((code, json.loads(said)["applied"]), (0, False))
+        self.assertIn("claude-peer", self.pc.codex_settings()["mcp_servers"])
+        Path(easy_setup.record_path(self.pc.home)).unlink()  # The second copy is enough.
+        code, said, _ = self.remove("--apply")
+        self.assertEqual((code, json.loads(said)["applied"]), (0, True))
+        self.assertNotIn("claude-peer", self.pc.codex_settings().get("mcp_servers", {}))
+
+    def test_removing_it_never_guesses_which_setup(self):
+        manual = Path(onboard.default_answers_path(self.pc.home))
+        manual.write_text("{}")
+        code, _, said = self.remove("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("set up in two ways", said)
+        self.assertIn("claude-peer", self.pc.codex_settings()["mcp_servers"])
+        manual.unlink()
+        for path in (easy_setup.record_path(self.pc.home), easy_setup.record_path(self.pc.home) + ".copy"):
+            Path(path).unlink()
+        code, _, said = self.remove("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("nothing was changed", said)
+
     def test_every_command_reads_the_undamaged_copy_of_the_notes(self):
         notes = easy_setup.record_path(self.pc.home)
         good = store.read_json(notes)

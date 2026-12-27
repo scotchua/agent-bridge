@@ -324,6 +324,20 @@ def read_notes(path: str) -> dict[str, Any]:
     raise FileNotFoundError(path)
 
 
+def saved_choices(home: str) -> str:
+    """The file that says what setup turned on, for someone who was never told its name."""
+    manual = default_answers_path(home)
+    guided = os.path.join(os.path.dirname(manual), GUIDED_NOTES)
+    found = [path for path in (guided, manual) if os.path.exists(path) or os.path.exists(path + ".copy")]
+    if len(found) == 1:
+        return found[0]
+    if found:
+        raise ValueError("Agent Bridge was set up in two ways here. Run this again with --answers and one of these: "
+                         + " or ".join(found))
+    raise ValueError("Agent Bridge's setup notes were not found, so nothing was changed. If you saved your answers "
+                     "somewhere else, run this again with --answers and that file")
+
+
 def _raw_answers(path: str) -> Any:
     # Mac and Windows open the same file whatever case its name is typed in.
     if os.path.basename(path).casefold() == GUIDED_NOTES:
@@ -1473,7 +1487,7 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("stage"); s.add_argument("--answers", required=True); s.add_argument("--candidate", required=True); s.add_argument("--root", default=config.REPO_ROOT); s.add_argument("--home")
     a = sub.add_parser("apply"); a.add_argument("--answers", required=True); a.add_argument("--candidate", required=True); a.add_argument("--results", required=True); a.add_argument("--root", default=config.REPO_ROOT); a.add_argument("--home")
     a.add_argument("--delegation-results", help="Required when automatic_delegation.enabled is true.")
-    u = sub.add_parser("uninstall"); u.add_argument("--answers", required=True); u.add_argument("--root", default=config.REPO_ROOT); u.add_argument("--home"); u.add_argument("--apply", action="store_true"); u.add_argument("--delegation-only", action="store_true", help="Remove automatic delegation while retaining consultation and its managed instructions.")
+    u = sub.add_parser("uninstall"); u.add_argument("--answers", help="Not needed after the easy setup, which keeps its own notes."); u.add_argument("--root", default=config.REPO_ROOT); u.add_argument("--home"); u.add_argument("--apply", action="store_true"); u.add_argument("--delegation-only", action="store_true", help="Remove automatic delegation while retaining consultation and its managed instructions.")
     la = sub.add_parser("activate-launch-agent", help="Guide, or with --apply load, the macOS per-user execution-worker LaunchAgent. Never as root.")
     la.add_argument("--home"); la.add_argument("--apply", action="store_true")
     ld = sub.add_parser("deactivate-launch-agent", help="Guide, or with --apply unload, the macOS per-user execution-worker LaunchAgent.")
@@ -1505,10 +1519,11 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(delegation.deactivate_launch_agent(
                 delegation.launch_agent_path(home), apply=args.apply), indent=2))
         else:
-            result = uninstall(load_answers(args.answers), args.root, home=args.home,
+            chosen = args.answers or saved_choices(args.home or os.path.expanduser("~"))
+            result = uninstall(load_answers(chosen), args.root, home=args.home,
                                apply_changes=args.apply,
                                delegation_only=args.delegation_only)
-            result["retained_files"] = list(dict.fromkeys(result["retained_files"] + [os.path.abspath(args.answers)]))
+            result["retained_files"] = list(dict.fromkeys(result["retained_files"] + [os.path.abspath(chosen)]))
             print(json.dumps(result, indent=2))
     except (OSError, ValueError, EOFError, KeyboardInterrupt) as exc:
         print(f"Onboarding refused: {exc}", file=sys.stderr)
