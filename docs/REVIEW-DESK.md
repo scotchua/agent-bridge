@@ -49,3 +49,9 @@ your on or off choice. `desk.sqlite` keeps requests, drafts, notes, exact
 prompts and decisions. Chat history stays in `chat.sqlite`. The bridge also
 keeps its own records of tool calls. Anyone signed in as you can read these
 files. Scheduled jobs use the default chat state folder.
+
+## What has been tested
+
+The desk has been run with real Claude and Codex on Windows 11 for Arm, in a
+virtual machine. It has not been tested on a computer with an Intel or AMD
+processor.
