@@ -79,7 +79,8 @@ when a browser downloaded it.
 
 **On Windows:** [download the zip file](https://github.com/scotchua/agent-bridge/archive/refs/heads/main.zip),
 right-click it and choose **Extract All**. In the new folder, open
-**Set up Agent Bridge**.
+**Set up Agent Bridge**. If Windows says it can't verify the publisher, choose
+**Run**.
 
 Setup says what is missing and where to get it, has you sign in once to each
 service, and asks before a short live check that uses your subscriptions. Then

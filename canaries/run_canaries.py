@@ -20,6 +20,7 @@ import argparse
 import copy
 import json
 import os
+import shlex
 import statistics
 import sys
 import time
@@ -187,7 +188,14 @@ def _timeout_stub_executable(peer: str, launcher_path: str | None) -> str:
     """Return a directly executable controlled stub on this platform."""
     stub = os.path.join(REPO, "tests", "fakes", f"fake_{peer}.py")
     if os.name != "nt":
-        return stub
+        if not launcher_path:
+            return stub
+        # The stub's own first line asks for "python3". On a Mac without
+        # developer tools that is Apple's placeholder, which cannot run it.
+        store.atomic_write_bytes(launcher_path, os.fsencode(
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(stub)} "$@"\n'))
+        os.chmod(launcher_path, 0o700)
+        return launcher_path
     if not launcher_path:
         raise ValueError("Windows timeout stubs require a launcher path")
     # A .py shebang is not a Windows executable.  Keep the shim scoped to the
@@ -251,7 +259,7 @@ def timeout_canary(cfg: config.Config, caller: str, *, peer: str | None = None) 
     peer = broker.resolve_peer(caller, peer, cfg=cfg)
     tag = caller if (caller in broker.PEER_OF and broker.PEER_OF[caller] == peer) else f"{caller}-{peer}"
     path = os.path.join(REPO, "canaries", f".timeout-{tag}.json")
-    launcher_path = f"{path}.cmd" if os.name == "nt" else None
+    launcher_path = f"{path}.cmd" if os.name == "nt" else f"{path}.sh"
     cleanup_errors: list[dict[str, str]] = []
     try:
         base = timeout_canary_config(cfg, caller, launcher_path, peer=peer)
