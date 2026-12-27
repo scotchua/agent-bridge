@@ -304,10 +304,69 @@ def build_tools(caller: str, cfg: Config | None = None) -> dict[str, dict[str, A
     return tools
 
 
+_DESK_FIELDS = {"title": 200, "draft": 40000, "job": 100, "item_id": 200, "link": 2000}
+_DESK_REQUIRED = ("title", "draft", "job", "item_id")
+_DESK_TOOL = {
+    "description": ("Leave a draft for the person to look at. This does not ask for permission, "
+                    "and nothing here can approve anything."),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": list(_DESK_REQUIRED),
+        "properties": {key: {"type": "string", "minLength": 1, "maxLength": limit}
+                       for key, limit in _DESK_FIELDS.items()},
+    },
+}
+
+
+def _add_to_desk(caller, args):
+    from urllib.parse import urlsplit
+    from .chat.desk_store import DeskStore, chat_state_dir, desk_enabled
+    from .chat.windows_security import verify_private_directory
+
+    try:
+        if not isinstance(args, dict) or args.keys() - _DESK_FIELDS.keys():
+            raise ValueError("Unknown field in the draft input.")
+        if "item_id" not in args:
+            raise ValueError("Send item_id: your own stable ID for this item, the same every time you send it.")
+        for key, limit in _DESK_FIELDS.items():
+            if key == "link" and key not in args:
+                continue
+            value = args.get(key)
+            if not isinstance(value, str) or not 1 <= len(value) <= limit:
+                raise ValueError(f"Send {key} with 1 to {limit:,} characters.")
+            value.encode("utf-8")
+        link = args.get("link")
+        if link:
+            if any(char.isspace() or ord(char) < 32 or char in "\\" for char in link):
+                raise ValueError("Use an HTTP or HTTPS link.")
+            url = urlsplit(link)
+            if url.scheme not in ("http", "https") or not url.hostname:
+                raise ValueError("Use an HTTP or HTTPS link.")
+        root = chat_state_dir()
+        # A second writer may remove its rollback journal during the tree check.
+        try:
+            verify_private_directory(root)
+        except FileNotFoundError:
+            verify_private_directory(root)
+        if not desk_enabled(root):
+            raise ValueError("The Review Desk is turned off.")
+        DeskStore(root / "desk.sqlite").receive(caller, args["job"], args["item_id"],
+                                               args["title"], args["draft"], link)
+    except UnicodeError:
+        return {"ok": False, "error_hint": "Send valid Unicode text."}
+    except ValueError as exc:
+        return {"ok": False, "error_hint": str(exc)}
+    except Exception:
+        return broker.error_response(ErrorCategory.INTERNAL_ERROR)
+    return {"ok": True, "received": True}
+
+
 class Server:
     # Subclasses such as peer_mcp.PeerServer build their own state
     # without calling this __init__; serve() still reads this.
     _revision_record_path: str | None = None
+    _offer_desk = False
 
     def __init__(self, caller: str, cfg: Config, config_path: str | None = None):
         if os.environ.get("AGENT_BRIDGE_DEPTH", "0") != "0":
@@ -334,6 +393,14 @@ class Server:
             except OSError:
                 sys.stderr.write("agent-bridge: revision marker unavailable\n")
         self.tools = build_tools(caller, cfg)
+        self._offer_desk = True
+
+    def _listed_tools(self):
+        if self._offer_desk:
+            from .chat.desk_store import desk_enabled
+            if desk_enabled():
+                return {**self.tools, "add_to_desk": _DESK_TOOL}
+        return self.tools
 
     # ---- JSON-RPC plumbing ---------------------------------------------
     def handle(self, message: Any) -> dict[str, Any] | None:
@@ -393,7 +460,7 @@ class Server:
                             "description": spec["description"],
                             "inputSchema": spec["inputSchema"],
                         }
-                        for name, spec in self.tools.items()
+                        for name, spec in self._listed_tools().items()
                     ]
                 }
             elif method == "tools/call":
@@ -409,7 +476,11 @@ class Server:
     def call_tool(self, params: dict[str, Any]) -> dict[str, Any]:
         name = params.get("name")
         args = params.get("arguments") or {}
-        spec = self.tools.get(name if isinstance(name, str) else "")
+        tools = self._listed_tools() if name == "add_to_desk" else self.tools
+        if name == "add_to_desk" and name in tools:
+            payload = _add_to_desk(self.caller, params.get("arguments", {}))
+            return self._content(payload, is_error=not payload["ok"])
+        spec = tools.get(name if isinstance(name, str) else "")
         if spec is None:
             payload = broker.error_response(ErrorCategory.INPUT_SCHEMA_INVALID)
             payload["error_hint"] = (
