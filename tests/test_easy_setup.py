@@ -49,6 +49,7 @@ def evidence(candidate):
             "configured_versions": versions, "observed_versions": versions,
             "controls_requested": counts, "controls_executed": counts, "rows": rows, "timeouts": timeouts,
             "counts": {}}
+REPO = config.REPO_ROOT
 
 
 class Computer:
@@ -567,14 +568,90 @@ class SecondRunTests(unittest.TestCase):
         self.pc.check_passes = True
         self.assertIn("Done.", self.pc.go())
 
-    def test_a_newer_copy_in_another_folder_points_to_the_first_one(self):
-        with tempfile.TemporaryDirectory() as other, mock.patch.object(config, "REPO_ROOT", other):
-            self.refused("already set up from another folder")
+    @contextlib.contextmanager
+    def newer_copy(self):
+        """A download in a folder of its own, with no settings yet."""
+        with tempfile.TemporaryDirectory() as other:
+            other = os.path.realpath(other)
+            Path(other, "setup_bridge.py").write_text("")
+            first, settings = config.REPO_ROOT, os.path.join(other, "local.json")
+            with mock.patch.object(config, "REPO_ROOT", other), mock.patch.object(
+                    config, "local_config_path",
+                    side_effect=lambda folder=None: self.pc.local if folder == first else settings):
+                yield other
 
-    def test_a_moved_folder_says_where_to_put_it_back(self):
+    def folders(self):
+        servers = [self.pc.codex_settings()["mcp_servers"], json.loads(self.app_lists()[1].read_text())["mcpServers"]]
+        return {os.path.dirname(entry["args"][0]) for entries in servers for entry in entries.values()}
+
+    def test_a_newer_copy_in_another_folder_takes_over_after_one_question(self):
+        first = config.REPO_ROOT
+        self.assertEqual(self.folders(), {first})
+        with self.newer_copy() as other:
+            before = self.pc.files()
+            with self.assertRaisesRegex(easy_setup.Stop, "Nothing was changed"):
+                self.pc.go("n")
+            self.assertIn(first, self.pc.asked[0])
+            self.assertIn(other, self.pc.asked[0])
+            self.assertEqual(self.pc.files(), before)
+            shown = self.pc.go()
+            self.assertIn("Done.", shown)
+            self.assertIn(f"the earlier folder is no longer needed: {first}", shown)
+            self.assertEqual(self.pc.kinds(), [])  # Same programs and settings, so no second live check.
+            self.assertEqual(self.folders(), {other})
+            self.assertEqual(easy_setup.load_record(self.pc.home)["folder"], other)
+            self.pc.go()
+            self.assertFalse([question for question in self.pc.asked if "another folder" in question])
+
+    def test_the_apps_are_told_how_to_remove_the_bridge(self):
+        shared = Path(onboard._paths(self.pc.home)["shared"])
+        self.assertIn(f"in this folder: {REPO}. When the user asks to remove it", shared.read_text(encoding="utf-8"))
+        with self.newer_copy() as other:
+            self.pc.go()
+            self.assertIn(f"in this folder: {other}.", shared.read_text(encoding="utf-8"))
+
+    def test_a_window_closed_while_changing_folders_can_be_continued(self):
+        with self.newer_copy() as other:
+            with mock.patch.object(onboard, "apply", side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                self.pc.go()
+            self.assertEqual(self.folders(), {REPO})
+            self.assertIn("Done.", self.pc.go())
+            self.assertEqual(self.folders(), {other})
+
+    def test_a_newer_copy_that_fails_its_check_leaves_the_first_one_on(self):
+        self.pc.version, self.pc.check_passes = "2.0", False
+        with self.newer_copy():
+            with self.assertRaisesRegex(easy_setup.Stop, "earlier setup is still on"):
+                self.pc.go()
+            self.assertEqual(self.folders(), {REPO})
+        self.pc.version, self.pc.check_passes = "1.0", True
+        self.assertIn("Done.", self.pc.go())
+
+    def test_a_newer_copy_after_removing_the_first_one(self):
+        self.assertEqual(self.remove("--apply")[0], 0)
+        with self.newer_copy() as other:
+            self.assertIn("Done.", self.pc.go())
+            self.assertEqual(self.folders(), {other})
+
+    def test_a_newer_copy_does_not_drop_settings_changed_by_hand(self):
+        Path(self.pc.local).write_text("{}")
+        with self.newer_copy():
+            self.refused("settings have changed")
+
+    def test_a_copy_takes_the_place_of_a_folder_that_is_gone(self):
+        gone = os.path.join(os.path.realpath(self.pc.home), "gone")
         record = easy_setup.load_record(self.pc.home)
-        easy_setup.save_record(self.pc.home, {**record, "folder": "/gone/agent-bridge"})
-        self.refused("Put it, or a new copy, here")
+        easy_setup.save_record(self.pc.home, {**record, "folder": gone})
+        for path in self.app_lists():
+            path.write_text(path.read_text(encoding="utf-8").replace(
+                json.dumps(os.path.join(REPO, "setup_bridge.py")), json.dumps(os.path.join(gone, "setup_bridge.py"))),
+                encoding="utf-8")
+        self.assertEqual(self.folders(), {gone})
+        Path(self.pc.local).unlink()
+        self.assertIn("This copy takes its place", self.pc.go())
+        self.assertFalse([question for question in self.pc.asked if "another folder" in question])
+        self.assertEqual(self.folders(), {REPO})
 
     def test_settings_changed_by_hand_are_left_alone(self):
         Path(self.pc.local).write_text("{}")

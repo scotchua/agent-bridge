@@ -747,7 +747,11 @@ configuration are retained separately.
 
 ## Upgrading from an earlier version
 
-From the repository, get the current files with `git pull`, then run
+If you used "Set up Agent Bridge", download the newer version and open "Set up
+Agent Bridge" in its folder. It keeps your choices and asks before it takes the
+older folder's place.
+
+Otherwise, from the repository, get the current files with `git pull`, then run
 `python setup_bridge.py upgrade`. The wizard checks what is already present,
 explains one optional feature at a time, and makes no change until its final
 confirmation.

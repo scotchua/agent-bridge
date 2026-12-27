@@ -519,8 +519,8 @@ def build_effective(overlay_path: str | None = None,
     return Config(raw, overlay_path or base)
 
 
-def local_config_path() -> str:
-    return os.path.join(REPO_ROOT, "config", LOCAL_CONFIG_NAME)
+def local_config_path(folder: str | None = None) -> str:
+    return os.path.join(folder or REPO_ROOT, "config", LOCAL_CONFIG_NAME)
 
 
 def load(path: str | None = None) -> Config:

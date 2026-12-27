@@ -27,7 +27,6 @@ NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini"}
 #: bridge does not look. The rest stays, because the web browser may need it.
 NOT_FOR_SIGN_IN = ("ANTHROPIC_", "CLAUDE", "OPENAI_", "CODEX_", "AWS_", "GOOGLE_", "GEMINI_", "AGY_", "GCLOUD_",
                    "CLOUDSDK_", "AZURE_", "CLOUD_ML_", "VERTEX_")
-SETUP_FILE = "Set up Agent Bridge.cmd" if os.name == "nt" else "Set up Agent Bridge.command"
 RESTARTED = "AGENT_BRIDGE_SETUP_RESTARTED"
 
 
@@ -86,10 +85,18 @@ def load_record(home: str) -> dict[str, Any]:
         raise Stop(str(exc)) from None
 
 
-def settings_now() -> str | None:
+def other_folder(record: dict[str, Any]) -> str | None:
+    """The folder the bridge was set up from, when it was not this one."""
+    folder = record.get("folder")
+    if not record.get("settings") or not isinstance(folder, str):
+        return None
+    return folder if os.path.realpath(folder) != os.path.realpath(config.REPO_ROOT) else None
+
+
+def settings_now(folder: str | None = None) -> str | None:
     """A fingerprint of the bridge's settings, or None when it has none."""
     try:
-        with open(config.local_config_path(), "rb") as source:
+        with open(config.local_config_path(folder), "rb") as source:
             return hashlib.sha256(source.read()).hexdigest()
     except FileNotFoundError:
         return None
@@ -101,14 +108,8 @@ def refuse_existing_setup(home: str, record: dict[str, Any]) -> None:
         raise Stop("Agent Bridge is already set up another way on this computer, so nothing was changed. "
                    f"Its settings come from {config.CONFIG_ENV}. Remove that, then run this again.")
     if record.get("settings"):
-        folder = str(record.get("folder"))
-        if os.path.realpath(folder) != os.path.realpath(config.REPO_ROOT):
-            if os.path.isfile(os.path.join(folder, "setup_bridge.py")):
-                raise Stop(f"Agent Bridge is already set up from another folder, so nothing was changed. "
-                           f'Open "{SETUP_FILE}" in: {folder}')
-            raise Stop("The Agent Bridge folder was moved or deleted, so Claude and Codex can't find it. "
-                       f'Nothing was changed. Put it, or a new copy, here, then open "{SETUP_FILE}" in it: {folder}')
-        if settings_now() in {None, *record["settings"]}:
+        # In another folder these are the settings of the copy the apps start now.
+        if settings_now(other_folder(record)) in {None, *record["settings"]}:
             return  # None: a new copy took the folder's place, so its settings must be made again.
         raise Stop("Agent Bridge is already set up, and its settings have changed since. Nothing was "
                    "changed now. If something is wrong, ask Claude or Codex to check Agent Bridge.")
@@ -131,10 +132,25 @@ def restart_with_its_python(record: dict[str, Any], run: Callable[..., Any]) -> 
     return int(done.returncode)
 
 
-def earlier_python(record: dict[str, Any]) -> str | None:
-    """The Python the apps may still be told to start, when it is gone."""
+def earlier_start(record: dict[str, Any]) -> onboard.Earlier:
+    """What the apps may still be told to start: a Python that is gone, another folder, or both."""
     python = record.get("earlier_python") or record.get("python")
-    return python if record.get("settings") and isinstance(python, str) and not os.path.isfile(python) else None
+    folder = record.get("earlier_folder") or other_folder(record)
+    return onboard.Earlier(
+        python if record.get("settings") and isinstance(python, str) and not os.path.isfile(python) else None,
+        os.path.realpath(folder) if folder else None)  # As the apps' lists spell it.
+
+
+def use_this_folder(record: dict[str, Any], ask: Callable[[str], str]) -> None:
+    """A newer download lands in a folder of its own, so ask before the apps are pointed at it."""
+    folder = other_folder(record)
+    if not folder:
+        return
+    if not os.path.isfile(os.path.join(folder, "setup_bridge.py")):
+        print("The earlier Agent Bridge folder was moved or deleted. This copy takes its place.")
+    elif not yes(f"Agent Bridge was set up from another folder: {folder}\n"
+                 f"Use this copy instead: {config.REPO_ROOT}?", ask):
+        raise Stop("Nothing was changed.")
 
 
 def turn_off_gemini(home: str, record: dict[str, Any]) -> dict[str, Any]:
@@ -164,12 +180,12 @@ def wants_gemini(record: dict[str, Any], ask: Callable[[str], str]) -> bool | No
                last["enabled"] if last else bool(installed("gemini")))
 
 
-def refuse_other_gemini_entry(home: str, first_time: bool, earlier: str | None = None) -> None:
+def refuse_other_gemini_entry(home: str, first_time: bool, earlier: onboard.Earlier | None = None) -> None:
     """Only after a yes to Gemini. Its own list is of no concern to anyone who doesn't use it."""
     ours = onboard._command("gemini", config.REPO_ROOT)
     for name, value in onboard.gemini_servers(home).items():
         if ((name == "agent-bridge" or first_time and onboard.looks_like_a_bridge(value))
-                and value != ours and (earlier is None or value != onboard.started_by(ours, earlier))):
+                and value != ours and value != (onboard.started_by(ours, earlier) or ours)):
             raise Stop(f"Gemini already has a different connection named {name}, so nothing was changed. Run this "
                        "again and answer no to Gemini, or first remove that connection from this file: "
                        + onboard._paths(home)["gemini_json"])
@@ -325,13 +341,15 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     candidate_path = os.path.join(folder, "candidates", "guided.json")  # Never the manual route's file.
     record = load_record(home)  # Another window may just have finished.
     refuse_existing_setup(home, record)
-    already_on = bool(record.get("settings")) and settings_now() is not None
+    use_this_folder(record, ask)
+    moved = other_folder(record)
+    already_on = bool(record.get("settings")) and settings_now(moved) is not None
     python_runtime.record(home=home)
-    gone = earlier_python(record)
+    earlier = earlier_start(record)
     gemini = wants_gemini(record, ask)
     if gemini:
-        refuse_other_gemini_entry(home, first_time=not record.get("settings"), earlier=gone)
-    elif gemini is False and already_on and config.load().peer_enabled("gemini"):
+        refuse_other_gemini_entry(home, first_time=not record.get("settings"), earlier=earlier)
+    elif gemini is False and already_on and not moved and config.load().peer_enabled("gemini"):
         record = turn_off_gemini(home, record)
     peers = onboard.chosen_peers({"gemini": {"enabled": bool(gemini)}})
     install_missing(peers, ask, run)
@@ -347,18 +365,19 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     fingerprint = config.effective_config_sha256(config.load_effective(candidate_path).raw)
     results_path = os.path.join(folder, "canary-results", f"guided-{fingerprint}.json")
     # Everything that could refuse at the end is asked now, before the live check is paid for.
-    onboard.check_apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home, earlier_python=gone)
+    onboard.check_apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home, earlier=earlier)
     live_check(candidate_path, results_path, already_on, ask, run)
     planned = onboard.settings_bytes(setup_cmd.candidate_overlay(config.load_effective(candidate_path)))
     notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
     before = settings_now()
     # Written first, with both fingerprints, so a window closed halfway can still be continued.
-    save_record(home, {**notes, **({"earlier_python": gone} if gone else {}), "settings": [
+    unfinished = {"earlier_python": earlier.python, "earlier_folder": earlier.folder}
+    save_record(home, {**notes, **{key: value for key, value in unfinished.items() if value}, "settings": [
         sha for sha in (before, hashlib.sha256(planned).hexdigest()) if sha]})
     try:
         with contextlib.redirect_stdout(io.StringIO()):  # its report is for the manual route
             onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home,
-                          accept_short=True, earlier_python=gone,
+                          accept_short=True, earlier=earlier,
                           keep_operator_settings=bool(record.get("settings")))
     except Exception:
         if settings_now() == before:  # Else it could not all be undone, and running this again finishes it.
@@ -370,6 +389,8 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     print(f"\nDone. Quit and reopen {apps}, then ask Claude:\n"
           f'  "Ask Codex what it thinks of this plan."\n{also}'
           f"Keep this folder where it is: {config.REPO_ROOT}")
+    if moved and os.path.isdir(moved):
+        print(f"After that, the earlier folder is no longer needed: {moved}")
     if gemini is False and already_on and installed("gemini"):
         print("If Gemini is open, quit it too. Until then it can still use the bridge.")
     return 0
