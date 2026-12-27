@@ -11,7 +11,10 @@ import webbrowser
 from .. import config, store as bridge_store
 from .storage import RoomStore
 from .dispatch import Dispatcher
-from .adapters import BridgeAdapter
+from .adapters import BridgeAdapter, DeskAdapter
+from .desk_api import DeskAPI
+from .desk_run import DeskRunner
+from .desk_store import DeskStore, desk_enabled
 from .hermes import HermesAdapter
 from .grok import GrokAdapter
 from .rounds import PeerRounds
@@ -79,9 +82,14 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
     messaging = messaging if isinstance(messaging, dict) else {}
     enabled = messaging.get('enabled') is True
     from ..session_messaging.launcher import build_coordinator, deliver_once
+    desk = None
+    if desk_enabled(root):
+        desk_store = DeskStore(root / 'desk.sqlite')
+        desk = DeskAPI(desk_store, DeskRunner(desk_store, {p: DeskAdapter(p) for p in ('claude', 'codex')}))
     server = create_server(room_store, dispatcher, token, policy=policy, rounds=rounds, rounds_token=rounds_token,
                            session_messaging_enabled=enabled,
-                           session_coordinator_factory=lambda: build_coordinator(messaging, cfg.local_first_min_bytes()))
+                           session_coordinator_factory=lambda: build_coordinator(messaging, cfg.local_first_min_bytes()),
+                           desk=desk)
     coordinator = getattr(server, 'session_coordinator', None)
     if coordinator is not None:
         session_closed = threading.Event()
@@ -141,6 +149,10 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Local internal agent room')
     parser.add_argument('--open', action='store_true')
+    desk_flags = parser.add_mutually_exclusive_group()
+    desk_flags.add_argument('--desk', dest='desk', action='store_true', help='Turn on Review Desk')
+    desk_flags.add_argument('--no-desk', dest='desk', action='store_false', help='Turn off Review Desk and keep its data')
+    parser.set_defaults(desk=None)
     parser.add_argument('--state-dir', type=Path, default=Path.home() / '.agent-bridge' / 'chat')
     parser.add_argument('--hermes-executable', type=Path, help='Optional installed Hermes CLI; always uses its default profile')
     parser.add_argument('--grok-state-dir', type=Path, help='Opt in to the existing Grok Bot queue at this private state directory')
@@ -153,6 +165,8 @@ def main(argv=None):
         lock = bridge_store.file_lock(str(root / 'instance.lock'), timeout=0.2)
         lock.__enter__()
     except Exception:
+        if args.desk is not None and args.desk != desk_enabled(root):
+            raise SystemExit('Stop the open room before changing the Review Desk setting.')
         try:
             runtime = json.loads(runtime_path.read_text())
             url = f"http://127.0.0.1:{int(runtime['port'])}"
@@ -167,6 +181,8 @@ def main(argv=None):
             raise SystemExit('Another room instance is starting or not responding. Retry shortly.')
     server = dispatcher = None
     try:
+        if args.desk is not None:
+            desk_enabled(root, args.desk)
         server, _, dispatcher, token = build_app(root, hermes_executable=args.hermes_executable, grok_state_dir=args.grok_state_dir)
         bridge_store.atomic_write_json(str(runtime_path), {'port': server.server_port, 'token': token})
         bridge_store.atomic_write_json(str(root / 'peer-runtime.json'), {'port': server.server_port, 'tokens': server.rounds_token, 'participants': list(server.peer_rounds.participants)})
