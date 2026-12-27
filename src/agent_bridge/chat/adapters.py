@@ -51,6 +51,9 @@ class BridgeAdapter:
         return broker.read(self.cfg, self.caller, {'job_id': job_id})
 
 
+_SETUP = 'Open "Set up Agent Bridge" in the Agent Bridge folder.'
+
+
 class DeskAdapter:
     """Use the active installation and its own consultation history."""
 
@@ -64,7 +67,7 @@ class DeskAdapter:
         if ('internal' not in {label.lower() for label in cfg.peer_allowed_classifications(self.target)}
                 or 'internal' in {label.lower() for label in cfg.refused_classifications}):
             return {'state': 'not_allowed', 'detail': 'Agent Bridge is set not to share your own work with this tool.',
-                    'next_step': 'To change that, run Agent Bridge setup again.'}
+                    'next_step': _SETUP + ' It asks what may be shared.'}
 
         for path in (Path.home() / '.agent-bridge' / 'canary-results').glob('*.json'):
             try:
@@ -73,8 +76,8 @@ class DeskAdapter:
                 continue
             break
         else:
-            return {'state': 'not_checked', 'detail': 'The active bridge settings have no passing live check.',
-                    'next_step': 'Run the bridge setup check.'}
+            return {'state': 'not_checked', 'detail': 'Agent Bridge has not passed its live check with these settings.',
+                    'next_step': _SETUP + ' It ends with a short live check.'}
 
         report = health.inspect_peer(cfg, self.target)
         if report.get('preflight') != 'ok':
@@ -85,7 +88,7 @@ class DeskAdapter:
                     'next_step': 'You can send a request.'}
         if state == 'not_signed_in':
             return {'state': 'signed_out', 'detail': 'This tool is signed out.',
-                    'next_step': 'Run Agent Bridge setup again to sign in.'}
+                    'next_step': _SETUP + ' It helps you sign in.'}
         return self._failed()
 
     @staticmethod
