@@ -1944,6 +1944,19 @@ class GeminiContinuationTests(unittest.TestCase):
                                                          leftovers=("app.map", "made-up-key.map"))
                     self.assertEqual(receipt["ignored_artifact_paths"], ["app.map", "[redacted].map"])
 
+    def test_a_credential_in_a_file_name_stays_out_of_every_failure(self):
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "made-up-key"}):
+            for leftover in ("made-up-key.map", ".gemini/made-up-key.map"):
+                with self.subTest(leftover=leftover), mock.patch.object(
+                        gemini_task.claude_task, "_atomic_json", wraps=gemini_task.claude_task._atomic_json) as kept:
+                    try:
+                        said = self.run_scenario("'BRIDGE-STATUS: complete'", behavior="unedited_complete",
+                                                 leftovers=(leftover,))[0]
+                    except gemini_task.TaskError as exc:
+                        said = exc
+                    self.assertIn(".map" if leftover[0] == "m" else ".gemini", str(said))
+                    self.assertNotIn("made-up-key", str(said) + repr(kept.call_args_list))
+
     def test_an_ignore_rule_does_not_hide_a_protected_file(self):
         for text in ("'BRIDGE-STATUS: complete'", "'BRIDGE-STATUS: incomplete'"):
             with self.subTest(text=text), self.assertRaisesRegex(gemini_task.TaskError, "protected workspace path"):

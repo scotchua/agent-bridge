@@ -491,14 +491,20 @@ def _drop_caches(tree:Path,env)->None:
         try: _unlink_beneath(tree,rel)
         except OSError: continue
 
-def _patch(tree:Path,base:str,env,receipt:dict[str,Any]|None=None):
+def _ignored_files(tree:Path,env)->list[bytes]:
+    """Every untracked file git ignores here, as git's own exact bytes."""
+    r=_run(_git_argv("ls-files","-z","--others","--ignored","--exclude-standard"),cwd=tree,env=env,timeout=30)
+    if r.returncode: raise TaskError("git prerequisite failed")
+    return [raw for raw in r.stdout.split(b"\0") if raw]
+
+def _patch(tree:Path,base:str,env,receipt:dict[str,Any]|None=None,redact=runner.redact_child_output):
     """The work as a patch. Git leaves files it ignores out of it.
 
     With a receipt, it names those files and the finished work is kept.
     Without one, they refuse the job, as Aider and the replayed patch need."""
     _drop_caches(tree,env)
     from agent_bridge.execution.codex_task import _ignored_artifact_paths
-    ignored=_ignored_artifact_paths(tree,env)
+    ignored=_ignored_artifact_paths(_ignored_files(tree,env),env,redact=redact)
     if ignored and receipt is None: raise TaskError("Claude produced ignored untracked files")
     if ignored: receipt["ignored_artifact_paths"]=ignored
     add=_run(_git_argv("add","-N","--","."),cwd=tree,env=env,timeout=30)

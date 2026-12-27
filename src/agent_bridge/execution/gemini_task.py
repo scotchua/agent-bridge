@@ -627,11 +627,12 @@ def _guard_paths(gen: Path, guard_state: dict[str, object] | None) -> set[str]:
 
 
 def _refuse_protected(rel: str) -> None:
+    """Refuse a protected path, naming only the protected entry: the rest is Gemini's own text."""
     parts = [p for p in _norm_rel(rel).split("/") if p and p != "."]
     if any(p == ".git" for p in parts):
-        raise TaskError(f"Gemini edited forbidden git path: {rel}")
+        raise TaskError("Gemini edited forbidden git path")
     if parts and parts[0] in gemini_exec_tool_gate.FORBIDDEN_WRITE_TOP_ENTRIES:
-        raise TaskError(f"Gemini edited protected workspace path: {rel}")
+        raise TaskError(f"Gemini edited protected workspace path: {parts[0]}")
 
 
 def _verify_modified_paths(
@@ -643,7 +644,7 @@ def _verify_modified_paths(
 ) -> list[str]:
     guards = _guard_paths(gen, guard_state)
     # An ignore rule must not hide a protected file from this check.
-    for raw in codex_task._ignored_files(gen, env):
+    for raw in claude_task._ignored_files(gen, env):
         if os.fsdecode(raw) not in guards:
             _refuse_protected(os.fsdecode(raw))
     modified = [p for p in _modified_worktree_paths(gen, env) if p not in guards]
@@ -673,7 +674,8 @@ def _verify_modified_paths(
             norm.startswith(parent + "/") for parent in allowed_deletes
         ))
         if norm not in allowed_writes and not deleted_under_allow:
-            raise TaskError(f"Gemini edited path without matching PreToolUse write gate allow: {rel}")
+            raise TaskError(f"Gemini edited path without matching PreToolUse write gate allow: "
+                            + os.fsdecode(_redact_output(os.fsencode(rel), env)))
     return modified
 
 
@@ -1081,7 +1083,8 @@ def run_task(
             snapshot_env = {**env, "GIT_INDEX_FILE": str(job / "snapshot-index")}
             claude_task._git(gen, "read-tree", base_sha, env=snapshot_env)
             previous_patch, previous_paths = b"", round_paths
-            previous_ignored = codex_task._ignored_artifact_paths(gen, env, _guard_paths(gen, guard_state), _redact_output)
+            previous_ignored = codex_task._ignored_artifact_paths(
+                claude_task._ignored_files(gen, env), env, _guard_paths(gen, guard_state), _redact_output)
             if round_paths:
                 pathspecs = [":(literal)" + path for path in round_paths]
                 added = claude_task._run(claude_task._git_argv("add", "-N", "--", *pathspecs), cwd=gen, env=snapshot_env, timeout=30)
@@ -1118,10 +1121,9 @@ def run_task(
         receipt["modified_paths"] = _verify_modified_paths(gen, gate_log, gate_nonce, env)
         if timed_out_patch is not None:
             receipt["modified_paths"] = previous_paths
-        patch = _redact_output(timed_out_patch if timed_out_patch is not None else claude_task._patch(gen, base_sha, env, receipt), env)
-        ignored = previous_ignored if timed_out_patch is not None else codex_task._ignored_artifact_paths(gen, env, redact=_redact_output)
-        if ignored:
-            receipt["ignored_artifact_paths"] = ignored
+            if previous_ignored:
+                receipt["ignored_artifact_paths"] = previous_ignored
+        patch = _redact_output(timed_out_patch if timed_out_patch is not None else claude_task._patch(gen, base_sha, env, receipt, _redact_output), env)
         if patch and gate_count == 0:
             raise TaskError("Gemini PreToolUse gate recorded zero invocations for edited worktree")
         pp = job / "changes.patch"

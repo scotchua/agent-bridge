@@ -148,8 +148,8 @@ class HarnessReceiptReadingTests(unittest.TestCase):
         summary = eq._harness_summary(line)
         self.assertTrue(summary["harness_ok"])
         self.assertEqual(summary["files_left_out_of_patch"], ["app/a.tsbuildinfo", "badname"])
-        line = json.dumps({**json.loads(line), "ignored_artifact_paths": ["a" * 512 + "..."]}).encode()
-        self.assertEqual(eq._harness_summary(line)["files_left_out_of_patch"], ["a" * 509 + "..."])
+        line = json.dumps({**json.loads(line), "ignored_artifact_paths": ["a" * 512 + "...", "b" * 512]}).encode()
+        self.assertEqual(eq._harness_summary(line)["files_left_out_of_patch"], ["a" * 509 + "...", "b" * 512])
         for value in ([], None, "text", {"a": 1}):
             line = json.dumps({"ok": True, "status": "complete",
                                "ignored_artifact_paths": value}).encode()
