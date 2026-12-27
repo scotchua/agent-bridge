@@ -2,10 +2,13 @@
 
 ![tests](https://github.com/scotchua/agent-bridge/actions/workflows/tests.yml/badge.svg)
 
-> **Experimental:** agent-bridge is ready for early testers, but its interfaces
-> and setup may change as real-world feedback arrives. Review the privacy and
-> platform limits below before using it. This early release is intended to find
-> problems on fresh installations; it does not depend on a tester-count gate.
+> **Early version:** agent-bridge is ready to try, but it may change as people
+> tell us what goes wrong. Review the privacy and platform limits below before
+> using it.
+>
+> **Something didn't work?**
+> [Tell us here](https://github.com/scotchua/agent-bridge/issues/new/choose).
+> Reports are public, so leave out passwords and anything private.
 
 > **Windows support boundary:** the easy setup was walked through by hand on one
 > Windows 11 PC with an Arm chip: setup, a first question, a restart, an update
