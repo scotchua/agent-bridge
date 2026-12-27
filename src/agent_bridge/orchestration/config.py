@@ -306,6 +306,9 @@ def load(path: str | Path) -> OrchestrationConfig:
                    or type(slots) is not int or not 1 <= slots <= 3
                    for name, slots in jobs_per_provider.items())):
         raise OrchestrationConfigError("execution_jobs_per_provider_invalid")
+    # Claude and Codex jobs share their provider's one sign-in, so running
+    # several needs no setup. Extra Gemini slots still need a sign-in each.
+    jobs_per_provider = {"claude": 3, "codex": 3, **jobs_per_provider}
     execution_values = [raw.get("execution_queue_root"), raw.get("codex_task_executable"),
                         raw.get("claude_task_executable"), raw.get("python_executable")]
     if any(value is not None for value in execution_values) and not all(value is not None for value in execution_values):

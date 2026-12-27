@@ -1,4 +1,7 @@
-"""Private CLI state for concurrently occupied POSIX execution slots.
+"""Where a job's CLI finds its sign-in, for up to three jobs at once.
+
+Every Claude or Codex job uses the one sign-in under the account home. Each
+extra Gemini slot has a home of its own, because its conversations live there.
 
 The worker sends a slot number, never an arbitrary credential path. Only
 the child CLI environment changes. The harness still resolves policy and
@@ -18,7 +21,7 @@ def provider_home(provider: str, slot: int) -> Path:
     if provider not in {"codex", "claude", "gemini"} or type(slot) is not int or not 1 <= slot <= 3:
         raise ValueError("execution_slot_invalid")
     home = Path.home()
-    if slot == 1:
+    if slot == 1 or provider != "gemini":
         return home
     return home / ".agent-bridge" / "execution-slots" / provider / str(slot)
 
@@ -26,11 +29,10 @@ def provider_home(provider: str, slot: int) -> Path:
 def prepare(provider: str, slot: int) -> Path:
     """Create empty private directories, never clone a login or a session."""
     home = provider_home(provider, slot)
-    if slot == 1:
+    if home == Path.home():
         return home
-    target = home if provider == "gemini" else home / ".agent-bridge" / f"{provider}-home"
     current = Path.home()
-    for part in target.relative_to(current).parts:
+    for part in home.relative_to(current).parts:
         current /= part
         current.mkdir(mode=0o700, exist_ok=True)
         info = current.lstat()

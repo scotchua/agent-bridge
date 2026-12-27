@@ -205,7 +205,7 @@ class LaneTests(unittest.TestCase):
         self.join_worker(thread, results)
 
     @unittest.skipUnless(os.name == "posix", "POSIX execution stores")
-    def test_harnesses_select_distinct_private_cli_homes_and_scratch(self):
+    def test_jobs_share_one_sign_in_except_gemini_and_never_share_scratch(self):
         home = self.root / "account"
         store_dir = eq.claude_config.canonical_config_dir(home)
         store_dir.mkdir(mode=0o700, parents=True)
@@ -253,7 +253,7 @@ print(json.dumps({"ok": True, "status": "complete"}))
                     self.assertEqual(result["state"], "complete", result)
                     env = eq._read_json(claim.directory / "cli.json")
                     slot = claim.receipt["provider_slot"]
-                    expected = (home if slot == 1 else
+                    expected = (home if slot == 1 or provider != "gemini" else
                                 home / ".agent-bridge" / "execution-slots" / provider / str(slot))
                     self.assertEqual(env["account"], str(home))
                     self.assertEqual(env["HOME"], str(expected))
@@ -266,18 +266,18 @@ print(json.dumps({"ok": True, "status": "complete"}))
                     if provider != "gemini":
                         key = "CLAUDE_CONFIG_DIR" if provider == "claude" else "CODEX_HOME"
                         self.assertEqual(env[key], str(expected / ".agent-bridge" / f"{provider}-home"))
-                    if slot != 1:
+                    if expected != home:
                         self.assertEqual(expected.stat().st_mode & 0o777, 0o700)
             self.assertEqual(len(scratches), 9)
 
     @unittest.skipUnless(os.name == "posix", "POSIX execution stores")
     def test_slot_home_refuses_a_link_into_another_store(self):
         with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
-            second = eq.slot_home.prepare("codex", 2)
-            third = eq.slot_home.provider_home("codex", 3)
+            second = eq.slot_home.prepare("gemini", 2)
+            third = eq.slot_home.provider_home("gemini", 3)
             third.symlink_to(second, target_is_directory=True)
             with self.assertRaisesRegex(ValueError, "execution_slot_home_unavailable"):
-                eq.slot_home.prepare("codex", 3)
+                eq.slot_home.prepare("gemini", 3)
 
     def drop_resume_slot(self, job):
         """Make a job look like one sent by a session older than lanes."""
@@ -1186,7 +1186,7 @@ print(json.dumps({"ok": True, "status": "complete"}))
         self.assertFalse(scratch.exists())
 
     @unittest.skipIf(os.name != "posix", "POSIX execution stores")
-    def test_second_claude_slot_does_not_need_the_first_ones_store(self):
+    def test_no_claude_job_starts_without_the_one_sign_in(self):
         home = self.root / "account"
         store_dir = eq.claude_config.canonical_config_dir(home)
         store_dir.mkdir(mode=0o700, parents=True)
@@ -1198,8 +1198,9 @@ print(json.dumps({"ok": True, "status": "complete"}))
             self.submit("claude")
             first, second = (self.queue.claim_next("worker") for _ in range(2))
             store_dir.rmdir()
-            self.assertEqual(self.queue.execute_claim(second)["state"], "complete")
-            self.assertEqual(self.queue.execute_claim(first)["state"], "failed")
+            for claim in (second, first):
+                result = self.queue.execute_claim(claim)
+                self.assertEqual(result["state"], "failed")
 
     @unittest.skipIf(os.name == "nt", "Windows deliberately has one slot")
     def test_a_signed_out_slot_does_not_hide_a_signed_in_one(self):
@@ -1213,6 +1214,22 @@ print(json.dumps({"ok": True, "status": "complete"}))
         self.queue.ready_slots = {"codex": {2}}
         self.assertEqual(self.queue.claim_next("worker").receipt["provider_slot"], 2)
         self.assertEqual(self.queue.slots_to_probe({"codex"}), {"codex": set()})
+
+    @unittest.skipIf(os.name != "posix", "POSIX execution stores")
+    def test_one_sign_in_check_covers_every_codex_slot_but_not_gemini(self):
+        self.queue.jobs_per_provider = {"codex": 3, "gemini": 3}
+        self.queue.executor = self.fake_harness("")
+        for signed_out in (False, True):
+            for provider, checks in (("codex", 1), ("gemini", 3)):
+                with self.subTest(provider=provider, signed_out=signed_out), \
+                     mock.patch("agent_bridge.drift.quick_check", return_value={}), \
+                     mock.patch("agent_bridge.drift.report_attention"), \
+                     mock.patch("agent_bridge.drift.requalify_on_detect"), \
+                     mock.patch.object(ew, "readiness_holds",
+                                       return_value={provider: "signed_out"} if signed_out else {}) as asked:
+                    ew._check_dependencies("config", mock.Mock(), self.queue, {provider})
+                    self.assertEqual(asked.call_count, checks)
+                    self.assertEqual(self.queue.ready_slots[provider], set() if signed_out else {1, 2, 3})
 
     @unittest.skipIf(os.name != "posix", "POSIX subprocess harness")
     def test_lane_raises_after_spawn_reaps_it_and_continues(self):

@@ -555,7 +555,7 @@ class SubprocessHarnessExecutor:
             if req_harness is None or not req_harness.is_absolute() or not req_harness.is_file():
                 raise ExecutionAdmissionError("gemini_harness_unavailable")
         slot = claim.receipt["provider_slot"] if claim is not None else 1
-        if provider == "claude" and slot == 1 and not claude_config.is_ready(
+        if provider == "claude" and not claude_config.is_ready(
                 self.harnesses.claude_config_dir):
             # Checked before the platform check, on every platform. A missing
             # or wrong store is the operator's setup problem and is reported
@@ -609,8 +609,6 @@ class SubprocessHarnessExecutor:
             except (ValueError, OSError) as exc:
                 raise ExecutionAdmissionError("execution_slot_home_unavailable") from exc
         if provider == "codex":
-            if slot != 1:
-                argv += ["--codex-home", str(home / ".agent-bridge" / "codex-home")]
             if not is_review:
                 argv += ["--classification", request["classification"],
                          "--model", request["model"], "--reasoning-effort", request["effort"],
@@ -634,8 +632,7 @@ class SubprocessHarnessExecutor:
             # default store; an unisolated lane is the recurring login-loss
             # bug, and a store that is not the lane's own is not a store this
             # dispatcher may point a subscription login at.
-            directory = (self.harnesses.claude_config_dir if slot == 1
-                         else claude_config.canonical_config_dir(home))
+            directory = self.harnesses.claude_config_dir
             if not claude_config.is_ready(directory, home=home):
                 raise ExecutionAdmissionError("claude_config_dir_unavailable")
             argv += ["--classification", request["classification"],
