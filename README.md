@@ -14,6 +14,11 @@
 > build: automatic cross-provider execution doesn't work there or on Linux,
 > because its persistent execution worker is macOS-only and `onboard` refuses it
 > elsewhere.
+>
+> **Linux support boundary:** the easy setup and asking another model have only
+> been tested on Linux with stand-in programs, never with real signed-in
+> accounts. Session messaging was tried there with a real Claude account, on one
+> Arm computer running Ubuntu 26.04.
 
 Connect Claude and Codex so you can say **“ask the other assistant”** without
 copying messages between them. Either assistant can coordinate the work, ask
@@ -132,9 +137,9 @@ A website-only chat cannot install the bridge on your computer.
    preserving unrelated settings and keeping backups.
 6. Reloading the selected apps as needed and verifying a question and follow-up.
 
-The consultation-bridge setup is written for macOS, Linux and native Windows,
-and the full live Windows setup remains unverified. Windows and WSL details are in
-[INSTALL.md](INSTALL.md). In WSL, keep the checkout, Python, CLIs and state on
+The consultation-bridge setup is written for macOS, Linux and native Windows.
+What has been tried on real computers is at the top of this page. Windows and
+WSL details are in [INSTALL.md](INSTALL.md). In WSL, keep the checkout, Python, CLIs and state on
 the Linux side. Claude Desktop can receive the MCP connection, but loading the
 shared instructions into its chats/projects requires a separate verified step.
 
