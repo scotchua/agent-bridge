@@ -955,7 +955,7 @@ def run_task(
         previous_hash = None
         previous_patch = b""
         previous_paths: list[str] = []
-        previous_ignored: list[str] = []
+        previous_ignored: list[bytes] = []
         timed_out_patch = None
         flat_rounds = 0
         first_message = (workspace, rules)
@@ -1084,8 +1084,9 @@ def run_task(
             snapshot_env = {**env, "GIT_INDEX_FILE": str(job / "snapshot-index")}
             claude_task._git(gen, "read-tree", base_sha, env=snapshot_env)
             previous_patch, previous_paths = b"", round_paths
-            previous_ignored = codex_task._ignored_artifact_paths(
-                claude_task._ignored_files(gen, env), env, _guard_paths(gen, guard_state), _redact_output)
+            harness_files = _guard_paths(gen, guard_state)
+            previous_ignored = [raw for raw in claude_task._ignored_files(gen, env)
+                                if os.fsdecode(raw) not in harness_files]
             if round_paths:
                 pathspecs = [":(literal)" + path for path in round_paths]
                 added = claude_task._run(claude_task._git_argv("add", "-N", "--", *pathspecs), cwd=gen, env=snapshot_env, timeout=30)
@@ -1122,8 +1123,12 @@ def run_task(
         receipt["modified_paths"] = _verify_modified_paths(gen, gate_log, gate_nonce, env)
         if timed_out_patch is not None:
             receipt["modified_paths"] = previous_paths
-            if previous_ignored:
-                receipt["ignored_artifact_paths"] = previous_ignored
+            # The cut-off round's leftovers go with the worktree too, so name them.
+            claude_task._drop_caches(gen, env)
+            left_out = codex_task._ignored_artifact_paths(
+                list(dict.fromkeys(previous_ignored + claude_task._ignored_files(gen, env))), env, redact=_redact_output)
+            if left_out:
+                receipt["ignored_artifact_paths"] = left_out
         patch = _redact_output(timed_out_patch if timed_out_patch is not None else claude_task._patch(gen, base_sha, env, receipt, _redact_output), env)
         if patch and gate_count == 0:
             raise TaskError("Gemini PreToolUse gate recorded zero invocations for edited worktree")
