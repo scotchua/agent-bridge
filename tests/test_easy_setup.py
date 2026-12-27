@@ -806,22 +806,24 @@ class GeminiTests(unittest.TestCase):
             self.assertIn("[y/N]", pc.gemini_asked[-1])
             self.assertFalse(config.load(config.local_config_path()).peer_enabled("gemini"))
 
-    def test_a_no_does_not_replace_settings_saved_meanwhile(self):
+    def test_a_no_keeps_settings_saved_meanwhile(self):
         pc = with_gemini(self)
         pc.go()
         pc.gemini_reply = "n"
-        real = easy_setup.onboard.settings_bytes
+        real, saved = easy_setup.onboard.settings_bytes, []
 
         def saved_meanwhile(overlay):
-            Path(pc.local).write_text('{"mine": 1}')
+            if not saved:
+                saved.append(json.loads(Path(pc.local).read_text()))
+                saved[0]["peers"]["codex"]["timeout_seconds"] = 321
+                Path(pc.local).write_text(json.dumps(saved[0]))
             return real(overlay)
 
         with mock.patch.object(easy_setup.onboard, "settings_bytes", saved_meanwhile):
-            with self.assertRaisesRegex(easy_setup.Stop, "changed while setup was running"):
-                pc.go()
-        self.assertEqual(Path(pc.local).read_text(), '{"mine": 1}')
-        with self.assertRaisesRegex(easy_setup.Stop, "settings have changed"):
-            pc.go()
+            self.assertIn("Done.", pc.go())
+        self.assertEqual(pc.settings()["peers"]["codex"]["timeout_seconds"], 321)
+        self.assertFalse(config.load(pc.local).peer_enabled("gemini"))
+        self.assertIn("Done.", pc.go())
 
     def test_not_chosen_leaves_gemini_alone(self):
         pc = Computer(self)

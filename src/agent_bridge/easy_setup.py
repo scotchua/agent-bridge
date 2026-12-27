@@ -102,13 +102,6 @@ def settings_now(folder: str | None = None) -> str | None:
         return None
 
 
-def refuse_changed_settings(before: str | None, folder: str | None = None) -> None:
-    """Never write over settings that were saved after setup read them."""
-    if settings_now(folder) != before:
-        raise Stop("The bridge's settings changed while setup was running, so nothing was changed now. "
-                   "Ask Claude or Codex to check Agent Bridge.")
-
-
 def refuse_existing_setup(home: str, record: dict[str, Any]) -> None:
     """Stop before any cost when another setup already owns this computer."""
     if os.environ.get(config.CONFIG_ENV):
@@ -165,15 +158,17 @@ def turn_off_gemini(home: str, record: dict[str, Any], folder: str | None = None
 
     When another folder is still the one in use, the no is written there."""
     path = config.local_config_path(folder)
-    before = settings_now(folder)
-    overlay = store.read_json(path)
-    overlay["peers"] = {**overlay.get("peers", {}), "gemini": {"enabled": False}}
-    planned = onboard.settings_bytes(overlay)
     record = {**record, "answers": {**record["answers"], "gemini": {"enabled": False}}}
-    refuse_changed_settings(before, folder)
-    # Both fingerprints first, so a window closed in between can still be continued.
-    new = hashlib.sha256(planned).hexdigest()
-    save_record(home, {**record, "settings": [sha for sha in (before, new) if sha]})
+    while True:
+        before = settings_now(folder)
+        overlay = store.read_json(path)
+        overlay["peers"] = {**overlay.get("peers", {}), "gemini": {"enabled": False}}
+        planned = onboard.settings_bytes(overlay)
+        # Both fingerprints first, so a window closed in between can still be continued.
+        new = hashlib.sha256(planned).hexdigest()
+        save_record(home, {**record, "settings": [sha for sha in (before, new) if sha]})
+        if settings_now(folder) == before:
+            break  # Else something was saved just now, so start again from that.
     store.atomic_write_bytes(path, planned)
     record = {**record, "settings": [new]}
     save_record(home, record)
@@ -381,7 +376,9 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     live_check(candidate_path, results_path, already_on, ask, run)
     planned = onboard.settings_bytes(setup_cmd.candidate_overlay(config.load_effective(candidate_path)))
     notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
-    refuse_changed_settings(before)
+    if settings_now() != before:
+        raise Stop("The bridge's settings changed while setup was running, so nothing was changed now. "
+                   "Ask Claude or Codex to check Agent Bridge.")
     # Written first, with both fingerprints, so a window closed halfway can still be continued.
     unfinished = {"earlier_python": earlier.python, "earlier_folder": earlier.folder}
     save_record(home, {**notes, **{key: value for key, value in unfinished.items() if value}, "settings": [
