@@ -156,6 +156,10 @@ class PatchTests(unittest.TestCase):
         with mock.patch.object(task, "_run", return_value=listing):
             paths = task._ignored_artifact_paths(SYNTHETIC_ROOT / "tree", {})
         self.assertEqual(len(paths), task.MAX_IGNORED_ARTIFACT_PATHS)
+        self.assertEqual(paths[-2:], ["cache-18", "and 2 more"])
+        listing.stdout = b"\0".join(entries[:-1]) + b"\0"
+        with mock.patch.object(task, "_run", return_value=listing):
+            self.assertEqual(task._ignored_artifact_paths(SYNTHETIC_ROOT / "tree", {})[-1], "cache-19")
 
     def test_ignored_path_diagnostic_escapes_control_characters(self):
         listing = SimpleNamespace(returncode=0, stdout=b"unsafe\nname\0")

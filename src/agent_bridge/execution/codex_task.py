@@ -547,19 +547,21 @@ def _ignored_artifact_paths(tree:Path,env)->list[str]:
 
     Git supplies only repository-relative names. Preserve ordinary names so
     an owner can identify the unexpected generator output, while bounding raw
-    bytes before decoding so a malicious filename cannot grow a receipt.
+    bytes before decoding so a malicious filename cannot grow a receipt. A
+    longer list ends by saying how many more there are.
     """
     r=_run(_git_argv("ls-files","-z","--others","--ignored","--exclude-standard"),cwd=tree,env=env,timeout=30)
     if r.returncode: raise TaskError("git prerequisite failed")
     paths=[]
-    for raw in r.stdout.split(b"\0"):
-        if not raw: continue
-        if len(paths)>=MAX_IGNORED_ARTIFACT_PATHS: break
+    found=[raw for raw in r.stdout.split(b"\0") if raw]
+    shown=len(found) if len(found)<=MAX_IGNORED_ARTIFACT_PATHS else MAX_IGNORED_ARTIFACT_PATHS-1
+    for raw in found[:shown]:
         clipped=raw[:MAX_IGNORED_ARTIFACT_PATH_BYTES]
         decoded=clipped.decode("utf-8","backslashreplace")
         sanitized="".join(char if char.isprintable() else f"\\u{ord(char):04x}"
                           for char in decoded)
         paths.append(sanitized + ("..." if len(raw)>len(clipped) else ""))
+    if len(found)>shown: paths.append(f"and {len(found)-shown} more")
     return paths
 
 def _patch(tree:Path,base:str,env,receipt:dict[str,Any]|None=None):

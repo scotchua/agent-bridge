@@ -1931,6 +1931,11 @@ class GeminiContinuationTests(unittest.TestCase):
         receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'", behavior='reverted_print_timeout')
         self.assertEqual((receipt['stop_reason'], receipt['modified_paths']), ('timeout', ['app.py']))
 
+    def test_time_limit_receipt_names_the_files_the_kept_round_left_out(self):
+        with mock.patch.object(gemini_task.codex_task, "_ignored_artifact_paths", side_effect=[["app.map"], []]):
+            receipt, _, _, _ = self.run_scenario("'BRIDGE-STATUS: incomplete'", behavior='timeout')
+        self.assertEqual((receipt['stop_reason'], receipt['ignored_artifact_paths']), ('timeout', ['app.map']))
+
     def test_tool_time_limit_never_counts_as_a_finished_first_round(self):
         with self.assertRaisesRegex(gemini_task.TaskError, r'^command timed out after 60s$'):
             self.run_scenario("'BRIDGE-STATUS: complete'", behavior='first_print_timeout')
