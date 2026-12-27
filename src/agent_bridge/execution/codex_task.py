@@ -887,7 +887,11 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
         thread_id=None
         previous_hash=None
         previous_patch=None
+        previous_ignored=[]
         timed_out_patch=None
+        # An unfinished round is captured beside the real index, so nothing it
+        # stages can end up in the finished patch.
+        snapshot_env={**env,"GIT_INDEX_FILE":str(job/"snapshot-index")}
         flat_rounds=0
         receipt.update(rounds=0,round_status=[],stop_reason=None,token_usage_per_round=[])
         while True:
@@ -952,8 +956,10 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
             if status == "complete" or status.startswith("blocked: "):
                 receipt["stop_reason"]="blocked" if status.startswith("blocked:") else "complete"
                 break
-            try: diff=_patch(gen,base_sha,env,receipt)
+            _git(gen,"read-tree",base_sha,env=snapshot_env)
+            try: diff=_patch(gen,base_sha,snapshot_env,receipt)
             except NoPatchError: diff=b""
+            previous_ignored=_ignored_files(gen,snapshot_env)
             previous_patch=diff
             digest=hashlib.sha256(diff).digest()
             flat_rounds=flat_rounds+1 if digest==previous_hash else 0
@@ -970,6 +976,10 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
                 _worktree_checkpoint(gen,pinned_git_dir,base_sha,"generation_worktree_before_patch",source_checks,env,marker_bytes=marker)
             elif (gen/".git").read_bytes()!=marker: raise TaskError("Codex altered git metadata")
             if not timed_out_patch: raise NoPatchError("provider reported success but produced no patch")
+            # The cut-off round's leftovers go with the worktree too, so name them.
+            _drop_caches(gen,env)
+            left_out=_ignored_artifact_paths(list(dict.fromkeys(previous_ignored+_ignored_files(gen,env))),env)
+            if left_out: receipt["ignored_artifact_paths"]=left_out
         patch=timed_out_patch if timed_out_patch is not None else _patch(gen,base_sha,env,receipt); pp=job/"changes.patch"; pp.write_bytes(patch); os.chmod(pp,0o600)
         _remove(repo,gen,env,cleanup_timeout,git_dir=pinned_git_dir if manifest is not None else None)
         if manifest is not None:

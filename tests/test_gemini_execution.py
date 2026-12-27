@@ -1789,6 +1789,8 @@ class GeminiContinuationTests(unittest.TestCase):
                             raise gemini_task.TaskError('command timed out after 1s')
                         if behavior == 'timeout':
                             (kwargs['cwd'] / 'app.py').write_text('partial round')
+                            if leftovers:
+                                (kwargs['cwd'] / 'late.map').write_text('left over')
                             raise gemini_task.TaskError('command timed out after 1s')
                         result = real_run(argv, **kwargs)
                         if behavior == 'print_timeout':
@@ -1942,7 +1944,8 @@ class GeminiContinuationTests(unittest.TestCase):
                 with self.subTest(behavior=behavior):
                     receipt, _, _, _ = self.run_scenario(text, behavior=behavior,
                                                          leftovers=("app.map", "made-up-key.map"))
-                    self.assertEqual(receipt["ignored_artifact_paths"], ["app.map", "[redacted].map"])
+                    self.assertEqual(receipt["ignored_artifact_paths"],
+                                     ["app.map", "[redacted].map"] + (["late.map"] if behavior else []))
 
     def test_a_credential_in_a_file_name_stays_out_of_every_failure(self):
         with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "made-up-key"}):
