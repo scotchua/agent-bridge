@@ -2452,6 +2452,29 @@ class ExecutionQueue:
         return {provider for provider in providers
                 if running[provider] < self.jobs_per_provider.get(provider, 1)}
 
+    def cancel(self, job_id: str, *, caller: str, owner_id: str) -> dict[str, Any]:
+        """Take a waiting job out of line. It must be the caller's own and not started.
+
+        The worker claims a job under the same lock, so a job is either
+        cancelled or started, never both. Nothing is deleted.
+        """
+        directory = self._directory(job_id)
+        with self._lock, store.file_lock(self._receipt_lock_path):
+            request = _read_json(directory / "request.json")
+            if request.get("caller") != caller or request.get("owner_id") != owner_id:
+                raise ExecutionAdmissionError("execution_cancel_not_your_job")
+            receipt = _read_json(directory / "receipt.json")
+            if (receipt["state"] != "queued" or (directory / "claim.lock").exists()
+                    or self._has_process_record(directory)):
+                raise ExecutionAdmissionError("execution_cancel_already_started_or_finished")
+            receipt.pop("retry_at", None)
+            receipt.pop("waiting_on_dependency", None)
+            receipt.update(state="failed", error="cancelled_by_sender",
+                           error_detail="Cancelled before it started. To send it again, use a new idempotency_key.",
+                           finished_at=self.clock())
+            _atomic_json(directory / "receipt.json", receipt)
+        return self.status(job_id)
+
     def result(self, job_id: str) -> dict[str, Any]:
         directory = self._directory(job_id)
         receipt = _read_json(directory / "receipt.json")

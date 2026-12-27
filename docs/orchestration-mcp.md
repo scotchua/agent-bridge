@@ -563,6 +563,11 @@ fallbacks. For design and named-risk work, Carbon is top tier and Neon is
 standard tier. These profiles return `auto_model_unavailable` if both families
 are ineligible.
 
+`execution_cancel` takes a job or review out of the queue before it starts. Give
+it the `job_id` and the `owner_id` the job was sent with. It refuses a job that
+has started or finished, or that another chat sent, and it deletes nothing. The
+job then shows `failed` with the error `cancelled_by_sender`.
+
 The request, receipt, `execution_status` and `execution_result` include
 `model_selection` (`auto` or `caller_pinned`), `work_profile`, `tier`,
 `model_requested`, `model_resolved`, `model`, `effort` and `step_down_reason`
