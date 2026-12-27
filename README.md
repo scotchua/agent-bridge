@@ -63,7 +63,7 @@ agreed” can be checked against the exchange.
 this line and press Return:
 
 ```
-curl -fsSL https://github.com/scotchua/agent-bridge/archive/refs/heads/main.tar.gz | tar xz && sh "agent-bridge-main/Set up Agent Bridge.command"
+cd && curl -fsSLo agent-bridge.tgz https://github.com/scotchua/agent-bridge/archive/refs/heads/main.tar.gz && tar xzf agent-bridge.tgz && sh "agent-bridge-main/Set up Agent Bridge.command"
 ```
 
 Use this line rather than a downloaded zip file. macOS blocks the setup file
