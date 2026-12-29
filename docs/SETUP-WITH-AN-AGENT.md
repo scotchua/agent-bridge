@@ -1,9 +1,13 @@
-# Set this up with Claude or Codex
+# Manual setup with Claude or Codex
+
+Most people should use the [easy setup](../README.md#easy-setup): give Claude
+Code or Codex the project's link and say "install this." The steps here are the
+longer way, for choosing each setting yourself. They cover Claude and Codex only.
 
 Give your assistant this request:
 
-> Set up https://github.com/scotchua/agent-bridge on this computer. Read its
-> AGENTS.md and docs/SETUP-WITH-AN-AGENT.md. Ask me about privacy restrictions
+> Set up https://github.com/scotchua/agent-bridge on this computer the manual
+> way. Follow its docs/SETUP-WITH-AN-AGENT.md. Ask me about privacy restrictions
 > and whether I want to connect an existing local model. Do the setup and
 > verification for me, preserve my current settings, and explain any remaining
 > limitations. Ask before live tests that consume my provider allowance or money.

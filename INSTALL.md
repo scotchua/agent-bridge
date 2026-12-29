@@ -1,7 +1,8 @@
 # Install
 
-For the easier conversational path, start with
-[Set this up with Claude or Codex](docs/SETUP-WITH-AN-AGENT.md). The steps below
+Most people should use the [easy setup](README.md#easy-setup). To choose each
+setting yourself, follow
+[Manual setup with Claude or Codex](docs/SETUP-WITH-AN-AGENT.md). The steps below
 remain the lower-level verification and troubleshooting reference.
 
 The guided installer covers consultation and its optional local worker. It can
