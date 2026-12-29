@@ -40,6 +40,9 @@ Use the commands below as written.
    $ok = $false; $f = (New-TemporaryFile).FullName; curl.exe -fsSLo $f https://github.com/scotchua/agent-bridge/archive/refs/heads/main.tar.gz; if ($?) { & "$env:SystemRoot\System32\tar.exe" -xzf $f -C $HOME; $ok = $? }; Remove-Item $f; if ($ok) { "Downloaded" } else { "The download failed" }
    ```
 
+   If it fails, an earlier copy may be only partly updated. Help fix the cause,
+   often the internet or a full disk, and run the same line again.
+
 2. Only if step 1 worked, open setup in its own window.
 
    Mac: `open "$HOME/agent-bridge-main/Set up Agent Bridge.command"`
@@ -55,9 +58,9 @@ Use the commands below as written.
 4. If setup stops, ask what message it shows, and tell them to leave out any
    sign-in link or code. Help fix that, and open the same file again. It
    continues where it left off. If it says Agent Bridge is already set up another
-   way, setup changed nothing: tell them so and leave their setup in place. The
-   Claude Code plugin updates from `/plugin`. For a manual setup, see
-   [INSTALL.md](INSTALL.md).
+   way, setup left their settings and connections alone: tell them so, and leave
+   them that way. The Claude Code plugin updates from `/plugin`. For a manual
+   setup, see [INSTALL.md](INSTALL.md).
 5. When setup says Done, ask them to quit and reopen the apps it names, then try
    it in a new chat: "Ask Codex what 6 times 7 is" in Claude, or "Ask Claude
    what 6 times 7 is" in Codex. It is working when the other one's answer comes
