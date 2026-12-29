@@ -129,12 +129,14 @@ def owner_only_on_windows(path: str, fd: int) -> bool:
     """True when only this account, SYSTEM and Administrators can reach the open file and its folder.
 
     The file is judged through ``fd``, so what is read or written through that
-    descriptor is what was judged, wherever the path leads by now.
+    descriptor is what was judged, wherever the path leads by now. A linked
+    file is refused: the link itself is then not the file that was opened.
     """
     from .platform import platform
 
     try:
-        return (platform.observe_owner_only_acl(os.path.dirname(os.path.abspath(path)), allow_inherited=True)[0]
+        return (os.path.samestat(os.lstat(path), os.fstat(fd))
+                and platform.observe_owner_only_acl(os.path.dirname(os.path.abspath(path)), allow_inherited=True)[0]
                 and platform.observe_owner_only_descriptor(fd, allow_inherited=True)[0])
     except (AttributeError, OSError):
         return False
@@ -156,13 +158,15 @@ def _read_trusted_windows(path: str) -> str | None:
             raise _Refused(REASON_UNSUPPORTED_PLATFORM)
         if not stat.S_ISREG(found.st_mode):
             raise _Refused(REASON_UNTRUSTED)
-        with open(path, "rb") as source:
-            if (not os.path.samestat(found, os.fstat(source.fileno()))
-                    or not owner_only_on_windows(path, source.fileno())):
-                raise _Refused(REASON_UNTRUSTED)
-            return source.read().decode("utf-8")
     except FileNotFoundError:
         return None
+    except OSError:
+        raise _Refused(REASON_UNREADABLE) from None
+    try:  # It was there a moment ago, so from here a missing file is a doubt too.
+        with open(path, "rb") as source:
+            if not owner_only_on_windows(path, source.fileno()):
+                raise _Refused(REASON_UNTRUSTED)
+            return source.read().decode("utf-8")
     except (OSError, UnicodeDecodeError):
         raise _Refused(REASON_UNREADABLE) from None
 

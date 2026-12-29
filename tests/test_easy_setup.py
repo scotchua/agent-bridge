@@ -238,6 +238,28 @@ class FirstRunTests(unittest.TestCase):
         found = operator_settings.resolve(pc.home, {})
         self.assertEqual((found.routes, found.reason), (frozenset(), "untrusted"))
 
+    @unittest.skipUnless(os.name == "nt", "access lists")
+    def test_a_windows_setting_that_vanishes_while_read_is_a_doubt(self):
+        pc = Computer(self)
+        pc.go()
+        with mock.patch("builtins.open", side_effect=FileNotFoundError):
+            found = operator_settings.resolve(pc.home, {}, legacy=[["peer"]])
+        self.assertEqual((found.routes, found.reason), (frozenset(), "unreadable"))
+
+    @unittest.skipUnless(os.name == "nt", "access lists")
+    def test_a_windows_log_reached_through_a_link_is_refused(self):
+        pc = Computer(self)
+        pc.go("y", "y")
+        log = config.load(pc.local).state("send-decisions.jsonl")
+        store.atomic_write_bytes(log + ".elsewhere", b"")
+        try:
+            os.symlink(log + ".elsewhere", log)
+        except OSError:
+            self.skipTest("this account can't make links")
+        with self.assertRaises(send_binding.SendRefused) as refused:
+            send_binding.guard("Made-up", route="peer", provider="codex", classification="client_derived", log_path=log)
+        self.assertEqual(refused.exception.reason, send_binding.REFUSED_LOG)
+
     @unittest.skipUnless(os.name == "nt", "junctions")
     def test_a_linked_windows_settings_folder_is_not_trusted_even_when_empty(self):
         pc = Computer(self)
@@ -853,6 +875,32 @@ class SecondRunTests(unittest.TestCase):
             with self.assertRaises(easy_setup.Stop):
                 self.pc.go("n", "y", "y")
             self.assertEqual(self.client_routes(), [])
+
+    @unittest.skipIf(os.name == "nt", "mode bits")
+    def test_a_yes_never_replaces_a_setting_it_cannot_read(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        mine = json.dumps({"version": 1, "client_derived_routes": ["execution"]})
+        path.write_text(mine)
+        path.chmod(0o620)
+        with self.assertRaisesRegex(easy_setup.Stop, "can't trust the file"):
+            self.pc.go("n", "y", "y")
+        self.assertIn("Done.", self.pc.go("n", "y", "n"))
+        self.assertEqual(path.read_text(), mine)
+
+    def test_a_no_does_not_replace_a_change_made_while_it_waited(self):
+        self.pc.go("n", "y", "y")
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        theirs = json.dumps({"version": 1, "client_derived_routes": ["execution", "peer"]})
+        real = store.file_lock
+
+        def late(lock, *args, **kwargs):
+            if lock.endswith("install.lock"):
+                path.write_text(theirs)
+            return real(lock, *args, **kwargs)
+
+        with mock.patch.object(store, "file_lock", late), self.assertRaisesRegex(easy_setup.Stop, "left as it is"):
+            self.pc.go("n", "y", "n")
+        self.assertEqual(path.read_text(), theirs)
 
     def test_a_setting_changed_meanwhile_is_not_replaced_by_the_answer(self):
         path = Path(operator_settings.settings_path(self.pc.home, {}))

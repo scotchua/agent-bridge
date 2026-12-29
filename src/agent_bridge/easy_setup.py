@@ -307,17 +307,21 @@ def client_file(home: str) -> bytes | None:
 
 def client_data_answer(home: str, answers: dict[str, Any], before: bytes | None) -> bool:
     """Whether a yes about client data must be saved at the end. A no is saved at once."""
-    routes = operator_settings.client_derived_routes(home)
-    new = frozenset(answers["client_derived_routes"])
-    path = operator_settings.settings_path(home)
+    setting = operator_settings.resolve(home)
+    routes, new = setting.routes, frozenset(answers["client_derived_routes"])
+    path = setting.path
     if new - routes:
+        if setting.fail_closed and before is not None:  # Its other choices can't be read, so they'd be lost.
+            raise Stop("The bridge can't trust the file that holds the client data setting, so nothing was "
+                       f"changed. Ask Claude or Codex to check it, or answer no to client data: {path}")
         keep_private(os.path.dirname(path))
     if routes - new:
-        if client_file(home) != before:
-            raise Stop("The client data setting changed while setup was running, so it was left as it is. "
-                       "Run this again.")
-        store.atomic_write_bytes(path, operator_settings.render(
-            new, operator_settings.existing_allow_client_derived(home)))
+        content = operator_settings.render(new, operator_settings.existing_allow_client_derived(home))
+        with store.file_lock(os.path.join(home, ".agent-bridge", "onboarding", "install.lock")):
+            if client_file(home) != before:
+                raise Stop("The client data setting changed while setup was running, so it was left as it is. "
+                           "Run this again.")
+            store.atomic_write_bytes(path, content)
         print("Client data is off now.")
         return False
     return new != routes

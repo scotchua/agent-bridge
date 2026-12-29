@@ -281,9 +281,11 @@ equal, which is the right default only if your plans really are equal.
 **Client-derived material is off until you turn it on.** That is your call:
 once on, it goes to the companies you connected, through your own accounts. The
 easy setup asks about it in plain words and turns on `"peer"` only. In a manual
-setup three places are involved, and the same choice applies to every connected
+setup these places are involved, and the same choice applies to every connected
 service:
 
+- **What it covers.** `"peer"` covers questions the assistants ask each other
+  and questions to them in Agent Room.
 - **Questionnaire.** `onboard questionnaire` asks "Allow client-derived work to
   go to Claude and Codex through this bridge". The default is no.
 - **Answers file.** The answer is stored under `client_derived_routes`, a list
@@ -307,8 +309,9 @@ service:
   into the file). On Windows the file and its folder must be reachable only by
   your account, SYSTEM and Administrators, or the routes stay off.
 
-Labels are still checked rather than content. Secrets and credentials stay
-refused whatever you choose. The local worker has its own conditions for
+The bridge goes by the label, with one addition: text labelled as client data is
+also refused when it holds an ID, account or phone number or an email address.
+Text labelled secret or credential stays refused whatever you choose. The local worker has its own conditions for
 client-derived text; see
 [Orchestration and local-worker MCP](docs/orchestration-mcp.md#client-derived-text-and-the-local-lane).
 
