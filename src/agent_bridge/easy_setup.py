@@ -34,6 +34,10 @@ class Stop(Exception):
     """A plain sentence that says what happened and the one next step."""
 
 
+CLIENT_DATA_CHANGED = ("The client data setting changed while setup was running, so setup left it as it is and "
+                       "stopped. Run this again.")
+
+
 def yes(question: str, ask: Callable[[str], str], default: bool = True) -> bool:
     for _ in range(3):
         answer = ask(f"{question} {'[Y/n]' if default else '[y/N]'} ").strip().lower()
@@ -298,31 +302,28 @@ def choices(home: str, record: dict[str, Any], gemini: bool | None,
 
 
 def client_file(home: str) -> bytes | None:
-    try:
-        with open(operator_settings.settings_path(home), "rb") as source:
-            return source.read()
-    except FileNotFoundError:
-        return None
+    """What the client data setting's file holds now. One that can't be used stops setup."""
+    operator_settings.usable_document(home)
+    text = operator_settings.read_text(home)
+    return None if text is None else text.encode()
 
 
-def client_data_answer(home: str, answers: dict[str, Any], before: bytes | None) -> bool:
-    """Whether a yes about client data must be saved at the end. A no is saved at once."""
+def client_data_answer(home: str, answers: dict[str, Any], before: bytes | None) -> bytes | None:
+    """What that file must still hold at the end. A no is saved at once, a yes only then."""
     setting = operator_settings.resolve(home)
     routes, new = setting.routes, frozenset(answers["client_derived_routes"])
-    path = setting.path
     if new - routes:
-        keep_private(os.path.dirname(path))
+        keep_private(os.path.dirname(setting.path))
     # Where the file doesn't decide, an older setup's own setting still counts, so a no is written there too.
     if routes - new or "peer" not in new and setting.source != operator_settings.SOURCE_OPERATOR:
         with store.file_lock(os.path.join(home, ".agent-bridge", "onboarding", "install.lock")):
             if client_file(home) != before:
-                raise Stop("The client data setting changed while setup was running, so it was left as it is. "
-                           "Run this again.")
-            store.atomic_write_bytes(path, operator_settings.with_routes(new, home))
+                raise Stop(CLIENT_DATA_CHANGED)
+            before = operator_settings.with_routes(new, home)
+            store.atomic_write_bytes(setting.path, before)
         if "peer" in routes:
             print("Client data is off now.")
-        return False
-    return new != routes
+    return before
 
 
 def live_check(candidate_path: str, results_path: str, already_on: bool,
@@ -402,9 +403,9 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     codex_home = os.path.expanduser(str(config.load().peer("codex").get("codex_home", "~/.agent-bridge/codex-home")))
     keep_private(config.load().state_root, codex_home)
     sign_in(peers, codex_home, ask, run)
-    client_before = client_file(home)
+    client_saved = client_file(home)
     answers = choices(home, record, gemini, ask)
-    client_answer = client_data_answer(home, answers, client_before)
+    client_saved = client_data_answer(home, answers, client_saved)
     if not already_on:
         record = {**record, "answers": answers}
         save_record(home, record)
@@ -418,7 +419,9 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     live_check(candidate_path, results_path, already_on, ask, run)
     planned = onboard.settings_bytes(setup_cmd.candidate_overlay(config.load_effective(candidate_path)))
     notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
-    if settings_now() != before or client_answer and client_file(home) != client_before:
+    if client_file(home) != client_saved:
+        raise Stop(CLIENT_DATA_CHANGED)
+    if settings_now() != before:
         raise Stop("The bridge's settings changed while setup was running, so nothing was changed now. "
                    "Ask Claude or Codex to check Agent Bridge.")
     # Written first, with both fingerprints, so a window closed halfway can still be continued.
@@ -429,8 +432,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         with contextlib.redirect_stdout(io.StringIO()):  # its report is for the manual route
             onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home,
                           accept_short=True, earlier=earlier,
-                          keep_operator_settings=not client_answer,
-                          operator_settings_before=client_before)
+                          operator_settings_before=client_saved)
     except Exception:
         if settings_now() == before:  # Else it could not all be undone, and running this again finishes it.
             save_record(home, record)

@@ -914,14 +914,12 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
           home: str | None = None, desktop_path: str | None = None,
            delegation_results: str | None = None, earlier_sha: str | None = None, *,
            check_only: bool = False, accept_short: bool = False,
-           earlier: Earlier | None = None, keep_operator_settings: bool = False,
+           earlier: Earlier | None = None,
            operator_settings_before: bytes | None | Literal[False] = False) -> None:
     """``earlier`` says how the bridge was started before: entries that still say so are ours to update.
 
-    ``keep_operator_settings`` leaves that file alone once it is there. The
-    person may have changed it a moment ago.
-    ``operator_settings_before`` is what it held when the person answered: any
-    other content now is theirs, and is not replaced.
+    ``operator_settings_before`` is what that file held when the person
+    answered. Anything else there now is theirs: it stays, and this stops.
     """
     if os.path.realpath(root) != os.path.realpath(config.REPO_ROOT):
         raise ValueError("apply must use the checkout whose setup_bridge.py is running")
@@ -975,6 +973,9 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     gemini_stale = gemini_entry is not None and gemini_entry == started_by(gemini_command, earlier)
     gemini_there = gemini_entry == gemini_command or no_gemini and gemini_stale
     drop_gemini = no_gemini and gemini_there and gemini_ours and not os.path.islink(paths["gemini_json"])
+    own_home = _same_directory(home, os.path.expanduser("~"))
+    operator_environ = os.environ if own_home else {}
+    operator_settings.usable_document(home, operator_environ)
     # With our entry already there, the list needs no change, so it may also be a link or read-only.
     originals = {path: _bytes(path) for key, path in paths.items()
                  if key != "gemini_json" or gemini and not gemini_there}
@@ -1157,14 +1158,10 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     # The one switch for client-derived cloud routes. It replaces the three
     # legacy keys, which new installs no longer write. Anything else in the
     # file, such as the job runner's allow_client_derived, is kept as found.
-    own_home = _same_directory(home, os.path.expanduser("~"))
-    operator_environ = os.environ if own_home else {}
     operator_bytes = operator_settings.with_routes(answers["client_derived_routes"], home, operator_environ)
-    if (originals[paths["operator_settings"]] != operator_bytes
-            and not (keep_operator_settings and originals[paths["operator_settings"]] is not None)):
-        if operator_settings_before not in (False, originals[paths["operator_settings"]]):
-            raise ValueError("The client data setting changed while setup was running, so nothing was "
-                             "changed now. Run this again.")
+    if operator_settings_before not in (False, originals[paths["operator_settings"]]):
+        raise ValueError("the client data setting changed while setup was running, so it was left as it is")
+    if originals[paths["operator_settings"]] != operator_bytes:
         updates[paths["operator_settings"]] = operator_bytes
 
     if check_only:
@@ -1333,13 +1330,11 @@ def apply(answers: dict[str, Any], candidate_path: str, results_path: str, root:
           home: str | None = None, desktop_path: str | None = None,
           delegation_results: str | None = None, earlier_sha: str | None = None, *,
           accept_short: bool = False, earlier: Earlier | None = None,
-          keep_operator_settings: bool = False,
           operator_settings_before: bytes | None | Literal[False] = False) -> None:
     lock = os.path.join(home or os.path.expanduser("~"), ".agent-bridge", "onboarding", "install.lock")
     with store.file_lock(lock):
         _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results,
                earlier_sha, accept_short=accept_short, earlier=earlier,
-               keep_operator_settings=keep_operator_settings,
                operator_settings_before=operator_settings_before)
 
 

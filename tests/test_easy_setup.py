@@ -823,16 +823,45 @@ class SecondRunTests(unittest.TestCase):
             self.pc.go()
         self.assertEqual(self.pythons(), {python + "-mine"})
 
-    def test_client_work_the_person_stops_during_the_live_check_stays_off(self):
+    def test_a_client_setting_changed_during_the_live_check_stands_and_setup_never_says_done(self):
         path = Path(operator_settings.settings_path(self.pc.home, {}))
-        path.write_text(json.dumps({"version": 1, "client_derived_routes": ["peer"]}))
+        off, on = (json.dumps({"version": 1, "client_derived_routes": routes}) for routes in ([], ["peer"]))
+        for first, replies, later in ((on, (), off), (off, (), on), (off, ("n", "y", "n"), on),
+                                      (on, ("n", "y", "n"), on)):
+            path.write_text(first)
+            with mock.patch.object(easy_setup, "live_check", lambda *args, **kwargs: path.write_text(later)):
+                with self.assertRaisesRegex(easy_setup.Stop, "changed while setup was running"):
+                    self.pc.go(*replies)
+            self.assertEqual(path.read_text(), later)
+            path.write_text(first)
+            real = onboard.apply
 
-        def check(*args, **kwargs):
-            path.write_text(json.dumps({"version": 1, "client_derived_routes": []}))
+            def late(*args, **kwargs):
+                path.write_text(later)
+                real(*args, **kwargs)
 
-        with mock.patch.object(easy_setup, "live_check", check):
-            self.assertIn("Done.", self.pc.go())
-        self.assertEqual(json.loads(path.read_text())["client_derived_routes"], [])
+            with mock.patch.object(onboard, "apply", late), self.assertRaisesRegex(ValueError, "changed while"):
+                self.pc.go(*replies)
+            self.assertEqual(path.read_text(), later)
+        self.assertIn("Done.", self.pc.go())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes")
+    def test_a_settings_file_swapped_for_a_pipe_never_hangs_setup(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        for step in ("sign_in", "choices", "live_check"):
+            real = getattr(easy_setup, step)
+
+            def swapped(*args, **kwargs):
+                result = real(*args, **kwargs)
+                path.unlink()
+                os.mkfifo(path, 0o600)
+                return result
+
+            with mock.patch.object(easy_setup, step, swapped):
+                with self.assertRaisesRegex(ValueError, "left it alone"):
+                    self.pc.go("n", "y", "y")
+            path.unlink()
+            self.assertIn("Done.", self.pc.go("n", "y", "n"))
 
     def app_lists(self):
         paths = onboard._paths(self.pc.home)
@@ -950,7 +979,7 @@ class SecondRunTests(unittest.TestCase):
                 path.write_text(theirs)
             return real(lock, *args, **kwargs)
 
-        with mock.patch.object(store, "file_lock", late), self.assertRaisesRegex(easy_setup.Stop, "left as it is"):
+        with mock.patch.object(store, "file_lock", late), self.assertRaisesRegex(easy_setup.Stop, "left it as it is"):
             self.pc.go("n", "y", "n")
         self.assertEqual(path.read_text(), theirs)
 
