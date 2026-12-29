@@ -67,13 +67,13 @@ agreed” can be checked against the exchange.
 
 ### Easy setup
 
-Open **Claude Code** or **Codex** on your computer and say:
+Open **Claude Code** or **Codex** on your computer. In Codex, first type
+`/permissions` and choose **Ask for approval**, or it usually can't download
+anything. Then say:
 
 > Install this: https://github.com/scotchua/agent-bridge
 
-Say yes when it asks to download Agent Bridge and open setup. If Codex says it
-isn't allowed to, type `/permissions`, choose **Ask for approval** and say "try
-again".
+Say yes when it asks to download Agent Bridge and open setup.
 
 Setup opens in a new window (on Linux, your assistant gives you one line to
 run). Answer a few questions there and sign in once to each service. Setup says
