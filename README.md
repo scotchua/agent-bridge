@@ -67,6 +67,33 @@ agreed” can be checked against the exchange.
 
 ### Easy setup
 
+Open **Claude Code** or **Codex** on your computer. In Codex, first type
+`/permissions` and choose **Ask for approval**, or it usually can't download
+anything. Then say:
+
+> Install this: https://github.com/scotchua/agent-bridge
+
+Say yes when it asks to download Agent Bridge and open setup.
+
+Setup opens in a new window (on Linux, your assistant gives you one line to
+run). Answer a few questions there and sign in once to each service. Setup says
+what is missing and where to get it, and asks before a short live check that
+uses your subscriptions. Then quit and reopen your apps and say, for example,
+"Ask Codex what it thinks of this plan."
+
+Keep the `agent-bridge-main` folder: the bridge runs from it. A chat on a
+website can't install this, because it can't reach your computer.
+
+**If you are the assistant:** follow the install steps in
+[AGENTS.md](https://github.com/scotchua/agent-bridge/blob/main/AGENTS.md).
+
+<details>
+<summary>Start setup yourself instead</summary>
+
+These steps also update an earlier copy and keep its settings. If you edited the
+program's own files in `agent-bridge-main`, save a copy of them first: an update
+replaces them.
+
 **On a Mac:** press Command and Space, type `Terminal` and press Return. Paste
 this line and press Return:
 
@@ -77,15 +104,14 @@ cd && f=$(mktemp) && curl -fsSLo "$f" https://github.com/scotchua/agent-bridge/a
 Use this line rather than a downloaded zip file. macOS blocks the setup file
 when a browser downloaded it.
 
+**On Linux:** paste the same line in a Bash or Zsh terminal.
+
 **On Windows:** [download the zip file](https://github.com/scotchua/agent-bridge/archive/refs/heads/main.zip),
 right-click it and choose **Extract All**. In the new folder, open
 **Set up Agent Bridge**. If Windows says it can't verify the publisher, choose
 **Run**.
 
-Setup says what is missing and where to get it, has you sign in once to each
-service, and asks before a short live check that uses your subscriptions. Then
-quit and reopen your apps and say, for example, "Ask Codex what it thinks of
-this plan." Keep the `agent-bridge-main` folder: the bridge runs from it.
+</details>
 
 The two ways below are for people who want more control.
 
@@ -99,7 +125,7 @@ In Claude Code, install the public marketplace and plugin:
 ```
 
 Then run `/agent-bridge:setup`. It sets up Claude to consult Codex only. It
-runs on macOS, Linux, and WSL; on native Windows use the clone install. It
+runs on macOS, Linux, and WSL; on native Windows use the easy setup above. It
 requires Python 3.11 or newer and an installed Codex CLI. Complete any Codex
 browser login yourself. The setup asks before its synthetic live verification,
 which uses your Codex subscription. It never asks for passwords, API keys,
@@ -117,18 +143,16 @@ cache. If you already have a `codex-peer` registration (user, local, project
 connection, and the plugin's server stays off while one is present. Keep the
 clone install or remove the old registration yourself.
 
-### Clone install, two-way and advanced use
+### Manual setup, for more control
 
-Use **Claude Code or Codex with access to local files and programs**, and give
-it this request:
+This is the longer way, for choosing each setting yourself. Give Claude Code or
+Codex this request:
 
-> Set up https://github.com/scotchua/agent-bridge on this computer. Read its
-> AGENTS.md and docs/SETUP-WITH-AN-AGENT.md. Ask me about privacy restrictions
+> Set up https://github.com/scotchua/agent-bridge on this computer the manual
+> way. Follow its docs/SETUP-WITH-AN-AGENT.md. Ask me about privacy restrictions
 > and whether I want to connect an existing local model. Carry out setup and
 > verification, preserve my current settings, and explain any remaining
 > limitations. Ask before live tests that use my provider allowance or money.
-
-A website-only chat cannot install the bridge on your computer.
 
 [The guided setup](docs/SETUP-WITH-AN-AGENT.md) takes the assistant through:
 
