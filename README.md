@@ -71,9 +71,10 @@ Open **Claude Code** or **Codex** on your computer and say:
 
 > Install this: https://github.com/scotchua/agent-bridge
 
-It downloads Agent Bridge and opens setup in a new window. In that window,
-answer a few questions and sign in once to each service. Setup says what is
-missing and where to get it, and asks before a short live check that uses your
+Say yes when it asks to download Agent Bridge and open setup. Setup opens in a
+new window (on Linux, your assistant gives you one line to run). Answer a few
+questions there and sign in once to each service. Setup says what is missing and
+where to get it, and asks before a short live check that uses your
 subscriptions. Then quit and reopen your apps and say, for example, "Ask Codex
 what it thinks of this plan."
 

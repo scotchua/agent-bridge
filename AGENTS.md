@@ -6,7 +6,17 @@ If someone gives you this project's link and asks you to install, set up or
 update it, do these steps on their computer. You do the download and open
 setup. They answer its questions and sign in.
 
-1. Download it to their home folder. The same step updates an earlier copy.
+If your commands run in a sandbox, as Codex's do, run steps 1 and 2 outside it.
+Inside it the download is blocked, and a setup window you open can't save
+anything. Ask for that permission on each command (in Codex,
+`sandbox_permissions: "require_escalated"`) and say in plain words what it does.
+If Codex won't let you ask, tell the person to type `/permissions`, choose **Ask
+for approval** and say "try again". If they say no, don't work around it. Point
+them to "Start setup yourself instead" in [README.md](README.md).
+
+1. Download it to their home folder. The same step updates an earlier copy and
+   keeps its settings. If they have edited the program's own files in
+   `agent-bridge-main`, ask first: the update replaces those edits.
 
    Mac or Linux:
 
@@ -17,19 +27,19 @@ setup. They answer its questions and sign in.
    Windows, in PowerShell:
 
    ```
-   cd $HOME; curl.exe -fsSLo agent-bridge.tar.gz https://github.com/scotchua/agent-bridge/archive/refs/heads/main.tar.gz; if ($?) { tar -xzf agent-bridge.tar.gz; Remove-Item agent-bridge.tar.gz }
+   $f = (New-TemporaryFile).FullName; curl.exe -fsSLo $f https://github.com/scotchua/agent-bridge/archive/refs/heads/main.tar.gz; if ($LASTEXITCODE -eq 0) { & "$env:SystemRoot\System32\tar.exe" -xzf $f -C $HOME }; if ($LASTEXITCODE -eq 0) { "Downloaded" } else { "The download failed" }; Remove-Item $f
    ```
 
-2. Open setup in its own window.
+2. Only if step 1 worked, open setup in its own window.
 
    Mac: `open "$HOME/agent-bridge-main/Set up Agent Bridge.command"`
 
    Windows: `Start-Process "$HOME\agent-bridge-main\Set up Agent Bridge.cmd"`
 
-   Linux: ask them to run this in a terminal:
+   Linux: you can't open it for them. Ask them to run this in a terminal:
    `sh "$HOME/agent-bridge-main/Set up Agent Bridge.command"`
 
-3. Tell them setup is open in a new window, and to answer its questions there.
+3. Tell them where setup is running, and to answer its questions there.
    Don't run setup inside this chat, answer its questions for them, sign in for
    them, or ask for a password or code.
 4. If setup stops, ask what its last lines say, help fix that, and open the same
