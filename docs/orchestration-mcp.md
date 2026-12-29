@@ -217,7 +217,9 @@ is not yet available for this adapter. This route is intentionally narrow:
 
 - `summarize` is admitted by default, and `extract`, `classify` and
   `log_triage` only through `gemma_pilot_tasks` (see the pilot section below);
-- the model digest, delegate source and receipt-validator source are pinned;
+- the delegate source and receipt-validator source are pinned;
+- the validated receipt supplies a 64-character lowercase hexadecimal model
+  digest, and every call in a job must report the same digest;
 - the installed delegate's `local-delegate/v2` receipt is validated against
   the exact invocation, input, output, options and parent queue job;
 - timeout and cancellation terminate the adapter process group on POSIX; and
@@ -230,6 +232,12 @@ not to reason, as before. It needs a delegate that accepts `--think-level`, and
 the receipt must name the same level or the result is refused. Changing it needs
 a worker restart and a new calibration. Jobs that are waiting stay in the queue
 until the restart, then run at the level they were asked for.
+
+The pinned delegate requires a passing certificate for the exact task, model
+and digest. Omit `gemma_model_digest` to accept a digest attested by that
+delegate. To require one exact model digest, set `gemma_model_digest` to its
+64-character lowercase hexadecimal value. The queue records Ollama updates
+and installed-model changes without holding work when the digest is omitted.
 
 Configuration is server-owned. No request can select a backend or model. The
 receipt directory must already exist as a private ordinary directory, and all

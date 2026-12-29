@@ -77,8 +77,7 @@ class BuildBackendAndCapsTests(unittest.TestCase):
     def test_gemma_requires_every_field_on_hand_built_config(self):
         required = ("gemma_delegate_executable", "gemma_python_executable",
                     "gemma_receipt_root", "gemma_receipt_validator_executable",
-                    "gemma_delegate_sha256", "gemma_receipt_validator_sha256",
-                    "gemma_model_digest")
+                    "gemma_delegate_sha256", "gemma_receipt_validator_sha256")
         for field in required:
             with self.subTest(field=field):
                 cfg = gemma_config(**{field: None})

@@ -114,11 +114,10 @@ class ConfigAndSelectionTests(unittest.TestCase):
         self.assertEqual(cfg.local_backend, "private_worker")
         self.assertIsNone(cfg.gemma_model_digest)
 
-    def test_gemma_requires_complete_existing_paths_and_digest(self):
+    def test_gemma_model_digest_is_optional_and_validated_when_set(self):
         doc = config_doc(self.root, self.fx)
         doc.pop("gemma_model_digest")
-        with self.assertRaisesRegex(OrchestrationConfigError, "configuration_incomplete"):
-            load(self.write(doc))
+        self.assertIsNone(load(self.write(doc)).gemma_model_digest)
         doc = config_doc(self.root, self.fx)
         doc["gemma_model_digest"] = "not-a-digest"
         with self.assertRaisesRegex(OrchestrationConfigError, "model_digest_invalid"):
@@ -443,7 +442,8 @@ class GemmaInvokeTests(unittest.TestCase):
         self.fx = fixture(self.root)
 
     def invoke(self, text: str = "raw café → 世界\n", *, params=None,
-               task_type: str = "summarize", timeout: float = 5.0, **options):
+               task_type: str = "summarize", timeout: float = 5.0,
+               model_digest: str | None = MODEL_DIGEST, **options):
         return gemma_child.invoke(
             {"task_type": task_type, "input": text, "params": params or {}, "job_id": "job-1"},
             delegate=str(self.fx["delegate"]), python=REAL_PYTHON,
@@ -451,7 +451,7 @@ class GemmaInvokeTests(unittest.TestCase):
             receipt_validator=str(self.fx["validator"]),
             delegate_sha256=file_sha256(self.fx["delegate"]),
             validator_sha256=file_sha256(self.fx["validator"]),
-            model_digest=MODEL_DIGEST, timeout=timeout, **options)
+            model_digest=model_digest, timeout=timeout, **options)
 
     def mode(self, value: str) -> None:
         (self.fx["install"] / "mode.txt").write_text(value, encoding="utf-8")
@@ -1049,6 +1049,50 @@ class GemmaInvokeTests(unittest.TestCase):
                     self.invoke()
                 (self.fx["install"] / "receipt_override.json").unlink()
 
+    def test_rejects_a_different_digest_when_pinned(self):
+        self.override({"model_digest": "cd" * 32})
+        with self.assertRaisesRegex(gemma_child.GemmaReceiptError, "^receipt_model_digest_mismatch$"):
+            self.invoke()
+
+    def test_unpinned_receipts_require_a_digest(self):
+        for digest in (None, "", "g" * 64, "a" * 63):
+            with self.subTest(digest=digest):
+                self.override({"model_digest": digest})
+                with self.assertRaisesRegex(gemma_child.GemmaReceiptError, "^receipt_model_digest_mismatch$"):
+                    self.invoke(model_digest=None)
+
+        validator = self.fx["validator"]
+        with validator.open("a", encoding="utf-8") as handle:
+            handle.write("\noriginal_read_success = read_success\n"
+                         "def read_success(*args, **kwargs):\n"
+                         "    result = original_read_success(*args, **kwargs)\n"
+                         "    del result['model_digest']\n"
+                         "    return result\n")
+        with self.assertRaisesRegex(gemma_child.GemmaReceiptError, "^receipt_model_digest_mismatch$"):
+            self.invoke(model_digest=None)
+
+    def test_unpinned_extract_rejects_mixed_digests_in_documents_and_retries(self):
+        documents = [{"id": "one", "text": "Alpha"}, {"id": "two", "text": "Alpha"}]
+        original = gemma_child._invoke_validated
+        for drafts, mismatch in (
+            ((self.extract_json(), self.extract_json()), "extract_document_1_failed"),
+            (("invalid JSON", self.extract_json()), "extract_document_0_failed"),
+        ):
+            with self.subTest(mismatch=mismatch):
+                self.output_sequence(*drafts)
+                (self.fx["install"] / "calls.txt").unlink(missing_ok=True)
+                digests = iter((MODEL_DIGEST, "cd" * 32))
+
+                def invoke_with_digest(*args, **kwargs):
+                    self.override({"model_digest": next(digests)})
+                    return original(*args, **kwargs)
+
+                with mock.patch.object(gemma_child, "_invoke_validated", side_effect=invoke_with_digest):
+                    with self.assertRaisesRegex(gemma_child.GemmaRefusal,
+                                                f"^{mismatch}:receipt_model_digest_mismatch$"):
+                        self.invoke("manifest", task_type="extract", model_digest=None,
+                                    params={"documents": documents})
+
 
 class ValidatorLoaderTests(unittest.TestCase):
     def setUp(self):
@@ -1120,6 +1164,33 @@ class QueueIntegrationTests(unittest.TestCase):
         self.assertEqual(terminal["job_id"], job["job_id"])
         self.assertEqual(terminal["status"], "complete")
         self.assertEqual(terminal["result"]["provider"], "gemma_certified")
+
+    @unittest.skipUnless(os.name == "posix", "certified Gemma backend requires POSIX")
+    def test_unpinned_queue_accepts_two_certified_digests_and_fails_certificate_refusal(self):
+        doc = config_doc(self.root, self.fx)
+        del doc["gemma_model_digest"]
+        path = self.root / "config.json"
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        service = Service.for_config(load(path), config_path=path, sampler=Sampler())
+
+        def run(label):
+            service.queue.submit(task_type="summarize", input=f"synthetic text {label}", params={},
+                                 priority="interactive", classification="synthetic",
+                                 caller="codex", purpose="test")
+            return service.queue.run_once("runner")
+
+        for digest in (MODEL_DIGEST, "cd" * 32):
+            with self.subTest(digest=digest):
+                (self.fx["install"] / "receipt_override.json").write_text(
+                    json.dumps({"model_digest": digest}), encoding="utf-8")
+                terminal = run(digest)
+                self.assertEqual(terminal["status"], "complete")
+                self.assertEqual(terminal["result"]["model_digest"], digest)
+
+        (self.fx["install"] / "mode.txt").write_text("cert-refused", encoding="utf-8")
+        terminal = run("missing certificate")
+        self.assertEqual(terminal["status"], "failed")
+        self.assertIn("gemma_certification_refused_matching_certificate_missing", terminal["error"])
 
     def test_the_child_uses_the_level_a_waiting_job_was_asked_for(self):
         for sent, setting, used in (({}, "low", "low"), ({"thinking": "high"}, "low", "high"),

@@ -110,8 +110,7 @@ GEMMA_CERTIFIED_MIN_TIMEOUT_SECONDS = 600.0
 
 _GEMMA_REQUIRED_FIELDS = ("gemma_delegate_executable", "gemma_python_executable",
                          "gemma_receipt_root", "gemma_receipt_validator_executable",
-                         "gemma_delegate_sha256", "gemma_receipt_validator_sha256",
-                         "gemma_model_digest")
+                         "gemma_delegate_sha256", "gemma_receipt_validator_sha256")
 
 THINKING_LEVELS = ("low", "medium", "high")
 
@@ -176,7 +175,8 @@ def _gemma_paths(raw: dict[str, Any]) -> dict[str, Any]:
         # a stray gemma_* path left in a private_worker config is exactly
         # the kind of ambiguity "validate strictly and fail closed" rules
         # out, rather than silently ignoring it.
-        if (any(value is not None for value in supplied) or "gemma_timeout_seconds" in raw
+        if (any(value is not None for value in supplied) or raw.get("gemma_model_digest") is not None
+                or "gemma_timeout_seconds" in raw
                 or "gemma_pilot_tasks" in raw or "local_model_thinking" in raw):
             raise OrchestrationConfigError("gemma_certified_configuration_must_be_absent")
         return {"local_backend": local_backend, "gemma_delegate_executable": None,
@@ -186,7 +186,8 @@ def _gemma_paths(raw: dict[str, Any]) -> dict[str, Any]:
                "gemma_model_digest": None,
                "gemma_timeout_seconds": GEMMA_CERTIFIED_MIN_TIMEOUT_SECONDS,
                "local_model_thinking": None, "gemma_pilot_tasks": ()}
-    if any(value is None for value in supplied):
+    if (any(value is None for value in supplied)
+            or ("gemma_model_digest" in raw and raw["gemma_model_digest"] is None)):
         raise OrchestrationConfigError("gemma_certified_configuration_incomplete")
     delegate = _existing_file(raw.get("gemma_delegate_executable"), "gemma_delegate_executable")
     python_executable = _existing_file(raw.get("gemma_python_executable"), "gemma_python_executable")
@@ -199,6 +200,8 @@ def _gemma_paths(raw: dict[str, Any]) -> dict[str, Any]:
         "gemma_model_digest": raw.get("gemma_model_digest"),
     }
     for field, digest in digests.items():
+        if field == "gemma_model_digest" and field not in raw:
+            continue
         if (not isinstance(digest, str) or len(digest) != 64
                 or any(char not in "0123456789abcdef" for char in digest)):
             raise OrchestrationConfigError(f"{field}_invalid")

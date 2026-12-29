@@ -102,7 +102,7 @@ class GemmaPinRefreshTests(unittest.TestCase):
                 elif case == "invalid":
                     self.path.write_text("invalid secret config", encoding="utf-8")
                 elif case == "incomplete":
-                    del self.doc["gemma_model_digest"]
+                    del self.doc["gemma_delegate_sha256"]
                     self.write()
                 elif case == "private_worker":
                     self.doc = {k: v for k, v in self.doc.items() if not k.startswith("gemma_")}
@@ -143,6 +143,24 @@ class GemmaPinRefreshTests(unittest.TestCase):
                 with mock.patch.object(SubprocessBackend, "run", return_value={"output": "ok"}) as run:
                     self.assertEqual(self.job(service)["status"], "complete")
                     run.assert_called_once()
+
+    def test_model_pin_can_be_added_and_removed_without_restart(self):
+        del self.doc["gemma_model_digest"]
+        self.write()
+        service = self.service()
+        with mock.patch.object(SubprocessBackend, "run", autospec=True,
+                               return_value={"output": "ok"}) as run:
+            self.assertEqual(self.job(service)["status"], "complete")
+            self.doc["gemma_model_digest"] = "a" * 64
+            self.write()
+            self.assertEqual(self.job(service)["status"], "complete")
+            del self.doc["gemma_model_digest"]
+            self.write()
+            self.assertEqual(self.job(service)["status"], "complete")
+        unpinned, pinned, unpinned_again = [call.args[0].command for call in run.call_args_list]
+        self.assertNotIn("--model-digest", unpinned)
+        self.assertEqual(pinned[pinned.index("--model-digest") + 1], "a" * 64)
+        self.assertEqual(unpinned_again, unpinned)
 
     def test_without_config_path_pins_stay_fixed_even_if_file_disappears(self):
         service = self.service(refresh=False)

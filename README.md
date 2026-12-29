@@ -444,16 +444,16 @@ test: they run as caller-bound `purpose=work`, consume a prior checkpoint or
 mint one automatically, and record whether an eligible unit was actually
 dispatched. The optional certified Gemma backend is configuration-selected,
 carries `summarize` by default (an operator can enable the `extract` and
-`classify` pilot with `gemma_pilot_tasks`), and pins the model digest plus both
-security-critical source files. Unsupported work refuses before queueing and never substitutes Qwen,
+`classify` pilot with `gemma_pilot_tasks`), and pins the delegate and
+receipt-validator source files. By default it accepts the model digest from the
+validated receipt. Set `gemma_model_digest` to require one exact digest.
+Unsupported work refuses before queueing and never substitutes Qwen,
 Apple, or a cloud provider. Calibration and the live executor heartbeat are
 also bound to the selected backend, so an old private-worker process cannot
 satisfy Gemma readiness after a configuration change; restart the connected
-apps after changing the backend. The installed certified delegate (not this
-repository) binds its certificate to the exact Ollama runtime version: when
-Ollama updates itself, the delegate refuses with its own reason until its
-recertification on the new runtime passes; this repository only reports that
-refusal. See
+apps after changing the backend. The pinned delegate enforces certification
+for the exact task, model and digest. The queue records Ollama updates and
+unpinned model changes without holding work. See
 [Orchestration and local-worker MCP](docs/orchestration-mcp.md#certified-gemma-local-backend).
 
 Saying yes also installs the **gate**. By default it refuses only an edit to a
