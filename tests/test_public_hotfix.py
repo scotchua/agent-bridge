@@ -116,7 +116,7 @@ class WindowsOnboardingGateTests(unittest.TestCase):
                    "local_ollama": {"enabled": False},
                    "automatic_delegation": {"enabled": True}}
         with mock.patch.object(onboard.sys, "platform", "win32"):
-            with self.assertRaisesRegex(ValueError, "only on macOS"):
+            with self.assertRaisesRegex(ValueError, "Building isn't available on Windows"):
                 onboard.plan(answers, "/repo")
 
 

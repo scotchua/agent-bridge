@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .. import operator_settings
-from . import windows_wsl
 
 
 class OrchestrationConfigError(ValueError):
@@ -38,14 +37,6 @@ class OrchestrationConfig:
     # Optional at load so an existing config keeps working and Codex jobs keep
     # running. The Claude execution lane itself fails closed without it.
     claude_config_dir: Path | None = None
-    # Windows delegation paths. Kept as strings, not Path, because they are
-    # native Windows paths that this configuration must load and validate on
-    # any platform; turning "C:\\x" into a Path off Windows silently makes it
-    # a relative path called "C:\\x".
-    windows_wsl_runtime_root: str | None = None
-    windows_wsl_rootfs_path: str | None = None
-    windows_wsl_manifest_path: str | None = None
-    windows_wsl_sidecar_path: str | None = None
     # Which local backend the queue's own Service dispatches mechanical work
     # to. Chosen once, here, by the operator; nothing an assistant-facing
     # request supplies can change it. "private_worker" (the existing
@@ -60,6 +51,8 @@ class OrchestrationConfig:
     gemma_receipt_validator_sha256: str | None = None
     gemma_model_digest: str | None = None
     gemma_timeout_seconds: float = 600.0
+    #: How hard the local model reasons first: low, medium or high. None asks it not to.
+    local_model_thinking: str | None = None
     # The client-data health check is optional as a group.  If absent, the
     # queue deliberately fails closed for client-derived work; if present,
     # every value is protected operator configuration.
@@ -90,17 +83,24 @@ _KEYS = frozenset({
     "execution_queue_root", "execution_jobs_per_provider", "codex_task_executable", "claude_task_executable",
     "aider_config", "gemini_task_executable", "gemini_review_executable", "gemini_executable",
     "gemini_allowed_account_domains",
-    "python_executable", "claude_config_dir", "windows_wsl_runtime_root", "windows_wsl_rootfs_path",
-    "windows_wsl_manifest_path", "windows_wsl_sidecar_path",
+    "python_executable", "claude_config_dir",
     "local_backend", "gemma_delegate_executable", "gemma_python_executable",
     "gemma_receipt_root", "gemma_receipt_validator_executable", "gemma_timeout_seconds",
     "gemma_delegate_sha256", "gemma_receipt_validator_sha256", "gemma_model_digest",
-    "client_data_health_command", "client_data_health_path",
+    "local_model_thinking", "client_data_health_command", "client_data_health_path",
     "client_data_health_timeout_seconds", "client_data_health_record",
     "client_derived_routes",
     "gemma_pilot_tasks",
     "worktree_prune_roots",
     "gate_mode",
+})
+
+#: Settings of the removed Windows building lane. An existing configuration or
+#: answers file may still carry them, set or null, on any platform: they are
+#: accepted and ignored so that an update never breaks an existing setup.
+RETIRED_KEYS = frozenset({
+    "windows_wsl_runtime_root", "windows_wsl_rootfs_path",
+    "windows_wsl_manifest_path", "windows_wsl_sidecar_path",
 })
 
 #: The certified delegate's own current budget. Config may only widen this,
@@ -113,33 +113,7 @@ _GEMMA_REQUIRED_FIELDS = ("gemma_delegate_executable", "gemma_python_executable"
                          "gemma_delegate_sha256", "gemma_receipt_validator_sha256",
                          "gemma_model_digest")
 
-#: The three paths Windows delegation cannot run without. All or none: a
-#: half-configured runtime would be discovered at dispatch time, when the
-#: honest answer is already available at load time.
-_WINDOWS_REQUIRED = ("windows_wsl_runtime_root", "windows_wsl_rootfs_path",
-                     "windows_wsl_manifest_path")
-
-
-def _windows_paths(raw: dict[str, Any]) -> dict[str, str | None]:
-    supplied = [raw.get(name) for name in _WINDOWS_REQUIRED]
-    sidecar = raw.get("windows_wsl_sidecar_path")
-    if not any(value is not None for value in supplied):
-        if sidecar is not None:
-            raise OrchestrationConfigError("windows_wsl_configuration_incomplete")
-        return {name: None for name in (*_WINDOWS_REQUIRED, "windows_wsl_sidecar_path")}
-    if not all(value is not None for value in supplied):
-        raise OrchestrationConfigError("windows_wsl_configuration_incomplete")
-    resolved: dict[str, str | None] = {}
-    for name in (*_WINDOWS_REQUIRED, "windows_wsl_sidecar_path"):
-        value = raw.get(name)
-        if value is None:
-            resolved[name] = None
-            continue
-        try:
-            resolved[name] = windows_wsl._validate_windows_host_path(name, value)
-        except windows_wsl.WindowsWslContractError as exc:
-            raise OrchestrationConfigError(f"{name}_invalid") from exc
-    return resolved
+THINKING_LEVELS = ("low", "medium", "high")
 
 
 def _absolute_path(value: Any, field: str) -> Path:
@@ -193,6 +167,9 @@ def _gemma_paths(raw: dict[str, Any]) -> dict[str, Any]:
     local_backend = raw.get("local_backend", "private_worker")
     if not isinstance(local_backend, str) or local_backend not in ("private_worker", "gemma_certified"):
         raise OrchestrationConfigError("local_backend_unsupported")
+    thinking = raw.get("local_model_thinking")
+    if "local_model_thinking" in raw and thinking not in THINKING_LEVELS:
+        raise OrchestrationConfigError("local_model_thinking_invalid")
     supplied = [raw.get(name) for name in _GEMMA_REQUIRED_FIELDS]
     if local_backend != "gemma_certified":
         # Never partially configured for a backend that is not selected:
@@ -200,7 +177,7 @@ def _gemma_paths(raw: dict[str, Any]) -> dict[str, Any]:
         # the kind of ambiguity "validate strictly and fail closed" rules
         # out, rather than silently ignoring it.
         if (any(value is not None for value in supplied) or "gemma_timeout_seconds" in raw
-                or "gemma_pilot_tasks" in raw):
+                or "gemma_pilot_tasks" in raw or "local_model_thinking" in raw):
             raise OrchestrationConfigError("gemma_certified_configuration_must_be_absent")
         return {"local_backend": local_backend, "gemma_delegate_executable": None,
                "gemma_python_executable": None, "gemma_receipt_root": None,
@@ -208,7 +185,7 @@ def _gemma_paths(raw: dict[str, Any]) -> dict[str, Any]:
                "gemma_delegate_sha256": None, "gemma_receipt_validator_sha256": None,
                "gemma_model_digest": None,
                "gemma_timeout_seconds": GEMMA_CERTIFIED_MIN_TIMEOUT_SECONDS,
-               "gemma_pilot_tasks": ()}
+               "local_model_thinking": None, "gemma_pilot_tasks": ()}
     if any(value is None for value in supplied):
         raise OrchestrationConfigError("gemma_certified_configuration_incomplete")
     delegate = _existing_file(raw.get("gemma_delegate_executable"), "gemma_delegate_executable")
@@ -244,7 +221,7 @@ def _gemma_paths(raw: dict[str, Any]) -> dict[str, Any]:
     return {"local_backend": local_backend, "gemma_delegate_executable": delegate,
            "gemma_python_executable": python_executable, "gemma_receipt_root": receipt_root,
            "gemma_receipt_validator_executable": validator,
-           **digests, "gemma_timeout_seconds": timeout,
+           **digests, "gemma_timeout_seconds": timeout, "local_model_thinking": thinking,
            "gemma_pilot_tasks": tuple(pilot_tasks)}
 
 
@@ -283,7 +260,7 @@ def load(path: str | Path) -> OrchestrationConfig:
         raw = json.loads(config_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise OrchestrationConfigError("config_unreadable") from exc
-    if not isinstance(raw, dict) or set(raw) - _KEYS:
+    if not isinstance(raw, dict) or set(raw) - _KEYS - RETIRED_KEYS:
         raise OrchestrationConfigError("config_shape_invalid")
     if raw.get("config_version") != "1":
         raise OrchestrationConfigError("config_version_unsupported")
@@ -306,6 +283,12 @@ def load(path: str | Path) -> OrchestrationConfig:
                    or type(slots) is not int or not 1 <= slots <= 3
                    for name, slots in jobs_per_provider.items())):
         raise OrchestrationConfigError("execution_jobs_per_provider_invalid")
+    # Jobs share their provider's one sign-in, so more than one needs no setup.
+    # Aider stays at one whatever is set: a second paid job would only fail
+    # while the first holds the spending lock.
+    jobs_per_provider = {"claude": 3, "codex": 3, "gemini": 3, **jobs_per_provider}
+    if "aider" in jobs_per_provider:
+        jobs_per_provider["aider"] = 1
     execution_values = [raw.get("execution_queue_root"), raw.get("codex_task_executable"),
                         raw.get("claude_task_executable"), raw.get("python_executable")]
     if any(value is not None for value in execution_values) and not all(value is not None for value in execution_values):
@@ -335,7 +318,6 @@ def load(path: str | Path) -> OrchestrationConfig:
                    for d in raw_domains)):
         raise OrchestrationConfigError("gemini_allowed_account_domains_invalid")
     gemini_allowed_account_domains = tuple(dict.fromkeys(d.strip().lower() for d in raw_domains))
-    windows_paths = _windows_paths(raw)
     gemma_paths = _gemma_paths(raw)
     health = _client_data_health(raw)
     prune_roots = parse_worktree_prune_roots(raw)
@@ -362,7 +344,6 @@ def load(path: str | Path) -> OrchestrationConfig:
         legacy_client_derived_routes=frozenset(client_routes),
         worktree_prune_roots=prune_roots,
         gate_mode=gate_mode,
-        **windows_paths,
         **gemma_paths,
         **health,
     )

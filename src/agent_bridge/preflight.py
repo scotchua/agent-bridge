@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import tomllib
 from typing import Any
 
@@ -206,12 +207,18 @@ def assert_state_root_secure(cfg: Config) -> dict[str, Any]:
     Returns a small report for diagnostics. Raises if the filesystem cannot
     hold the permissions this tool documents.
     """
+    return assert_folder_secure(cfg.state_root)
+
+
+def assert_folder_secure(folder: str) -> dict[str, Any]:
+    """The same check for any folder that will hold private files."""
     from .platform import platform
 
-    from .platform import platform
-
-    root = store.secure_mkdir(cfg.state_root)
-    probe_path = os.path.join(root, ".permission-probe")
+    root = store.secure_mkdir(folder)
+    # Each check has a file of its own. Chats opened together all start here,
+    # and with one shared name they replaced and deleted each other's file.
+    probe_path = os.path.join(
+        root, f".permission-probe-{os.getpid()}-{threading.get_ident()}")
     try:
         store.atomic_write_bytes(probe_path, b"probe\n")
         verified, detail = platform.verify_owner_only_path(root, probe_path)

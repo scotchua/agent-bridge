@@ -2,21 +2,26 @@
 
 ![tests](https://github.com/scotchua/agent-bridge/actions/workflows/tests.yml/badge.svg)
 
-> **Experimental:** agent-bridge is ready for early testers, but its interfaces
-> and setup may change as real-world feedback arrives. Review the privacy and
-> platform limits below before using it. This early release is intended to find
-> problems on fresh installations; it does not depend on a tester-count gate.
+> **Early version:** agent-bridge is ready to try, but it may change as people
+> tell us what goes wrong. Review the privacy and platform limits below before
+> using it.
+>
+> **Something didn't work?**
+> [Tell us here](https://github.com/scotchua/agent-bridge/issues/new/choose).
+> Reports are public, so leave out passwords and anything private.
 
-> **Windows support boundary:** the consultation bridge and guided setup are
-> written for native Windows, and CI runs the offline suite there. The full live
-> setup has not been walked on a Windows machine with both CLIs signed in (see
-> [INSTALL.md](INSTALL.md#windows)). Automatic cross-provider execution does not
-> work on Windows or Linux: its persistent execution worker is macOS-only and
-> `onboard` refuses it elsewhere. Windows automatic delegation
-> is under development and must not be presented as installed or verified.
-> The provisioning command in this tree refuses to enable it, and that refusal
-> is computed from the absence of a verification record on the machine, not
-> from a platform name somebody has to remember to change later.
+> **Windows support boundary:** the easy setup was walked through by hand on one
+> Windows 11 PC with an Arm chip: setup, a first question, a restart, an update
+> and removal, with Claude and Codex. An Intel or AMD PC and Gemini on Windows
+> haven't been tried yet. On Windows you can ask another model, but not have it
+> build: automatic cross-provider execution doesn't work there or on Linux,
+> because its persistent execution worker is macOS-only and `onboard` refuses it
+> elsewhere.
+>
+> **Linux support boundary:** the easy setup and asking another model have only
+> been tested on Linux with stand-in programs, never with real signed-in
+> accounts. Session messaging was tried there with a real Claude account, on one
+> Arm computer running Ubuntu 26.04.
 
 Connect Claude and Codex so you can say **“ask the other assistant”** without
 copying messages between them. Either assistant can coordinate the work, ask
@@ -59,6 +64,30 @@ The bridge records what was actually sent and returned, so “the other assistan
 agreed” can be checked against the exchange.
 
 ## Getting started
+
+### Easy setup
+
+**On a Mac:** press Command and Space, type `Terminal` and press Return. Paste
+this line and press Return:
+
+```
+cd && f=$(mktemp) && curl -fsSLo "$f" https://github.com/scotchua/agent-bridge/archive/refs/heads/main.tar.gz && tar xzf "$f" && rm "$f" && sh "agent-bridge-main/Set up Agent Bridge.command"
+```
+
+Use this line rather than a downloaded zip file. macOS blocks the setup file
+when a browser downloaded it.
+
+**On Windows:** [download the zip file](https://github.com/scotchua/agent-bridge/archive/refs/heads/main.zip),
+right-click it and choose **Extract All**. In the new folder, open
+**Set up Agent Bridge**. If Windows says it can't verify the publisher, choose
+**Run**.
+
+Setup says what is missing and where to get it, has you sign in once to each
+service, and asks before a short live check that uses your subscriptions. Then
+quit and reopen your apps and say, for example, "Ask Codex what it thinks of
+this plan." Keep the `agent-bridge-main` folder: the bridge runs from it.
+
+The two ways below are for people who want more control.
 
 ### Claude Code plugin, Claude to Codex
 
@@ -112,9 +141,9 @@ A website-only chat cannot install the bridge on your computer.
    preserving unrelated settings and keeping backups.
 6. Reloading the selected apps as needed and verifying a question and follow-up.
 
-The consultation-bridge setup is written for macOS, Linux and native Windows,
-and the full live Windows setup remains unverified. Windows and WSL details are in
-[INSTALL.md](INSTALL.md). In WSL, keep the checkout, Python, CLIs and state on
+The consultation-bridge setup is written for macOS, Linux and native Windows.
+What has been tried on real computers is at the top of this page. Windows and
+WSL details are in [INSTALL.md](INSTALL.md). In WSL, keep the checkout, Python, CLIs and state on
 the Linux side. Claude Desktop can receive the MCP connection, but loading the
 shared instructions into its chats/projects requires a separate verified step.
 
@@ -741,7 +770,8 @@ packages are required.
 
 ## Removing it
 
-Ask your assistant to follow the [removal instructions](docs/SETUP-WITH-AN-AGENT.md#removing-the-setup).
+Ask Claude or Codex: **"Remove Agent Bridge from this computer."** It follows the
+[removal instructions](docs/SETUP-WITH-AN-AGENT.md#removing-the-setup).
 Uninstall previews changes first and removes only registrations and instruction
 blocks it can still identify as its own. Edited entries are preserved and
 reported. Consultation history, provider logins, shared instructions and bridge
@@ -749,7 +779,11 @@ configuration are retained separately.
 
 ## Upgrading from an earlier version
 
-From the repository, get the current files with `git pull`, then run
+If you used the easy setup, do the same steps again: the same line on a Mac, a
+new download on Windows. Setup keeps your choices, and asks before a new folder
+takes an older one's place.
+
+Otherwise, from the repository, get the current files with `git pull`, then run
 `python setup_bridge.py upgrade`. The wizard checks what is already present,
 explains one optional feature at a time, and makes no change until its final
 confirmation.
@@ -773,14 +807,14 @@ confirmation.
 | `docs/AUTHORITY.md` | Standing-authority library and macOS action-only service (staged actions, receipts, grants). Not a production installer; execution refuses until trusted adapters exist. |
 | `src/agent_bridge/authority/` | The standing-authority code described in `docs/AUTHORITY.md`. |
 | `docs/audits/` | Dated audit and investigation records, kept as history (see its README). |
-| `setup_bridge.py` | Portable launcher. Subcommands: `setup` (plugin), `onboard`, `upgrade`, `windows-setup`, `doctor`, `local-status`, `local-quality`, `restart-worker`, `serve-peer`, `serve-local`, `serve-orchestration`. |
+| `setup_bridge.py` | Portable launcher. Subcommands: `setup` (plugin), `onboard`, `upgrade`, `doctor`, `local-status`, `local-quality`, `restart-worker`, `serve-peer`, `serve-local`, `serve-orchestration`. |
 | `examples/onboarding-answers.json` | Example setup-answer schema, not preapproved choices. |
 | `src/agent_bridge/` | Broker, MCP servers, onboarding and local worker. |
 | `src/agent_bridge/orchestration/` | Durable stage routing, automatic route selection, the gate, the audit, and the cross-provider execution queue. |
 | `config/broker.json` | Machine-neutral defaults. |
 | `tests/` | Offline tests, including onboarding and local-worker coverage. |
 | `canaries/run_canaries.py` | Live checks required before activation. |
-| `bin/` | Setup, MCP and administration wrappers: `agent-bridge-setup`, `-mcp`, `-admin`, `-gate-hook`, `-orchestration`, `-execution-worker`, `-capacity-feed`, `-reliability-report`, `-orchestration-verify`, `-plugin-setup`, `-plugin-mcp` and `-windows-setup` (`.cmd` twins for Windows where supported), plus the sourced `agent-bridge-python` helper. |
+| `bin/` | Setup, MCP and administration wrappers: `agent-bridge-setup`, `-mcp`, `-admin`, `-gate-hook`, `-orchestration`, `-execution-worker`, `-capacity-feed`, `-reliability-report`, `-orchestration-verify`, `-plugin-setup` and `-plugin-mcp` (`.cmd` twins for Windows where supported), plus the sourced `agent-bridge-python` helper. |
 
 Bridge state defaults to `~/.agent-bridge`. Keep setup answers, live results
 and consultation records in private locations outside the checkout.

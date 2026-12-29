@@ -16,6 +16,7 @@ except ImportError:  # The orchestration worker invokes this file directly.
     from agent_bridge.execution import claude_config, hostenv, job_source, verification_diagnostics, verify_policy
 
 from agent_bridge.execution import slot_home
+from agent_bridge.orchestration import delegation
 from agent_bridge.random_id import random_hex_id
 
 from agent_bridge.rulebook import attach as rulebook_attach
@@ -474,10 +475,10 @@ def _drop_caches(tree:Path,env)->None:
     `git ls-files --others --ignored` names only untracked files, so nothing
     git tracks is ever touched; its NUL-delimited output is read as exact
     bytes (never stripped). Each file must match a generated-artifact shape;
-    anything else in a cache directory stays and still refuses the job.
+    anything else in a cache directory stays and is reported by _patch.
     Removal goes through no-follow directory handles, and only regular files
-    are unlinked. Platforms without dir_fd support skip cleanup, leaving the
-    unchanged refusal in force."""
+    are unlinked. Platforms without dir_fd support skip cleanup, leaving
+    the files for _patch to report."""
     if (not hasattr(os,"O_NOFOLLOW") or os.unlink not in os.supports_dir_fd
             or os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd
             or os.stat not in os.supports_follow_symlinks): return
@@ -491,10 +492,33 @@ def _drop_caches(tree:Path,env)->None:
         try: _unlink_beneath(tree,rel)
         except OSError: continue
 
-def _patch(tree:Path,base:str,env):
-    _drop_caches(tree,env)
-    ignored=_git(tree,"ls-files","--others","--ignored","--exclude-standard",env=env)
-    if ignored: raise TaskError("Claude produced ignored untracked files")
+def _ignored_files(tree:Path,env)->list[bytes]:
+    """Every untracked file git ignores here, as git's own exact bytes."""
+    r=_run(_git_argv("ls-files","-z","--others","--ignored","--exclude-standard"),cwd=tree,env=env,timeout=30)
+    if r.returncode: raise TaskError("git prerequisite failed")
+    return [raw for raw in r.stdout.split(b"\0") if raw]
+
+def _leftovers(tree:Path,env)->list[bytes]:
+    """The ignored files for a receipt to name. Not being able to list them,
+    such as when there are far too many, never costs the finished work."""
+    try:
+        _drop_caches(tree,env)
+        return _ignored_files(tree,env)
+    except TaskError:
+        return [b"(the ignored files could not be listed)"]
+
+def _patch(tree:Path,base:str,env,receipt:dict[str,Any]|None=None,redact=runner.redact_child_output):
+    """The work as a patch. Git leaves files it ignores out of it.
+
+    With a receipt, it names those files and the finished work is kept.
+    Without one, they refuse the job, as Aider and the replayed patch need."""
+    if receipt is None:
+        _drop_caches(tree,env)
+        if _ignored_files(tree,env): raise TaskError("Claude produced ignored untracked files")
+    else:
+        from agent_bridge.execution.codex_task import _ignored_artifact_paths
+        ignored=_ignored_artifact_paths(_leftovers(tree,env),env,redact=redact)
+        if ignored: receipt["ignored_artifact_paths"]=ignored
     add=_run(_git_argv("add","-N","--","."),cwd=tree,env=env,timeout=30)
     if add.returncode: raise TaskError("could not stage intent-to-add entries")
     r=_run(_git_argv("diff","--binary","--no-ext-diff","--no-textconv",base),cwd=tree,env=env,timeout=60)
@@ -840,7 +864,7 @@ def run_task(*,brief:Path,repo:Path,task_root:Path,claude_bin:Path,claude_config
             _worktree_checkpoint(gen,pinned_git_dir,base_sha,"generation_worktree_before_patch",source_checks,env,
                                   marker_bytes=marker)
         elif (gen/".git").read_bytes()!=marker: raise TaskError("Claude altered git metadata")
-        patch=runner.redact_child_output(_patch(gen,base_sha,env),env)
+        patch=runner.redact_child_output(_patch(gen,base_sha,env,receipt),env)
         pp=job/"changes.patch"; pp.write_bytes(patch); os.chmod(pp,0o600)
         _remove(repo,gen,env,cleanup_timeout,git_dir=pinned_git_dir if manifest is not None else None)
         if manifest is not None:
@@ -974,6 +998,10 @@ def main(argv=None):
     p.add_argument("--cleanup-timeout",type=int,default=60)
     p.add_argument("--verify-json",action="append",required=True)
     a=p.parse_args(argv)
+    if delegation.is_windows():
+        print(json.dumps({"ok": False, "error": "TaskError",
+                          "error_detail": delegation.BUILD_UNAVAILABLE_ON_WINDOWS}, sort_keys=True))
+        return 1
     try:
         checks=[json.loads(x) for x in a.verify_json]; del a.verify_json; result=run_task(**vars(a),verify_argv=checks)
     except (OSError,ValueError,TaskError,subprocess.SubprocessError) as exc:

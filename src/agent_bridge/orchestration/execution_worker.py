@@ -27,13 +27,13 @@ from .. import store
 from ..capacity_router import StageRouter
 from . import autoroute
 from .config import OrchestrationConfig, load
+from . import delegation
 from .execution_queue import (
     ExecutionAdmissionError,
     ExecutionClaim,
     ExecutionQueue,
     Harnesses,
     SubprocessHarnessExecutor,
-    provider_spawn_guard,
 )
 from .windows_privacy import PrivacyError, require_private_file
 
@@ -73,21 +73,17 @@ def _provider_executable(provider: str) -> str | None:
     return executable if executable and os.path.isabs(executable) else None
 
 
-def _claude_ready(cfg: object, home: Path | None = None) -> bool:
+def _claude_ready(cfg: object) -> bool:
     """Read the isolated Claude lane's login status without changing it."""
 
     directory = getattr(cfg, "claude_config_dir", None)
-    if home is not None:
-        directory = claude_config.canonical_config_dir(home)
-    if not claude_config.is_ready(directory, home=home):
+    if not claude_config.is_ready(directory):
         return False
     executable = _provider_executable("claude")
     if executable is None:
         return False
     try:
         child_env = claude_task._env(Path(directory))
-        if home is not None:
-            child_env["HOME"] = str(home)
         report = health.auth_status("claude", executable, child_env)
     except Exception:
         # A probe exception is unknown readiness, never permission to claim.
@@ -97,13 +93,12 @@ def _claude_ready(cfg: object, home: Path | None = None) -> bool:
             and report.get("subscriptionType") in claude_task.ALLOWED_SUBSCRIPTIONS)
 
 
-def _codex_ready(cli_home: Path | None = None) -> bool:
+def _codex_ready() -> bool:
     """Read the isolated Codex lane's ChatGPT login status without changing it."""
 
     # The same isolated home the harness defaults to, so the probe can never
     # check a different login from the one the job will use.
-    home = (codex_task.DEFAULT_CODEX_HOME if cli_home is None
-            else cli_home / ".agent-bridge" / "codex-home")
+    home = codex_task.DEFAULT_CODEX_HOME
     if not home.is_dir():
         return False
     executable = _provider_executable("codex")
@@ -118,8 +113,6 @@ def _codex_ready(cli_home: Path | None = None) -> bool:
         # rejects a maintenance gate or invalid promotion record, and returns
         # the verified executable instead of a mutable PATH launcher.
         child_env = runner.env_with_script_runtime(executable, codex_task._env())
-        if cli_home is not None:
-            child_env["HOME"] = str(cli_home)
         node_bin = shutil.which("node", path=child_env["PATH"])
         with codex_promotion.admit(Path(executable), node_bin=node_bin) as admission:
             report = health.auth_status(
@@ -151,10 +144,8 @@ def readiness_holds(cfg: object, providers: set[str], *, slot: int = 1) -> dict[
     """Return fixed holds for queued providers whose login cannot be proved.
 
     This is a login-status probe only.  It makes no generation request and
-    does not infer remaining subscription quota from a successful login.  The
-    Windows lane has no equivalent same-lane read-only status command: its
-    credentials live in the WSL guest capsule, so this function deliberately
-    holds nothing there rather than guessing from host-side credentials.
+    does not infer remaining subscription quota from a successful login.  It
+    holds nothing on Windows, where no job is ever executed.
     """
 
     if os.name == "nt":
@@ -166,8 +157,8 @@ def readiness_holds(cfg: object, providers: set[str], *, slot: int = 1) -> dict[
         except (ValueError, OSError):
             holds[provider] = READINESS_UNAVAILABLE
             continue
-        if ((provider == "claude" and not _claude_ready(cfg, home))
-                or (provider == "codex" and not _codex_ready(home))
+        if ((provider == "claude" and not _claude_ready(cfg))
+                or (provider == "codex" and not _codex_ready())
                 or (provider == "gemini" and not _gemini_ready(home))):
             holds[provider] = READINESS_UNAVAILABLE
     return holds
@@ -353,63 +344,16 @@ def _consume_drift_refresh_request(queue_root: Path) -> bool:
     return _discard_refresh_request(path)
 
 
-def _run_wsl_job(request, *, platform_name):
-    from . import windows_wsl_runtime as runtime
-
-    guard = provider_spawn_guard.get()
-    if guard is None:
-        return runtime.run_job(request, platform_name=platform_name)
-    refusal = None
-
-    class GuardedHostOps(runtime.HostOps):
-        def run_host(self, argv, *, stdin_data="", **kwargs):
-            nonlocal refusal
-            # The guest job gets the payload on stdin after the import and
-            # canaries. Those earlier host calls carry no provider request.
-            if stdin_data and stdin_data is request.stdin_data:
-                try:
-                    guard()
-                except ExecutionAdmissionError as exc:
-                    refusal = exc
-                    raise runtime.WindowsWslRuntimeError(str(exc)) from None
-            return super().run_host(argv, stdin_data=stdin_data, **kwargs)
-
-    result = runtime.run_job(request, platform_name=platform_name, ops=GuardedHostOps())
-    if refusal is not None and result.cleanup.complete:
-        raise refusal
-    return result
-
-
 def select_executor(cfg, *, os_name: str | None = None):
     """Choose the executor this platform actually has.
 
-    On Windows the POSIX harness executor cannot run at all, so the queue gets
-    the WSL2 executor instead. That executor refuses rather than runs today,
-    but it refuses with the specific reason (provisioning stage, or the
-    provider authentication blocker), which is what an operator needs, instead
-    of a generic "platform unsupported" from a harness that was never going to
-    work here.
+    Windows has none: the POSIX harness executor cannot run there, so the
+    worker refuses at selection with the same sentence a dispatch gets.
     """
 
     name = os.name if os_name is None else os_name
     if name == "nt":
-        if cfg.windows_wsl_runtime_root is None:
-            raise ExecutionAdmissionError("windows_wsl_configuration_missing")
-        # Imported here so POSIX workers never pay for, or depend on, the
-        # Windows delegation stack.
-        from .windows_delegation import DelegationConfig, verified_executor
-        # verified_executor, not the bare class: the worker must not decide for
-        # itself that the host is provisioned. It reads the machine-bound
-        # verification record, and gets an executor that refuses by name when
-        # there is not one.
-        executor = verified_executor(DelegationConfig(
-            runtime_root=cfg.windows_wsl_runtime_root,
-            rootfs_path=cfg.windows_wsl_rootfs_path,
-            manifest_path=cfg.windows_wsl_manifest_path,
-            sidecar_path=cfg.windows_wsl_sidecar_path,
-        ), run_job=_run_wsl_job)
-        executor.records_provider_spawn = True
-        return executor
+        raise ExecutionAdmissionError(delegation.BUILD_UNAVAILABLE_ON_WINDOWS)
     required = (cfg.codex_task_executable, cfg.claude_task_executable,
                 cfg.python_executable)
     if any(value is None for value in required):
@@ -453,6 +397,9 @@ def _configured_queue(config_path: str) -> ExecutionQueue:
 
 def run(config_path: str, *, once: bool, interval: float,
         worker_id: str | None = None, refresh: bool = False) -> int:
+    if delegation.is_windows():
+        # Before the lock and the queue folder: there is nothing to run here.
+        raise ExecutionAdmissionError(delegation.BUILD_UNAVAILABLE_ON_WINDOWS)
     if interval <= 0:
         raise ExecutionAdmissionError("interval_invalid")
     cfg = load(config_path)

@@ -160,41 +160,14 @@ class ExecutorSelectionTests(unittest.TestCase):
     which is verifying something nobody runs.
     """
 
-    def setUp(self) -> None:
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+    def _cfg(self):
+        return SimpleNamespace(execution_queue_root=None)
 
-    def _cfg(self, **overrides):
-        values = {"windows_wsl_runtime_root": str(self.root / "runtime"),
-                  "windows_wsl_rootfs_path": str(self.root / "rootfs.tar"),
-                  "windows_wsl_manifest_path": str(self.root / "manifest.json"),
-                  "windows_wsl_sidecar_path": None,
-                  "execution_queue_root": None,
-                  "codex_task_executable": None,
-                  "claude_task_executable": None,
-                  "python_executable": None,
-                  "claude_config_dir": None}
-        values.update(overrides)
-        return SimpleNamespace(**values)
-
-    def test_windows_selects_the_wsl_executor(self):
-        from agent_bridge.orchestration import windows_delegation
-
+    def test_windows_has_no_executor_and_says_so(self):
         executor, reason = dv.select_executor(self._cfg(), platform_name="win32")
-        self.assertEqual(reason, "")
-        self.assertIsInstance(executor, windows_delegation.WindowsWslExecutor)
-
-    def test_the_selected_windows_executor_refuses_without_evidence(self):
-        executor, _reason = dv.select_executor(self._cfg(), platform_name="win32")
-        self.assertFalse(executor.provider_lane.enabled_for("claude"))
-        self.assertIsNone(executor.provision_state)
-
-    def test_windows_without_runtime_configuration_is_named(self):
-        executor, reason = dv.select_executor(
-            self._cfg(windows_wsl_runtime_root=None), platform_name="win32")
         self.assertIsNone(executor)
-        self.assertEqual(reason, "windows_wsl_configuration_missing")
+        self.assertEqual(reason,
+                         "Building isn't available on Windows, but asking another model works.")
 
     def test_posix_still_selects_the_subprocess_harness(self):
         executor, reason = dv.select_executor(self._cfg(), platform_name="darwin")

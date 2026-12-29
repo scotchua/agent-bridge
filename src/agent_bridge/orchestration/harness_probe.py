@@ -41,7 +41,7 @@ class HarnessReadinessProbe:
 
     @classmethod
     def for_config(cls, cfg):
-        # Native POSIX harness readiness says nothing about the WSL lane.
+        # Only POSIX has an executor, so nothing is ready anywhere else.
         executables = {}
         if os.name == "posix":
             for provider in ("claude", "codex", "gemini", "aider"):

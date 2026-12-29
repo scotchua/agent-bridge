@@ -33,15 +33,6 @@ class OrchestrationConfigMutationTests(unittest.TestCase):
         path.write_text(json.dumps(doc), encoding="utf-8")
         return path
 
-    def test_windows_paths_reject_invalid_host_path(self):
-        path = self.document(
-            windows_wsl_runtime_root="relative\\runtime",
-            windows_wsl_rootfs_path="C:\\bridge\\rootfs.tar",
-            windows_wsl_manifest_path="C:\\bridge\\manifest.json")
-        with self.assertRaisesRegex(config.OrchestrationConfigError,
-                                    "windows_wsl_runtime_root_invalid"):
-            config.load(path)
-
     def test_absolute_path_rejects_non_string_value(self):
         with self.assertRaisesRegex(config.OrchestrationConfigError, "state_root_invalid"):
             config.load(self.document(state_root=17))

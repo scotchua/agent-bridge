@@ -7,9 +7,12 @@ from unittest import mock
 
 from test_automatic_gate import AutoCase
 from agent_bridge.capacity_router import RoutingError, StageRouter
-from agent_bridge.orchestration import autodecide, gate, mcp
+from agent_bridge.orchestration import autodecide, delegation, gate, mcp
 from agent_bridge.orchestration.capacity_feed import FEED_SOURCE
 from agent_bridge.orchestration.execution_queue import ExecutionQueue, reserve_nothing
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 class OverCeiling(AutoCase):
@@ -49,6 +52,36 @@ class OverCeiling(AutoCase):
         self.assertEqual(receipt["owner_route"], "codex")
         self.assertEqual(receipt["code"], "routed_peer_client_over_ceiling")
         self.assertEqual(StageRouter(str(self.db)).report()["states"].get("blocked", 0), 0)
+
+    def test_on_windows_a_handoff_an_earlier_version_made_is_not_renewed(self):
+        """Building is refused there, so the earlier handoff has nobody to do it."""
+        self.policy()
+        self.refuse()
+        self.observe("codex")
+        self.assertDenied(self.hook("claude", self.repo), "routed_elsewhere")
+        receipt = self.receipt_for(self.repo)
+        self.assertEqual(receipt["code"], "routed_peer_client_over_ceiling")
+
+        def decide():
+            return autodecide.ensure_decision(client="claude", repo=str(self.repo), state_root=str(self.state),
+                                              capacity_db=str(self.db))
+
+        def edit():
+            # The hook itself runs in another process, which would not see the patched platform.
+            return gate.judge("claude", "Edit", {"file_path": str(self.repo / "a")}, str(self.repo),
+                              state_root=str(self.state), capacity_db=str(self.db),
+                              decide=lambda repo, task_type, **options: decide())
+
+        self.assertEqual(decide().receipt["owner_route"], "codex")
+        self.assertEqual(edit().code, "routed_elsewhere")
+        with mock.patch.object(delegation, "is_windows", return_value=True):
+            # Claude's own limit is what stops it now, as it would without the bridge's handoff.
+            self.assertEqual(edit().code, "gate_own_route_refused")
+            with self.assertRaises(autodecide.OwnRouteRefused):
+                decide()
+            self.observe("claude")
+            self.assertEqual(edit().permission, "allow")
+            self.assertEqual(self.receipt_for(self.repo)["owner_route"], "claude")
 
     def test_codex_refused_routes_to_claude(self):
         self.policy("codex")

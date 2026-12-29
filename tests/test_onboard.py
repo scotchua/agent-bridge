@@ -1,6 +1,8 @@
 """Offline tests for portable onboarding; all home paths are throwaways."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -31,6 +33,21 @@ def active_in(directory):
 
 
 class OnboardingTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0, "needs folder permissions")
+    def test_a_file_that_cannot_be_opened_is_not_taken_for_a_missing_one(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary, "locked")
+            self.assertIsNone(onboard._bytes(str(folder / "settings.json")))
+            folder.mkdir()
+            (folder / "settings.json").write_text("{}", encoding="utf-8")
+            folder.chmod(0)
+            self.addCleanup(lambda: folder.exists() and folder.chmod(0o700))
+            try:
+                with self.assertRaises(PermissionError):
+                    onboard._bytes(str(folder / "settings.json"))
+            finally:
+                folder.chmod(0o700)
+
     def test_routing_policy_scaffold_offers_gemini(self):
         scaffold = json.loads(onboard._routing_policy_scaffold())
         example = next(iter(scaffold["_example"].values()))
@@ -42,7 +59,7 @@ class OnboardingTests(unittest.TestCase):
         """A rule to follow, not a claim that a hook enforces it: by default none does."""
         text = onboard._shared_instructions(answers())
         self.assertIn("Exact tools first: grep, rg, head, tail, and bounded reads.", text)
-        self.assertIn("get a local digest with work_digest_file before you read it whole", text)
+        self.assertNotIn("before you read it whole", text)
         self.assertIn("If a hook refuses the read, answer with the one call it names.", text)
         self.assertIn("work_route_local", text)
         self.assertIn("None of this is enforcement.", text)
@@ -83,6 +100,50 @@ class OnboardingTests(unittest.TestCase):
                     onboard.stage(onboard.validate_answers(answers()), candidate)
             self.assertFalse(os.path.exists(candidate))
 
+    def test_a_plan_staged_before_the_windows_paths_were_retired_still_applies(self):
+        paths = {"windows_wsl_manifest_path": "C:\\a\\m.json", "windows_wsl_rootfs_path": "C:\\a\\r.tar"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "answers.json")
+            store.atomic_write_json(path, answers(automatic_delegation={"enabled": True, **paths}))
+            now = onboard.load_answers(path)
+            before = {**now, "automatic_delegation": {"enabled": True, **paths}}
+            self.assertNotEqual(onboard._sha(before), onboard._sha(now))
+            self.assertEqual(onboard._sha_with_retired_paths(store.read_json(path), onboard.load_answers(path)), onboard._sha(before))
+            candidate = os.path.join(tmp, "candidate.json")
+            for name in (candidate, os.path.join(tmp, "results.json")):
+                store.atomic_write_json(name, {})
+            for recorded, accepted in ((onboard._sha(before), True), (onboard._sha(now), True),
+                                       ("0" * 64, False), (None, False)):
+                store.atomic_write_json(candidate + ".onboarding-plan.json", {"answers_sha256": recorded})
+                # The next check after the answers is the candidate's own.
+                expected = "candidate differs" if accepted else "answers differ"
+                said = io.StringIO()
+                with self.subTest(recorded=recorded), contextlib.redirect_stderr(said), \
+                        mock.patch.object(onboard.config, "load_effective", return_value=active_in(tmp)):
+                    onboard.main(["apply", "--answers", path, "--candidate", candidate,
+                                  "--results", os.path.join(tmp, "results.json"), "--root", str(ROOT),
+                                  "--home", os.path.join(tmp, "home")])
+                    self.assertIn(expected, said.getvalue())
+            for choice in ({"enabled": True}, {"enabled": False, **paths},
+                           {"enabled": True, "windows_wsl_manifest_path": "C:\\a"}, None):
+                store.atomic_write_json(path, answers(**({"automatic_delegation": choice} if choice else {})))
+                self.assertIsNone(onboard._sha_with_retired_paths(store.read_json(path), onboard.load_answers(path)))
+
+    def test_apply_reads_the_answers_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "answers.json")
+            store.atomic_write_json(path, answers())
+            real, reads = store.read_json, []
+
+            def read(name, *args, **kwargs):
+                reads.append(name)
+                return real(name, *args, **kwargs)
+
+            with mock.patch.object(onboard.store, "read_json", read), mock.patch.object(onboard, "apply"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                onboard.main(["apply", "--answers", path, "--candidate", "c", "--results", "r"])
+            self.assertEqual(reads, [path])
+
     def test_apply_merges_named_configs_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             home, candidate, results = os.path.join(tmp, "home"), os.path.join(tmp, "candidate.json"), os.path.join(tmp, "results.json")
@@ -96,7 +157,7 @@ class OnboardingTests(unittest.TestCase):
             results_doc = {"verdict": "PASS", "effective_config_sha256": config.effective_config_sha256(staged.raw), "configured_versions": {"claude": [], "codex": []}, "observed_versions": {"claude": [], "codex": []}, "controls_requested": {"timeout_canaries": 1}, "controls_executed": {"timeout_canaries": 1}}
             store.atomic_write_json(results, results_doc)
             # The promotion validator insists on pins; patch it and promotion so this remains offline.
-            with mock.patch.object(setup_cmd, "validate_promotion"), mock.patch.object(setup_cmd, "promote_candidate", return_value={}), mock.patch.object(setup_cmd, "is_durable", return_value=True), mock.patch.object(config, "local_config_path", return_value=os.path.join(tmp,"local.json")):
+            with mock.patch.object(setup_cmd, "validate_promotion"), mock.patch.object(setup_cmd, "candidate_overlay", return_value={}), mock.patch.object(setup_cmd, "is_durable", return_value=True), mock.patch.object(config, "local_config_path", return_value=os.path.join(tmp,"local.json")):
                 onboard.apply(onboard.validate_answers(answers()), candidate, results, str(ROOT), home=home)
                 onboard.apply(onboard.validate_answers(answers()), candidate, results, str(ROOT), home=home)
                 shared = Path(onboard._paths(home)["shared"])
@@ -202,6 +263,82 @@ class HardeningTests(unittest.TestCase):
             with self.assertRaises(ValueError):onboard._commit_updates({path:b"installer"},{path:b"old"})
             self.assertEqual(Path(path).read_bytes(),b"new by host")
 
+    def test_undo_leaves_an_edited_file_and_puts_back_the_others(self):
+        for keep_earlier, first in ((False, b"old"), (True, b"new")):
+            with self.subTest(keep_earlier=keep_earlier), tempfile.TemporaryDirectory() as tmp:
+                paths = [os.path.join(tmp, name) for name in ("first", "edited", "third", "fails")]
+                for path in paths:
+                    Path(path).write_bytes(b"old")
+                real = store.atomic_write_bytes
+
+                def writer(path, data, **kwargs):
+                    if path == paths[3] and data == b"new":
+                        Path(paths[1]).write_bytes(b"edited by its own program")
+                        raise OSError("synthetic failure")
+                    return real(path, data, **kwargs)
+
+                with mock.patch.object(store, "atomic_write_bytes", side_effect=writer), self.assertRaises(OSError):
+                    onboard._commit_updates(dict.fromkeys(paths, b"new"), dict.fromkeys(paths, b"old"),
+                                            keep_earlier=keep_earlier)
+                self.assertEqual([Path(path).read_bytes() for path in paths],
+                                 [first, b"edited by its own program", b"old", b"old"])
+
+    def test_undo_puts_back_the_others_when_one_file_cannot_be_opened(self):
+        for keep_earlier, first in ((False, b"old"), (True, b"new")):
+            with self.subTest(keep_earlier=keep_earlier), tempfile.TemporaryDirectory() as tmp:
+                paths = [os.path.join(tmp, name) for name in ("first", "locked", "third", "fails")]
+                for path in paths:
+                    Path(path).write_bytes(b"old")
+                write, read, locked = store.atomic_write_bytes, onboard._bytes, []
+
+                def writer(path, data, **kwargs):
+                    if path == paths[3] and data == b"new":
+                        locked.append(paths[1])
+                        raise OSError("the first problem")
+                    return write(path, data, **kwargs)
+
+                def reader(path):
+                    if path in locked:
+                        raise PermissionError("the second problem")
+                    return read(path)
+
+                said = io.StringIO()
+                with mock.patch.object(store, "atomic_write_bytes", side_effect=writer), \
+                        mock.patch.object(onboard, "_bytes", side_effect=reader), \
+                        contextlib.redirect_stderr(said), self.assertRaisesRegex(OSError, "the first problem"):
+                    onboard._commit_updates(dict.fromkeys(paths, b"new"), dict.fromkeys(paths, b"old"),
+                                            keep_earlier=keep_earlier)
+                self.assertEqual([Path(path).read_bytes() for path in paths], [first, b"new", b"old", b"old"])
+                self.assertIn(paths[1], said.getvalue())
+                self.assertNotIn(paths[2], said.getvalue())
+
+    def test_a_failed_uninstall_reconnects_codex_when_claude_saved_its_own_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            choices = onboard.validate_answers(answers())
+            paths = onboard._paths(tmp)
+            store.atomic_write_json(paths["claude_json"], {"mcpServers": {
+                "codex-peer": onboard._command("claude", str(ROOT))}})
+            store.atomic_write_bytes(paths["codex_toml"], onboard._toml_block(
+                "claude-peer", onboard._command("codex", str(ROOT))).encode())
+            store.atomic_write_bytes(paths["agents"], onboard._managed_text_update(
+                paths["agents"], "instructions", f"Read {paths['shared']} before bridge work.\n"))
+            before = Path(paths["codex_toml"]).read_bytes()
+            seen, real = [], store.atomic_write_bytes
+
+            def writer(path, data, **kwargs):
+                if path == paths["agents"]:
+                    seen.append(Path(paths["codex_toml"]).read_bytes())
+                    Path(paths["claude_json"]).write_text('{"theme": "dark"}', encoding="utf-8")
+                    raise OSError("synthetic failure")
+                return real(path, data, **kwargs)
+
+            with mock.patch.object(store, "atomic_write_bytes", side_effect=writer), \
+                    self.assertRaisesRegex(OSError, "synthetic failure"):
+                onboard.uninstall(choices, str(ROOT), home=tmp, apply_changes=True)
+            self.assertNotIn(b"claude-peer", seen[0])  # It had been taken out.
+            self.assertEqual(Path(paths["codex_toml"]).read_bytes(), before)
+            self.assertEqual(Path(paths["claude_json"]).read_text(encoding="utf-8"), '{"theme": "dark"}')
+
     def test_uninstall_composes_peer_and_local_and_preserves_user_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             choices=onboard.validate_answers(answers(local_ollama={"enabled":True,"endpoint":"http://127.0.0.1:11434","model":"example:local","allow_internal":False}))
@@ -258,7 +395,7 @@ class ReviewRegressionTests(unittest.TestCase):
                 originals[path] = Path(path).read_bytes()
             with mock.patch.object(config, "load", return_value=active), \
                  mock.patch.object(config, "local_config_path", return_value=paths["active"]), \
-                 mock.patch.object(setup_cmd, "promote_candidate") as promote:
+                 mock.patch.object(setup_cmd, "candidate_overlay") as promote:
                 with self.assertRaisesRegex(ValueError, "not PASS"):
                     onboard.apply(choices, candidate, results, str(ROOT), home=home)
                 promote.assert_not_called()
@@ -328,6 +465,26 @@ class LauncherTests(unittest.TestCase):
             messages = [json.loads(line) for line in proc.stdout.splitlines()]
             names = {t["name"] for m in messages if m.get("id") == 2 for t in m["result"]["tools"]}
             self.assertEqual(names, {"local_worker_info", "local_worker_process"})
+
+
+class GeminiAnswerTests(unittest.TestCase):
+    def test_answers_without_gemini_are_unchanged_and_keep_their_hash(self):
+        normal = onboard.validate_answers(answers())
+        self.assertNotIn("gemini", normal)
+        # Recorded from the code before the Gemini choice existed.
+        self.assertEqual(onboard._sha(normal), "5907de86302c664ee3daef99dd8c3329864fbd831a82fb304cd280e64ed58e19")
+        self.assertEqual(onboard.chosen_peers(normal), ("claude", "codex"))
+        self.assertEqual(set(onboard.privacy_overlay(normal)["peers"]), {"claude", "codex"})
+
+    def test_gemini_is_an_explicit_choice_that_custom_privacy_refuses(self):
+        on = onboard.validate_answers(answers(gemini={"enabled": True}))
+        self.assertEqual(onboard.chosen_peers(on), ("claude", "codex", "gemini"))
+        for bad in (True, {}, {"enabled": "yes"}, {"enabled": True, "model": "x"}):
+            with self.assertRaisesRegex(ValueError, "gemini must contain"):
+                onboard.validate_answers(answers(gemini=bad))
+        custom = {"mode": "custom", "peers": {name: ["synthetic"] for name in ("claude", "codex")}}
+        with self.assertRaisesRegex(ValueError, "Gemini can't be used with the custom privacy choice"):
+            onboard.validate_answers(answers(gemini={"enabled": True}, privacy=custom))
 
 
 class ReadTextBomTests(unittest.TestCase):

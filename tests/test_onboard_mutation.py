@@ -157,7 +157,7 @@ class PathAndApplyMutationTests(unittest.TestCase):
             home = os.path.join(tmp, "home")
             spelling = str(ROOT) + os.sep + "."
             with mock.patch.object(setup_cmd, "validate_promotion"), \
-                 mock.patch.object(setup_cmd, "promote_candidate", return_value={}), \
+                 mock.patch.object(setup_cmd, "candidate_overlay", return_value={}), \
                  mock.patch.object(setup_cmd, "is_durable", return_value=True), \
                  mock.patch.object(config, "local_config_path", return_value=os.path.join(tmp, "local.json")), \
                  contextlib.redirect_stdout(io.StringIO()):

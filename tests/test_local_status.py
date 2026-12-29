@@ -368,7 +368,7 @@ class DriftFixtureTests(unittest.TestCase):
         self.addCleanup(root.cleanup)
         cfg = SimpleNamespace(local_backend="gemma_certified", gemma_delegate_executable="delegate",
             gemma_python_executable="python", gemma_receipt_validator_executable="validator",
-            gemma_model_digest="digest", gemma_timeout_seconds=600)
+            gemma_model_digest="digest", gemma_timeout_seconds=600, local_model_thinking="low")
         with mock.patch("agent_bridge.orchestration.config.load", return_value=cfg), \
              mock.patch.object(drift, "_sha256", side_effect=["delegate-hash", "validator-hash"] * 2), \
              mock.patch.object(gemma_child, "invoke", return_value={"invocation_id": "receipt"}) as invoke:
@@ -383,6 +383,7 @@ class DriftFixtureTests(unittest.TestCase):
             self.assertEqual(invoke.call_args.kwargs["delegate_sha256"], "delegate-hash")
             self.assertEqual(invoke.call_args.kwargs["validator_sha256"], "validator-hash")
             self.assertEqual(invoke.call_args.kwargs["model_digest"], "digest")
+            self.assertEqual(invoke.call_args.kwargs["thinking"], "low")
             def failed_probe(job, *, receipt_root, **kwargs):
                 Path(receipt_root, "operation.json").write_text("synthetic failure")
                 raise gemma_child.GemmaRefusal("gemma_delegate_unavailable")

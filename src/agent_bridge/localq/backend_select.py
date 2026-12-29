@@ -47,7 +47,7 @@ class GemmaPinSource:
 
     PATH_FIELDS = ("gemma_delegate_executable", "gemma_python_executable",
                    "gemma_receipt_root", "gemma_receipt_validator_executable")
-    RESTART_FIELDS = (*PATH_FIELDS, "gemma_timeout_seconds", "gemma_pilot_tasks",
+    RESTART_FIELDS = (*PATH_FIELDS, "gemma_timeout_seconds", "local_model_thinking", "gemma_pilot_tasks",
                       "client_data_health_command", "client_data_health_path",
                       "client_data_health_timeout_seconds", "client_data_health_record")
     PIN_FLAGS = {"gemma_delegate_sha256": "--delegate-sha256",
@@ -194,6 +194,9 @@ def build_backend_and_caps(cfg: Any, queue_root: str) -> "tuple[Backend, QueueCa
               "--validator-sha256", str(cfg.gemma_receipt_validator_sha256),
               "--model-digest", str(cfg.gemma_model_digest),
               "--timeout", str(timeout)]
+    thinking = getattr(cfg, "local_model_thinking", None)
+    if thinking is not None:
+        command += ["--thinking", str(thinking)]
     pilot_tasks = getattr(cfg, "gemma_pilot_tasks", ())
     # Config validation owns this vocabulary.  Keep this defensive check so a
     # hand-built config object cannot activate an unreviewed task type.

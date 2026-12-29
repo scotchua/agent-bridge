@@ -58,11 +58,12 @@ _SAFE_EXECUTION_CODES = frozenset({
     "auto_model_unavailable", "dispatch_config_invalid", "work_profile_invalid",
     # A moving base name changed between reading its checks and pinning it.
     "base_moved_during_admission",
-    "brief_changed_after_admission", "brief_invalid", "brief_not_utf8",
+    "brief_changed_after_admission", "brief_has_identifiers", "brief_invalid", "brief_not_utf8",
     "brief_size_invalid", "classification_not_eligible",
     "claude_config_dir_unavailable", "claude_verification_required",
-    "cleanup_timeout_invalid", "client_derived_dispatch_not_admitted",
-    "exception_id_invalid", "execution_configuration_missing", "execution_deadline_invalid",
+    "cancelled_by_sender", "cleanup_timeout_invalid", "client_derived_dispatch_not_admitted",
+    "exception_id_invalid", "execution_cancel_already_started_or_finished",
+    "execution_cancel_not_your_job", "execution_configuration_missing", "execution_deadline_invalid",
     "execution_harness_timeout", "execution_job_not_found",
     "execution_job_not_terminal", "execution_outcome_harness_ok_invalid",
     "execution_outcome_harness_status_invalid",
@@ -84,6 +85,7 @@ _SAFE_EXECUTION_CODES = frozenset({
     "review_verify_argv_forbidden", "stage_revision_invalid", "timeout_invalid",
     "total_timeout_invalid", "verify_argv_invalid", "verify_argv_rejected",
     "verify_not_runnable", "verify_timeout_invalid", "verification_default_evidence_missing",
+    # Retired with the Windows building lane, kept so older records stay readable.
     "windows_wsl_configuration_missing",
     # The worker's own check of a harness patch (D2).
     "patch_hash_mismatch", "patch_outside_job", "patch_too_large", "patch_unreadable",
@@ -95,6 +97,8 @@ _SAFE_EXECUTION_CODES = frozenset({
     # The stage-binding recheck in PR #61 (R5).
     "execution_stage_binding_invalid", "execution_stage_ledger_unavailable",
     "stage_assignment_invalid",
+    # A request sent without a stage that waited a day.
+    "queued_job_expired",
     # Bounded harness capture in PR #62 (R6).
     "execution_capture_limit_invalid", "execution_harness_capture_failed",
     "execution_harness_output_overflow",

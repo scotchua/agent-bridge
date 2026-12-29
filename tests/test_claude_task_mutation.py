@@ -15,6 +15,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agent_bridge.execution import claude_task
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 class ShaTests(unittest.TestCase):

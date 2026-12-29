@@ -147,7 +147,7 @@ class ServeTests(unittest.TestCase):
 
 class MainTests(unittest.TestCase):
     def test_preflight_refusal_returns_exit_code_two(self) -> None:
-        cfg = SimpleNamespace(state=lambda name: f"/tmp/invented-{name}")
+        cfg = SimpleNamespace(state=lambda name: f"/tmp/invented-{name}", refuses_caller=lambda caller: None)
         refusal = BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
         with (mock.patch.object(mcp_server.store, "set_umask"),
               mock.patch.object(mcp_server, "load_config", return_value=cfg),

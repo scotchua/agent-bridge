@@ -2,8 +2,8 @@
 
 - `python`/`python3` verification ran whatever the worker PATH found: no
   `python` at all (sandbox-exec exit 71), or /usr/bin's Python 3.9.
-- Any test run left `__pycache__`, which refused the whole job as
-  "ignored untracked files" although caches can never enter a patch.
+- Any test run left `__pycache__`, and any build its own leftovers, which
+  threw away the finished work although ignored files never enter a patch.
 - A 2 MB stream cap was below one ordinary Codex event stream.
 """
 
@@ -109,17 +109,47 @@ class CacheDropTests(unittest.TestCase):
                 self.assertFalse((self.tree / "stray.pyc").exists())
                 self._reset()
 
-    def test_any_other_ignored_file_still_refuses(self):
+    def test_any_other_ignored_file_is_named_and_the_work_is_kept(self):
         for lane in LANES:
             with self.subTest(lane=lane.__name__):
                 (self.tree / "pkg" / "mod.py").write_text("x = 3\n")
                 self._caches()
                 (self.tree / "secret.env").write_text("hidden\n")
-                with self.assertRaises(lane.TaskError):
-                    lane._patch(self.tree, self.base, lane._env())
+                receipt = {}
+                patch = lane._patch(self.tree, self.base, lane._env(), receipt)
+                self.assertIn(b"x = 3", patch)
+                self.assertNotIn(b"secret.env", patch)
+                self.assertNotIn(b"hidden", patch)
+                self.assertEqual(receipt, {"ignored_artifact_paths": ["secret.env"]})
                 self._reset()
 
-    def test_unexpected_content_hidden_in_a_cache_directory_still_refuses(self):
+    def test_without_a_receipt_to_name_them_ignored_files_still_refuse(self):
+        (self.tree / "pkg" / "mod.py").write_text("x = 3\n")
+        (self.tree / "secret.env").write_text("hidden\n")
+        for lane in LANES:
+            with self.subTest(lane=lane.__name__), self.assertRaises(lane.TaskError):
+                lane._patch(self.tree, self.base, lane._env())
+
+    def test_a_failed_scan_for_ignored_files_is_the_lanes_own_error(self):
+        for lane in LANES:
+            with self.subTest(lane=lane.__name__), mock.patch.object(lane, "_drop_caches"), \
+                    self.assertRaises(lane.TaskError):
+                lane._patch(self.tree / "pkg" / "..", self.base, {**lane._env(), "GIT_DIR": "/nowhere"})
+
+    def test_leftovers_that_cannot_be_listed_never_cost_the_work(self):
+        for lane in LANES:
+            for step in ("_drop_caches", "_ignored_files"):
+                with self.subTest(lane=lane.__name__, step=step), \
+                        mock.patch.object(lane, step, side_effect=lane.TaskError("command output exceeded")):
+                    (self.tree / "pkg" / "mod.py").write_text("x = 5\n")
+                    receipt = {}
+                    self.assertIn(b"x = 5", lane._patch(self.tree, self.base, lane._env(), receipt))
+                    self.assertEqual(receipt["ignored_artifact_paths"], ["(the ignored files could not be listed)"])
+                    with self.assertRaises(lane.TaskError):  # A replayed patch is still checked.
+                        lane._patch(self.tree, self.base, lane._env())
+                self._reset()
+
+    def test_unexpected_content_hidden_in_a_cache_directory_is_named(self):
         for lane in LANES:
             for hidden in ("pkg/__pycache__/notes.txt", ".pytest_cache/v/exfil.json"):
                 with self.subTest(lane=lane.__name__, hidden=hidden):
@@ -127,8 +157,10 @@ class CacheDropTests(unittest.TestCase):
                     self._caches()
                     (self.tree / hidden).parent.mkdir(parents=True, exist_ok=True)
                     (self.tree / hidden).write_text("hidden\n")
-                    with self.assertRaises(lane.TaskError):
-                        lane._patch(self.tree, self.base, lane._env())
+                    receipt = {}
+                    patch = lane._patch(self.tree, self.base, lane._env(), receipt)
+                    self.assertNotIn(b"hidden", patch)
+                    self.assertEqual(receipt, {"ignored_artifact_paths": [hidden]})
                     self.assertTrue((self.tree / hidden).exists())
                     self._reset()
 

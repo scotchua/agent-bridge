@@ -812,6 +812,20 @@ class GeminiPeerLifecycleTests(unittest.TestCase):
                 self.assertEqual(res["orphans"], 0)
                 self.assertEqual(res["cleanup_errors"], [])
 
+    @unittest.skipIf(os.name == "nt", "Windows always names the Python to use")
+    def test_canary_timeout_stub_does_not_need_python3_on_the_path(self) -> None:
+        # A Mac without developer tools has a python3 that only offers to install them.
+        from canaries import run_canaries
+        bin_dir = Path(self.sb.root) / "placeholder-bin"
+        bin_dir.mkdir()
+        (bin_dir / "python3").write_text("#!/bin/sh\nexit 1\n")
+        os.chmod(bin_dir / "python3", 0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:/usr/bin:/bin"}):
+            res = run_canaries.timeout_canary(self.sb.cfg, "claude", peer="codex")
+        self.assertEqual((res["status"], res["orphans"], res["cleanup_errors"]), ("timed_out", 0, []))
+        self.assertEqual([name for name in os.listdir(os.path.join(REPO, "canaries"))
+                          if name.startswith(".timeout-")], [])
+
     def test_health_inspect_gemini(self) -> None:
         report = health.inspect_peer(self.sb.cfg, "gemini")
         self.assertEqual(report["preflight"], "ok")

@@ -424,9 +424,7 @@ def confinement(classification: str, *, system: str | None = None,
     non-client internal material and public material refuse there rather than
     running under a weaker boundary than the one they were promised.
 
-    Windows is not served here. Its lane runs verification inside the WSL
-    guest (``orchestration/guest_runner.py``), which is a different mechanism
-    with its own evidence.
+    Windows is not served: building is not available there.
 
     ``client_derived`` is carried only when ``client_derived_opt_in`` is true
     (the caller has already resolved the operator's execution opt-in for this

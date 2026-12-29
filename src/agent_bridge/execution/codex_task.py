@@ -67,6 +67,7 @@ except ImportError:  # The orchestration worker invokes this file directly.
     from agent_bridge.execution import codex_promotion, hostenv, job_source, verification_diagnostics, verify_policy
 
 from agent_bridge.execution import slot_home
+from agent_bridge.orchestration import delegation
 from agent_bridge.random_id import random_hex_id
 
 from agent_bridge.rulebook import attach as rulebook_attach
@@ -524,10 +525,10 @@ def _drop_caches(tree:Path,env)->None:
     `git ls-files --others --ignored` names only untracked files, so nothing
     git tracks is ever touched; its NUL-delimited output is read as exact
     bytes (never stripped). Each file must match a generated-artifact shape;
-    anything else in a cache directory stays and still refuses the job.
+    anything else in a cache directory stays and is named in the receipt.
     Removal goes through no-follow directory handles, and only regular files
-    are unlinked. Platforms without dir_fd support skip cleanup, leaving the
-    unchanged refusal in force."""
+    are unlinked. Platforms without dir_fd support skip cleanup, leaving
+    the files to be named in the receipt."""
     if (not hasattr(os,"O_NOFOLLOW") or os.unlink not in os.supports_dir_fd
             or os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd
             or os.stat not in os.supports_follow_symlinks): return
@@ -541,36 +542,55 @@ def _drop_caches(tree:Path,env)->None:
         try: _unlink_beneath(tree,rel)
         except OSError: continue
 
-def _ignored_artifact_paths(tree:Path,env)->list[str]:
-    """Return a bounded, private-receipt-safe list of ignored relative paths.
+def _ignored_files(tree:Path,env)->list[bytes]:
+    """Every untracked file git ignores here, as git's own exact bytes."""
+    r=_run(_git_argv("ls-files","-z","--others","--ignored","--exclude-standard"),cwd=tree,env=env,timeout=30)
+    if r.returncode: raise TaskError("git prerequisite failed")
+    return [raw for raw in r.stdout.split(b"\0") if raw]
+
+def _leftovers(tree:Path,env)->list[bytes]:
+    """The ignored files for a receipt to name. Not being able to list them,
+    such as when there are far too many, never costs the finished work."""
+    try:
+        _drop_caches(tree,env)
+        return _ignored_files(tree,env)
+    except TaskError:
+        return [b"(the ignored files could not be listed)"]
+
+def _ignored_artifact_paths(files:list[bytes],env,skip=frozenset(),redact=runner.redact_child_output)->list[str]:
+    """Return a bounded, private-receipt-safe list of these ignored paths.
 
     Git supplies only repository-relative names. Preserve ordinary names so
     an owner can identify the unexpected generator output, while bounding raw
-    bytes before decoding so a malicious filename cannot grow a receipt.
+    bytes before decoding so a malicious filename cannot grow a receipt. A
+    longer list ends by saying how many more there are. ``skip`` holds files
+    the harness itself put there.
     """
-    r=_run(_git_argv("ls-files","-z","--others","--ignored","--exclude-standard"),cwd=tree,env=env,timeout=30)
-    if r.returncode: raise TaskError("git prerequisite failed")
     paths=[]
-    for raw in r.stdout.split(b"\0"):
-        if not raw: continue
-        if len(paths)>=MAX_IGNORED_ARTIFACT_PATHS: break
+    found=[redact(raw,env) for raw in files if os.fsdecode(raw) not in skip]
+    shown=len(found) if len(found)<=MAX_IGNORED_ARTIFACT_PATHS else MAX_IGNORED_ARTIFACT_PATHS-1
+    for raw in found[:shown]:
         clipped=raw[:MAX_IGNORED_ARTIFACT_PATH_BYTES]
         decoded=clipped.decode("utf-8","backslashreplace")
         sanitized="".join(char if char.isprintable() else f"\\u{ord(char):04x}"
                           for char in decoded)
         paths.append(sanitized + ("..." if len(raw)>len(clipped) else ""))
+    if len(found)>shown: paths.append(f"and {len(found)-shown} more")
     return paths
 
-def _ignored_artifacts_error(paths:list[str])->TaskError:
-    """Keep the established fixed refusal while attaching private metadata."""
-    error=TaskError("Codex produced ignored untracked files")
-    error.ignored_artifact_paths=paths
-    return error
+def _patch(tree:Path,base:str,env,receipt:dict[str,Any]|None=None):
+    """The work as a patch. Git leaves files it ignores out of it.
 
-def _patch(tree:Path,base:str,env):
-    _drop_caches(tree,env)
-    ignored=_ignored_artifact_paths(tree,env)
-    if ignored: raise _ignored_artifacts_error(ignored)
+    Those are usually build leftovers, so they never cost the finished work.
+    The receipt names them, in case one was meant to be part of it. Without a
+    receipt they refuse the job: a replayed patch must not lean on them."""
+    if receipt is None:
+        _drop_caches(tree,env)
+        if _ignored_files(tree,env): raise TaskError("Codex produced ignored untracked files")
+    else:
+        ignored=_ignored_artifact_paths(_leftovers(tree,env),env)
+        receipt.pop("ignored_artifact_paths",None)
+        if ignored: receipt["ignored_artifact_paths"]=ignored
     add=_run(_git_argv("add","-N","--","."),cwd=tree,env=env,timeout=30)
     if add.returncode: raise TaskError("could not stage intent-to-add entries")
     r=_run(_git_argv("diff","--binary","--no-ext-diff","--no-textconv",base),cwd=tree,env=env,timeout=60)
@@ -878,7 +898,11 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
         thread_id=None
         previous_hash=None
         previous_patch=None
+        previous_ignored=[]
         timed_out_patch=None
+        # An unfinished round is captured beside the real index, so nothing it
+        # stages can end up in the finished patch.
+        snapshot_env={**env,"GIT_INDEX_FILE":str(job/"snapshot-index")}
         flat_rounds=0
         receipt.update(rounds=0,round_status=[],stop_reason=None,token_usage_per_round=[])
         while True:
@@ -943,8 +967,10 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
             if status == "complete" or status.startswith("blocked: "):
                 receipt["stop_reason"]="blocked" if status.startswith("blocked:") else "complete"
                 break
-            try: diff=_patch(gen,base_sha,env)
+            _git(gen,"read-tree",base_sha,env=snapshot_env)
+            try: diff=_patch(gen,base_sha,snapshot_env,receipt)
             except NoPatchError: diff=b""
+            previous_ignored=_leftovers(gen,snapshot_env)
             previous_patch=diff
             digest=hashlib.sha256(diff).digest()
             flat_rounds=flat_rounds+1 if digest==previous_hash else 0
@@ -961,7 +987,11 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
                 _worktree_checkpoint(gen,pinned_git_dir,base_sha,"generation_worktree_before_patch",source_checks,env,marker_bytes=marker)
             elif (gen/".git").read_bytes()!=marker: raise TaskError("Codex altered git metadata")
             if not timed_out_patch: raise NoPatchError("provider reported success but produced no patch")
-        patch=timed_out_patch if timed_out_patch is not None else _patch(gen,base_sha,env); pp=job/"changes.patch"; pp.write_bytes(patch); os.chmod(pp,0o600)
+            # The cut-off round's leftovers go with the worktree too, so name them.
+            # The saved patch's own index knows which files are in that patch.
+            left_out=_ignored_artifact_paths(list(dict.fromkeys(previous_ignored+_leftovers(gen,snapshot_env))),env)
+            if left_out: receipt["ignored_artifact_paths"]=left_out
+        patch=timed_out_patch if timed_out_patch is not None else _patch(gen,base_sha,env,receipt); pp=job/"changes.patch"; pp.write_bytes(patch); os.chmod(pp,0o600)
         _remove(repo,gen,env,cleanup_timeout,git_dir=pinned_git_dir if manifest is not None else None)
         if manifest is not None:
             _source_checkpoint(job_source,manifest,"before_verification_worktree",source_checks)
@@ -1020,9 +1050,6 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
         detail=str(exc) if isinstance(exc,TaskError) else None
         receipt.update(status="failed_pending_integrity",error=type(exc).__name__,
                        error_detail=detail,finished_at=time.time())
-        paths=getattr(exc,"ignored_artifact_paths",None)
-        if isinstance(paths,list):
-            receipt["ignored_artifact_paths"]=paths
     finally:
         generation_removed=_remove(repo,gen,env,cleanup_timeout,git_dir=pinned_git_dir if manifest is not None else None)
         verification_removed=_remove(repo,fresh,env,cleanup_timeout,git_dir=pinned_git_dir if manifest is not None else None)
@@ -1100,6 +1127,10 @@ def main(argv=None):
     p.add_argument("--verify-json",action="append",default=[])
     p.add_argument("--verification-default",choices=verify_policy.DEFAULT_SOURCES,default=None)
     a=p.parse_args(argv)
+    if delegation.is_windows():
+        print(json.dumps({"ok": False, "error": "TaskError",
+                          "error_detail": delegation.BUILD_UNAVAILABLE_ON_WINDOWS}, sort_keys=True))
+        return 1
     try:
         checks=[json.loads(x) for x in a.verify_json]; del a.verify_json; result=run_task(**vars(a),verify_argv=checks)
     except (OSError,ValueError,TaskError,subprocess.SubprocessError) as exc:

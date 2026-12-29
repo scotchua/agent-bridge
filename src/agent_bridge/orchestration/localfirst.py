@@ -411,6 +411,16 @@ def readiness(*, policy: "autoroute.Policy", state_root: str, local_queue_root: 
             {**considered, "calibrated_backend": calibrated_backend,
              "heartbeat_backend": heartbeat.get("backend_id")})
 
+    # Thinking takes time, so a measurement holds only for the level it was made
+    # at. A record or a server from before the setting existed had none.
+    if calibration.get("thinking") != heartbeat.get("thinking"):
+        return _not_ready(
+            "calibration_worker_changed",
+            "the local model's thinking level differs from the one this "
+            "calibration measured; restart the orchestration server, then recalibrate",
+            {**considered, "calibrated_thinking": calibration.get("thinking"),
+             "heartbeat_thinking": heartbeat.get("thinking")})
+
     queue_state = heartbeat.get("queue")
     hold = queue_state.get("dependency_hold") if isinstance(queue_state, dict) else None
     if isinstance(hold, dict) and (classification == "client_derived"
@@ -525,7 +535,7 @@ def _covering_calibration(calibration: dict[str, Any],
 def build_calibration_record(*, worker_executable: str, worker_state: str,
                              sizes: dict[str, dict[str, Any]],
                              sampler_snapshot: dict[str, Any], host: dict[str, Any],
-                             backend_id: str | None = None,
+                             backend_id: str | None = None, thinking: str | None = None,
                              clock: Callable[[], float] = time.time) -> dict[str, Any]:
     """The durable shape ``delegation_verify calibrate`` writes.
 
@@ -545,6 +555,8 @@ def build_calibration_record(*, worker_executable: str, worker_state: str,
         if not isinstance(backend_id, str) or not backend_id:
             raise ValueError("backend_id_invalid")
         record["backend_id"] = backend_id
+    if thinking is not None:
+        record["thinking"] = thinking
     return record
 
 
@@ -592,14 +604,13 @@ def _open_verified(path: str) -> "tuple[int, os.stat_result]":
     version of this function relied on ``O_NOFOLLOW`` alone and compared
     only two ``fstat``s taken *after* the same open, which cannot see a
     name that was already a link at the moment of that open. The fix is
-    the same two-step ``windows_privacy.read_private_file`` and
-    ``windows_delegation.read_brief`` already use for the identical
-    reason: ``lstat`` the name first and refuse a link there, then require
+    the same two-step ``windows_privacy.read_private_file``
+    already uses for the identical reason: ``lstat`` the name first and refuse a link there, then require
     the descriptor ``open`` actually produces to be that same object
     (``st_dev``/``st_ino``) before anything is read from it. A swap in the
     narrow window between the ``lstat`` and the ``open`` is detected, not
-    prevented -- the same residual risk those two functions carry and
-    state, and the reason this comparison happens before any byte is read
+    prevented -- the same residual risk that function carries and
+    states, and the reason this comparison happens before any byte is read
     rather than only afterward.
     """
     try:

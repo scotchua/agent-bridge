@@ -289,6 +289,11 @@ class AutomaticIntake:
 
     # ---- checkpoints --------------------------------------------------
 
+    def _level(self) -> dict[str, str]:
+        """The thinking level, when one is set, so a new level makes a new request."""
+        level = getattr(self.queue, "thinking", None)
+        return {"thinking": level} if level else {}
+
     def checkpoint(self, *, task_id: str, task_type: str, classification: str, caller: str,
                    input_bytes: int, nonblank_lines: int, risk_flags: list[str] | None = None,
                    idempotency_key: str | None = None, no_eligible_unit: bool = False) -> dict[str, Any]:
@@ -338,6 +343,7 @@ class AutomaticIntake:
             "kind": "checkpoint", "task_id": task_id, "task_type": task_type,
             "classification": classification, "caller": caller,
             "input_bytes": input_bytes, "nonblank_lines": nonblank_lines, "risk_flags": flags,
+            **self._level(),
         }
         request_key = idempotency_key or hashlib.sha256(self._normalized(request).encode("utf-8")).hexdigest()
         if not isinstance(request_key, str) or not request_key or len(request_key) > 256:
@@ -592,7 +598,7 @@ class AutomaticIntake:
                 "policy": asdict(self.policy), "task_type": task_type,
                 "classification": classification, "caller": caller, "purpose": purpose,
                 "priority": priority, "params": params or {}, "risk_flags": flags,
-                "input_sha256": input_sha256,
+                "input_sha256": input_sha256, **self._level(),
             }
             request_key = idempotency_key or hashlib.sha256(self._normalized(request).encode("utf-8")).hexdigest()
         if not isinstance(request_key, str) or not request_key or len(request_key) > 256:

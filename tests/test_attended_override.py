@@ -15,6 +15,7 @@ from agent_bridge.orchestration.capacity_feed import FEED_SOURCE
 from agent_bridge.execution import claude_task, codex_task
 
 
+@unittest.skipUnless(sys.platform == "darwin", "the gate recognises an attended app only on a Mac")
 class AttendedOverride(AutoCase):
     def setUp(self):
         super().setUp()

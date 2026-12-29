@@ -15,7 +15,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 from harness import Sandbox
 from agent_bridge.backends import codex_backend
 from agent_bridge.execution import codex_review, codex_task
-from agent_bridge.orchestration import guest_runner
 
 NEVER = 'approval_policy="never"'
 
@@ -54,15 +53,6 @@ class CodexExecNoApprovalsTests(unittest.TestCase):
             for thread_id in (None, 'thread-aster'):
                 argv = codex_backend.build_argv(sb.cfg, thread_id=thread_id, **kwargs)
                 self.assert_never_and_sandbox(argv, 'read-only')
-
-    def test_guest_runner_provider_and_probe(self):
-        argv = guest_runner.provider_argv('codex', '/synthetic/codex', model='m', effort='high',
-                                          workdir='/synthetic/ws', last_message_path='/synthetic/last')
-        self.assert_never_and_sandbox(argv, 'workspace-write')
-        probe = guest_runner.auth_probe_argv('codex', '/synthetic/codex', workdir='/synthetic/ws',
-                                             last_message_path='/synthetic/last')
-        self.assert_never_and_sandbox(probe, 'read-only')
-
 
 if __name__ == '__main__':
     unittest.main()

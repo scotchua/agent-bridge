@@ -378,6 +378,17 @@ class Config:
             return isinstance(exe, str) and bool(exe.strip())
         return True
 
+    def refuses_caller(self, caller: str) -> str | None:
+        """Why this caller may not use the bridge, or None.
+
+        A no to Gemini in setup holds here, whatever Gemini's own list of
+        connections says. No setting at all is not a no.
+        """
+        if caller == "gemini" and self.peer("gemini").get("enabled") is False:
+            return ("agent-bridge: Gemini is turned off in Agent Bridge on this computer. To turn it on, "
+                    "run Agent Bridge's setup again and answer yes to Gemini.")
+        return None
+
     #: Environment names that must never be supplied through configuration.
     #: Credentials reach a peer through its own credential store, never through
     #: this file and never through an MCP server definition.
@@ -508,8 +519,8 @@ def build_effective(overlay_path: str | None = None,
     return Config(raw, overlay_path or base)
 
 
-def local_config_path() -> str:
-    return os.path.join(REPO_ROOT, "config", LOCAL_CONFIG_NAME)
+def local_config_path(folder: str | None = None) -> str:
+    return os.path.join(folder or REPO_ROOT, "config", LOCAL_CONFIG_NAME)
 
 
 def load(path: str | None = None) -> Config:

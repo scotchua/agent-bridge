@@ -26,7 +26,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge.orchestration import delegation, execution_queue as eq
-from agent_bridge.orchestration import windows_delegation as wdg
 from git_fixture import make_git_repo
 
 
@@ -142,6 +141,19 @@ class HarnessReceiptReadingTests(unittest.TestCase):
         line = json.dumps({"ok": True, "status": "failed"}).encode()
         self.assertFalse(eq._harness_summary(line)["harness_ok"])
 
+    def test_files_left_out_of_the_patch_are_reported(self):
+        line = json.dumps({"ok": True, "status": "complete",
+                           "ignored_artifact_paths": ["app/a.tsbuildinfo", 7, "", "bad\nname"]}).encode()
+        summary = eq._harness_summary(line)
+        self.assertTrue(summary["harness_ok"])
+        self.assertEqual(summary["files_left_out_of_patch"], ["app/a.tsbuildinfo", "badname"])
+        line = json.dumps({**json.loads(line), "ignored_artifact_paths": ["a" * 512 + "...", "b" * 512]}).encode()
+        self.assertEqual(eq._harness_summary(line)["files_left_out_of_patch"], ["a" * 509 + "...", "b" * 512])
+        for value in ([], None, "text", {"a": 1}):
+            line = json.dumps({"ok": True, "status": "complete",
+                               "ignored_artifact_paths": value}).encode()
+            self.assertNotIn("files_left_out_of_patch", eq._harness_summary(line))
+
     def test_a_status_outside_the_vocabulary_is_not_renamed(self):
         line = json.dumps({"ok": True, "status": "finished"}).encode()
         summary = eq._harness_summary(line)
@@ -157,27 +169,6 @@ class HarnessReceiptReadingTests(unittest.TestCase):
                   + json.dumps({"ok": False, "status": "verification_failed"})
                   + "\n").encode()
         self.assertFalse(eq._harness_summary(stdout)["harness_ok"])
-
-
-class WindowsPathTests(unittest.TestCase):
-    """The WSL2 executor builds the same outcome shape the queue validates."""
-
-    def test_the_windows_outcome_passes_the_queue_contract(self):
-        source = (ROOT / "src" / "agent_bridge" / "orchestration"
-                  / "windows_delegation.py").read_text(encoding="utf-8")
-        for key in eq.OUTCOME_REQUIRED_KEYS:
-            self.assertIn(f'"{key}"', source)
-
-    def test_the_windows_lane_derives_ok_from_the_guest_status(self):
-        source = (ROOT / "src" / "agent_bridge" / "orchestration"
-                  / "windows_delegation.py").read_text(encoding="utf-8")
-        self.assertIn('outcome["harness_ok"] = harness_status == '
-                      'guest_runner.HARNESS_COMPLETE', source)
-
-    def test_a_refusal_outcome_is_aborted_rather_than_absent(self):
-        source = (ROOT / "src" / "agent_bridge" / "orchestration"
-                  / "windows_delegation.py").read_text(encoding="utf-8")
-        self.assertIn("guest_runner.HARNESS_ABORTED", source)
 
 
 class EvidencePathTests(unittest.TestCase):
@@ -228,18 +219,12 @@ class NoSecondDefinitionTests(unittest.TestCase):
         "orchestration/execution_worker.py",
         "orchestration/delegation.py",
         "orchestration/delegation_verify.py",
-        "orchestration/windows_delegation.py",
     )
 
     #: Functions that read an outcome exit code for a reason that is not
     #: "did this succeed". Each one is listed by name with why, because an
     #: unexplained exemption is how a re-derived rule gets back in.
     EXEMPT = {
-        # Cross-checks the guest's claimed harness status against its own
-        # per-command evidence. It refuses a contradictory report; it never
-        # promotes one to a success.
-        ("orchestration/windows_delegation.py", "parse_guest_response"):
-            "consistency check between a claimed status and its evidence",
     }
 
     @staticmethod

@@ -4080,7 +4080,7 @@ def test_candidate_verification_path() -> None:
                     "session_id_as_intended": True,
                 })
         args = argparse.Namespace(
-            direction="both", one_turn=10, three_turn=3, job_timeout=30.0,
+            direction="both", short=False, one_turn=10, three_turn=3, job_timeout=30.0,
             skip_timeout_canary=False)
         timeouts = [
             {"direction": "codex->claude", "status": "timed_out", "orphans": 0},
@@ -4703,8 +4703,30 @@ def test_state_root_permissions() -> None:
                   report["directory_mode"] == "0o700"
                   and report["file_mode"] == "0o600", json.dumps(report))
         check("SR: the probe file does not linger",
-              not os.path.exists(os.path.join(sb.cfg.state_root,
-                                              ".permission-probe")))
+              not [name for name in os.listdir(sb.cfg.state_root)
+                   if name.startswith(".permission-probe")])
+
+        # Two chats opened together: the second runs its whole check while the
+        # first is between writing its file and reading it back.
+        from unittest import mock
+        from agent_bridge.platform import platform as host
+        verify, seen = host.verify_owner_only_path, []
+
+        def overlapped(root, path):
+            seen.append(path)
+            if len(seen) == 1:
+                other = threading.Thread(
+                    target=preflight.assert_state_root_secure, args=(sb.cfg,))
+                other.start()
+                other.join()
+            return verify(root, path)
+
+        with mock.patch.object(type(host), "verify_owner_only_path",
+                               staticmethod(overlapped)):
+            overlapping = preflight.assert_state_root_secure(sb.cfg)
+        check("SR: two checks at the same moment both pass",
+              overlapping["honours_permissions"] and len(set(seen)) == 2,
+              json.dumps(overlapping))
 
         # Simulate a filesystem that reports a permissive mode back. POSIX
         # only: on Windows the verification reads an ACL, not st_mode, so

@@ -355,6 +355,35 @@ class ExtractClassifyTests(unittest.TestCase):
         self.assertEqual(seen["input_sha256"], hashlib.sha256(b"original\n").hexdigest())
         self.assertEqual(queue.state_report()["counts"].get("cancelled"), 1)
 
+    def test_the_same_file_at_another_thinking_level_is_new_work(self):
+        state, repo = self.root / "state", self.root / "repo"
+        (repo / ".git").mkdir(parents=True)
+        target = repo / "transactions.txt"
+        target.write_text("one line of made-up text\n" * 40, encoding="utf-8")
+        policy_path = Path(autoroute.policy_path(str(state)))
+        policy_path.parent.mkdir(parents=True, exist_ok=True)
+        policy_path.write_text(json.dumps({"version": 1, "declared_available": ["local"],
+            "local_first": {"enabled": True}, "repos": {str(repo): {
+                "classification": "internal_nonclient", "allowed_routes": ["local"], "mechanical_ok": True,
+                "mechanical_globs": ["**/*.txt"], "classify_globs": ["**/*.txt"]}}}), encoding="utf-8")
+        queue = LocalQueue(self.root / "levels", sampler=Sampler(), backend=FakeBackend(),
+                           backend_id="gemma_certified", allowed_task_types=frozenset({"summarize", "classify"}))
+        intake = AutomaticIntake(queue, policy=IntakePolicy(min_input_chars=1, min_nonblank_lines=1))
+        router = StageRouter(str(self.root / "levels.sqlite3"))
+
+        def ask(level, tool, **extra):
+            queue.thinking = level
+            tools = mcp.build_tools("codex", router, queue, intake, state_root=str(state))
+            reply = tools[tool]["handler"]({"path": str(target), **extra})
+            self.assertTrue(reply["ok"], reply)
+            return reply["job_id"]
+
+        for tool, extra in (("work_classify_file", {}), ("work_digest_file", {"task_type": "summarize"})):
+            with self.subTest(tool):
+                jobs = [ask(level, tool, **extra) for level in (None, "low", "high")]
+                self.assertEqual(len(set(jobs)), 3)
+                self.assertEqual([ask(level, tool, **extra) for level in (None, "low", "high")], jobs)
+
     def test_certified_file_refuses_oversize_before_read_and_without_local_route(self):
         state, repo = self.root / "state", self.root / "repo"
         (repo / ".git").mkdir(parents=True)

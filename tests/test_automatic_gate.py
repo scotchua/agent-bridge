@@ -38,6 +38,9 @@ sys.path.insert(0, str(ROOT / "src"))
 from agent_bridge.capacity_router import (  # noqa: E402
     MAX_FRESHNESS_SECONDS, CapacityObservation, RoutingError, StageRouter)
 from agent_bridge.orchestration import autodecide, autoroute, gate  # noqa: E402
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 def git_repo(path: Path) -> Path:
@@ -119,7 +122,7 @@ class AutoCase(unittest.TestCase):
         through here, so a slow host is reported the same way everywhere."""
         started = time.monotonic()
         completed = subprocess.run(
-            [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate",
+            [sys.executable, "-P", *building_host.GATE,
              "--client", client, "--config", str(self.config), *args],
             input=json.dumps(payload).encode("utf-8"), capture_output=True,
             timeout=120, env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "HOME": str(self.home), "CODEX_HOME": str(self.home / ".codex"),

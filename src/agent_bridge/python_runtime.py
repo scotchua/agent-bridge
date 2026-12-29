@@ -19,7 +19,6 @@ LAUNCHERS = (
     "agent-bridge-orchestration",
     "agent-bridge-orchestration-verify",
     "agent-bridge-setup",
-    "agent-bridge-windows-setup",
 )
 
 

@@ -34,7 +34,7 @@ class PosixModeBitPlatform:
     Not a permissive stub: ``verify_owner_only_path`` reads the mode actually
     on the file, so a test that loosens permissions genuinely fails the check
     rather than passing through a fake that always says yes. Reports itself as
-    ``nt`` because the code under test is the Windows lane.
+    ``nt`` because the code under test is the Windows path.
     """
 
     name = "nt"

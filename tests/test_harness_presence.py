@@ -24,6 +24,9 @@ from agent_bridge.orchestration.harness_probe import (
 from agent_bridge.orchestration import autoroute, gate
 from agent_bridge.orchestration.server import Server
 from test_orchestration_server import Service
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 PROVIDERS = ("claude", "codex")

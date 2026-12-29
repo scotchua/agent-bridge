@@ -16,6 +16,9 @@ import operator_isolation  # noqa: E402,F401
 from agent_bridge import drift, qualification, store
 from agent_bridge.orchestration import execution_worker as worker
 from agent_bridge.orchestration.execution_queue import ExecutionAdmissionError
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 
 class WorkerLockMutationTests(unittest.TestCase):

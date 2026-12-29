@@ -95,6 +95,8 @@ class ClientDataHealthGate:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:  # macOS says this when the group has already finished.
+            proc.kill()
 
     def _status(self) -> tuple[int, bytes] | None:
         """Return a bounded status response, or None for any check failure.

@@ -13,6 +13,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agent_bridge.execution import codex_task, codex_review, claude_task
+import building_host  # noqa: E402
+
+setUpModule = building_host.available
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'model_rejection'
 

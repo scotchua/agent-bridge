@@ -20,7 +20,7 @@ import os
 import sys
 from typing import Any, Callable
 
-from . import broker, revision, store
+from . import broker, config, revision, store
 from .config import Config, load as load_config
 from .errors import BrokerError, ErrorCategory, hint
 
@@ -309,7 +309,7 @@ class Server:
     # without calling this __init__; serve() still reads this.
     _revision_record_path: str | None = None
 
-    def __init__(self, caller: str, cfg: Config):
+    def __init__(self, caller: str, cfg: Config, config_path: str | None = None):
         if os.environ.get("AGENT_BRIDGE_DEPTH", "0") != "0":
             raise ValueError("recursive bridge invocation refused")
         if caller not in broker.CALLERS:
@@ -317,6 +317,7 @@ class Server:
         self.caller = caller
         self.client_info: dict[str, str] | None = None
         self.cfg = cfg
+        self._config_path = config_path
         self._code_revision = revision.capture()
         self._revision_record_path: str | None = None
         self._revision_started_at: str | None = None
@@ -417,6 +418,8 @@ class Server:
             )
             return self._content(payload, is_error=True)
         handler: Callable[..., dict[str, Any]] = spec["handler"]
+        if self._gemini_is_off(str(name)):
+            return self._content(broker.error_response(ErrorCategory.PEER_TURNED_OFF), is_error=True)
         try:
             if (isinstance(name, str) and name.rsplit("_", 1)[-1] in ("start", "continue")
                     and "client_info" in inspect.signature(handler).parameters):
@@ -429,6 +432,26 @@ class Server:
             payload = broker.error_response(ErrorCategory.INTERNAL_ERROR)
         broker.add_setup_notice(self.cfg, payload)
         return self._content(payload, is_error=not payload.get("ok", False))
+
+    def _gemini_is_off(self, tool: str) -> bool:
+        """Whether this call would use Gemini after setup turned it off.
+
+        This connection may have been open since before that, so its own copy of
+        the settings can't say. Stopping a question, and reading an answer that
+        is already here, still work for the others.
+        """
+        if self.caller != "gemini" and tool not in ("gemini_start", "gemini_continue"):
+            return False
+        if not isinstance(getattr(self, "cfg", None), Config):
+            return False
+        try:
+            local = config.local_config_path()
+            # Loading skips a damaged file and uses the defaults, which say nothing about Gemini.
+            if self._config_path is None and os.path.lexists(local) and not isinstance(store.read_json(local), dict):
+                return True
+            return load_config(self._config_path).refuses_caller("gemini") is not None
+        except (OSError, ValueError):
+            return True
 
     @staticmethod
     def _content(payload: dict[str, Any], *, is_error: bool) -> dict[str, Any]:
@@ -551,6 +574,9 @@ def main(argv: list[str] | None = None) -> int:
             print("the plugin's codex-peer conflicts with an existing codex-peer registration; keep the clone install, or remove the old registration yourself", file=sys.stderr)
             return 2
     cfg = load_config(args.config)
+    if refusal := cfg.refuses_caller(args.caller):
+        print(refusal, file=sys.stderr)
+        return 2
     for directory in ("ledger", "conversations", "jobs", "workspaces", "quarantine"):
         store.secure_mkdir(cfg.state(directory))
     # Fail at startup rather than writing history somewhere that cannot keep it
@@ -581,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:  # noqa: BLE001 - diagnostics must not mask the refusal
             pass
         return 2
-    return Server(args.caller, cfg).serve()
+    return Server(args.caller, cfg, args.config).serve()
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ def main(argv: list[str] | None = None) -> int:
         print("agent-bridge requires Python 3.11 or newer.", file=sys.stderr)
         return 2
     if not raw or raw[0] in {"-h", "--help"}:
-        print("usage: setup_bridge.py {setup,onboard,upgrade,windows-setup,serve-peer,serve-local,serve-orchestration,doctor,local-status,local-quality,restart-worker,rulebook} ...")
+        print("usage: setup_bridge.py {start,connections,setup,onboard,upgrade,serve-peer,serve-local,serve-orchestration,doctor,local-status,local-quality,restart-worker,rulebook} ...")
         return 0
     command, rest = raw[0], raw[1:]
     # These commands are the durable setup and maintenance paths.  Preserve
@@ -31,6 +31,13 @@ def main(argv: list[str] | None = None) -> int:
     if command == "rulebook":
         from agent_bridge.rulebook import cli
         return cli.main(rest)
+    if command == "start":
+        from agent_bridge import easy_setup
+        return easy_setup.main(rest)
+    if command == "connections":
+        sys.dont_write_bytecode = True  # It only looks, so it leaves nothing behind here either.
+        from agent_bridge import connections
+        return connections.main(rest)
     if command == "setup":
         from agent_bridge import packaged_setup
         return packaged_setup.main(rest)
@@ -40,12 +47,6 @@ def main(argv: list[str] | None = None) -> int:
     if command == "upgrade":
         from agent_bridge import upgrade
         return upgrade.main(rest)
-    if command == "windows-setup":
-        # The stock-Windows provisioning command. Routed through this script
-        # rather than "-m" so the resume logon task can name an absolute
-        # script path and need no PYTHONPATH at sign-in.
-        from agent_bridge import windows_setup
-        return windows_setup.main(rest)
     if command == "serve-peer":
         import argparse
         from agent_bridge import broker, mcp_server

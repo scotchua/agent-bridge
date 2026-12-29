@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -24,6 +25,7 @@ class CodexContinuationTests(unittest.TestCase):
     run_default = fixtures.CodexTaskTests.run_default
 
     def setUp(self):
+        fixtures.requires_confinement(self)
         fixtures.CodexTaskTests.setUp(self)
         # Verification confinement is tested elsewhere; these tests exercise
         # real worktrees and the fake CLI, without requiring nested sandboxing.
@@ -75,16 +77,65 @@ class CodexContinuationTests(unittest.TestCase):
 
     def test_continuation_timeout_keeps_completed_patch(self):
         self._write_fake(mode='incomplete')
+        (self.repo / '.gitignore').write_text('*.tmp\n')
+        subprocess.run(['git', 'add', '.gitignore'], cwd=self.repo, check=True)
+        subprocess.run(['git', 'commit', '-qm', 'ignore fixture'], cwd=self.repo, check=True)
         real_run = module._run
         def run(argv, **kwargs):
             if argv[1:3] == ['exec', 'resume']:
                 (kwargs['cwd'] / 'VERIFICATION.md').write_text('partial round')
+                (kwargs['cwd'] / 'late.tmp').write_text('left over')
                 raise module.TaskError('command timed out after 1s')
             return real_run(argv, **kwargs)
         with mock.patch.object(module, '_run', side_effect=run):
             result = self.run_default()
         self.assertEqual(result['stop_reason'], 'timeout')
         self.assertNotIn('partial round', Path(result['patch']).read_text())
+        self.assertEqual(result['ignored_artifact_paths'], ['late.tmp'])
+
+    def test_a_cut_off_round_never_costs_or_misnames_the_finished_one(self):
+        for listed in (True, False):
+            with self.subTest(listed=listed):
+                self._write_fake(mode='incomplete')
+                real_run, cut_off = module._run, []
+                def run(argv, **kwargs):
+                    if argv[1:3] == ['exec', 'resume']:
+                        cut_off.append(1)
+                        (kwargs['cwd'] / '.gitignore').write_text('build.out\n')
+                        raise module.TaskError('command timed out after 1s')
+                    if cut_off and not listed and '--ignored' in argv:
+                        listed_late.append(1)
+                        if len(listed_late) == 1:
+                            raise module.TaskError('command output exceeded bounded capture')
+                    result = real_run(argv, **kwargs)
+                    if argv[1:2] == ['exec']:
+                        (kwargs['cwd'] / 'build.out').write_text('part of the work')
+                    return result
+                listed_late = []
+                with mock.patch.object(module, '_run', side_effect=run):
+                    result = self.run_default()
+                self.assertEqual(result['stop_reason'], 'timeout')
+                self.assertIn('part of the work', Path(result['patch']).read_text())
+                self.assertEqual(result.get('ignored_artifact_paths'),
+                                 None if listed else ['(the ignored files could not be listed)'])
+
+    def test_a_leftover_ignored_in_a_later_round_does_not_cost_the_work(self):
+        self._write_fake(mode='incomplete')
+        real_run = module._run
+        def run(argv, **kwargs):
+            result = real_run(argv, **kwargs)
+            if argv[1:3] == ['exec', 'resume']:
+                (kwargs['cwd'] / '.gitignore').write_text('*.tmp\n*.out\n')
+            elif argv[1:2] == ['exec']:
+                (kwargs['cwd'] / 'build.out').write_text('left over')
+            return result
+        with mock.patch.object(module, '_run', side_effect=run):
+            result = self.run_default()
+        self.assertEqual((result['stop_reason'], result['rounds']), ('complete', 2))
+        self.assertEqual(result['ignored_artifact_paths'], ['build.out'])
+        patch = Path(result['patch']).read_text()
+        self.assertIn('VERIFICATION.md', patch)
+        self.assertNotIn('build.out', patch)
 
     def test_nonfatal_error_event(self):
         self._write_fake(mode='blocked')

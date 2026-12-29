@@ -72,7 +72,7 @@ from ..capacity_router import (CapacityObservation, PRESENCE_SOURCE, RoutingErro
                               live_ceiling_suspensions, stage_superseded, upsert_observation,
                               validate_observation)
 from . import (autoroute, claim_reconcile, close_publish, config as orchestration_config,
-               literal_records, localfirst, release_install)
+               delegation, literal_records, localfirst, release_install)
 
 CLIENTS = ("claude", "codex", "gemini")
 RECEIPT_DIR = "routing"
@@ -1329,7 +1329,13 @@ def is_another_clients_retain(receipt: dict[str, Any], client: str) -> bool:
     the route the work is owed to), and a hand-made receipt still binds
     everyone (an operator chose it). Only an automatic, self-owned, retained
     decision by a different caller qualifies.
+
+    On Windows any receipt another assistant made for its own work qualifies.
+    Elsewhere the answer to one is to hand that assistant the work; there it
+    cannot be handed over, so the receipt would only leave this client stuck.
     """
+    if delegation.is_windows() and receipt.get("owner_route") in CLIENTS:
+        return receipt["owner_route"] != client
     return (bool(receipt.get("automatic"))
             and receipt.get("decision") == "self"
             and str(receipt.get("code", "")).startswith("retained_")
@@ -1344,6 +1350,15 @@ def route_decision(caller: str, owner_route: str) -> str:
     if owner_route in CLIENTS:
         return "peer"
     return "local"
+
+
+def handoff_has_no_builder(caller: Any, owner_route: Any) -> bool:
+    """Whether this hands work to another assistant on Windows, where none can build.
+
+    Asked in the two places every receipt goes through, ``record_decision`` and
+    ``read_receipt``, so no route to a receipt can make or follow such a handoff.
+    """
+    return delegation.is_windows() and route_decision(caller, owner_route) == "peer"
 
 
 def record_decision(state_root: str, *, caller: str, stage_record: dict[str, Any],
@@ -1384,6 +1399,8 @@ def record_decision(state_root: str, *, caller: str, stage_record: dict[str, Any
     if stage_record.get("state") != "owned" or not stage_record.get("owner_id") \
             or stage_record.get("owner_route") not in ("claude", "codex", "gemini", "local"):
         raise RoutingError("execution_stage_binding_invalid")
+    if handoff_has_no_builder(caller, stage_record["owner_route"]):
+        raise RoutingError(delegation.BUILD_UNAVAILABLE_ON_WINDOWS)
     now = float(clock())
     if not math.isfinite(now):
         raise RoutingError("clock_invalid")
@@ -1457,6 +1474,9 @@ def read_receipt(state_root: str, repo: str,
     which point this function reports that the ordinary way, as ``None``,
     rather than letting an in-flight replace look like a caller-visible crash.
     A corrupt document still fails immediately: only ``OSError`` is retried.
+
+    On Windows a handoff to another assistant reads as no receipt: an earlier
+    version may have left one, and nobody there can do the work it names.
     """
     path = receipt_path(state_root, repo, retained_by)
     try:
@@ -1492,6 +1512,8 @@ def read_receipt(state_root: str, repo: str,
             or not isinstance(loaded.get("owner_id"), str) \
             or not isinstance(loaded.get("stage_revision"), int) or isinstance(loaded.get("stage_revision"), bool):
         raise ValueError("routing receipt is not one this gate wrote")
+    if handoff_has_no_builder(loaded.get("caller"), loaded["owner_route"]):
+        return None
     return loaded
 
 
@@ -4218,12 +4240,15 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                                 f"({type(exc).__name__}); nothing is implemented until it can",
                                 repos)
             if receipt is None:
+                handing_over = ("a stage claimed on another provider cannot be used, because building "
+                                "isn't available on Windows" if delegation.is_windows() else
+                                "if the claim routes to the other provider, use execution_dispatch "
+                                "instead of editing here")
                 return Decision(
                     "deny", "no_routing_receipt",
                     f"delegation-first gate: no routing receipt for {repo}. Register and claim "
                     f"the stage through agent-orchestration (stage_register, stage_claim), then "
-                    f"call routing_decide with this repository; if the claim routes to the other "
-                    f"provider, use execution_dispatch instead of editing here.", repos)
+                    f"call routing_decide with this repository; {handing_over}.", repos)
             if receipt["valid_until"] <= now:
                 return Decision(
                     "deny", "routing_receipt_expired",
