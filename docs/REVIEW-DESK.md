@@ -52,6 +52,6 @@ files. Scheduled jobs use the default chat state folder.
 
 ## What has been tested
 
-The desk has been run with real Claude and Codex on Windows 11 for Arm, in a
-virtual machine. It has not been tested on a computer with an Intel or AMD
-processor.
+The desk has been run with real Claude and Codex on a Mac with Apple silicon,
+and on Windows 11 for Arm in a virtual machine. It has not been tested on a
+computer with an Intel or AMD processor.
