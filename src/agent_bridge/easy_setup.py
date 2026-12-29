@@ -390,13 +390,13 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     moved = other_folder(record)
     already_on = bool(record.get("settings")) and settings_now(moved) is not None
     python_runtime.record(home=home)
-    operator_settings.usable_document(home)  # Before any sign-in: no answer could be saved there.
     earlier = earlier_start(record)
     gemini = wants_gemini(record, ask)
     if gemini:
         refuse_other_gemini_entry(home, first_time=not record.get("settings"), earlier=earlier)
     elif gemini is False and already_on and config.load(config.local_config_path(moved)).peer_enabled("gemini"):
         record = turn_off_gemini(home, record, moved)
+    operator_settings.usable_document(home)  # Before any sign-in: no answer could be saved there.
     peers = onboard.chosen_peers({"gemini": {"enabled": bool(gemini)}})
     install_missing(peers, ask, run)
     codex_home = os.path.expanduser(str(config.load().peer("codex").get("codex_home", "~/.agent-bridge/codex-home")))

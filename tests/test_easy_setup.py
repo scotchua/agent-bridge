@@ -1047,6 +1047,15 @@ class GeminiTests(unittest.TestCase):
             self.assertIn("[y/N]", pc.gemini_asked[-1])
             self.assertFalse(config.load(config.local_config_path()).peer_enabled("gemini"))
 
+    def test_a_no_to_gemini_holds_when_the_client_data_file_is_damaged(self):
+        pc = with_gemini(self)
+        pc.go()
+        Path(operator_settings.settings_path(pc.home, {})).write_text("{")
+        pc.gemini_reply = "n"
+        with self.assertRaisesRegex(ValueError, "left it alone"):
+            pc.go()
+        self.assertFalse(config.load(pc.local).peer_enabled("gemini"))
+
     def test_a_no_keeps_settings_saved_meanwhile(self):
         pc = with_gemini(self)
         pc.go()
