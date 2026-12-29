@@ -78,7 +78,7 @@ class DeskRunner:
     def start(self, item_id, rev, *, kind='request', instructions='', usual='claude', choice=None):
         if kind not in ('request', 'review', 'changes') or not isinstance(instructions, str):
             raise ValueError('Unknown kind of run.')
-        if usual not in COMPANIES or (choice is not None and choice not in COMPANIES):
+        if usual not in COMPANIES or (choice is not None and choice not in self.adapters):
             raise ValueError('Unknown Review Desk tool.')
         with self.store.db(write=True) as db:
             item = _item(db, item_id, rev)
@@ -99,7 +99,8 @@ class DeskRunner:
                                    VALUES(?,?,?,?,?,?,?,?,'running','',?)''',
                                 (item_id, kind, lead, lead, reason, instructions, base,
                                  'review' if kind == 'review' else 'write', time.time())).lastrowid
-            _update_item(db, item_id, status='working')
+            fields = {'later_until': None} if kind == 'changes' else {}
+            _update_item(db, item_id, status='working', **fields)
         return self._launch(run_id)
 
     def try_again(self, run_id, rev):
@@ -117,6 +118,8 @@ class DeskRunner:
             last = _one(db, 'SELECT id FROM runs WHERE item=? ORDER BY id DESC LIMIT 1', (item['id'],))
             if last['id'] != run_id or item['status'] != 'needs_you':
                 raise ValueError('This item has moved on from that run.')
+            if run['phase'] == 'revise' and run['lead'] not in self.adapters:
+                return {'status': 'blocked', 'message': 'The tool that wrote this draft is unavailable.'}
             tools = [run['lead']] if run['phase'] == 'revise' and run['lead'] in self.adapters else self.adapters
             refusal = self._permission(item, tools)
             if refusal:

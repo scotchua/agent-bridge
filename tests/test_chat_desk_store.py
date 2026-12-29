@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -23,7 +24,9 @@ class DeskTest(unittest.TestCase):
         home = patch.dict(os.environ, {'HOME': folder.name, 'USERPROFILE': folder.name})
         home.start()
         self.addCleanup(home.stop)
-        self.root = Path(folder.name) / '.agent-bridge' / 'chat'
+        for name in ('AGENT_BRIDGE_CONFIG', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'):
+            os.environ.pop(name, None)
+        self.root = Path(folder.name).resolve() / '.agent-bridge' / 'chat'
         prepare_private_directory(self.root)
         self.path = self.root / 'desk.sqlite'
         self.store = DeskStore(self.path)
@@ -190,7 +193,7 @@ for number in range(12):
 
     def test_unknown_database_version_refused(self):
         with self.store.db(write=True) as db:
-            db.execute('PRAGMA user_version=2')
+            db.execute('PRAGMA user_version=3')
         with self.assertRaises(ValueError):
             DeskStore(self.path)
 
@@ -235,3 +238,160 @@ class IncomingDoorTests(DeskTest):
         self.assertFalse(desk_enabled(self.root, False))
         self.assertEqual(listed(server), before['claude'])
         self.assertFalse(call(server, args)['ok'])
+
+
+    def test_delivery_from_all_callers_and_disabled_source_reply(self):
+        desk_enabled(self.root, True)
+        args = {'title': 'Draft', 'draft': 'Example text', 'job': 'Notes', 'item_id': 'one'}
+        for caller in ('claude', 'codex', 'gemini'):
+            with self.subTest(caller=caller):
+                server = mcp_server.Server(caller, None)
+                call = {'name': 'add_to_desk', 'arguments': args}
+                self.assertEqual(server.call_tool(call)['structuredContent'], {'ok': True, 'received': True})
+                self.store.toggle_source(caller, 'Notes', False)
+                self.assertEqual(server.call_tool(call)['structuredContent'],
+                                 {'ok': False, 'error_hint': 'This source is turned off on the Review Desk.'})
+        self.assertEqual({item['app'] for item in self.store.items()}, {'claude', 'codex', 'gemini'})
+
+
+_V1_SCHEMA = (
+    """CREATE TABLE workspaces (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, private INTEGER NOT NULL DEFAULT 0,
+        ok_tools TEXT NOT NULL DEFAULT '[]')""",
+    """CREATE TABLE sources (
+        app TEXT NOT NULL, job TEXT NOT NULL, workspace TEXT NOT NULL REFERENCES workspaces(id),
+        PRIMARY KEY(app, job))""",
+    """CREATE TABLE items (
+        id INTEGER PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
+        kind TEXT NOT NULL, app TEXT, job TEXT, source_item_id TEXT, title TEXT NOT NULL,
+        request TEXT NOT NULL DEFAULT '', link TEXT, working_text TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'needs_you', keep_private INTEGER NOT NULL DEFAULT 0,
+        hidden INTEGER NOT NULL DEFAULT 0, pending_version INTEGER REFERENCES versions(id),
+        rev INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL,
+        message TEXT NOT NULL DEFAULT '', UNIQUE(app, job, source_item_id),
+        FOREIGN KEY(app, job) REFERENCES sources(app, job))""",
+    """CREATE TABLE versions (
+        id INTEGER PRIMARY KEY, item INTEGER NOT NULL REFERENCES items(id),
+        number INTEGER NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL,
+        fingerprint TEXT NOT NULL, created REAL NOT NULL, UNIQUE(item, number))""",
+    """CREATE INDEX source_versions_by_date ON versions(created, item) WHERE author='source'""",
+    """CREATE TABLE runs (
+        id INTEGER PRIMARY KEY, item INTEGER NOT NULL REFERENCES items(id),
+        kind TEXT NOT NULL, chosen_lead TEXT NOT NULL, lead TEXT NOT NULL, lead_reason TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        base_version INTEGER REFERENCES versions(id), phase TEXT NOT NULL, status TEXT NOT NULL,
+        message TEXT NOT NULL,
+        created REAL NOT NULL)""",
+    """CREATE INDEX item_runs ON runs(item, id)""",
+    """CREATE TABLE contributions (
+        id INTEGER PRIMARY KEY, run INTEGER NOT NULL REFERENCES runs(id), tool TEXT NOT NULL,
+        role TEXT NOT NULL, prompt TEXT NOT NULL, prompt_sha256 TEXT NOT NULL,
+        version_read INTEGER REFERENCES versions(id), job_id TEXT, status TEXT NOT NULL,
+        result_version INTEGER REFERENCES versions(id), message TEXT NOT NULL DEFAULT '',
+        created REAL NOT NULL)""",
+    """CREATE INDEX run_contributions ON contributions(run, id)""",
+    """CREATE TABLE notes (
+        id INTEGER PRIMARY KEY, run INTEGER NOT NULL REFERENCES runs(id),
+        contribution INTEGER NOT NULL REFERENCES contributions(id),
+        number INTEGER NOT NULL, quote TEXT NOT NULL, problem TEXT NOT NULL, fix TEXT NOT NULL,
+        used INTEGER, reason TEXT, UNIQUE(run, number))""",
+    """CREATE TABLE decisions (
+        id INTEGER PRIMARY KEY, item INTEGER NOT NULL REFERENCES items(id),
+        version INTEGER NOT NULL REFERENCES versions(id), choice TEXT NOT NULL, created REAL NOT NULL)""",
+)
+
+
+class WorkspaceTests(DeskTest):
+    def test_v1_upgrade_is_serial_and_preserves_records(self):
+        path = self.root / 'old.sqlite'
+        with closing(sqlite3.connect(path)) as db, db:
+            for statement in _V1_SCHEMA:
+                db.execute(statement)
+            for table in ('versions', 'decisions'):
+                for operation in ('UPDATE', 'DELETE'):
+                    db.execute(f"""CREATE TRIGGER {table}_{operation} BEFORE {operation} ON {table}
+                                   BEGIN SELECT RAISE(ABORT, 'Desk history is append-only.'); END""")
+            db.execute("INSERT INTO workspaces VALUES('my_work', 'My work', 1, '[\"codex\"]')")
+            db.execute("INSERT INTO workspaces VALUES('unsorted', 'Unsorted', 0, '[]')")
+            db.execute("INSERT INTO sources VALUES('codex', 'Digest', 'my_work')")
+            db.execute("""INSERT INTO items(id, workspace, kind, app, job, source_item_id, title, created, updated)
+                          VALUES(1,'my_work','incoming','codex','Digest','one','Draft',1,1)""")
+            db.execute("INSERT INTO versions VALUES(1,1,1,'source','Draft','hash',1)")
+            db.execute("INSERT INTO decisions VALUES(1,1,1,'approved',1)")
+            db.execute("INSERT INTO runs VALUES(1,1,'review','codex','codex','','',1,'review','done','',1)")
+            db.execute("INSERT INTO contributions VALUES(1,1,'codex','review','Draft','hash',1,NULL,'replied',NULL,'',1)")
+            db.execute("INSERT INTO notes VALUES(1,1,1,1,'Draft','Problem','Fix',1,'Used')")
+            db.execute('PRAGMA user_version=1')
+            tables = ('items', 'versions', 'decisions', 'runs', 'contributions', 'notes')
+            old = {table: db.execute(f'SELECT * FROM {table}').fetchall() for table in tables}
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('CREATE TABLE settings (collision TEXT)')
+        with self.assertRaises(sqlite3.OperationalError):
+            DeskStore(path)
+        with closing(sqlite3.connect(path)) as db, db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (1,))
+            self.assertEqual(db.execute('SELECT * FROM workspaces WHERE id=?', ('my_work',)).fetchone(),
+                             ('my_work', 'My work', 1, '["codex"]'))
+            db.execute('DROP TABLE settings')
+
+        code = 'import sys; from agent_bridge.chat.desk_store import DeskStore; DeskStore(sys.argv[1])'
+        env = {**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[1] / 'src')}
+        with subprocess.Popen([sys.executable, '-c', code, str(path)], env=env) as first:
+            with subprocess.Popen([sys.executable, '-c', code, str(path)], env=env) as second:
+                self.assertEqual([first.wait(20), second.wait(20)], [0, 0])
+        upgraded = DeskStore(path)
+        with upgraded.db() as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 2)
+            for table, rows in old.items():
+                with self.subTest(table=table):
+                    self.assertEqual([tuple(row)[:len(rows[0])] for row in db.execute(f'SELECT * FROM {table}')],
+                                     rows)
+            self.assertEqual(tuple(db.execute('SELECT enabled,last_seen FROM sources').fetchone()), (1, None))
+            self.assertIsNone(db.execute('SELECT later_until FROM items').fetchone()[0])
+            for table in ('settings', 'links'):
+                self.assertEqual(db.execute(f'SELECT * FROM {table}').fetchall(), [])
+        main, unsorted = upgraded.workspaces()
+        self.assertEqual((main['color'], main['words'], main['backlog'], main['ok_tools']), ('blue', [], 0, ['codex']))
+        self.assertEqual(unsorted['color'], 'gray')
+        self.assertLess(main['position'], unsorted['position'])
+
+    def test_workspace_limits_removal_and_delivery(self):
+        workspace = self.store.add_workspace(name='Writing', color='green', words=['notes'], private=True)
+        target = workspace['id']
+        self.assertRaises(ValueError, self.store.add_workspace, name='writing')
+        self.assertRaises(ValueError, self.store.update_workspace, 'unsorted', name='Other')
+        self.assertRaises(ValueError, self.store.remove_workspace, 'my_work')
+        self.assertEqual(self.store.update_workspace('my_work', name='Home notes')['name'], 'Home notes')
+        item = self.receive()
+        self.store.move(item['id'], item['rev'], target)
+        self.assertEqual(self.receive(item_id='other')['workspace'], target)
+        with self.store.db(write=True) as db:
+            db.execute("UPDATE items SET status='working' WHERE id=?", (item['id'],))
+        self.assertRaises(ValueError, self.store.remove_workspace, target)
+        with self.store.db(write=True) as db:
+            db.execute("UPDATE items SET status='needs_you' WHERE id=?", (item['id'],))
+        self.store.remove_workspace(target)
+        self.assertEqual(self.store.item(item['id'])['workspace'], 'unsorted')
+        self.assertEqual(len(self.store.versions(item['id'])), 1)
+        self.assertEqual(self.receive(item_id='future')['workspace'], 'unsorted')
+        for n in range(28):
+            self.store.add_workspace(name=f'Project {n}')
+        self.assertRaises(ValueError, self.store.add_workspace, name='Overflow')
+        self.assertEqual(self.store.workspaces()[-1]['id'], 'unsorted')
+
+    def test_later_is_local_and_pending_does_not_bring_back(self):
+        from datetime import date, timedelta
+        item = self.receive()
+        tomorrow = date.today() + timedelta(days=1)
+        for until in ('bad', date.today().isoformat(), (date.today() + timedelta(days=367)).isoformat()):
+            self.assertRaises(ValueError, self.store.later, item['id'], item['rev'], until)
+        later = self.store.later(item['id'], item['rev'], tomorrow.isoformat())
+        self.assertEqual(datetime.fromtimestamp(later['later_until']), datetime.combine(tomorrow, datetime.min.time()))
+        pending = self.receive('Second draft')
+        self.assertEqual(pending['later_until'], later['later_until'])
+        self.assertIsNotNone(pending['pending_version'])
+        self.assertRaises(Changed, self.store.bring_back, item['id'], later['rev'])
+        back = self.store.bring_back(item['id'], pending['rev'])
+        self.assertIsNone(back['later_until'])
+        again = self.store.later(item['id'], back['rev'], tomorrow.isoformat())
+        self.assertIsNone(self.store.decide(item['id'], again['rev'], 'not_needed')['later_until'])

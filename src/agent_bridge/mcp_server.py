@@ -320,8 +320,7 @@ _DESK_TOOL = {
 
 
 def _add_to_desk(caller, args):
-    from urllib.parse import urlsplit
-    from .chat.desk_store import DeskStore, chat_state_dir, desk_enabled, verify_in_use
+    from .chat.desk_store import DeskStore, chat_state_dir, check_link, desk_enabled, verify_in_use
 
     try:
         if not isinstance(args, dict) or args.keys() - _DESK_FIELDS.keys():
@@ -337,11 +336,7 @@ def _add_to_desk(caller, args):
             value.encode("utf-8")
         link = args.get("link")
         if link:
-            if any(char.isspace() or ord(char) < 32 or char in "\\" for char in link):
-                raise ValueError("Use an HTTP or HTTPS link.")
-            url = urlsplit(link)
-            if url.scheme not in ("http", "https") or not url.hostname:
-                raise ValueError("Use an HTTP or HTTPS link.")
+            check_link(link)
         root = chat_state_dir()
         verify_in_use(root)
         if not desk_enabled(root):

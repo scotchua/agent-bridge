@@ -1,11 +1,15 @@
 import copy
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_easy_setup import Computer
+if __package__:
+    from .test_easy_setup import Computer
+else:
+    from test_easy_setup import Computer
 from agent_bridge import broker, config, easy_setup, health, preflight
 from agent_bridge.chat.adapters import DeskAdapter
 from agent_bridge.errors import BrokerError
@@ -15,6 +19,11 @@ SIGNED_IN = {'state': 'signed_in'}
 
 class DeskAdapterTests(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ('AGENT_BRIDGE_CONFIG', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'):
+            os.environ.pop(name, None)
         self.computer = Computer(self)
         self.adapter = DeskAdapter('codex')
 
@@ -114,3 +123,28 @@ class DeskAdapterTests(unittest.TestCase):
             'prompt': '\u00e9\u00e9', 'source_classification': 'internal', 'label': 'review-desk',
             'local_first': {'bypass': 'needs_judgment'},
         })
+
+    def test_gemini_is_explicitly_targeted_and_uses_existing_health_checks(self):
+        self.computer.go()
+        raw = copy.deepcopy(config.load().raw)
+        raw['peers']['gemini'] = {**raw['peers']['codex'], 'enabled': True}
+        cfg = config.Config(raw, 'made-up')
+        adapter = DeskAdapter('gemini')
+        with patch.object(config, 'load', return_value=cfg):
+            for preflight_state, auth, expected in (
+                ('ok', 'signed_in', 'ready'), ('ok', 'not_signed_in', 'signed_out'),
+                ('failed', 'signed_in', 'failed'), ('preflight_version_mismatch', 'signed_in', 'updated'),
+            ):
+                with self.subTest(state=expected), self.report(preflight_state, auth):
+                    self.assertEqual(adapter.status()['state'], expected)
+            with self.report(), patch.object(broker, 'start') as start, \
+                 patch.object(broker, 'poll') as poll, patch.object(broker, 'read') as read:
+                adapter.ask('Write a paragraph')
+                adapter.poll('job')
+                adapter.read('job')
+            self.assertEqual(start.call_args.kwargs, {'peer': 'gemini'})
+            for call in (start.call_args, poll.call_args, read.call_args):
+                self.assertEqual(call.args[:2], (cfg, 'claude'))
+                self.assertEqual(call.kwargs, {'peer': 'gemini'})
+            with patch.object(cfg, 'peer_allowed_classifications', return_value=('public',)):
+                self.assertEqual(adapter.status()['state'], 'not_allowed')

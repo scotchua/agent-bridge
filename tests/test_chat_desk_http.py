@@ -2,12 +2,19 @@
 import http.client
 from io import BytesIO
 import json
+import os
 import threading
 import unittest
 from unittest.mock import patch
 
-from test_chat_desk_run import Adapter, answer
-from test_chat_desk_store import DeskTest
+if __package__:
+    from .test_chat_desk_run import Adapter, answer
+else:
+    from test_chat_desk_run import Adapter, answer
+if __package__:
+    from .test_chat_desk_store import DeskTest
+else:
+    from test_chat_desk_store import DeskTest
 from agent_bridge.chat import desk_api
 from agent_bridge.chat.__main__ import build_app
 from agent_bridge.chat.desk_run import DeskRunner
@@ -92,7 +99,7 @@ class APITest(DeskTest):
             (path + '/move', {}, ''),
             (path + '/keep-private', {'private': True}, 'Keep private'),
             (path + '/keep-private', {'private': False}, ''),
-            ('/workspace', {'private': True}, 'at the top of the page'),
+            ('/workspace', {'private': True}, 'My work is marked private'),
         ]
         for route, body, reason in steps:
             with self.subTest(route=route, body=body):
@@ -337,3 +344,32 @@ class DeskHTTPTests(DeskTest):
         self.adapters['codex'].state = 'signed_out'
         codex = self.desk('/status')['tools']['codex']
         self.assertEqual((codex['state'], codex['next_step']), ('signed_out', 'Check setup.'))
+
+    def test_new_routes_use_same_token_and_origin_checks(self):
+        for path in ('/live', '/sources'):
+            self.assertEqual(self.request('GET', '/api/desk' + path, headers={'Authorization': None})[0], 403)
+            self.assertEqual(self.desk(path)['rows' if path == '/live' else 'sources'], [])
+        self.assertEqual(self.request('POST', '/api/desk/settings', {'show_sessions': True},
+                                      {'Origin': 'https://elsewhere.example'})[0], 403)
+        self.assertEqual(self.desk('/settings', {'show_sessions': False}), {'show_sessions': False})
+        workspace = self.desk('/workspaces', {'name': 'Notes', 'color': 'orange'})['workspace']
+        self.assertEqual(self.desk('/workspaces/' + workspace['id'], {'private': True})['workspace']['private'], 1)
+        added = self.desk('/add', {'title': 'Draft', 'text': 'Example text', 'workspace': workspace['id']})
+        self.assertEqual(added['item']['workspace'], workspace['id'])
+        self.assertEqual(self.desk('/items')['counts']['review'], 1)
+        self.desk('/workspaces/' + workspace['id'] + '/remove', {})
+        self.assertEqual(self.desk('/items')['items'][0]['workspace'], 'unsorted')
+
+    def test_live_reply_excludes_message_content(self):
+        home = self.root.parent.parent
+        folder = home / 'example-claude'
+        session = folder / 'projects/example/session.jsonl'
+        session.parent.mkdir(parents=True)
+        session.write_text('{"type":"user","message":{"content":"message-marker"}}\n', encoding='utf-8')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(folder)}):
+            self.assertFalse(self.desk('/live')['on'])
+            self.desk('/settings', {'show_sessions': True})
+            live = self.desk('/live')
+        self.assertTrue(live['on'])
+        self.assertEqual(live['rows'][0]['title'], 'Untitled session')
+        self.assertNotIn('message-marker', json.dumps(live))

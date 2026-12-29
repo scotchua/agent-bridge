@@ -2,7 +2,9 @@
 import json
 import re
 
-COMPANIES = {'claude': 'Anthropic', 'codex': 'OpenAI'}
+COMPANIES = {'claude': 'Anthropic', 'codex': 'OpenAI', 'gemini': 'Google'}
+MY_WORK = 'my_work'
+UNSORTED = 'unsorted'
 TOO_LONG = 'This is too long to send. Shorten it and try again.'
 _CODE = re.compile(
     r'\b(?:code|script|bug|function|python|javascript|sql|regex|refactor|api|unit test|stack trace)\b',
@@ -24,7 +26,21 @@ def choose_lead(text, usual='claude', *, choice=None):
         return 'codex', 'because this is code'
     if _WRITING.search(text):
         return 'claude', 'because this is writing'
-    return usual, 'because it is your usual lead'
+    return ('claude' if usual == 'gemini' else usual), 'because it is your usual lead'
+
+
+def choose_workspace(text, workspaces, last_used):
+    ordered = sorted((row for row in workspaces if row['id'] != UNSORTED), key=lambda row: row['position'])
+    for workspace in sorted(ordered, key=lambda row: not row['private']):
+        name = workspace['name']
+        words = workspace['words'] if name.casefold() in ('my work', 'unsorted') else [name, *workspace['words']]
+        for word in words:
+            if word and (match := re.search(r'(?<!\w)' + re.escape(word) + r'(?!\w)', text, re.IGNORECASE)):
+                return workspace, f'because you wrote "{match[0]}"'
+    for workspace in ordered:
+        if workspace['id'] == last_used:
+            return workspace, 'because you used it last'
+    return next(row for row in ordered if row['id'] == MY_WORK), 'because it is your main workspace'
 
 
 def write_prompt(request, draft=None, instructions=''):

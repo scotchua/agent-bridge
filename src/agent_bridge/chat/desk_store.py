@@ -1,19 +1,27 @@
 """Review Desk records and transactions shared by the page and MCP writers."""
 from contextlib import contextmanager
+from datetime import date, datetime, time as midnight
 import json
 import os
 from pathlib import Path
 import sqlite3
 import time
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from ..store import atomic_write_json, read_json, sha256_text
-from .desk_rules import COMPANIES
+from .desk_rules import COMPANIES, MY_WORK, UNSORTED, choose_workspace
 from .windows_security import prepare_private_directory, verify_private_directory
 
-MY_WORK = 'my_work'
-UNSORTED = 'unsorted'
+COLORS = ('blue', 'orange', 'purple', 'green', 'red', 'gray')
+SOURCE_APPS = (*COMPANIES, 'folder', 'you')
+WORKSPACE_FIELDS = ('name', 'color', 'words', 'private', 'backlog')
+SECTIONS = ('later', 'done', 'passed', 'backlog', 'working', 'review')
 _NO_REV = object()
-_ITEMS = ('SELECT i.*, w.private AS workspace_private, w.ok_tools '
+_DEFAULT_WORDS = object()
+_ITEMS = ('SELECT i.*, w.private AS workspace_private, w.ok_tools, w.name AS workspace_name, '
+          'w.backlog AS workspace_backlog, '
+          '(SELECT choice FROM decisions WHERE item=i.id ORDER BY id DESC LIMIT 1) AS last_decision '
           'FROM items i JOIN workspaces w ON w.id=i.workspace')
 
 _SCHEMA = (
@@ -60,6 +68,21 @@ _SCHEMA = (
     """CREATE TABLE decisions (
         id INTEGER PRIMARY KEY, item INTEGER NOT NULL REFERENCES items(id),
         version INTEGER NOT NULL REFERENCES versions(id), choice TEXT NOT NULL, created REAL NOT NULL)""",
+)
+
+
+_UPGRADE = (
+    "ALTER TABLE workspaces ADD COLUMN color TEXT NOT NULL DEFAULT 'blue'",
+    "ALTER TABLE workspaces ADD COLUMN position INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE workspaces ADD COLUMN words TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE workspaces ADD COLUMN backlog INTEGER NOT NULL DEFAULT 0",
+    "UPDATE workspaces SET color='gray', position=30 WHERE id='unsorted'",
+    "ALTER TABLE sources ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE sources ADD COLUMN last_seen REAL",
+    "ALTER TABLE items ADD COLUMN later_until REAL",
+    "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE links (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL)",
+    "CREATE INDEX item_decisions ON decisions(item, id)",
 )
 
 
@@ -111,13 +134,13 @@ def fingerprint(text):
 
 
 def why_not_sent(item):
-    """Return why this item can't go to a tool, or ''. The row must include workspace_private."""
+    """Return the reason an item cannot go to a tool, or an empty string."""
     if item['workspace'] == UNSORTED:
-        return 'Nothing in Unsorted is ever sent to a tool. Move this to My work first.'
+        return 'Nothing in Unsorted is ever sent to a tool. Move this to another workspace first.'
     if item['keep_private']:
         return 'This item is marked Keep private, so it is never sent to a tool.'
     if item['workspace_private']:
-        return 'Your work is marked private at the top of the page, so nothing is sent to a tool.'
+        return f'{item["workspace_name"]} is marked private, so nothing here is sent to a tool.'
     return ''
 
 
@@ -130,17 +153,123 @@ def _rows(db, sql, args=()):
     return [dict(row) for row in db.execute(sql, args)]
 
 
+def _workspaces(db):
+    rows = _rows(db, 'SELECT * FROM workspaces ORDER BY position, id')
+    for row in rows:
+        row['ok_tools'] = json.loads(row['ok_tools'])
+        row['words'] = json.loads(row['words'])
+    return rows
+
+
+def _workspace(db, workspace):
+    if not isinstance(workspace, str) or not (row := _one(db, 'SELECT * FROM workspaces WHERE id=?', (workspace,))):
+        raise ValueError('Workspace not found.')
+    row['ok_tools'] = json.loads(row['ok_tools'])
+    row['words'] = json.loads(row['words'])
+    return row
+
+
+def _setting(db, key, default=None):
+    row = _one(db, 'SELECT value FROM settings WHERE key=?', (key,))
+    return json.loads(row['value']) if row else default
+
+
+def _set_setting(db, key, value):
+    db.execute('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)', (key, json.dumps(value)))
+
+
+def _request_workspace(db, text, explicit):
+    if explicit is not None:
+        return _workspace(db, explicit), 'because you chose it'
+    return choose_workspace(text, _workspaces(db), _setting(db, 'last_workspace'))
+
+
+def _section(item, now):
+    if item['status'] == 'handled':
+        if item['last_decision'] == 'approved':
+            return 'done'
+        if item['last_decision'] == 'not_needed':
+            return 'passed'
+    elif item['later_until'] is not None and item['later_until'] > now:
+        return 'later'
+    if item['workspace_backlog']:
+        return 'backlog'
+    return 'working' if item['status'] == 'working' else 'review'
+
+
+def _item_fields(item, now):
+    item['section'] = _section(item, now)
+    item['ok_tools'] = json.loads(item['ok_tools'])
+    del item['last_decision'], item['workspace_backlog']
+    return item
+
+
+def _bounded_text(value, label, limit):
+    if not isinstance(value, str) or not 1 <= len(value) <= limit or not value.strip():
+        raise ValueError(f'Use 1 to {limit:,} characters for {label}.')
+    value.encode('utf-8')
+    return value
+
+
+def check_link(link):
+    if (not isinstance(link, str) or not 1 <= len(link) <= 2000 or
+            any(char.isspace() or ord(char) < 32 or char == '\\' for char in link)):
+        raise ValueError('Use an HTTP or HTTPS link.')
+    link.encode('utf-8')
+    try:
+        url = urlsplit(link)
+        if url.scheme in ('http', 'https') and url.hostname:
+            return link
+    except ValueError:
+        pass
+    raise ValueError('Use an HTTP or HTTPS link.')
+
+
+def _workspace_fields(fields):
+    if fields.keys() - set(WORKSPACE_FIELDS):
+        raise ValueError('Check the workspace fields.')
+    values = dict(fields)
+    if 'name' in values:
+        values['name'] = _bounded_text(values['name'], 'the workspace name', 60).strip()
+    if 'color' in values and values['color'] not in COLORS:
+        raise ValueError('Choose a workspace color.')
+    if 'words' in values:
+        words = values['words']
+        if not isinstance(words, list) or any(not isinstance(word, str) for word in words):
+            raise ValueError('Use a list of words or phrases.')
+        for word in words:
+            word.encode('utf-8')
+        values['words'] = json.dumps(words)
+    for field in ('private', 'backlog'):
+        if field in values and type(values[field]) is not bool:
+            raise ValueError('Choose true or false for ' + field + '.')
+    return values
+
+
+def _unique_name(db, name, workspace=None):
+    if any(row['id'] != workspace and row['name'].casefold() == name.casefold() for row in _workspaces(db)):
+        raise ValueError('A workspace already has that name.')
+
+
+def _source(db, app, job):
+    if app not in SOURCE_APPS or not isinstance(job, str):
+        raise ValueError('Source not found.')
+    row = _one(db, 'SELECT * FROM sources WHERE app=? AND job=?', (app, job))
+    if row is None:
+        raise ValueError('Source not found.')
+    return row
+
+
 def _item(db, item_id, rev=_NO_REV, *, while_working=False):
     item = _one(db, _ITEMS + ' WHERE i.id=?', (item_id,))
     if item is None:
         raise ValueError('Item not found.')
-    item['ok_tools'] = json.loads(item['ok_tools'])
     if rev is not _NO_REV:
         if type(rev) is not int or item['rev'] != rev:
             raise Changed('This changed while you were looking.')
         if item['status'] == 'working' and not while_working:
             raise ValueError('Wait until the desk finishes working.')
-    return item
+    return _item_fields(item, time.time())
 
 
 def _update_item(db, item_id, **fields):
@@ -185,7 +314,7 @@ class DeskStore:
             os.close(fd)
         with self.db(write=True) as db:
             version = db.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, 1, 2):
                 raise ValueError('Unsupported Review Desk database version.')
             if version == 0:
                 for statement in _SCHEMA:
@@ -196,7 +325,10 @@ class DeskStore:
                                        BEGIN SELECT RAISE(ABORT, 'Desk history is append-only.'); END""")
                 db.executemany('INSERT INTO workspaces(id,name) VALUES(?,?)',
                                [(MY_WORK, 'My work'), (UNSORTED, 'Unsorted')])
-                db.execute('PRAGMA user_version=1')
+            if version < 2:
+                for statement in _UPGRADE:
+                    db.execute(statement)
+                db.execute('PRAGMA user_version=2')
 
     @contextmanager
     def db(self, *, write=False):
@@ -219,25 +351,121 @@ class DeskStore:
 
     def items(self):
         with self.db() as db:
-            rows = _rows(db, _ITEMS + ' WHERE i.hidden=0 ORDER BY i.updated DESC, i.id DESC')
-            for row in rows:
-                row['ok_tools'] = json.loads(row['ok_tools'])
-            return rows
+            return self._items(db)
+
+    def _items(self, db):
+        now = time.time()
+        return [_item_fields(row, now) for row in
+                _rows(db, _ITEMS + ' WHERE i.hidden=0 ORDER BY i.updated DESC, i.id DESC')]
+
+    def queue(self):
+        with self.db() as db:
+            return {
+                'items': self._items(db), 'workspaces': _workspaces(db),
+                'settings': {'show_sessions': _setting(db, 'show_sessions', False)},
+                'links': _rows(db, 'SELECT * FROM links ORDER BY id'),
+            }
 
     def workspaces(self):
         with self.db() as db:
-            rows = _rows(db, 'SELECT * FROM workspaces ORDER BY id')
-            for row in rows:
-                row['ok_tools'] = json.loads(row['ok_tools'])
-            return rows
+            return _workspaces(db)
+
+    def request_workspace(self, text, explicit=None):
+        with self.db() as db:
+            return _request_workspace(db, text, explicit)
 
     def set_workspace_private(self, workspace, private):
-        if type(private) is not bool:
-            raise ValueError('Choose whether the workspace is private.')
+        self.update_workspace(workspace, private=private)
+
+    def add_workspace(self, *, name, color='blue', words=_DEFAULT_WORDS, private=False, backlog=False):
+        values = _workspace_fields(dict(name=name, color=color, words=[] if words is _DEFAULT_WORDS else words,
+                                        private=private, backlog=backlog))
         with self.db(write=True) as db:
-            db.execute('UPDATE workspaces SET private=? WHERE id=?', (private, workspace))
+            _unique_name(db, values['name'])
+            count = db.execute('SELECT count(*) FROM workspaces').fetchone()[0]
+            if count >= 30:
+                raise ValueError('Keep at most 30 workspaces.')
+            workspace = uuid4().hex
+            db.execute('INSERT INTO workspaces(id,position,name,color,words,private,backlog) VALUES(?,?,?,?,?,?,?)',
+                       (workspace, count - 1, *values.values()))
+            return _workspace(db, workspace)
+
+    def update_workspace(self, workspace, **fields):
+        values = _workspace_fields(fields)
+        if workspace == UNSORTED:
+            raise ValueError('Unsorted cannot be changed.')
+        with self.db(write=True) as db:
+            row = _workspace(db, workspace)
+            if 'name' in values:
+                _unique_name(db, values['name'], workspace)
+            if values:
+                columns = ', '.join(key + '=?' for key in values)
+                db.execute(f'UPDATE workspaces SET {columns} WHERE id=?', (*values.values(), workspace))
+                return _workspace(db, workspace)
+            return row
+
+    def remove_workspace(self, workspace):
+        if workspace in (MY_WORK, UNSORTED):
+            raise ValueError('This workspace cannot be removed.')
+        with self.db(write=True) as db:
+            removed = _workspace(db, workspace)
+            if db.execute("SELECT 1 FROM items WHERE workspace=? AND status='working'", (workspace,)).fetchone():
+                raise ValueError('Wait until the desk finishes working in this workspace.')
+            db.execute('UPDATE items SET workspace=?, updated=?, rev=rev+1 WHERE workspace=?',
+                       (UNSORTED, time.time(), workspace))
+            db.execute('UPDATE sources SET workspace=? WHERE workspace=?', (UNSORTED, workspace))
+            db.execute('DELETE FROM workspaces WHERE id=?', (workspace,))
+            db.execute('UPDATE workspaces SET position=position-1 WHERE position>? AND id!=?',
+                       (removed['position'], UNSORTED))
+
+    def settings(self):
+        with self.db() as db:
+            return {'show_sessions': _setting(db, 'show_sessions', False)}
+
+    def set_show_sessions(self, show):
+        if type(show) is not bool:
+            raise ValueError('Choose whether to show sessions.')
+        with self.db(write=True) as db:
+            _set_setting(db, 'show_sessions', show)
+        return {'show_sessions': show}
+
+    def sources(self):
+        with self.db() as db:
+            return {'sources': _rows(db, 'SELECT * FROM sources ORDER BY last_seen DESC, app, job'),
+                    'folders': _setting(db, 'folders', [])}
+
+    def toggle_source(self, app, job, enabled):
+        if type(enabled) is not bool:
+            raise ValueError('Choose whether to turn on the source.')
+        with self.db(write=True) as db:
+            row = _source(db, app, job)
+            db.execute('UPDATE sources SET enabled=? WHERE app=? AND job=?', (enabled, app, job))
+            return {**row, 'enabled': int(enabled)}
+
+    def move_source(self, app, job, workspace):
+        with self.db(write=True) as db:
+            _workspace(db, workspace)
+            row = _source(db, app, job)
+            db.execute('UPDATE sources SET workspace=? WHERE app=? AND job=?', (workspace, app, job))
+            return {**row, 'workspace': workspace}
+
+    def add_link(self, name, url):
+        name = _bounded_text(name, 'the link name', 60).strip()
+        url = check_link(url)
+        with self.db(write=True) as db:
+            if db.execute('SELECT count(*) FROM links').fetchone()[0] >= 20:
+                raise ValueError('Keep at most 20 links.')
+            link_id = db.execute('INSERT INTO links(name,url) VALUES(?,?)', (name, url)).lastrowid
+            return {'id': link_id, 'name': name, 'url': url}
+
+    def remove_link(self, link_id):
+        with self.db(write=True) as db:
+            if not db.execute('DELETE FROM links WHERE id=?', (link_id,)).rowcount:
+                raise ValueError('Link not found.')
 
     def allow_tools(self, workspace, tools):
+        if workspace == UNSORTED:
+            raise ValueError('Unsorted cannot be changed.')
         if not set(tools) <= COMPANIES.keys():
             raise ValueError('Unknown Review Desk tool.')
         with self.db(write=True) as db:
@@ -247,18 +475,36 @@ class DeskStore:
             agreed = sorted(set(json.loads(row['ok_tools'])) | set(tools))
             db.execute('UPDATE workspaces SET ok_tools=? WHERE id=?', (json.dumps(agreed), workspace))
 
-    def create_request(self, request, *, workspace=MY_WORK):
+    def create_request(self, request, *, workspace=None):
         if not isinstance(request, str) or not request.strip():
             raise ValueError('Write a request first.')
         with self.db(write=True) as db:
+            target, _ = _request_workspace(db, request, workspace)
+            workspace = target['id']
+            _set_setting(db, 'last_workspace', workspace)
             now = time.time()
             item_id = db.execute('''INSERT INTO items(workspace, kind, title, request, created, updated)
                                    VALUES(?, 'request', ?, ?, ?, ?)''',
                                  (workspace, request.strip().splitlines()[0][:200], request, now, now)).lastrowid
             return _item(db, item_id)
 
-    def receive(self, app, job, source_item_id, title, draft, link=None):
+    def add_by_hand(self, title, text, workspace):
+        title = _bounded_text(title, 'the title', 200)
+        text = _bounded_text(text, 'the draft', 40000)
+        return self.receive('you', 'Added by hand', uuid4().hex, title, text, workspace=workspace)
+
+    def receive(self, app, job, source_item_id, title, draft, link=None, *, workspace=UNSORTED):
+        if app not in SOURCE_APPS:
+            raise ValueError('Unknown Review Desk source.')
         with self.db(write=True) as db:
+            if app == 'you':
+                _workspace(db, workspace)
+            db.execute('INSERT OR IGNORE INTO sources(app,job,workspace) VALUES(?,?,?)', (app, job, UNSORTED))
+            source = _source(db, app, job)
+            if not source['enabled']:
+                raise ValueError('This source is turned off on the Review Desk.')
+            now = time.time()
+            db.execute('UPDATE sources SET last_seen=? WHERE app=? AND job=?', (now, app, job))
             row = _one(db, 'SELECT id, hidden, status FROM items WHERE app=? AND job=? AND source_item_id=?',
                        (app, job, source_item_id))
             item_id = row['id'] if row else None
@@ -268,21 +514,19 @@ class DeskStore:
                 if row['hidden'] or latest['fingerprint'] == fingerprint(draft):
                     return _item(db, item_id)
 
-            now = time.time()
             today = now // 86400 * 86400
             count = db.execute("""SELECT count(*) FROM versions v JOIN items i ON i.id=v.item
                                   WHERE v.author='source' AND v.created>=? AND v.created<?
                                     AND i.app=? AND i.job=?""", (today, today + 86400, app, job)).fetchone()[0]
-            if count >= 200:
+            if count >= 200 and app != 'you':
                 raise ValueError('This source has reached its limit of 200 new versions today.')
 
             if not row:
-                db.execute('INSERT OR IGNORE INTO sources VALUES(?,?,?)', (app, job, UNSORTED))
                 item_id = db.execute('''INSERT INTO items(workspace, kind, app, job, source_item_id,
                                                            title, link, working_text, created, updated)
-                                        VALUES((SELECT workspace FROM sources WHERE app=? AND job=?),
-                                               'incoming', ?,?,?,?,?,?,?,?)''',
-                                     (app, job, app, job, source_item_id, title, link, draft, now, now)).lastrowid
+                                        VALUES(?, 'incoming', ?,?,?,?,?,?,?,?)''',
+                                     (workspace if app == 'you' else source['workspace'],
+                                      app, job, source_item_id, title, link, draft, now, now)).lastrowid
                 _version(db, item_id, 'source', draft)
                 return _item(db, item_id)
 
@@ -311,7 +555,8 @@ class DeskStore:
     def move(self, item_id, rev, workspace):
         with self.db(write=True) as db:
             item = _item(db, item_id, rev)
-            if item['kind'] == 'incoming':
+            _workspace(db, workspace)
+            if item['kind'] == 'incoming' and item['app'] != 'you':
                 db.execute('UPDATE sources SET workspace=? WHERE app=? AND job=?',
                            (workspace, item['app'], item['job']))
             return _update_item(db, item_id, workspace=workspace)
@@ -331,7 +576,32 @@ class DeskStore:
                               WHERE run IN (SELECT id FROM runs WHERE item=? AND status='done')
                                 AND status='asking'""", (item_id,))
             return _update_item(db, item_id, status='handled', hidden=choice == 'stop_showing',
-                                pending_version=None, message='')
+                                pending_version=None, later_until=None, message='')
+
+    def later(self, item_id, rev, until):
+        try:
+            day = date.fromisoformat(until)
+            if day.isoformat() != until:
+                raise ValueError()
+        except (TypeError, ValueError):
+            raise ValueError('Choose a date in YYYY-MM-DD format.') from None
+        today = date.today()
+        try:
+            limit = today.replace(year=today.year + 1)
+        except ValueError:
+            limit = today.replace(year=today.year + 1, day=28)
+        if not today < day <= limit:
+            raise ValueError('Choose a date after today and within one year.')
+        with self.db(write=True) as db:
+            item = _item(db, item_id, rev)
+            if item['status'] == 'handled':
+                raise ValueError('This item is already handled.')
+            return _update_item(db, item_id, later_until=datetime.combine(day, midnight()).timestamp())
+
+    def bring_back(self, item_id, rev):
+        with self.db(write=True) as db:
+            _item(db, item_id, rev)
+            return _update_item(db, item_id, later_until=None)
 
     def use_new_version(self, item_id, rev):
         with self.db(write=True) as db:
