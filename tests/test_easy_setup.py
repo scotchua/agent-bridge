@@ -232,6 +232,21 @@ class FirstRunTests(unittest.TestCase):
             self.assertEqual((found.routes, found.source), (frozenset(), operator_settings.SOURCE_OPERATOR))
             self.assertEqual(store.read_json(path).get("allow_client_derived"), theirs and True)
 
+    def test_a_yes_from_an_unfinished_run_never_wins_over_a_newer_no(self):
+        pc = Computer(self)
+        path = operator_settings.settings_path(pc.home, {})
+
+        def says_no(*args, **kwargs):
+            store.atomic_write_json(path, {"version": 1, "client_derived_routes": []})
+
+        with mock.patch.object(easy_setup, "live_check", says_no):
+            with self.assertRaisesRegex(easy_setup.Stop, "changed while setup was running"):
+                pc.go("y", "y")
+        self.assertIn("Done.", pc.go())
+        self.assertNotIn("last time", "".join(pc.asked))
+        self.assertIn("[y/N]", "".join(question for question in pc.asked if "client data too" in question))
+        self.assertEqual(operator_settings.client_derived_routes(pc.home, {}), frozenset())
+
     def test_a_refusal_says_how_to_turn_client_data_on(self):
         pc = Computer(self)
         pc.go()

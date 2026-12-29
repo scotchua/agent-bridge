@@ -266,13 +266,17 @@ def choices(home: str, record: dict[str, Any], gemini: bool | None,
     third = ({"gemini": {"enabled": bool(gemini)}} if gemini is not None or "gemini" in (saved or {}) else {})
     # Once set up, that file belongs to the person. What they chose there stays until they answer again.
     # The first time, only an answer from an unfinished run counts, and other routes there are left alone.
-    routes = sorted(operator_settings.client_derived_routes(home))
+    setting = operator_settings.resolve(home)
+    routes = sorted(setting.routes)
     clients = "peer" in (routes if record.get("settings") else saved["client_derived_routes"] if saved else [])
+    # A yes from an unfinished run never wins over a no that is in the file: then it is asked again.
+    outdated = clients and "peer" not in routes and setting.source == operator_settings.SOURCE_OPERATOR
+    clients = clients and not outdated
     routes = sorted({*routes, "peer"} if clients else {*routes} - {"peer"})
     names = together([peer.title() for peer in onboard.chosen_peers(third)])
     # Adding Gemini shows work to one more company, so the whole question is asked again.
     one_more = saved and gemini and "gemini" not in onboard.chosen_peers(saved)
-    if saved and not one_more:
+    if saved and not one_more and not outdated:
         last = (f"{names} may share your own work, {'and' if clients else 'but not'} client data"
                 if saved["privacy"]["mode"] == "baseline" else "the bridge refuses anything marked as your own work"
                 + (", but not client data" if clients else " or client data"))
