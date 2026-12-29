@@ -107,7 +107,8 @@ tokens, or OAuth codes, and it does not install Python or either CLI. On an
 interactive terminal it also asks once (default yes) whether the bridge may
 spend subscription turns to recheck itself after Claude or Codex updates (see
 [When Claude, Codex or Ollama updates](#when-claude-codex-or-ollama-updates)).
-A non-interactive run skips that question.
+A non-interactive run skips that question. A new Codex version keeps working
+whatever you answer.
 
 This first plugin phase does not install Codex to Claude, does not migrate a
 clone installation, and does not create a stable launcher outside the plugin
@@ -269,6 +270,14 @@ takes `--endpoint` (default `http://127.0.0.1:11434`, loopback only) and
 MCP over stdio, so a terminal run is for checking that it starts.
 
 ## When Claude, Codex or Ollama updates
+
+If you used easy setup or the Claude Code plugin, there is nothing to do. The
+bridge keeps working with the new version. It trusts the program at the saved
+location even after that file changes, because an update replaces it. If the file
+is gone, it uses the Claude or Codex your computer finds by name. The bridge can't
+tell an update from any other change to these programs. Use manual setup if you
+want it to stop until you check a new version. The rest of this section is for
+manual setups.
 
 Run `python3 setup_bridge.py doctor` when you need to inspect an update. It is for a machine that
 already has the bridge installed with automatic delegation. On a machine with
@@ -651,8 +660,9 @@ a newly cleared continuation to recover.
   distinguish requested settings from observed information where available;
   unavailable information remains unknown. Shared guidance is not a guarantee
   that every host will enforce a model choice.
-- **CLI updates can invalidate verification.** Setup pins versions, and version
-  drift requires revalidation. A passing test is evidence for the configuration
+- **CLI updates can invalidate verification.** Easy setup and the plugin keep
+  working when Claude, Codex or Gemini updates, without a new live check. Manual setup pins
+  versions, and version drift requires revalidation. A passing test is evidence for the configuration
   tested, not every future CLI release.
 - **Stopping a local process does not prove a provider stopped processing.**
   Process-tree cleanup is best effort. An interrupted call can leave a

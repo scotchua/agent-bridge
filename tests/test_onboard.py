@@ -14,7 +14,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from agent_bridge import config, onboard, setup_cmd, store  # noqa: E402
+from agent_bridge import config, onboard, preflight, setup_cmd, store  # noqa: E402
+from agent_bridge.errors import BrokerError  # noqa: E402
 
 
 def answers(**changes):
@@ -87,6 +88,36 @@ class OnboardingTests(unittest.TestCase):
             staged = config.load_effective(candidate)
             self.assertEqual(staged.peer("claude")["allowed_versions"], ["/claude version"])
             self.assertEqual(store.read_json(candidate + ".onboarding-plan.json"), record)
+
+    def test_manual_setup_pins_versions_again_after_easy_setup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = os.path.join(tmp, "candidate.json")
+            active = active_in(tmp)
+            for peer in ("claude", "codex"):
+                active.raw["peers"][peer]["follow_updates"] = True
+            with mock.patch.object(config, "load", return_value=active), \
+                 mock.patch.object(setup_cmd, "find_all", return_value=[sys.executable]), \
+                 mock.patch.object(setup_cmd, "is_durable", return_value=True), \
+                 mock.patch.object(setup_cmd, "version_of", return_value="1.0"), \
+                 mock.patch.object(setup_cmd, "claude_signed_in", return_value=True), \
+                 mock.patch.object(setup_cmd, "codex_signed_in", return_value=True):
+                for follow in (True, False):
+                    onboard.stage(onboard.validate_answers(answers()), candidate, follow_updates=follow)
+                    staged = config.load_effective(candidate)
+                    for peer in ("claude", "codex"):
+                        self.assertIs(staged.peer(peer).get("follow_updates", False), follow)
+            with mock.patch.object(preflight, "observed_version", return_value="2.0"), \
+                 self.assertRaises(BrokerError):
+                preflight.check_peer(staged, "codex")
+
+    def test_the_other_manual_setup_pins_versions_again_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active = active_in(tmp)
+            active.raw["peers"]["codex"]["follow_updates"] = True
+            pin = {"peers": {"codex": {"executable": sys.executable, "allowed_versions": ["1.0"]}}}
+            staged = setup_cmd.write_candidate(os.path.join(tmp, "candidate.json"), pin, active)
+            self.assertNotIn("follow_updates", staged.peer("codex"))
+            self.assertTrue(active.peer("codex")["follow_updates"])
 
     def test_stage_refuses_missing_login_without_writing(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -447,20 +478,22 @@ class LauncherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = active_in(tmp)
             candidate = os.path.join(tmp, "isolated.json")
+            # Its own home, so a Review Desk this person turned on adds no tool here.
+            env = {**os.environ, "HOME": tmp, "USERPROFILE": tmp}
             store.atomic_write_json(candidate, cfg.raw)
             requests = "\n".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": {}})
                                   for i, method in ((1, "initialize"), (2, "tools/list"))) + "\n"
             for caller, peer in (("codex", "claude"), ("claude", "codex")):
                 proc = subprocess.run([sys.executable, str(ROOT / "setup_bridge.py"), "serve-peer",
                                        "--caller", caller, "--config", candidate], input=requests,
-                                      capture_output=True, text=True, encoding="utf-8", cwd=tmp, timeout=15)
+                                      capture_output=True, text=True, encoding="utf-8", cwd=tmp, env=env, timeout=15)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 messages = [json.loads(line) for line in proc.stdout.splitlines()]
                 names = {t["name"] for m in messages if m.get("id") == 2 for t in m["result"]["tools"]}
                 self.assertEqual(names, {peer + "_" + verb for verb in ("start", "continue", "poll", "cancel", "read", "close")})
             proc = subprocess.run([sys.executable, str(ROOT / "setup_bridge.py"), "serve-local",
                                    "--endpoint", "http://127.0.0.1:11434", "--model", "synthetic-fixture"],
-                                  input=requests, capture_output=True, text=True, encoding="utf-8", cwd=tmp, timeout=15)
+                                  input=requests, capture_output=True, text=True, encoding="utf-8", cwd=tmp, env=env, timeout=15)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             messages = [json.loads(line) for line in proc.stdout.splitlines()]
             names = {t["name"] for m in messages if m.get("id") == 2 for t in m["result"]["tools"]}

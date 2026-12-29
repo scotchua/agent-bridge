@@ -367,7 +367,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         record = {**record, "answers": answers}
         save_record(home, record)
     before = settings_now()
-    onboard.stage(answers, candidate_path, home=home)
+    onboard.stage(answers, candidate_path, home=home, follow_updates=True)
     # Each set of settings keeps its own result, so trying another one never costs the first its pass.
     fingerprint = config.effective_config_sha256(config.load_effective(candidate_path).raw)
     results_path = os.path.join(folder, "canary-results", f"guided-{fingerprint}.json")

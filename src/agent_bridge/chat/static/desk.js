@@ -377,7 +377,7 @@ async function toolStatus() {
       planSoon();
     }
     replaceWhenChanged('tools', tools, states => Object.entries(states).map(([tool, state]) => {
-      const labels = {not_checked: 'not checked', signed_out: 'signed out', not_allowed: 'sharing off'};
+      const labels = {not_set_up: 'not set up', updated: 'was updated', signed_out: 'signed out', not_allowed: 'sharing off'};
       return node('p', names[tool] + ': ' + (labels[state.state] || state.state) + '. ' + state.next_step);
     }));
   } catch (error) {
