@@ -4,29 +4,29 @@
 
 If someone gives you this project's link and asks you to install, set up or
 update it, do these steps on their computer. You do the download and open
-setup. They answer its questions and sign in. Do this even if a copy is
-already there: setup checks it first and asks before it switches folders.
+setup. They answer its questions and sign in.
 
 **In Codex, or any assistant whose commands run in a sandbox:** run steps 1 and 2
 outside the sandbox. Inside it the download is blocked and setup can't save
 anything. Ask for permission on each command (in Codex,
 `sandbox_permissions: "require_escalated"`) and say in plain words what it does.
 
-If this chat isn't allowed to ask for that permission, don't hand them commands
-to run. Stop and tell them only this:
+If Codex isn't allowed to ask for that permission, don't hand them commands to
+run. Stop and tell them only this:
 
 > I need your OK to install this. Type `/permissions`, choose **Ask for
 > approval**, then say "try again".
 
-If they say no to a command, or `/permissions` doesn't offer that choice, don't
-work around it. Point them to "Start setup yourself instead" in
-[README.md](README.md).
+If they say no to a command, `/permissions` doesn't offer that choice, or
+another assistant can't ask, don't work around it. Point them to "Start setup
+yourself instead" in [README.md](README.md).
 
 Use the commands below as written.
 
-1. Download it to their home folder. The same step updates an earlier copy and
-   keeps its settings. If they have edited the program's own files in
-   `agent-bridge-main`, ask first: the update replaces those edits.
+1. Download it to their home folder. If `agent-bridge-main` is already there,
+   this updates it, so ask first: "May I replace the program files in your
+   agent-bridge-main folder with the newest version? Your settings stay. Changes
+   you made to those files don't."
 
    Mac or Linux:
 
@@ -54,8 +54,8 @@ Use the commands below as written.
    them, or ask for a password or code.
 4. If setup stops, ask what its last lines say, help fix that, and open the same
    file again. It continues where it left off. If it says Agent Bridge is already
-   set up another way, it changed nothing: tell them so and leave that setup in
-   place. The Claude Code plugin updates from `/plugin`. For a manual setup, see
+   set up another way, setup changed nothing: tell them so and leave their setup
+   in place. The Claude Code plugin updates from `/plugin`. For a manual setup, see
    [INSTALL.md](INSTALL.md).
 5. When setup says Done, ask them to quit and reopen the apps it names, then try
    it in a new chat: "Ask Codex what 6 times 7 is" in Claude, or "Ask Claude
