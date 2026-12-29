@@ -311,9 +311,6 @@ def client_data_answer(home: str, answers: dict[str, Any], before: bytes | None)
     routes, new = setting.routes, frozenset(answers["client_derived_routes"])
     path = setting.path
     if new - routes:
-        if setting.fail_closed and before is not None:  # Its other choices can't be read, so they'd be lost.
-            raise Stop("The bridge can't trust the file that holds the client data setting, so nothing was "
-                       f"changed. Ask Claude or Codex to check it, or answer no to client data: {path}")
         keep_private(os.path.dirname(path))
     # Where the file doesn't decide, an older setup's own setting still counts, so a no is written there too.
     if routes - new or "peer" not in new and setting.source != operator_settings.SOURCE_OPERATOR:
@@ -393,6 +390,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     moved = other_folder(record)
     already_on = bool(record.get("settings")) and settings_now(moved) is not None
     python_runtime.record(home=home)
+    operator_settings.usable_document(home)  # Before any sign-in: no answer could be saved there.
     earlier = earlier_start(record)
     gemini = wants_gemini(record, ask)
     if gemini:

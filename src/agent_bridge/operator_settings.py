@@ -365,11 +365,23 @@ def render(routes: Iterable[str], allow_client_derived: Any = None) -> bytes:
     return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
+def usable_document(home: str | os.PathLike[str] | None = None,
+                    environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """What the file holds, empty when there is none. Setup never writes over one the bridge refuses to use."""
+    setting = resolve(home, environ)
+    document, reason = _read_document(setting.path)
+    if setting.fail_closed or document is None and reason != REASON_ABSENT:
+        raise ValueError("The file that keeps your client data choice is linked to another place, can be changed "
+                         "by others, or is damaged, so setup left it alone. Ask Claude or Codex to repair this "
+                         f"file: {setting.path}")
+    return document or {}
+
+
 def with_routes(routes: Iterable[str], home: str | os.PathLike[str] | None = None,
                 environ: Mapping[str, str] | None = None) -> bytes:
-    """The file's bytes with these routes. Whatever else a trusted file holds is kept."""
-    document, _ = _read_document(settings_path(home, environ))
-    document = {**(document or {}), "version": SETTINGS_VERSION, "client_derived_routes": sorted(set(routes))}
+    """The file's bytes with these routes. Whatever else it holds is kept, so a file that can't be used stops this."""
+    document = usable_document(home, environ)
+    document = {**document, "version": SETTINGS_VERSION, "client_derived_routes": sorted(set(routes))}
     return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 

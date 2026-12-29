@@ -250,6 +250,9 @@ class FirstRunTests(unittest.TestCase):
         subprocess.run(["icacls", path, "/grant", "*S-1-1-0:(M)"], check=True, capture_output=True)
         found = operator_settings.resolve(pc.home, {})
         self.assertEqual((found.routes, found.reason), (frozenset(), "untrusted"))
+        for answer in ("y", "n"):
+            with self.assertRaisesRegex(ValueError, "left it alone"):
+                pc.go("n", "y", answer)
 
     @unittest.skipUnless(os.name == "nt", "access lists")
     def test_a_windows_setting_that_vanishes_while_read_is_a_doubt(self):
@@ -890,15 +893,51 @@ class SecondRunTests(unittest.TestCase):
             self.assertEqual(self.client_routes(), [])
 
     @unittest.skipIf(os.name == "nt", "mode bits")
-    def test_a_yes_never_replaces_a_setting_it_cannot_read(self):
+    def test_a_settings_file_that_cannot_be_used_stops_setup_before_the_question(self):
         path = Path(operator_settings.settings_path(self.pc.home, {}))
-        mine = json.dumps({"version": 1, "client_derived_routes": ["execution"]})
+        mine = json.dumps({"version": 1, "client_derived_routes": ["execution", "peer"]})
+
+        def shared():
+            path.write_text(mine)
+            path.chmod(0o620)
+
+        def linked():
+            path.with_name("elsewhere").write_text(mine)
+            path.symlink_to("elsewhere")
+
+        for spoil in (shared, linked, lambda: path.symlink_to("missing"), lambda: path.write_text("{")):
+            path.unlink()
+            spoil()
+            found = (path.is_symlink(), path.exists() and path.read_text())
+            for answer in ("y", "n", ""):
+                with self.assertRaisesRegex(ValueError, "left it alone"):
+                    self.pc.go("n", "y", answer)
+                self.assertFalse([question for question in self.pc.asked if "client data" in question])
+            self.assertEqual((path.is_symlink(), path.exists() and path.read_text()), found)
+
+    @unittest.skipIf(os.name == "nt", "mode bits")
+    def test_a_no_never_finishes_when_the_file_stops_being_usable(self):
+        self.pc.go("n", "y", "y")
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        mine = json.dumps({"version": 1, "client_derived_routes": ["peer"], "note": "made-up"})
         path.write_text(mine)
-        path.chmod(0o620)
-        with self.assertRaisesRegex(easy_setup.Stop, "can't trust the file"):
-            self.pc.go("n", "y", "y")
-        self.assertIn("Done.", self.pc.go("n", "y", "n"))
-        self.assertEqual(path.read_text(), mine)
+        real_lock, real_answer = store.file_lock, easy_setup.client_data_answer
+
+        def waiting(lock, *args, **kwargs):
+            if lock.endswith("install.lock"):
+                path.chmod(0o620)
+            return real_lock(lock, *args, **kwargs)
+
+        def asked(*args):
+            path.chmod(0o620)
+            return real_answer(*args)
+
+        for patch in (mock.patch.object(store, "file_lock", waiting),
+                      mock.patch.object(easy_setup, "client_data_answer", asked)):
+            path.chmod(0o600)
+            with patch, self.assertRaisesRegex(ValueError, "left it alone"):
+                self.pc.go("n", "y", "n")
+            self.assertEqual(path.read_text(), mine)
 
     def test_a_no_does_not_replace_a_change_made_while_it_waited(self):
         self.pc.go("n", "y", "y")
@@ -934,7 +973,7 @@ class SecondRunTests(unittest.TestCase):
             path.chmod(0o620)
             real(*args, **kwargs)
 
-        with mock.patch.object(onboard, "apply", late), self.assertRaisesRegex(ValueError, "changed while"):
+        with mock.patch.object(onboard, "apply", late), self.assertRaisesRegex(ValueError, "left it alone"):
             self.pc.go("n", "y", "y")
         self.assertEqual((path.read_bytes(), path.stat().st_mode & 0o777), (mine, 0o620))
 
