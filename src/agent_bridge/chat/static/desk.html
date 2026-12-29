@@ -49,6 +49,11 @@
         <a id="source-link" class="source-link" target="_blank" rel="noopener noreferrer" hidden></a>
         <p id="credits" class="soft"></p>
         <p id="run-message" class="soft" aria-live="polite"></p>
+        <details id="asked" hidden>
+          <summary>Your request</summary>
+          <pre id="asked-text"></pre>
+          <button type="button" id="edit-request">Edit as a new request</button>
+        </details>
         <details id="revision" hidden><summary>See changes</summary><pre id="revision-diff"></pre></details>
         <details id="sent" hidden>
           <summary>See what was sent</summary>
@@ -89,6 +94,7 @@
           <button type="button" id="stop-showing">Stop showing this</button>
           <button type="button" id="move">Move to My work</button>
           <button type="button" id="retry-request">Try again</button>
+          <button type="button" id="retry-changes">Edit your changes and try again</button>
           <button type="button" id="try-again">Try again</button>
           <button type="button" id="finish">Finish this</button>
         </div>

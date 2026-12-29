@@ -277,8 +277,13 @@ class DeskRunner:
         lead = run['lead']
         prompt = write_prompt(request, base['text'] if run['kind'] == 'changes' else None, run['instructions'])
         failures = []
-        for tool in dict.fromkeys((lead, *self.adapters)):
-            previous = self._latest(run['id'], tool, 'write')
+        tools = list(dict.fromkeys((lead, *self.adapters)))
+        latest = {tool: self._latest(run['id'], tool, 'write') for tool in tools}
+        # Pick up a job that already started before asking anyone again.
+        tools.sort(key=lambda tool: not (latest[tool] and latest[tool]['status'] == 'interrupted'
+                                         and latest[tool]['job_id']))
+        for tool in tools:
+            previous = latest[tool]
             if previous and previous['status'] in ('failed', 'replied'):
                 failures.append(previous['message'])
                 if previous['status'] == 'replied':

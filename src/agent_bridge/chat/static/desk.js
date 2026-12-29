@@ -21,7 +21,7 @@ let busy = false;
 let refreshing = false;
 let toolStates = {};
 let previewTimer, saveTimer, previewSequence = 0;
-const edits = new Map();
+const edits = new Map(storedEdits());
 const choices = new Map();
 const expanded = new Set();
 const rendered = new Map();
@@ -31,6 +31,24 @@ function node(tag, text, className) {
   if (text !== undefined) element.textContent = text;
   if (className) element.className = className;
   return element;
+}
+
+// Unsaved draft text stays in this browser tab, so a page refresh can't lose it.
+function storedEdits() {
+  try {
+    return JSON.parse(sessionStorage.getItem('desk-edits')) || [];
+  } catch {
+    return [];
+  }
+}
+
+function keepEdits() {
+  try {
+    if (edits.size) sessionStorage.setItem('desk-edits', JSON.stringify([...edits]));
+    else sessionStorage.removeItem('desk-edits');
+  } catch {
+    // The browser's storage is full. Leaving the page still warns first.
+  }
 }
 
 function setText(id, text) {
@@ -222,6 +240,7 @@ function renderLink(link) {
 }
 
 function renderSaved() {
+  keepEdits();
   if (!detail) return;
   const edit = edits.get(detail.item.id);
   $('save').hidden = !edit?.conflict;
@@ -255,6 +274,13 @@ function renderItem(next) {
   const progress = run?.phase === 'review' ? 'Reviewing the draft…'
     : run?.phase === 'revise' ? names[run.lead] + ' is revising…' : 'Writing the draft…';
   setText('run-message', working ? progress : (run?.message || ''));
+  const failed = !working && !handled && run?.status === 'failed';
+  $('asked').hidden = !item.request;
+  setText('asked-text', item.request);
+  if (failed && !item.working_text && rendered.get('asked') !== run.id) {
+    $('asked').open = true;
+    rendered.set('asked', run.id);
+  }
   $('revision').hidden = revision === null;
   renderDiff('revision-diff', revision);
 
@@ -294,8 +320,10 @@ function renderItem(next) {
   $('stop-showing').disabled = working;
   $('try-again').hidden = handled || run?.status !== 'interrupted';
   $('finish').hidden = handled || run?.status !== 'needs_finish';
+  $('retry-changes').hidden = !failed || run.kind !== 'changes';
+  $('retry-changes').disabled = Boolean(notSent);
   $('retry-request').hidden = incoming || working || handled || Boolean(item.working_text)
-    || Boolean(run && run.status !== 'failed');
+    || Boolean(run && (run.status !== 'failed' || run.kind === 'changes'));
   if (focused && $('item').contains(focused) && (focused.disabled || focused.closest('[hidden]'))) $('title').focus();
 }
 
@@ -315,7 +343,8 @@ async function refresh(force = true) {
   if (id === null) return;
   const row = queue.find(item => item.id === id);
   if (!row) {
-    if (edits.has(id)) setText('notice', 'This item was hidden. Your unsaved text is here to copy.');
+    if (edits.has(id)) setText('notice', detail ? 'This item was hidden. Your unsaved text is here to copy.'
+      : 'This item was hidden. Your unsaved text: ' + edits.get(id).text);
     else {
       const hadFocus = $('item').contains(document.activeElement);
       select(null);
@@ -377,7 +406,8 @@ async function act(work) {
 function select(id) {
   if (selected === id) return;
   selected = id;
-  for (const panel of ['sent', 'revision']) $(panel).open = false;
+  for (const panel of ['asked', 'sent', 'revision']) $(panel).open = false;
+  rendered.delete('asked');
   $('change-form').hidden = true;
   $('changes').setAttribute('aria-expanded', 'false');
   $('instructions').value = '';
@@ -456,6 +486,7 @@ function itemAction(action, options = {}) {
     const result = await api('/items/' + selected + '/' + action, {rev: detail.item.rev, ...options});
     if (immediate && result.item && edits.has(selected) && !edits.get(selected).conflict) {
       edits.get(selected).rev = result.item.rev;
+      keepEdits();
     }
     const returnFocus = result.item?.hidden && $('item').contains(document.activeElement);
     if (result.item?.hidden) select(null);
@@ -531,6 +562,20 @@ $('retry-request').onclick = () => {
   const savedChoice = detail.run?.lead_reason === 'because you chose it' ? detail.run.chosen_lead : null;
   itemAction('start', {choice: choices.get(selected) || savedChoice});
 };
+$('edit-request').onclick = () => {
+  if ($('request').value.trim() && $('request').value !== detail.item.request) {
+    setText('notice', 'Start or clear the request at the top first.');
+  } else {
+    $('request').value = detail.item.request;
+    updatePlan();
+  }
+  $('request').focus();
+};
+$('retry-changes').onclick = () => {
+  if (!$('instructions').value.trim()) $('instructions').value = detail.run.instructions;
+  if ($('change-form').hidden) toggle('changes', 'change-form');
+  $('instructions').focus();
+};
 $('keep-private').onclick = () => itemAction('keep-private', {private: !detail.item.keep_private});
 $('changes').onclick = () => { if (toggle('changes', 'change-form')) $('instructions').focus(); };
 $('cancel-changes').onclick = () => {
@@ -553,7 +598,12 @@ $('copy').onclick = async () => {
   }
 };
 
-poll();
+window.addEventListener('beforeunload', event => {
+  if (edits.size || $('request').value.trim() || $('instructions').value.trim()) event.preventDefault();
+});
+
+if (edits.size) chooseItem([...edits.keys()].pop());
+else poll();
 updatePlan();
 toolStatus();
 setInterval(poll, 1500);

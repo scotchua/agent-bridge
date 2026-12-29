@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
-from agent_bridge.chat.desk_store import Changed, DeskStore, desk_enabled
+from agent_bridge.chat.desk_store import Changed, DeskStore, desk_enabled, verify_in_use
 from agent_bridge.chat.windows_security import prepare_private_directory
 from agent_bridge import mcp_server
 
@@ -112,6 +113,46 @@ class IncomingTests(DeskTest):
         self.assertEqual(len(ids), 1)
         self.assertEqual(len(self.store.versions(ids.pop())), 1)
 
+    def test_many_processes_can_add_drafts_while_the_chat_database_is_in_use(self):
+        desk_enabled(self.root, True)
+        script = '''
+import sys
+from agent_bridge import mcp_server
+for number in range(12):
+    for item in ("same", sys.argv[1] + str(number)):
+        reply = mcp_server._add_to_desk("codex", {"title": "Draft", "draft": "Text", "job": "Inbox", "item_id": item})
+        if reply != {"ok": True, "received": True}:
+            sys.exit(str(reply))
+'''
+        source = str(Path(__file__).resolve().parents[1] / 'src')
+        env = {**os.environ, 'PYTHONPATH': source}
+        workers = [subprocess.Popen([sys.executable, '-c', script, name], env=env, stderr=subprocess.PIPE, text=True)
+                   for name in 'abc']
+        # The chat database deletes its journal after every write, as Agent Room does.
+        chat = sqlite3.connect(self.root / 'chat.sqlite', timeout=10)
+        self.addCleanup(chat.close)
+        os.chmod(self.root / 'chat.sqlite', 0o600)
+        chat.execute('CREATE TABLE messages(text)')
+        while any(worker.poll() is None for worker in workers):
+            with chat:
+                chat.execute("INSERT INTO messages VALUES('hello')")
+        for worker in workers:
+            self.assertEqual(worker.communicate()[1], '')
+            self.assertEqual(worker.returncode, 0)
+        items = self.store.items()
+        self.assertEqual(len(items), 37)
+        [same] = [item for item in items if item['source_item_id'] == 'same']
+        self.assertEqual(len(self.store.versions(same['id'])), 1)
+
+    def test_private_folder_check_retries_but_still_refuses(self):
+        check = 'agent_bridge.chat.desk_store.verify_private_directory'
+        with patch('agent_bridge.chat.desk_store.time.sleep'):
+            for error in (ValueError('unsafe'), FileNotFoundError()):
+                with patch(check, side_effect=[error, error, None]):
+                    verify_in_use(self.root)
+                with patch(check, side_effect=error), self.assertRaises(type(error)):
+                    verify_in_use(self.root)
+
     def test_move_routes_future_items(self):
         item = self.receive()
         moved = self.store.move(item['id'], item['rev'], 'my_work')
@@ -174,6 +215,8 @@ class IncomingDoorTests(DeskTest):
         self.assertTrue(desk_enabled(self.root, True))
         for server in servers.values():
             self.assertIn('add_to_desk', listed(server))
+        with patch.object(servers['gemini'], '_gemini_is_off', return_value=True):
+            self.assertEqual(call(servers['gemini'], {})['error_category'], 'peer_turned_off')
         server = servers['claude']
         args = {'title': 'Draft', 'draft': 'Some text', 'job': 'Digest', 'item_id': 'stable'}
         for extra, value in [('app', 'codex'), ('workspace', 'my_work'), ('link', 'file:///draft'),

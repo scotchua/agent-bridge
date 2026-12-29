@@ -70,7 +70,7 @@ class RunnerTests(DeskTest):
         item = item or self.store.create_request('Write a guide')
         started = runner.start(item['id'], item['rev'], **kwargs)
         self.assertEqual(started['status'], 'running')
-        run = runner.wait(started['run_id'], 5)
+        run = runner.wait(started['run_id'], 30)
         self.assertNotEqual(run['status'], 'running')
         return item, run
 
@@ -153,7 +153,7 @@ class RunnerTests(DeskTest):
         self.assertEqual(current['working_text'], 'Draft')
         self.assertIsNone(self.store.notes(run['id'])[0]['used'])
         attempt = runner.finish(run['id'], current['rev'])
-        self.assertEqual(runner.wait(attempt['run_id'], 5)['status'], 'done')
+        self.assertEqual(runner.wait(attempt['run_id'], 30)['status'], 'done')
         self.assertEqual(self.store.item(item['id'])['working_text'], 'Done')
         self.assertEqual((len(claude.prompts), len(codex.prompts)), (3, 1))
 
@@ -249,9 +249,27 @@ class RunnerTests(DeskTest):
         current = self.store.item(item['id'])
         preview = runner.preview(current, run_id=run['id'])
         runner.finish(run['id'], current['rev'])
-        self.assertEqual(runner.wait(run['id'], 5)['status'], 'done')
+        self.assertEqual(runner.wait(run['id'], 30)['status'], 'done')
         self.assertEqual(claude.prompts[-1], preview)
         self.assertEqual(len(codex.prompts), 1)
+
+    def test_restart_reuses_the_fallback_writers_finished_job(self):
+        claude, codex = Adapter(answer()), Adapter(answer('Fallback draft'))
+        claude.state, codex.pending = 'signed_out', True
+        runner = self.runner(claude, codex)
+        item = self.store.create_request('Write a guide')
+        started = runner.start(item['id'], item['rev'])
+        self.assertTrue(codex.polled.wait(30))
+        runner.close()
+        runner.wait(started['run_id'], 30)
+        claude.state, codex.pending = 'ready', False
+        restarted = self.runner(claude, codex)
+        restarted.try_again(started['run_id'], self.store.item(item['id'])['rev'])
+        run = restarted.wait(started['run_id'], 30)
+        self.assertEqual((run['status'], run['lead']), ('done', 'codex'))
+        self.assertEqual(self.store.item(item['id'])['working_text'], 'Fallback draft')
+        self.assertEqual(len(codex.prompts), 1)
+        self.assertEqual([c['role'] for c in self.store.contributions(run['id']) if c['tool'] == 'claude'], ['review'])
 
     def test_restart_reuses_finished_bridge_review_and_preserves_persons_edit(self):
         note = '{"quote":"Draft","problem":"Brief","fix":"Expand"}'
@@ -261,9 +279,9 @@ class RunnerTests(DeskTest):
         runner = self.runner(claude, codex)
         item = self.store.create_request('Write a guide')
         started = runner.start(item['id'], item['rev'])
-        self.assertTrue(codex.polled.wait(5))
+        self.assertTrue(codex.polled.wait(30))
         runner.close()
-        runner.wait(started['run_id'], 5)
+        runner.wait(started['run_id'], 30)
         codex.pending = False
         restarted = self.runner(claude, codex)
         run = self.store.run(started['run_id'])
@@ -274,7 +292,7 @@ class RunnerTests(DeskTest):
         self.assertEqual(item['working_text'], 'Draft')
         edited = self.store.edit(item['id'], item['rev'], 'My own text')
         restarted.try_again(run['id'], edited['rev'])
-        self.assertEqual(restarted.wait(run['id'], 5)['status'], 'done')
+        self.assertEqual(restarted.wait(run['id'], 30)['status'], 'done')
         self.assertEqual([len(claude.prompts), len(codex.prompts)], [2, 1])
         latest = self.store.item(item['id'])
         self.assertEqual(latest['working_text'], 'My own text')

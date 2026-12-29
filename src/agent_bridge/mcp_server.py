@@ -321,8 +321,7 @@ _DESK_TOOL = {
 
 def _add_to_desk(caller, args):
     from urllib.parse import urlsplit
-    from .chat.desk_store import DeskStore, chat_state_dir, desk_enabled
-    from .chat.windows_security import verify_private_directory
+    from .chat.desk_store import DeskStore, chat_state_dir, desk_enabled, verify_in_use
 
     try:
         if not isinstance(args, dict) or args.keys() - _DESK_FIELDS.keys():
@@ -344,11 +343,7 @@ def _add_to_desk(caller, args):
             if url.scheme not in ("http", "https") or not url.hostname:
                 raise ValueError("Use an HTTP or HTTPS link.")
         root = chat_state_dir()
-        # A second writer may remove its rollback journal during the tree check.
-        try:
-            verify_private_directory(root)
-        except FileNotFoundError:
-            verify_private_directory(root)
+        verify_in_use(root)
         if not desk_enabled(root):
             raise ValueError("The Review Desk is turned off.")
         DeskStore(root / "desk.sqlite").receive(caller, args["job"], args["item_id"],
@@ -478,6 +473,8 @@ class Server:
         args = params.get("arguments") or {}
         tools = self._listed_tools() if name == "add_to_desk" else self.tools
         if name == "add_to_desk" and name in tools:
+            if self._gemini_is_off(name):
+                return self._content(broker.error_response(ErrorCategory.PEER_TURNED_OFF), is_error=True)
             payload = _add_to_desk(self.caller, params.get("arguments", {}))
             return self._content(payload, is_error=not payload["ok"])
         spec = tools.get(name if isinstance(name, str) else "")

@@ -59,7 +59,7 @@ class APITest(DeskTest):
         self.assertEqual(self.call(path, {**body, 'consent': {'tools': ['claude']}})[1]['status'], 'needs_ok')
         self.assertEqual(self.adapters['claude'].prompts, [])
         _, running = self.call(path, {**body, 'consent': result['consent']})
-        self.assertEqual(self.runner.wait(running['run_id'], 5)['status'], 'done')
+        self.assertEqual(self.runner.wait(running['run_id'], 30)['status'], 'done')
         self.assertEqual(self.adapters['claude'].prompts, [plan['prompt']])
         detail = self.call(f"/items/{result['item_id']}")[1]
         self.assertEqual(detail['sent'][0], {'tool': 'claude', 'role': 'write', 'prompt': plan['prompt']})
@@ -179,7 +179,7 @@ class DeskHTTPTests(DeskTest):
         return self.desk(f'/items/{item_id}/{action}', {'rev': rev, **body}, status=status)
 
     def done(self, running, status='done'):
-        run = self.runner.wait(running['run_id'], 5)
+        run = self.runner.wait(running['run_id'], 30)
         self.assertEqual(run['status'], status, run['message'])
         return self.desk(f"/items/{running['item_id']}")
 

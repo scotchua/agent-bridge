@@ -71,6 +71,21 @@ def chat_state_dir():
     return Path.home() / '.agent-bridge' / 'chat'
 
 
+def verify_in_use(root):
+    """Check that the chat folder is private while other processes may be writing to it.
+
+    Files such as a chat rollback journal can vanish during the check. Windows reports
+    that as a failed check, so only a failure that lasts is real.
+    """
+    for wait in (0.05,) * 20 + (None,):
+        try:
+            return verify_private_directory(root)
+        except (FileNotFoundError, ValueError):
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
 def desk_enabled(root=None, enabled=None):
     """Read the saved choice, or atomically save a boolean and return it."""
     root = chat_state_dir() if root is None else Path(root)
@@ -79,7 +94,7 @@ def desk_enabled(root=None, enabled=None):
         if type(enabled) is not bool:
             raise ValueError('The desk choice must be true or false.')
         if root.exists():
-            verify_private_directory(root)
+            verify_in_use(root)
         else:
             prepare_private_directory(root)
         atomic_write_json(str(path), {'enabled': enabled})
@@ -187,6 +202,8 @@ class DeskStore:
     def db(self, *, write=False):
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
+        # Keep the journal file: deleting it would race the private folder check on Windows.
+        db.execute('PRAGMA journal_mode=PERSIST')
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('PRAGMA recursive_triggers=ON')
         try:
