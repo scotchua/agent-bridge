@@ -125,21 +125,18 @@ class _Refused(Exception):
         self.reason = reason
 
 
-def owner_only_on_windows(path: str) -> bool:
-    """True when only this account, SYSTEM and Administrators can reach ``path`` and its folder.
+def owner_only_on_windows(path: str, fd: int) -> bool:
+    """True when only this account, SYSTEM and Administrators can reach the open file and its folder.
 
-    The folder is checked first: once nobody else can change it, nobody else
-    can swap the file between this check and its use. A link is refused.
+    The file is judged through ``fd``, so what is read or written through that
+    descriptor is what was judged, wherever the path leads by now.
     """
     from .platform import platform
 
-    observe = getattr(platform, "observe_owner_only_acl", None)
-    if observe is None:
-        return False
     try:
-        return all(observe(target, allow_inherited=True)[0]
-                   for target in (os.path.dirname(os.path.abspath(path)), path))
-    except OSError:
+        return (platform.observe_owner_only_acl(os.path.dirname(os.path.abspath(path)), allow_inherited=True)[0]
+                and platform.observe_owner_only_descriptor(fd, allow_inherited=True)[0])
+    except (AttributeError, OSError):
         return False
 
 
@@ -147,19 +144,25 @@ def _read_trusted_windows(path: str) -> str | None:
     """The same promise where there are no mode bits: absence is only ENOENT, any doubt refuses."""
     from .platform import platform
 
+    folder = os.path.dirname(os.path.abspath(path))
     try:
+        os.lstat(folder)
+        # A linked or shared folder refuses even when the file is not in it.
+        observe = getattr(platform, "observe_owner_only_acl", None)
+        if observe is not None and not observe(folder, allow_inherited=True)[0]:
+            raise _Refused(REASON_UNTRUSTED)
         found = os.lstat(path)
+        if observe is None:
+            raise _Refused(REASON_UNSUPPORTED_PLATFORM)
+        if not stat.S_ISREG(found.st_mode):
+            raise _Refused(REASON_UNTRUSTED)
+        with open(path, "rb") as source:
+            if (not os.path.samestat(found, os.fstat(source.fileno()))
+                    or not owner_only_on_windows(path, source.fileno())):
+                raise _Refused(REASON_UNTRUSTED)
+            return source.read().decode("utf-8")
     except FileNotFoundError:
         return None
-    except OSError:
-        raise _Refused(REASON_UNREADABLE) from None
-    if not hasattr(platform, "observe_owner_only_acl"):
-        raise _Refused(REASON_UNSUPPORTED_PLATFORM)
-    if not stat.S_ISREG(found.st_mode) or not owner_only_on_windows(path):
-        raise _Refused(REASON_UNTRUSTED)
-    try:
-        with open(path, "rb") as source:
-            return source.read().decode("utf-8")
     except (OSError, UnicodeDecodeError):
         raise _Refused(REASON_UNREADABLE) from None
 

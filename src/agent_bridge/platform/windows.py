@@ -1405,6 +1405,18 @@ class WindowsPlatform:
         finally:
             kernel32.CloseHandle(handle)
 
+    def observe_owner_only_descriptor(self, fd: int, *, allow_inherited: bool = False
+                                      ) -> tuple[bool, dict[str, Any]]:
+        """The same reading for the very file ``fd`` holds, whatever its name points at by now."""
+        handle, is_directory, error = self._reopen_descriptor(fd, write=False)
+        if handle is None:
+            return False, {"mechanism": "windows acl read-back",
+                           "guarantee": WINDOWS_OWNER_ONLY_GUARANTEE, **error}
+        try:
+            return self._observe_handle(handle, is_directory, allow_inherited=allow_inherited)
+        finally:
+            kernel32.CloseHandle(handle)
+
     def acl_diagnostics(self, path: str) -> dict[str, Any]:
         """What the ACL looks like now. Describes; never re-applies anything."""
         verified, evidence = self.observe_owner_only_acl(path)

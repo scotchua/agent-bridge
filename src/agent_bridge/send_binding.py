@@ -641,7 +641,7 @@ def _log(log_path: str | None, event: str, entry: Mapping) -> None:
     try:
         st = os.fstat(fd)
         # Windows has no mode bits, so there the access list is read instead.
-        private = (operator_settings.owner_only_on_windows(log_path) if windows
+        private = (operator_settings.owner_only_on_windows(log_path, fd) if windows
                    else _owned(st, 0o077) and _owned(parent, 0o022))
         if not stat.S_ISREG(st.st_mode) or not stat.S_ISDIR(parent.st_mode) or not private:
             raise SendRefused(REFUSED_LOG)

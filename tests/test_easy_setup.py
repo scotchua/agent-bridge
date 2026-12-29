@@ -207,6 +207,18 @@ class FirstRunTests(unittest.TestCase):
         with self.assertRaises(send_binding.SendRefused):
             send_binding.guard(question["prompt"], **{**send, "route": "execution"})
 
+    def test_a_setting_that_was_there_first_keeps_background_work_and_a_no_holds_at_once(self):
+        for replies, routes in ((("y", ""), ["execution"]), (("y", "y"), ["execution", "peer"])):
+            pc = Computer(self)
+            path = operator_settings.settings_path(pc.home, {})
+            store.atomic_write_json(path, {"version": 1, "client_derived_routes": ["peer", "execution"]})
+            with mock.patch.object(easy_setup, "live_check", side_effect=easy_setup.Stop("stopped")):
+                with self.assertRaises(easy_setup.Stop):
+                    pc.go(*replies)
+            self.assertEqual(sorted(operator_settings.client_derived_routes(pc.home, {})), routes)
+            pc.go()  # Goes on from the answers given before.
+            self.assertEqual(sorted(operator_settings.client_derived_routes(pc.home, {})), routes)
+
     def test_a_refusal_says_how_to_turn_client_data_on(self):
         pc = Computer(self)
         pc.go()
@@ -225,6 +237,16 @@ class FirstRunTests(unittest.TestCase):
         subprocess.run(["icacls", path, "/grant", "*S-1-1-0:(M)"], check=True, capture_output=True)
         found = operator_settings.resolve(pc.home, {})
         self.assertEqual((found.routes, found.reason), (frozenset(), "untrusted"))
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_a_linked_windows_settings_folder_is_not_trusted_even_when_empty(self):
+        pc = Computer(self)
+        empty = os.path.join(pc.home, "elsewhere")
+        os.mkdir(empty)
+        folder = os.path.dirname(operator_settings.settings_path(pc.home, {}))
+        subprocess.run(["cmd.exe", "/c", "mklink", "/J", folder, empty], check=True, capture_output=True)
+        found = operator_settings.resolve(pc.home, {}, legacy=[["peer"]])
+        self.assertEqual((found.routes, found.fail_closed), (frozenset(), True))
 
     def test_no_to_sharing_keeps_only_public_and_made_up_material(self):
         pc = Computer(self)
@@ -839,6 +861,16 @@ class SecondRunTests(unittest.TestCase):
             with self.assertRaisesRegex(easy_setup.Stop, "changed while setup was running"):
                 self.pc.go("n", "y", "y")
         self.assertEqual(path.read_text(), mine)
+        real = onboard.apply
+
+        def late(*args, **kwargs):  # As when setup had to wait for another installer.
+            path.write_text(theirs)
+            real(*args, **kwargs)
+
+        theirs = json.dumps({"version": 1, "client_derived_routes": []})
+        with mock.patch.object(onboard, "apply", late), self.assertRaisesRegex(ValueError, "changed while"):
+            self.pc.go("n", "y", "y")
+        self.assertEqual(path.read_text(), theirs)
 
 
 def with_gemini(test, **kwargs):
@@ -952,9 +984,13 @@ class GeminiTests(unittest.TestCase):
         self.assertEqual((pc.ran, pc.settings()), ([], before))
         other = {"command": "x", "args": []}
         store.atomic_write_json(str(pc.gemini_file()), {"theme": 1, "mcpServers": {"other": other}})
+        pc.go("n", "y", "y")  # Client data for Claude and Codex says nothing about Google.
+        self.assertEqual(operator_settings.client_derived_routes(pc.home, {}), {"peer"})
         pc.gemini_reply = "y"
         pc.go()
+        self.assertIn("[y/N]", pc.asked[1])
         self.assertIn("seen by all three", pc.asked[0])
+        self.assertEqual(operator_settings.client_derived_routes(pc.home, {}), frozenset())
         self.assertEqual(sorted(pc.gemini_servers()), ["agent-bridge", "other"])
         pc.gemini_reply = ""
         pc.go()  # The yes is kept.

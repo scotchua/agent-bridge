@@ -14,7 +14,7 @@ import re
 import sys
 import time
 import tomllib
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, Literal, NamedTuple
 
 from . import config, operator_settings, setup_cmd, store
 from .orchestration import autoroute, delegation, gate as delegation_gate
@@ -914,11 +914,14 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
           home: str | None = None, desktop_path: str | None = None,
            delegation_results: str | None = None, earlier_sha: str | None = None, *,
            check_only: bool = False, accept_short: bool = False,
-           earlier: Earlier | None = None, keep_operator_settings: bool = False) -> None:
+           earlier: Earlier | None = None, keep_operator_settings: bool = False,
+           operator_settings_before: bytes | None | Literal[False] = False) -> None:
     """``earlier`` says how the bridge was started before: entries that still say so are ours to update.
 
     ``keep_operator_settings`` leaves that file alone once it is there. The
     person may have changed it a moment ago.
+    ``operator_settings_before`` is what it held when the person answered: any
+    other content now is theirs, and is not replaced.
     """
     if os.path.realpath(root) != os.path.realpath(config.REPO_ROOT):
         raise ValueError("apply must use the checkout whose setup_bridge.py is running")
@@ -1161,6 +1164,9 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
         operator_settings.existing_allow_client_derived(home, operator_environ))
     if (originals[paths["operator_settings"]] != operator_bytes
             and not (keep_operator_settings and originals[paths["operator_settings"]] is not None)):
+        if operator_settings_before not in (False, originals[paths["operator_settings"]]):
+            raise ValueError("The client data setting changed while setup was running, so nothing was "
+                             "changed now. Run this again.")
         updates[paths["operator_settings"]] = operator_bytes
 
     if check_only:
@@ -1329,12 +1335,14 @@ def apply(answers: dict[str, Any], candidate_path: str, results_path: str, root:
           home: str | None = None, desktop_path: str | None = None,
           delegation_results: str | None = None, earlier_sha: str | None = None, *,
           accept_short: bool = False, earlier: Earlier | None = None,
-          keep_operator_settings: bool = False) -> None:
+          keep_operator_settings: bool = False,
+          operator_settings_before: bytes | None | Literal[False] = False) -> None:
     lock = os.path.join(home or os.path.expanduser("~"), ".agent-bridge", "onboarding", "install.lock")
     with store.file_lock(lock):
         _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results,
                earlier_sha, accept_short=accept_short, earlier=earlier,
-               keep_operator_settings=keep_operator_settings)
+               keep_operator_settings=keep_operator_settings,
+               operator_settings_before=operator_settings_before)
 
 
 def check_apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,
