@@ -78,13 +78,21 @@ def _user_interrupted(message):
 
 def _claude(stream, size):
     rows = [_json(line) for line in _tail(stream, size)]
-    header = _claude_header(stream, size) if size > _TAIL else rows
-    if _claude_entrypoint(header) or any(isinstance(row.get('entrypoint'), str) and
+    header = list(_claude_header(stream, size)) if size > _TAIL else []
+    if _claude_entrypoint(header or rows) or any(isinstance(row.get('entrypoint'), str) and
                                         row['entrypoint'].startswith('sdk') for row in rows):
         return False
     custom = ai = ''
     state = 'working'
     seen = skipped = question = False
+    # A long session can have its title only near the start, and one huge line can fill the tail.
+    for row in header:
+        if row.get('type') == 'custom-title' and isinstance(row.get('customTitle'), str):
+            seen, custom = True, _title(row['customTitle'])
+        elif row.get('type') == 'ai-title' and isinstance(row.get('aiTitle'), str):
+            seen, ai = True, _title(row['aiTitle'])
+        elif row.get('type') in ('user', 'assistant') and not row.get('isSidechain'):
+            seen |= isinstance(row.get('message'), dict)
     for row in rows:
         if row.get('isSidechain'):
             skipped = True
@@ -143,12 +151,17 @@ def _index(stream, size):
 
 
 @lru_cache(maxsize=600)
-def _read(parser, path, size, mtime):
+def _parse(parser, path, size, mtime):
     # Only the parser's title or ID and state are retained in the cache.
+    with path.open('rb') as stream:
+        return parser(stream, size)
+
+
+def _read(parser, path, stat):
     try:
-        with path.open('rb') as stream:
-            return parser(stream, size)
+        return _parse(parser, path, stat.st_size, stat.st_mtime_ns)
     except OSError:
+        # Outside the cache, so a file that was locked for a moment is read again next time.
         return None
 
 
@@ -180,12 +193,12 @@ def _read_sessions(root, tool, now):
     if recent and tool == 'codex':
         index = root / 'session_index.jsonl'
         if stat := _stat(index):
-            names = _read(_index, index, stat.st_size, stat.st_mtime_ns) or {}
+            names = _read(_index, index, stat) or {}
     understood = False
     rows = []
     parser = _claude if tool == 'claude' else _codex
     for path, stat in recent[:200]:
-        parsed = _read(parser, path, stat.st_size, stat.st_mtime_ns)
+        parsed = _read(parser, path, stat)
         understood |= parsed is not None
         if not parsed:
             continue

@@ -187,6 +187,8 @@ def _request_workspace(db, text, explicit):
 
 
 def _section(item, now):
+    if item['status'] == 'working':
+        return 'working'
     if item['status'] == 'handled':
         if item['last_decision'] == 'approved':
             return 'done'
@@ -194,9 +196,7 @@ def _section(item, now):
             return 'passed'
     elif item['later_until'] is not None and item['later_until'] > now:
         return 'later'
-    if item['workspace_backlog']:
-        return 'backlog'
-    return 'working' if item['status'] == 'working' else 'review'
+    return 'backlog' if item['workspace_backlog'] else 'review'
 
 
 def _item_fields(item, now):
@@ -506,7 +506,6 @@ class DeskStore:
             if not source['enabled'] and app != 'you':
                 raise ValueError('This source is turned off on the Review Desk.')
             now = time.time()
-            db.execute('UPDATE sources SET last_seen=? WHERE app=? AND job=?', (now, app, job))
             row = _one(db, 'SELECT id, hidden, status FROM items WHERE app=? AND job=? AND source_item_id=?',
                        (app, job, source_item_id))
             item_id = row['id'] if row else None
@@ -522,6 +521,7 @@ class DeskStore:
                                     AND i.app=? AND i.job=?""", (today, today + 86400, app, job)).fetchone()[0]
             if count >= 200 and app != 'you':
                 raise ValueError('This source has reached its limit of 200 new versions today.')
+            db.execute('UPDATE sources SET last_seen=? WHERE app=? AND job=?', (now, app, job))
 
             if not row:
                 item_id = db.execute('''INSERT INTO items(workspace, kind, app, job, source_item_id,

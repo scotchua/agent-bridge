@@ -1,3 +1,4 @@
+from datetime import date, timedelta
 import json
 from pathlib import Path
 import tempfile
@@ -10,7 +11,7 @@ if __package__:
 else:
     from test_chat_desk_store import DeskTest
 from agent_bridge.chat.adapters import DeskAdapter
-from agent_bridge.chat.desk_rules import choose_lead
+from agent_bridge.chat.desk_rules import choose_lead, revise_prompt
 from agent_bridge.chat.desk_run import DeskRunner
 from agent_bridge.store import sha256_text
 
@@ -197,6 +198,32 @@ class RunnerTests(DeskTest):
         self.assertIn('My current draft', claude.prompts[0])
         self.assertIn('Make it shorter', claude.prompts[0])
         self.assertEqual(self.store.decisions(item['id'])[0]['choice'], 'changes_requested')
+
+    def test_running_work_leaves_later_and_backlog(self):
+        claude, codex = Adapter(answer('Final')), Adapter(answer())
+        runner = self.runner(claude, codex)
+        backlog = self.store.add_workspace(name='Queue', backlog=True)['id']
+        self.store.allow_tools(backlog, ['claude', 'codex'])
+        item = self.store.create_request('Write a guide', workspace=backlog)
+        item = self.store.later(item['id'], item['rev'], (date.today() + timedelta(days=2)).isoformat())
+        with patch.object(runner, '_launch', return_value={'status': 'running', 'run_id': 1}):
+            runner.start(item['id'], item['rev'])
+        item = self.store.item(item['id'])
+        self.assertEqual((item['section'], item['later_until']), ('working', None))
+
+    def test_revision_leaves_room_for_every_note(self):
+        note = {'quote': '', 'problem': 'Problem', 'fix': 'Fix'}
+        for count, entries in ((2, 30), (16, 24)):
+            prompt = revise_prompt('Request', 'Draft', [{**note, 'number': n} for n in range(count)])
+            self.assertIn(f'at most {entries} entries', prompt)
+
+    def test_changes_keep_the_writer_the_person_picked(self):
+        claude, codex = Adapter(answer()), Adapter(answer('First'), answer('Shorter'))
+        runner = self.runner(claude, codex)
+        item, _ = self.start(runner, self.store.create_request('Write a guide'), choice='codex')
+        item = self.store.item(item['id'])
+        _, run = self.start(runner, item, kind='changes', instructions='Make it shorter')
+        self.assertEqual((run['lead'], run['lead_reason']), ('codex', 'because you chose it'))
 
     def test_changes_can_be_asked_for_after_approval(self):
         claude, codex = Adapter(answer('Updated')), Adapter(answer())

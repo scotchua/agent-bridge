@@ -8,7 +8,7 @@ from ..registry import TERMINAL_STATUSES
 from ..store import sha256_text
 from .adapters import DeskAdapter
 from .desk_rules import (
-    COMPANIES, TOO_LONG, choose_lead, parse_review, parse_revision, parse_write,
+    CHOSEN, COMPANIES, TOO_LONG, choose_lead, parse_review, parse_revision, parse_write,
     review_prompt, revise_prompt, write_prompt,
 )
 from .desk_store import _decision, _item, _one, _save_working, _update_item, _version, why_not_sent
@@ -90,6 +90,12 @@ class DeskRunner:
             refusal = self._permission(item, self.adapters)
             if refusal:
                 return refusal
+            if kind == 'changes' and choice is None:
+                # Keep the writer the person picked for this item.
+                earlier = _one(db, 'SELECT chosen_lead FROM runs WHERE item=? AND lead_reason=? ORDER BY id DESC LIMIT 1',
+                               (item_id, CHOSEN))
+                if earlier and earlier['chosen_lead'] in self.adapters:
+                    choice = earlier['chosen_lead']
             lead, reason = choose_lead(item['request'] or instructions, usual, choice=choice)
             base = _save_working(db, item) if kind != 'request' or item['working_text'] else None
             if kind == 'changes':
@@ -99,8 +105,7 @@ class DeskRunner:
                                    VALUES(?,?,?,?,?,?,?,?,'running','',?)''',
                                 (item_id, kind, lead, lead, reason, instructions, base,
                                  'review' if kind == 'review' else 'write', time.time())).lastrowid
-            fields = {'later_until': None} if kind == 'changes' else {}
-            _update_item(db, item_id, status='working', **fields)
+            _update_item(db, item_id, status='working', later_until=None)
         return self._launch(run_id)
 
     def try_again(self, run_id, rev):
@@ -125,7 +130,7 @@ class DeskRunner:
             if refusal:
                 return refusal
             db.execute("UPDATE runs SET status='running', message='' WHERE id=?", (run_id,))
-            _update_item(db, item['id'], status='working')
+            _update_item(db, item['id'], status='working', later_until=None)
         return self._launch(run_id)
 
     def _launch(self, run_id):

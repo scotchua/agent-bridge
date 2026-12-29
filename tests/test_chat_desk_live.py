@@ -134,6 +134,23 @@ class LiveTests(DeskTest):
         self.claude_file('busy', line({'type': 'ai-title', 'aiTitle': 'Busy'}), age=-1)
         self.assertEqual([row['title'] for row in desk_live.sessions(self.home, NOW, None)['rows']], ['Busy'])
 
+    def test_long_claude_sessions_keep_an_early_title(self):
+        title = line({'type': 'ai-title', 'aiTitle': 'Early title'})
+        done = line({'type': 'assistant', 'message': {'stop_reason': 'end_turn'}})
+        self.claude_file('long', title + ('x' * 410_000) + '\n' + done)
+        self.claude_file('image', title + done + line({'type': 'user', 'message': {'content': 'x' * 410_000}}), 1)
+        result = desk_live.sessions(self.home, NOW, None)
+        self.assertEqual(result['tools']['claude'], {'state': 'ok'})
+        self.assertEqual([(row['title'], row['state']) for row in result['rows']],
+                         [('Early title', 'your_turn'), ('Early title', 'working')])
+
+    def test_a_file_locked_for_a_moment_is_read_again(self):
+        self.file(self.codex / 'session_index.jsonl', line({'id': 'one', 'thread_name': 'Named'}))
+        self.codex_file('one', line({'type': 'session_meta', 'payload': {'id': 'one', 'source': 'cli'}}))
+        with patch.object(Path, 'open', side_effect=PermissionError):
+            self.assertEqual(desk_live.sessions(self.home, NOW, None)['rows'], [])
+        self.assertEqual([row['title'] for row in desk_live.sessions(self.home, NOW, None)['rows']], ['Named'])
+
     def test_only_complete_lines_are_read_from_a_long_codex_session(self):
         meta = line({'type': 'session_meta', 'payload': {'id': 'large', 'source': 'cli'}})
         started = line({'type': 'event_msg', 'payload': {'type': 'task_started'}})

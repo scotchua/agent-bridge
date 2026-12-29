@@ -297,7 +297,9 @@ function bindItemControls() {
   }
   $('retry-request').onclick = () => {
     const savedChoice = detail.run?.lead_reason === 'because you chose it' ? detail.run.chosen_lead : null;
-    itemAction('start', {choice: choices.get(selected) || savedChoice});
+    const picked = choices.get(selected) || savedChoice;
+    const turnedOff = Object.keys(toolStates).length && !toolStates[picked];
+    itemAction('start', {choice: turnedOff ? null : picked});
   };
   $('edit-request').onclick = () => {
     if ($('request').value.trim() && $('request').value !== detail.item.request) {

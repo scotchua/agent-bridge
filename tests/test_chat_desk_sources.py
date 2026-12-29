@@ -125,6 +125,9 @@ class SourceTests(DeskTest):
         item = self.receive()
         [source] = self.store.sources()['sources']
         self.assertIsNotNone(source['last_seen'])
+        with patch('agent_bridge.chat.desk_store.time.time', return_value=source['last_seen'] + 60):
+            self.receive()
+        self.assertEqual(self.store.sources()['sources'][0]['last_seen'], source['last_seen'])
         self.store.toggle_source('codex', 'Daily digest', False)
         with self.assertRaisesRegex(ValueError, 'This source is turned off on the Review Desk\\.'):
             self.receive('New text')
