@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import time
 import tomllib
@@ -543,7 +544,10 @@ def _bytes(path: str) -> bytes | None:
     if os.path.islink(path):
         raise ValueError(f"refusing to replace symlink {path}; use its explicit target after review")
     try:
-        with open(path, "rb") as source:
+        # Without waiting: a named pipe would otherwise hold this up for ever.
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0))) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError(f"refusing to replace {path}; it is not an ordinary file")
             return source.read()
     except (FileNotFoundError, NotADirectoryError):
         return None  # A file that is there but can't be opened is never taken for a missing one.

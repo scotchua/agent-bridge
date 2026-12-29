@@ -442,6 +442,10 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
             save_record(home, record)
         raise
     save_record(home, {**notes, "settings": [settings_now()]})
+    # The last look, so Done is never said over a different answer, however late it was changed.
+    operator_settings.usable_document(home)
+    if operator_settings.client_derived_routes(home) != frozenset(answers["client_derived_routes"]):
+        raise Stop(CLIENT_DATA_CHANGED)
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""
     print(f"\nDone. Quit and reopen {apps}, then ask Claude:\n"

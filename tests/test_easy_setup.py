@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -859,6 +860,42 @@ class SecondRunTests(unittest.TestCase):
                 self.pc.go(*replies)
             self.assertEqual(path.read_text(), later)
         self.assertIn("Done.", self.pc.go())
+
+    def test_done_is_never_said_over_a_different_answer_however_late_it_changed(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        off, on = (json.dumps({"version": 1, "client_derived_routes": routes}) for routes in ([], ["peer"]))
+        # While the other changes are planned, while they are written, and after them.
+        for place, name in ((onboard.setup_cmd, "candidate_overlay"), (onboard, "_commit_updates"), (onboard, "apply")):
+            for first, answer, later in ((off, "n", on), (on, "y", off)):
+                real = getattr(place, name)
+
+                def changed(*args, **kwargs):
+                    result = real(*args, **kwargs)
+                    path.write_text(later)
+                    return result
+
+                path.write_text(first)
+                with mock.patch.object(place, name, changed):
+                    with self.assertRaisesRegex((easy_setup.Stop, ValueError), "changed while setup was running"):
+                        self.pc.go("n", "y", answer)
+                self.assertEqual(path.read_text(), later)
+                self.assertIn("Done.", self.pc.go("n", "y", answer))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes")
+    def test_a_pipe_in_place_of_any_file_never_hangs_setup(self):
+        path = operator_settings.settings_path(self.pc.home, {})
+        real = onboard._backup
+
+        def swapped(name):
+            result = real(name)
+            if not stat.S_ISFIFO(os.lstat(path).st_mode):
+                os.unlink(path)
+                os.mkfifo(path, 0o600)
+            return result
+
+        with mock.patch.object(onboard, "_backup", swapped):
+            with self.assertRaisesRegex(ValueError, "not an ordinary file"):
+                self.pc.go("n", "y", "y")
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes")
     def test_a_settings_file_swapped_for_a_pipe_never_hangs_setup(self):
