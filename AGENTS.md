@@ -28,7 +28,7 @@ Use the commands below as written.
    agent-bridge-main folder with the newest version? Your settings stay. Changes
    you made to those files don't."
 
-   Mac or Linux:
+   Mac or Linux, in Bash or Zsh:
 
    ```
    cd && f=$(mktemp) && curl -fsSLo "$f" https://github.com/scotchua/agent-bridge/archive/refs/heads/main.tar.gz && tar xzf "$f" && rm "$f"
@@ -52,10 +52,11 @@ Use the commands below as written.
 3. Tell them where setup is running, and to answer its questions there.
    Don't run setup inside this chat, answer its questions for them, sign in for
    them, or ask for a password or code.
-4. If setup stops, ask what its last lines say, help fix that, and open the same
-   file again. It continues where it left off. If it says Agent Bridge is already
-   set up another way, setup changed nothing: tell them so and leave their setup
-   in place. The Claude Code plugin updates from `/plugin`. For a manual setup, see
+4. If setup stops, ask what message it shows, and tell them to leave out any
+   sign-in link or code. Help fix that, and open the same file again. It
+   continues where it left off. If it says Agent Bridge is already set up another
+   way, setup changed nothing: tell them so and leave their setup in place. The
+   Claude Code plugin updates from `/plugin`. For a manual setup, see
    [INSTALL.md](INSTALL.md).
 5. When setup says Done, ask them to quit and reopen the apps it names, then try
    it in a new chat: "Ask Codex what 6 times 7 is" in Claude, or "Ask Claude
