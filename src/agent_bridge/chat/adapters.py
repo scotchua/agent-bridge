@@ -77,7 +77,8 @@ class DeskAdapter:
         report = health.inspect_peer(cfg, self.target)
         if report.get('preflight') == ErrorCategory.PREFLIGHT_VERSION_MISMATCH.value:
             return {'state': 'updated', 'detail': 'This tool was updated, and your bridge settings allow only the earlier version.',
-                    'next_step': _SETUP + ' After that, updates work by themselves.'}
+                    'next_step': 'If you used "Set up Agent Bridge", open it once. After that, updates work by '
+                                 'themselves. If you chose the version yourself, check the new one and update your settings.'}
         if report.get('preflight') != 'ok':
             return self._failed()
         state = report.get('auth', {}).get('state')

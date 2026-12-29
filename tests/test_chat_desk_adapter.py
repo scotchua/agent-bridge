@@ -1,10 +1,12 @@
 import copy
+import json
 import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from test_easy_setup import Computer
-from agent_bridge import broker, config, health, preflight
+from agent_bridge import broker, config, easy_setup, health, preflight
 from agent_bridge.chat.adapters import DeskAdapter
 from agent_bridge.errors import BrokerError
 
@@ -47,6 +49,17 @@ class DeskAdapterTests(unittest.TestCase):
         with self.report():
             self.assertEqual(self.state(), 'not_set_up')
 
+    def test_no_live_check_result_or_saved_version_is_needed(self):
+        self.computer.go()
+        results = list(Path(self.computer.home, '.agent-bridge', 'canary-results').glob('*.json'))
+        self.assertTrue(results)
+        for result in results:
+            result.unlink()
+        with self.report():
+            self.assertEqual(self.state(), 'ready')
+            with self.with_codex(allowed_versions=[], follow_updates=False):
+                self.assertEqual(self.state(), 'ready')
+
     def test_updating_a_tool_never_stops_the_desk_or_the_bridge(self):
         self.computer.go()
         running = patch.object(preflight, 'resolve_executable', return_value=sys.executable)
@@ -61,6 +74,25 @@ class DeskAdapterTests(unittest.TestCase):
                     self.assertEqual(DeskAdapter(tool).status()['state'], 'ready')
                     DeskAdapter(tool).ask('Hello')
                 self.assertEqual(start.call_count, 2)
+
+    def test_opening_setup_once_frees_a_bridge_set_up_before(self):
+        self.computer.go()
+        saved = self.computer.settings()
+        for tool in ('claude', 'codex'):
+            del saved['peers'][tool]['follow_updates']
+        Path(self.computer.local).write_text(json.dumps(saved))
+        record = easy_setup.load_record(self.computer.home)
+        easy_setup.save_record(self.computer.home, {**record, 'settings': [easy_setup.settings_now()]})
+        self.computer.version = '2.0'
+        with patch.object(preflight, 'resolve_executable', return_value=sys.executable), \
+             patch.object(preflight, 'observed_version', return_value='2.0'):
+            with self.assertRaises(BrokerError):
+                preflight.check_peer(config.load(), 'codex')
+            self.assertIn('Done.', self.computer.go())
+        with patch.object(preflight, 'resolve_executable', return_value=sys.executable), \
+             patch.object(preflight, 'observed_version', return_value='3.0'):
+            for tool in ('claude', 'codex'):
+                preflight.check_peer(config.load(), tool)
 
     def test_a_manual_pin_still_holds(self):
         self.computer.go()

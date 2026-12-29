@@ -176,7 +176,8 @@ _HINTS: dict[ErrorCategory, str] = {
     ),
     ErrorCategory.PREFLIGHT_VERSION_MISMATCH: (
         "Peer CLI version is not in the allowed list. If you used easy setup, "
-        "open Set up Agent Bridge once; after that, updates work by themselves. "
+        "open Set up Agent Bridge once; if you used the Claude Code plugin, run "
+        "its setup once more. After that, updates work by themselves. "
         "Otherwise, check the new version and update the pin."
     ),
     ErrorCategory.PREFLIGHT_SCHEMA_MISSING: "Response contract schema file was not found.",
