@@ -4,15 +4,25 @@
 
 If someone gives you this project's link and asks you to install, set up or
 update it, do these steps on their computer. You do the download and open
-setup. They answer its questions and sign in.
+setup. They answer its questions and sign in. Do this even if a copy is
+already there: setup checks it first and asks before it switches folders.
 
-If your commands run in a sandbox, as Codex's do, run steps 1 and 2 outside it.
-Inside it the download is blocked, and a setup window you open can't save
-anything. Ask for that permission on each command (in Codex,
+**In Codex, or any assistant whose commands run in a sandbox:** run steps 1 and 2
+outside the sandbox. Inside it the download is blocked and setup can't save
+anything. Ask for permission on each command (in Codex,
 `sandbox_permissions: "require_escalated"`) and say in plain words what it does.
-If Codex won't let you ask, tell the person to type `/permissions`, choose **Ask
-for approval** and say "try again". If they say no, don't work around it. Point
-them to "Start setup yourself instead" in [README.md](README.md).
+
+If this chat isn't allowed to ask for that permission, don't hand them commands
+to run. Stop and tell them only this:
+
+> I need your OK to install this. Type `/permissions`, choose **Ask for
+> approval**, then say "try again".
+
+If they say no to a command, or `/permissions` doesn't offer that choice, don't
+work around it. Point them to "Start setup yourself instead" in
+[README.md](README.md).
+
+Use the commands below as written.
 
 1. Download it to their home folder. The same step updates an earlier copy and
    keeps its settings. If they have edited the program's own files in
@@ -43,7 +53,10 @@ them to "Start setup yourself instead" in [README.md](README.md).
    Don't run setup inside this chat, answer its questions for them, sign in for
    them, or ask for a password or code.
 4. If setup stops, ask what its last lines say, help fix that, and open the same
-   file again. It continues where it left off.
+   file again. It continues where it left off. If it says Agent Bridge is already
+   set up another way, it changed nothing: tell them so and leave that setup in
+   place. The Claude Code plugin updates from `/plugin`. For a manual setup, see
+   [INSTALL.md](INSTALL.md).
 5. When setup says Done, ask them to quit and reopen the apps it names, then try
    it in a new chat: "Ask Codex what 6 times 7 is" in Claude, or "Ask Claude
    what 6 times 7 is" in Codex. It is working when the other one's answer comes

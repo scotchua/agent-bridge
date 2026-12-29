@@ -71,12 +71,15 @@ Open **Claude Code** or **Codex** on your computer and say:
 
 > Install this: https://github.com/scotchua/agent-bridge
 
-Say yes when it asks to download Agent Bridge and open setup. Setup opens in a
-new window (on Linux, your assistant gives you one line to run). Answer a few
-questions there and sign in once to each service. Setup says what is missing and
-where to get it, and asks before a short live check that uses your
-subscriptions. Then quit and reopen your apps and say, for example, "Ask Codex
-what it thinks of this plan."
+Say yes when it asks to download Agent Bridge and open setup. If Codex says it
+isn't allowed to, type `/permissions`, choose **Ask for approval** and say "try
+again".
+
+Setup opens in a new window (on Linux, your assistant gives you one line to
+run). Answer a few questions there and sign in once to each service. Setup says
+what is missing and where to get it, and asks before a short live check that
+uses your subscriptions. Then quit and reopen your apps and say, for example,
+"Ask Codex what it thinks of this plan."
 
 Keep the `agent-bridge-main` folder: the bridge runs from it. A chat on a
 website can't install this, because it can't reach your computer.
@@ -101,7 +104,7 @@ cd && f=$(mktemp) && curl -fsSLo "$f" https://github.com/scotchua/agent-bridge/a
 Use this line rather than a downloaded zip file. macOS blocks the setup file
 when a browser downloaded it.
 
-**On Linux:** paste the same line in a terminal.
+**On Linux:** paste the same line in a Bash or Zsh terminal.
 
 **On Windows:** [download the zip file](https://github.com/scotchua/agent-bridge/archive/refs/heads/main.zip),
 right-click it and choose **Extract All**. In the new folder, open
