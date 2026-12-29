@@ -85,7 +85,14 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
     desk = None
     if desk_enabled(root):
         desk_store = DeskStore(root / 'desk.sqlite')
-        desk = DeskAPI(desk_store, DeskRunner(desk_store, {p: DeskAdapter(p) for p in ('claude', 'codex')}))
+        try:
+            active = config.load()
+        except (OSError, ValueError, KeyError, TypeError):
+            active = None
+        targets = ('claude', 'codex')
+        if active is not None and active.peer_enabled('gemini'):
+            targets += ('gemini',)
+        desk = DeskAPI(desk_store, DeskRunner(desk_store, {p: DeskAdapter(p) for p in targets}), bridge_state=active)
     server = create_server(room_store, dispatcher, token, policy=policy, rounds=rounds, rounds_token=rounds_token,
                            session_messaging_enabled=enabled,
                            session_coordinator_factory=lambda: build_coordinator(messaging, cfg.local_first_min_bytes()),
@@ -142,6 +149,17 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
                 if not session_thread.is_alive() and not any(t.is_alive() for t in stoppers):
                     coordinator.lifecycle.close()
         server.server_close = close
+    if desk is not None:
+        desk.folders.start()
+        close_with_desk = server.server_close
+
+        def close_desk():
+            try:
+                desk.folders.close()
+            finally:
+                close_with_desk()
+
+        server.server_close = close_desk
     server.peer_rounds, server.rounds_token = rounds, rounds_token
     return server, room_store, dispatcher, token
 

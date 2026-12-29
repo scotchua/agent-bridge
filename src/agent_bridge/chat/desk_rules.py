@@ -2,7 +2,10 @@
 import json
 import re
 
-COMPANIES = {'claude': 'Anthropic', 'codex': 'OpenAI'}
+COMPANIES = {'claude': 'Anthropic', 'codex': 'OpenAI', 'gemini': 'Google'}
+MY_WORK = 'my_work'
+UNSORTED = 'unsorted'
+CHOSEN = 'because you chose it'
 TOO_LONG = 'This is too long to send. Shorten it and try again.'
 _CODE = re.compile(
     r'\b(?:code|script|bug|function|python|javascript|sql|regex|refactor|api|unit test|stack trace)\b',
@@ -19,12 +22,26 @@ _FACTS = ('Never invent facts, numbers, quotes, names or personal stories. '
 
 def choose_lead(text, usual='claude', *, choice=None):
     if choice is not None:
-        return choice, 'because you chose it'
+        return choice, CHOSEN
     if _CODE.search(text):
         return 'codex', 'because this is code'
     if _WRITING.search(text):
         return 'claude', 'because this is writing'
-    return usual, 'because it is your usual lead'
+    return ('claude' if usual == 'gemini' else usual), 'because it is your usual lead'
+
+
+def choose_workspace(text, workspaces, last_used):
+    ordered = sorted((row for row in workspaces if row['id'] != UNSORTED), key=lambda row: row['position'])
+    for workspace in sorted(ordered, key=lambda row: not row['private']):
+        name = workspace['name']
+        words = workspace['words'] if name.casefold() in ('my work', 'unsorted') else [name, *workspace['words']]
+        for word in words:
+            if word and (match := re.search(r'(?<!\w)' + re.escape(word) + r'(?!\w)', text, re.IGNORECASE)):
+                return workspace, f'because you wrote "{match[0]}"'
+    for workspace in ordered:
+        if workspace['id'] == last_used:
+            return workspace, 'because you used it last'
+    return next(row for row in ordered if row['id'] == MY_WORK), 'because it is your main workspace'
 
 
 def write_prompt(request, draft=None, instructions=''):
@@ -60,7 +77,7 @@ def revise_prompt(request, draft, notes, instructions=''):
             + 'The first entries in analysis must be JSON objects encoded as strings, one per '
             'numbered note in order, with fields note (the number), used (a boolean), and reason '
             '(a non-empty explanation). After those entries, put only the finished text in '
-            'analysis, one paragraph or block per entry in order, at most 30 entries, '
+            f'analysis, one paragraph or block per entry in order, at most {min(30, 40 - len(notes))} entries, '
             'each under 3,500 characters.'
             + _DATA + json.dumps(data, ensure_ascii=False))
 

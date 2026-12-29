@@ -59,7 +59,7 @@ class DeskAdapter:
     """Use the active installation and its own consultation history."""
 
     def __init__(self, target: str):
-        if target not in ('claude', 'codex'):
+        if target not in ('claude', 'codex', 'gemini'):
             raise ValueError('Unsupported bridge target')
         self.target = target
         self.caller = 'codex' if target == 'claude' else 'claude'
@@ -70,7 +70,8 @@ class DeskAdapter:
             return {'state': 'not_allowed', 'detail': 'Agent Bridge is set not to share your own work with this tool.',
                     'next_step': _SETUP + ' It asks what may be shared.'}
 
-        if not cfg.peer(self.target).get('executable'):
+        if (not cfg.peer(self.target).get('executable') or
+                (self.target == 'gemini' and not cfg.peer_enabled(self.target))):
             return {'state': 'not_set_up', 'detail': 'Agent Bridge is not set up on this computer yet.',
                     'next_step': _SETUP}
 
@@ -117,10 +118,13 @@ class DeskAdapter:
             args['local_first'] = {'bypass': 'needs_judgment'}
         if admit is not None:
             admit()
-        return broker.start(cfg, self.caller, args)
+        return broker.start(cfg, self.caller, args, **self._peer_option())
+
+    def _peer_option(self):
+        return {'peer': 'gemini'} if self.target == 'gemini' else {}
 
     def poll(self, job_id):
-        return broker.poll(config.load(), self.caller, {'job_id': job_id})
+        return broker.poll(config.load(), self.caller, {'job_id': job_id}, **self._peer_option())
 
     def read(self, job_id):
-        return broker.read(config.load(), self.caller, {'job_id': job_id})
+        return broker.read(config.load(), self.caller, {'job_id': job_id}, **self._peer_option())

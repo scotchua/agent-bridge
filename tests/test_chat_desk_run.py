@@ -1,11 +1,17 @@
+from datetime import date, timedelta
 import json
+from pathlib import Path
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
-from test_chat_desk_store import DeskTest
+if __package__:
+    from .test_chat_desk_store import DeskTest
+else:
+    from test_chat_desk_store import DeskTest
 from agent_bridge.chat.adapters import DeskAdapter
-from agent_bridge.chat.desk_rules import choose_lead
+from agent_bridge.chat.desk_rules import choose_lead, revise_prompt
 from agent_bridge.chat.desk_run import DeskRunner
 from agent_bridge.store import sha256_text
 
@@ -193,6 +199,32 @@ class RunnerTests(DeskTest):
         self.assertIn('Make it shorter', claude.prompts[0])
         self.assertEqual(self.store.decisions(item['id'])[0]['choice'], 'changes_requested')
 
+    def test_running_work_leaves_later_and_backlog(self):
+        claude, codex = Adapter(answer('Final')), Adapter(answer())
+        runner = self.runner(claude, codex)
+        backlog = self.store.add_workspace(name='Queue', backlog=True)['id']
+        self.store.allow_tools(backlog, ['claude', 'codex'])
+        item = self.store.create_request('Write a guide', workspace=backlog)
+        item = self.store.later(item['id'], item['rev'], (date.today() + timedelta(days=2)).isoformat())
+        with patch.object(runner, '_launch', return_value={'status': 'running', 'run_id': 1}):
+            runner.start(item['id'], item['rev'])
+        item = self.store.item(item['id'])
+        self.assertEqual((item['section'], item['later_until']), ('working', None))
+
+    def test_revision_leaves_room_for_every_note(self):
+        note = {'quote': '', 'problem': 'Problem', 'fix': 'Fix'}
+        for count, entries in ((2, 30), (16, 24)):
+            prompt = revise_prompt('Request', 'Draft', [{**note, 'number': n} for n in range(count)])
+            self.assertIn(f'at most {entries} entries', prompt)
+
+    def test_changes_keep_the_writer_the_person_picked(self):
+        claude, codex = Adapter(answer()), Adapter(answer('First'), answer('Shorter'))
+        runner = self.runner(claude, codex)
+        item, _ = self.start(runner, self.store.create_request('Write a guide'), choice='codex')
+        item = self.store.item(item['id'])
+        _, run = self.start(runner, item, kind='changes', instructions='Make it shorter')
+        self.assertEqual((run['lead'], run['lead_reason']), ('codex', 'because you chose it'))
+
     def test_changes_can_be_asked_for_after_approval(self):
         claude, codex = Adapter(answer('Updated')), Adapter(answer())
         runner = self.runner(claude, codex)
@@ -297,3 +329,52 @@ class RunnerTests(DeskTest):
         latest = self.store.item(item['id'])
         self.assertEqual(latest['working_text'], 'My own text')
         self.assertEqual(latest['pending_version'], self.store.versions(item['id'])[-1]['id'])
+
+
+class WorkspaceSelectionTests(unittest.TestCase):
+    def test_private_words_win_and_no_match_uses_last_or_main(self):
+        from agent_bridge.chat.desk_rules import choose_workspace
+        from agent_bridge.chat.desk_store import DeskStore
+        with tempfile.TemporaryDirectory() as directory:
+            store = DeskStore(Path(directory) / 'desk.sqlite')
+            public = store.add_workspace(name='Drafts', words=['sample'])
+            private = store.add_workspace(name='Notes', words=['Secret topic'], private=True)
+            workspaces = store.workspaces()
+            for text, last, wanted, reason in (
+                ('Drafts and a SECRET TOPIC', None, private['id'], 'because you wrote "SECRET TOPIC"'),
+                ('Drafts and sample', None, public['id'], 'because you wrote "Drafts"'),
+                ('samples and Unsorted', private['id'], private['id'], 'because you used it last'),
+                ('My work and Unsorted', 'unsorted', 'my_work', 'because it is your main workspace'),
+            ):
+                with self.subTest(text=text):
+                    workspace, why = choose_workspace(text, workspaces, last)
+                    self.assertEqual((workspace['id'], why), (wanted, reason))
+
+
+class GeminiRunTests(DeskTest):
+    def test_gemini_can_lead_review_revise_and_take_over(self):
+        note = json.dumps({'quote': 'Draft', 'problem': 'Too broad', 'fix': 'Narrow it'})
+        response = json.dumps({'note': 1, 'used': True, 'reason': 'Narrowed it'})
+        for lead, claude, codex, gemini, roles in (
+            ('gemini', Adapter(answer(note)), Adapter(answer()), Adapter(answer('Draft'), answer(response, 'Final')),
+             ['write', 'revise']),
+            ('claude', Adapter(answer('Draft')), Adapter(answer()), Adapter(answer()), ['review']),
+            ('claude', Adapter(state='failed'), Adapter(answer(), state='failed'), Adapter(answer('Draft')),
+             ['write']),
+        ):
+            with self.subTest(lead=lead, roles=roles):
+                runner = DeskRunner(self.store, dict(claude=claude, codex=codex, gemini=gemini))
+                self.addCleanup(runner.close)
+                item = self.store.create_request('Write a draft')
+                consent = runner.start(item['id'], item['rev'], choice=lead)
+                self.assertEqual(consent['tools'][-1], {'tool': 'gemini', 'company': 'Google'})
+                self.store.allow_tools('my_work', runner.adapters)
+                running = runner.start(item['id'], item['rev'], choice=lead)
+                self.assertEqual(runner.wait(running['run_id'], 10)['status'], 'done')
+                steps = self.store.contributions(running['run_id'])
+                self.assertEqual([row['role'] for row in steps if row['tool'] == 'gemini'], roles)
+                if roles == ['write', 'revise']:
+                    self.assertEqual({row['tool'] for row in steps if row['role'] == 'review'}, {'claude', 'codex'})
+                    self.assertEqual(self.store.item(item['id'])['working_text'], 'Final')
+                with self.store.db(write=True) as db:
+                    db.execute("UPDATE workspaces SET ok_tools='[]' WHERE id='my_work'")

@@ -1,13 +1,21 @@
 """Review Desk API tests, including real loopback requests with fake tools."""
 import http.client
+from html.parser import HTMLParser
 from io import BytesIO
 import json
+import os
 import threading
 import unittest
 from unittest.mock import patch
 
-from test_chat_desk_run import Adapter, answer
-from test_chat_desk_store import DeskTest
+if __package__:
+    from .test_chat_desk_run import Adapter, answer
+else:
+    from test_chat_desk_run import Adapter, answer
+if __package__:
+    from .test_chat_desk_store import DeskTest
+else:
+    from test_chat_desk_store import DeskTest
 from agent_bridge.chat import desk_api
 from agent_bridge.chat.__main__ import build_app
 from agent_bridge.chat.desk_run import DeskRunner
@@ -92,7 +100,7 @@ class APITest(DeskTest):
             (path + '/move', {}, ''),
             (path + '/keep-private', {'private': True}, 'Keep private'),
             (path + '/keep-private', {'private': False}, ''),
-            ('/workspace', {'private': True}, 'at the top of the page'),
+            ('/workspace', {'private': True}, 'My work is marked private'),
         ]
         for route, body, reason in steps:
             with self.subTest(route=route, body=body):
@@ -121,12 +129,50 @@ class APITest(DeskTest):
         self.assertEqual(self.store.items(), [])
 
 
+class DeskPage(HTMLParser):
+    def __init__(self, page):
+        super().__init__()
+        self.tags = []
+        self.feed(page)
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append((tag, dict(attrs)))
+
+
 class StaticTest(unittest.TestCase):
     def test_text_rendering_avoids_html_and_code_sinks(self):
-        script = (desk_api.STATIC / 'desk.js').read_text(encoding='utf-8')
-        self.assertNotRegex(script, r'innerHTML|outerHTML|insertAdjacentHTML|document\s*\.\s*write|\beval\b')
-        page = (desk_api.STATIC / 'desk.html').read_text(encoding='utf-8')
+        page = desk_api.asset('/')[1].decode('utf-8')
         self.assertIn('target="_blank" rel="noopener noreferrer"', page)
+        scripts = []
+        for tag, attrs in DeskPage(page).tags:
+            self.assertFalse(any(name.startswith('on') for name in attrs))
+            if tag == 'script':
+                self.assertIn('defer', attrs)
+                scripts.append(attrs['src'])
+        self.assertEqual(scripts, ['/desk-item.js', '/desk.js'])
+        for path in scripts:
+            with self.subTest(path=path):
+                mime, script = desk_api.asset(path)
+                self.assertEqual(mime, 'text/javascript')
+                self.assertNotRegex(script.decode('utf-8'),
+                                    r'innerHTML|outerHTML|insertAdjacentHTML|document\s*\.\s*write|\beval\b')
+
+    def test_navigation_and_forms_have_accessible_targets(self):
+        tags = DeskPage(desk_api.asset('/')[1].decode('utf-8')).tags
+        ids = [attrs['id'] for _, attrs in tags if 'id' in attrs]
+        self.assertEqual(len(ids), len(set(ids)))
+        for tag, attrs in tags:
+            for field in ('for', 'aria-controls', 'aria-labelledby'):
+                if field in attrs:
+                    for target in attrs[field].split():
+                        with self.subTest(tag=tag, field=field, target=target):
+                            self.assertIn(target, ids)
+        links = {attrs.get('href') for tag, attrs in tags if tag == 'a'}
+        self.assertTrue({'#new', '#home', '#working', '#review', '#later',
+                         '#done', '#passed', '#sources', '#add', '/room'} <= links)
+        for target in ('menu-button', 'lead', 'request-workspace', 'add-file',
+                       'later-date', 'move-target', 'back-to-list'):
+            self.assertIn(target, ids)
 
 
 class DeskHTTPTests(DeskTest):
@@ -227,6 +273,7 @@ class DeskHTTPTests(DeskTest):
         self.assertIn(b"history.replaceState(null, '', location.pathname)", js)
         self.assertIn(b'href="/room"', self.request('GET', '/peer-rounds')[1])
         self.assertEqual(self.request('GET', '/desk.js')[0], 200)
+        self.assertEqual(self.request('GET', '/desk-item.js')[0], 200)
         self.assertEqual(self.request('GET', '/desk.css')[0], 200)
         self.assertEqual(self.request('POST', f'/api/rooms/{self.room}/rename', {'title': 'A new title'})[0], 200)
         self.assertEqual(self.room_store.rooms()[0]['title'], 'A new title')
@@ -238,7 +285,7 @@ class DeskHTTPTests(DeskTest):
         for path, name in [('/', 'index.html'), ('/peer-rounds', 'peer-rounds.html'), ('/app.js', 'app.js')]:
             status, content, _ = self.request('GET', path, server=server)
             self.assertEqual((status, content), (200, (desk_api.STATIC / name).read_bytes()))
-        for path in ('/room', '/desk.js', '/desk.css', '/api/desk/items', '/api/desk/status'):
+        for path in ('/room', '/desk.js', '/desk-item.js', '/desk.css', '/api/desk/items', '/api/desk/status'):
             self.assertEqual(self.request('GET', path, headers={'Authorization': 'Bearer ' + token}, server=server)[0], 404)
         self.assertEqual(self.request('GET', '/api/rooms', headers={'Authorization': 'Bearer ' + token}, server=server)[0], 200)
         self.assertFalse((root / 'desk.json').exists())
@@ -337,3 +384,32 @@ class DeskHTTPTests(DeskTest):
         self.adapters['codex'].state = 'signed_out'
         codex = self.desk('/status')['tools']['codex']
         self.assertEqual((codex['state'], codex['next_step']), ('signed_out', 'Check setup.'))
+
+    def test_new_routes_use_same_token_and_origin_checks(self):
+        for path in ('/live', '/sources'):
+            self.assertEqual(self.request('GET', '/api/desk' + path, headers={'Authorization': None})[0], 403)
+            self.assertEqual(self.desk(path)['rows' if path == '/live' else 'sources'], [])
+        self.assertEqual(self.request('POST', '/api/desk/settings', {'show_sessions': True},
+                                      {'Origin': 'https://elsewhere.example'})[0], 403)
+        self.assertEqual(self.desk('/settings', {'show_sessions': False}), {'show_sessions': False})
+        workspace = self.desk('/workspaces', {'name': 'Notes', 'color': 'orange'})['workspace']
+        self.assertEqual(self.desk('/workspaces/' + workspace['id'], {'private': True})['workspace']['private'], 1)
+        added = self.desk('/add', {'title': 'Draft', 'text': 'Example text', 'workspace': workspace['id']})
+        self.assertEqual(added['item']['workspace'], workspace['id'])
+        self.assertEqual(self.desk('/items')['counts']['review'], 1)
+        self.desk('/workspaces/' + workspace['id'] + '/remove', {})
+        self.assertEqual(self.desk('/items')['items'][0]['workspace'], 'unsorted')
+
+    def test_live_reply_excludes_message_content(self):
+        home = self.root.parent.parent
+        folder = home / 'example-claude'
+        session = folder / 'projects/example/session.jsonl'
+        session.parent.mkdir(parents=True)
+        session.write_text('{"type":"user","message":{"content":"message-marker"}}\n', encoding='utf-8')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(folder)}):
+            self.assertFalse(self.desk('/live')['on'])
+            self.desk('/settings', {'show_sessions': True})
+            live = self.desk('/live')
+        self.assertTrue(live['on'])
+        self.assertEqual(live['rows'][0]['title'], 'Untitled session')
+        self.assertNotIn('message-marker', json.dumps(live))

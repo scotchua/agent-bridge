@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -150,7 +151,9 @@ class SystemAcceptanceTests(unittest.TestCase):
         for caller, names in expected.items():
             with self.subTest(caller=caller):
                 server = ConsultationServer(caller, cfg)
-                listed = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+                # Keep this computer's own Review Desk choice out of the test.
+                with patch("agent_bridge.chat.desk_store.desk_enabled", return_value=False):
+                    listed = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
                 actual = {tool["name"] for tool in listed["result"]["tools"]}
                 self.assertEqual(actual, names)
                 self.assertFalse(any(name.startswith("local_") for name in actual))

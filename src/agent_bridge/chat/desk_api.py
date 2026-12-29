@@ -4,10 +4,12 @@ import json
 from pathlib import Path
 import re
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 
-from .desk_rules import COMPANIES, choose_lead
-from .desk_store import Changed, MY_WORK, UNSORTED, why_not_sent
+from . import desk_live
+from .desk_rules import choose_lead
+from .desk_sources import FolderScanner
+from .desk_store import Changed, MY_WORK, SECTIONS, UNSORTED, WORKSPACE_FIELDS, why_not_sent
 
 PREFIX = '/api/desk'
 BODY_LIMIT = 262_144
@@ -15,6 +17,7 @@ STATIC = Path(__file__).parent / 'static'
 ASSETS = {
     '/': ('desk.html', 'text/html'),
     '/desk.js': ('desk.js', 'text/javascript'),
+    '/desk-item.js': ('desk-item.js', 'text/javascript'),
     '/desk.css': ('desk.css', 'text/css'),
     '/room': ('index.html', 'text/html'),
     '/peer-rounds': ('peer-rounds.html', 'text/html'),
@@ -22,6 +25,8 @@ ASSETS = {
     '/app.js': ('app.js', 'text/javascript'),
 }
 ITEM_ROUTE = re.compile(r'/items/([1-9][0-9]{0,18})(?:/([a-z-]+))?')
+WORKSPACE_ROUTE = re.compile(r'/workspaces/([a-z0-9_]+)(/remove)?')
+LINK_ROUTE = re.compile(r'/links/([1-9][0-9]{0,18})/remove')
 DECISIONS = {'approve': 'approved', 'not-needed': 'not_needed', 'stop-showing': 'stop_showing'}
 RUN_ACTIONS = {'start': 'request', 'review': 'review', 'changes': 'changes', 'try-again': None, 'finish': None}
 
@@ -71,17 +76,14 @@ def _text(body, key, default=''):
     return value
 
 
-def _choice(body):
-    choice = body.get('choice')
-    if choice is not None and (not isinstance(choice, str) or choice not in COMPANIES):
-        raise ValueError('Choose Claude or Codex.')
-    return choice
-
-
 class DeskAPI:
-    def __init__(self, store, runner):
+    def __init__(self, store, runner, *, home=None, bridge_state=None):
         self.store, self.runner = store, runner
+        self.home = Path.home() if home is None else Path(home)
+        self.bridge_state = bridge_state
+        self.folders = FolderScanner(store, self.home)
         self._status_lock = Lock()
+        self._live_lock = Lock()
         self._status_until = 0
         self._status = {}
 
@@ -122,13 +124,83 @@ class DeskAPI:
             return self._status
 
     def queue(self):
-        fields = ('id', 'kind', 'app', 'job', 'title', 'status', 'created', 'rev', 'message')
-        items = [
-            {**{key: item[key] for key in fields},
-             'excerpt': '\n'.join(item['working_text'].splitlines()[:2])}
-            for item in self.store.items()
-        ]
-        return {'items': items, 'workspaces': self.store.workspaces()}
+        queue = self.store.queue()
+        counts = dict.fromkeys(SECTIONS, 0)
+        counts['workspaces'] = {
+            workspace['id']: dict.fromkeys(('review', 'working', 'backlog'), 0)
+            for workspace in queue['workspaces']
+        }
+        fields = ('id', 'kind', 'app', 'job', 'title', 'status', 'created', 'rev', 'message',
+                  'workspace', 'section', 'later_until')
+        items = []
+        for item in queue['items']:
+            section = item['section']
+            counts[section] += 1
+            workspace_counts = counts['workspaces'][item['workspace']]
+            if section in workspace_counts:
+                workspace_counts[section] += 1
+            items.append({**{key: item[key] for key in fields},
+                          'excerpt': '\n'.join(item['working_text'].splitlines()[:2])})
+        return {**queue, 'items': items, 'counts': counts}
+
+    def _choice(self, body):
+        choice = body.get('choice')
+        if choice is not None and (not isinstance(choice, str) or choice not in self.runner.adapters):
+            raise ValueError('Choose an available Review Desk tool.')
+        return choice
+
+    def _live(self):
+        with self._live_lock:
+            if not self.store.settings()['show_sessions']:
+                return {'on': False, 'tools': {}, 'rows': []}
+            return {'on': True, **desk_live.sessions(self.home, time(), self.bridge_state)}
+
+    def _workspace_action(self, path, body):
+        if path == '/workspaces':
+            _fields(body, ('name',), WORKSPACE_FIELDS[1:])
+            return {'workspace': self.store.add_workspace(**body)}
+        if match := WORKSPACE_ROUTE.fullmatch(path):
+            workspace, remove = match.groups()
+            if remove:
+                _fields(body)
+                self.store.remove_workspace(workspace)
+                return {'removed': True}
+            _fields(body, (), WORKSPACE_FIELDS)
+            return {'workspace': self.store.update_workspace(workspace, **body)}
+
+    def _source_action(self, path, body):
+        if path in ('/sources/toggle', '/sources/move'):
+            field = 'enabled' if path.endswith('/toggle') else 'workspace'
+            _fields(body, ('app', 'job', field))
+            action = self.store.toggle_source if field == 'enabled' else self.store.move_source
+            return {'source': action(body['app'], body['job'], body[field])}
+        if path == '/folders':
+            if body.keys() == {'make'} and body['make'] is True:
+                return {'folder': self.folders.add(make=True)}
+            _fields(body, ('path',))
+            return {'folder': self.folders.add(path=body['path'])}
+        if path == '/folders/remove':
+            _fields(body, ('path',))
+            self.folders.remove(body['path'])
+            return {'removed': True}
+
+    def _setup_action(self, path, body):
+        if path == '/links':
+            _fields(body, ('name', 'url'))
+            return {'link': self.store.add_link(**body)}
+        if match := LINK_ROUTE.fullmatch(path):
+            _fields(body)
+            link_id = int(match[1])
+            if link_id >= 2**63:
+                raise ValueError('Link not found.')
+            self.store.remove_link(link_id)
+            return {'removed': True}
+        if path == '/settings':
+            _fields(body, ('show_sessions',))
+            return self.store.set_show_sessions(body['show_sessions'])
+        if path == '/add':
+            _fields(body, ('title', 'text', 'workspace'))
+            return {'item': self.store.add_by_hand(**body)}
 
     def detail(self, item):
         item_id = item['id']
@@ -165,7 +237,7 @@ class DeskAPI:
         options = {'start': ('choice',), 'changes': ('instructions',)}
         _fields(body, ('rev',), ('consent', *options.get(action, ())))
         kind = RUN_ACTIONS[action]
-        instructions, choice = _text(body, 'instructions'), _choice(body)
+        instructions, choice = _text(body, 'instructions'), self._choice(body)
         if kind == 'changes' and not instructions.strip():
             raise ValueError('Say what you want to change.')
         if kind:
@@ -196,22 +268,32 @@ class DeskAPI:
                 return 200, self.queue()
             if path == '/status':
                 return 200, {'tools': self.status()}
+            if path == '/live':
+                return 200, self._live()
+            if path == '/sources':
+                return 200, self.store.sources()
         if method == 'POST':
-            if path == '/preview':
-                _fields(body, ('text',), ('choice',))
-                text = _text(body, 'text')
-                lead, reason = choose_lead(text, choice=_choice(body))
-                return 200, {'lead': lead, 'reason': reason, 'reviewer': next(tool for tool in COMPANIES if tool != lead),
-                             'prompt': self.runner.preview(text)}
-            if path == '/items':
-                _fields(body, ('text',), ('choice',))
-                choice = _choice(body)
-                item = self.store.create_request(_text(body, 'text'))
+            if path in ('/preview', '/items'):
+                _fields(body, ('text',), ('choice', 'workspace'))
+                text, choice = _text(body, 'text'), self._choice(body)
+                workspace = _text(body, 'workspace') if 'workspace' in body else None
+                if path == '/preview':
+                    target, why = self.store.request_workspace(text, workspace)
+                    lead, reason = choose_lead(text, choice=choice)
+                    reviewers = [tool for tool in self.runner.adapters if tool != lead]
+                    return 200, {'lead': lead, 'reason': reason, 'reviewer': next(iter(reviewers), None),
+                                 'reviewers': reviewers, 'prompt': self.runner.preview(text),
+                                 'workspace': target['id'], 'workspace_reason': why, 'private': bool(target['private'])}
+                item = self.store.create_request(text, workspace=workspace)
                 return 200, self._run(item, item['rev'], 'start', {'rev': item['rev'], 'choice': choice})
             if path == '/workspace':
                 _fields(body, ('private',))
                 self.store.set_workspace_private(MY_WORK, body['private'])
                 return 200, {'private': body['private']}
+            for action in (self._workspace_action, self._source_action, self._setup_action):
+                result = action(path, body)
+                if result is not None:
+                    return 200, result
         match = ITEM_ROUTE.fullmatch(path)
         if match:
             item_id, action = int(match[1]), match[2]
@@ -235,16 +317,20 @@ class DeskAPI:
             return 404, {'error': 'Item not found.'}
         if action in RUN_ACTIONS:
             return 200, self._run(item, rev, action, body)
-        fields = {'edit': ('text',), 'keep-private': ('private',)}
-        _fields(body, ('rev', *fields.get(action, ())))
+        fields = {'edit': ('text',), 'keep-private': ('private',), 'move': ('workspace',), 'later': ('until',)}
+        required = () if action == 'move' and item['workspace'] == UNSORTED else fields.get(action, ())
+        optional = ('workspace',) if action == 'move' and not required else ()
+        _fields(body, ('rev', *required), optional)
         if action == 'edit':
             result = self.store.edit(item_id, rev, _text(body, 'text'))
         elif action == 'keep-private':
             result = self.store.keep_private(item_id, rev, body['private'])
         elif action == 'move':
-            if item['workspace'] != UNSORTED:
-                raise ValueError('Only items in Unsorted can be moved here.')
-            result = self.store.move(item_id, rev, MY_WORK)
+            result = self.store.move(item_id, rev, _text(body, 'workspace', MY_WORK))
+        elif action == 'later':
+            result = self.store.later(item_id, rev, _text(body, 'until'))
+        elif action == 'bring-back':
+            result = self.store.bring_back(item_id, rev)
         elif action in DECISIONS:
             result = self.store.decide(item_id, rev, DECISIONS[action])
         elif action == 'use-new-version':

@@ -8,7 +8,7 @@ from ..registry import TERMINAL_STATUSES
 from ..store import sha256_text
 from .adapters import DeskAdapter
 from .desk_rules import (
-    COMPANIES, TOO_LONG, choose_lead, parse_review, parse_revision, parse_write,
+    CHOSEN, COMPANIES, TOO_LONG, choose_lead, parse_review, parse_revision, parse_write,
     review_prompt, revise_prompt, write_prompt,
 )
 from .desk_store import _decision, _item, _one, _save_working, _update_item, _version, why_not_sent
@@ -78,7 +78,7 @@ class DeskRunner:
     def start(self, item_id, rev, *, kind='request', instructions='', usual='claude', choice=None):
         if kind not in ('request', 'review', 'changes') or not isinstance(instructions, str):
             raise ValueError('Unknown kind of run.')
-        if usual not in COMPANIES or (choice is not None and choice not in COMPANIES):
+        if usual not in COMPANIES or (choice is not None and choice not in self.adapters):
             raise ValueError('Unknown Review Desk tool.')
         with self.store.db(write=True) as db:
             item = _item(db, item_id, rev)
@@ -90,6 +90,12 @@ class DeskRunner:
             refusal = self._permission(item, self.adapters)
             if refusal:
                 return refusal
+            if kind == 'changes' and choice is None:
+                # Keep the writer the person picked for this item.
+                earlier = _one(db, 'SELECT chosen_lead FROM runs WHERE item=? AND lead_reason=? ORDER BY id DESC LIMIT 1',
+                               (item_id, CHOSEN))
+                if earlier and earlier['chosen_lead'] in self.adapters:
+                    choice = earlier['chosen_lead']
             lead, reason = choose_lead(item['request'] or instructions, usual, choice=choice)
             base = _save_working(db, item) if kind != 'request' or item['working_text'] else None
             if kind == 'changes':
@@ -99,7 +105,7 @@ class DeskRunner:
                                    VALUES(?,?,?,?,?,?,?,?,'running','',?)''',
                                 (item_id, kind, lead, lead, reason, instructions, base,
                                  'review' if kind == 'review' else 'write', time.time())).lastrowid
-            _update_item(db, item_id, status='working')
+            _update_item(db, item_id, status='working', later_until=None)
         return self._launch(run_id)
 
     def try_again(self, run_id, rev):
@@ -117,12 +123,14 @@ class DeskRunner:
             last = _one(db, 'SELECT id FROM runs WHERE item=? ORDER BY id DESC LIMIT 1', (item['id'],))
             if last['id'] != run_id or item['status'] != 'needs_you':
                 raise ValueError('This item has moved on from that run.')
+            if run['phase'] == 'revise' and run['lead'] not in self.adapters:
+                return {'status': 'blocked', 'message': 'The tool that wrote this draft is unavailable.'}
             tools = [run['lead']] if run['phase'] == 'revise' and run['lead'] in self.adapters else self.adapters
             refusal = self._permission(item, tools)
             if refusal:
                 return refusal
             db.execute("UPDATE runs SET status='running', message='' WHERE id=?", (run_id,))
-            _update_item(db, item['id'], status='working')
+            _update_item(db, item['id'], status='working', later_until=None)
         return self._launch(run_id)
 
     def _launch(self, run_id):
