@@ -27,7 +27,8 @@
   <button class="menu-link menu-action" type="button" id="add-workspace">Add a workspace</button>
   <h2>Your team</h2>
   <div id="team-menu"></div>
-  <a class="menu-link setup-link" href="#sources">Sources and connections</a>
+  <h2>Setup</h2>
+  <a class="menu-link" href="#sources">Sources and connections</a>
   <a class="menu-link" href="/room">Agent Room</a>
 </nav>
 <main>
@@ -45,9 +46,10 @@
         <button type="submit" class="go" id="start" disabled>Ask the team</button>
       </div>
       <p class="soft" id="plan" aria-live="polite"></p>
+      <p class="soft">Leave out client and private information. The desk can't recognize it for you.</p>
       <button type="button" class="text-button" id="preview" aria-expanded="false" aria-controls="request-preview">See what will be sent</button>
       <section id="request-preview" hidden aria-label="What will be sent">
-        <p class="soft">Leave out client and private information. The desk can't recognize it for you. Review and revision send the request, draft and any notes for that step. The bridge adds fixed instructions around this text.</p>
+        <p class="soft">Review and revision send the request, draft and any notes for that step. The bridge adds fixed instructions around this text.</p>
         <pre id="preview-prompt"></pre>
       </section>
     </form>
@@ -79,7 +81,7 @@
       <button type="button" data-sessions="on">Show my sessions</button>
     </div>
     <div id="sessions-on" hidden>
-      <button type="button" data-sessions="off" aria-label="Hide sessions">Hide</button>
+      <button type="button" data-sessions="off" >Hide my sessions</button>
       <div id="session-warnings" class="soft"></div>
       <div id="live-rows"></div>
       <p id="session-note" class="soft"></p>
@@ -111,7 +113,7 @@
     </section>
     <section>
       <div class="section-head"><h2>Sources</h2></div>
-      <p>Say: add this to my desk</p>
+      <p>To send a draft here from a Claude, Codex or Gemini chat, say “add this to my desk.”</p>
       <div id="sources"></div>
     </section>
     <section>

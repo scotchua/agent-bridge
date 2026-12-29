@@ -80,7 +80,6 @@ summary { cursor: pointer; }
 .new-request { justify-content: center; margin-bottom: 16px; min-height: 42px; }
 .new-request:hover, button.go:hover { background: #17523f; }
 button.menu-action { width: 100%; padding: 8px 10px; border: 0; background: none; color: var(--soft); font-size: .875rem; }
-.setup-link { margin-top: 22px; }
 .mobile-bar { display: none; }
 
 .blue { --marker: var(--blue); }

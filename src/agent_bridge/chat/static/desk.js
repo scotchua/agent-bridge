@@ -209,7 +209,7 @@ function itemLink(item) {
   const meta = node('span', undefined, 'soft');
   const target = workspace(item.workspace);
   if (target) meta.append(node('span', target.name, 'tag ' + target.color));
-  const source = item.kind === 'incoming' ? item.job + ' (' + names[item.app] + ')' : 'Your request';
+  const source = item.kind !== 'incoming' ? 'Your request' : item.app === 'you' ? 'Added by you' : item.job + ' (' + names[item.app] + ')';
   meta.append(node('span', source + ' · ' + date.format(item.created * 1000)));
   anchor.append(meta, node('strong', item.title));
   if (item.message) anchor.append(node('span', item.message, 'flag'));

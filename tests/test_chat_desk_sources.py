@@ -137,6 +137,9 @@ class SourceTests(DeskTest):
         self.store.move(first['id'], first['rev'], 'unsorted')
         self.assertEqual(self.store.item(second['id'])['workspace'], 'my_work')
         self.assertEqual((first['app'], first['job']), ('you', 'Added by hand'))
+        self.assertEqual([entry['app'] for entry in self.store.sources()['sources']], ['codex'])
+        self.store.toggle_source('you', 'Added by hand', False)
+        self.assertEqual(self.store.add_by_hand('Draft', 'Text', 'my_work')['app'], 'you')
         self.assertEqual(self.store.item(item['id'])['working_text'], 'First draft')
 
 

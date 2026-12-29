@@ -57,14 +57,14 @@ function renderItem(next) {
   const incoming = item.kind === 'incoming';
   const focused = document.activeElement;
   setText('title', item.title);
-  setText('item-location', item.workspace_name + ' · ' + sections[item.section]
+  setText('item-location', item.workspace_name + ' · ' + (item.section === 'review' ? 'Up for review' : sections[item.section])
     + (item.section === 'later' ? ' · Returns ' + date.format(item.later_until * 1000) : ''));
   renderBack();
   renderLink(item.link);
 
   const by = names[author] ? names[author] + (incoming ? ' revised it.' : ' wrote this.')
     : author === 'person' && item.working_text ? 'You edited this.' : '';
-  const own = [incoming ? 'Draft from ' + item.job + '.' : '', by].filter(Boolean).join(' ');
+  const own = [!incoming ? '' : item.app === 'you' ? 'You added this.' : 'Draft from ' + item.job + '.', by].filter(Boolean).join(' ');
   const used = notes.filter(note => note.used === 1).length;
   const noteCount = notes.length + (notes.length === 1 ? ' note' : ' notes');
   const noteSummary = notes.some(note => note.used === null) ? noteCount + '.' : noteCount + ', ' + used + ' used.';
@@ -182,9 +182,9 @@ function saveSoon() {
 
 function askPermission(tools, action) {
   const prompt = $('permission');
-  const recipients = tools.map(entry => names[entry.tool] + ' (' + entry.company + ')');
+  const recipients = joinNames(tools.map(entry => names[entry.tool] + ' (' + entry.company + ')'));
   const material = action === 'review' ? 'draft' : action === 'changes' ? 'request and draft' : 'request';
-  setText('permission-message', 'This sends your ' + material + ' to ' + recipients.join(' and ') + '.');
+  setText('permission-message', 'This sends your ' + material + ' to ' + recipients + '.');
   prompt.returnValue = 'cancel';
   prompt.showModal();
   return new Promise(resolve => prompt.addEventListener('close', () => resolve(prompt.returnValue === 'send'), {once: true}));

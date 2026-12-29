@@ -79,6 +79,8 @@ _UPGRADE = (
     "UPDATE workspaces SET color='gray', position=30 WHERE id='unsorted'",
     "ALTER TABLE sources ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE sources ADD COLUMN last_seen REAL",
+    """UPDATE sources SET last_seen=(SELECT max(v.created) FROM versions v JOIN items i ON i.id=v.item
+        WHERE v.author='source' AND i.app=sources.app AND i.job=sources.job)""",
     "ALTER TABLE items ADD COLUMN later_until REAL",
     "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE links (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL)",
@@ -431,7 +433,7 @@ class DeskStore:
 
     def sources(self):
         with self.db() as db:
-            return {'sources': _rows(db, 'SELECT * FROM sources ORDER BY last_seen DESC, app, job'),
+            return {'sources': _rows(db, "SELECT * FROM sources WHERE app!='you' ORDER BY last_seen DESC, app, job"),
                     'folders': _setting(db, 'folders', [])}
 
     def toggle_source(self, app, job, enabled):
@@ -501,7 +503,7 @@ class DeskStore:
                 _workspace(db, workspace)
             db.execute('INSERT OR IGNORE INTO sources(app,job,workspace) VALUES(?,?,?)', (app, job, UNSORTED))
             source = _source(db, app, job)
-            if not source['enabled']:
+            if not source['enabled'] and app != 'you':
                 raise ValueError('This source is turned off on the Review Desk.')
             now = time.time()
             db.execute('UPDATE sources SET last_seen=? WHERE app=? AND job=?', (now, app, job))

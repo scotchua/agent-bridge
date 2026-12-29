@@ -28,11 +28,15 @@ work from a workspace, the desk asks you to agree to send it to the named tools
 and shows their companies. Reviewers receive the request and draft. If they
 leave notes, the writer gets one chance to revise using those notes. On the
 item, you can read the notes, see the text sent for each step, and edit the
-draft. Read the final draft yourself before using it.
+draft. The writer's last changes haven't been reviewed, so read the final draft
+yourself before using it.
 
 The desk can't recognize client or private information. Use **Keep private**
 on an item or mark a workspace private in **Edit workspace** to block sends.
 Items in **Unsorted** stay on the desk until you move them.
+
+Updating Claude, Codex or Gemini doesn't stop the desk from using it, unless
+you set up Agent Bridge by hand and fixed the versions it may use.
 
 ## Organize your work
 
@@ -52,7 +56,7 @@ For incoming drafts, new drafts from the same source will go there too.
 **Working now** shows requests the desk is working on. Choose **Show my
 sessions** to also see recent Claude and Codex sessions on this computer.
 The desk reads session names and status. Nothing is sent to an AI. Use
-**Hide** to turn this off. Cloud sessions don't show. Gemini shows only
+**Hide my sessions** to turn this off. Cloud sessions don't show. Gemini shows only
 work it does through Agent Bridge.
 
 ## Bring drafts to the desk

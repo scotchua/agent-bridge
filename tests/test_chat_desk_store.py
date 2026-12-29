@@ -346,7 +346,7 @@ class WorkspaceTests(DeskTest):
                 with self.subTest(table=table):
                     self.assertEqual([tuple(row)[:len(rows[0])] for row in db.execute(f'SELECT * FROM {table}')],
                                      rows)
-            self.assertEqual(tuple(db.execute('SELECT enabled,last_seen FROM sources').fetchone()), (1, None))
+            self.assertEqual(tuple(db.execute('SELECT enabled,last_seen FROM sources').fetchone()), (1, 1.0))
             self.assertIsNone(db.execute('SELECT later_until FROM items').fetchone()[0])
             for table in ('settings', 'links'):
                 self.assertEqual(db.execute(f'SELECT * FROM {table}').fetchall(), [])
