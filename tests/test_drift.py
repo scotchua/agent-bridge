@@ -295,14 +295,69 @@ class IsolatedDriftTests(unittest.TestCase):
         expected = "firm-tools codex-job-runner pins 1.0; update that pin to 2.0 first (source platform/firm-claude-plugins), then the nightly update will proceed."
         self.assertIn(expected, report["needs_you"]); self.assertEqual(source.read_bytes(), before)
 
-    def test_doctor_reports_consumer_mismatch(self) -> None:
+    def test_doctor_checks_the_consumers_codex_version_floor(self) -> None:
         source = self.home / ".claude/plugins/cache/market/firm-tools/9.0/skills/codex-job-runner/bridge.py"
-        source.parent.mkdir(parents=True); source.write_text('PINNED_CODEX_VERSION = "1.0"\n')
-        current = {"version": 1, "at": 1, "config_path": str(self.config), "executables": {"claude": {"path": None}, "codex": {"path": None}}, "ollama": {}, "gemma": {"delegate": {}, "validator": {}}, "paths": {}, "hooks": {"claude": {"present": True, "launcher_exists": True}, "codex": {"present": True, "launcher_exists": True, "trust": "recorded"}}, "codex_default_model": None, "consumers": drift._consumer_pins(str(self.home))}
-        with mock.patch.object(drift, "inventory", return_value=current), mock.patch.object(drift, "_npm_version_for_executable", return_value="2.0"):
-            report = drift.doctor(str(self.config), home=str(self.home))
-        self.assertIn("pins 1.0; update that pin to 2.0 first", " ".join(report["needs_you"]))
-        self.assertEqual(report["consumers"][0]["version"], "1.0")
+        source.parent.mkdir(parents=True)
+        source.write_text('PINNED_CODEX_VERSION = "0.160.1"\n', encoding="utf-8")
+        promotion = source.parent / "upgrade" / "promotion.py"
+        promotion.parent.mkdir()
+        current = self.inventory(codex=self.bin / "codex")
+        for declaration, installed, allowed in (
+            ("MIN_CODEX_VERSION = (0, 156, 1)", "0.156.0", False),
+            ("MIN_CODEX_VERSION = (0, 156, 1)", "0.156.1", True),
+            ("MIN_CODEX_VERSION = (0, 156, 1)", "0.156.2", True),
+            ("MIN_CODEX_VERSION = (0, 156, 1)", "0.158.0", True),
+            (None, "0.158.0", False),
+            (None, "0.178.0", True),
+            ("MIN_CODEX_VERSION = compute_floor()", "0.158.0", False),
+            (None, "0.178.0-beta.1", False),
+            (None, "malformed", False),
+        ):
+            with self.subTest(declaration=declaration, installed=installed):
+                if declaration is None:
+                    promotion.unlink(missing_ok=True)
+                else:
+                    promotion.write_text(f'raise RuntimeError("Do not import")\n{declaration}\n',
+                                         encoding="utf-8")
+                floor = "0.156.1" if declaration and declaration.endswith("(0, 156, 1)") else "0.160.1"
+                current["consumers"] = drift._consumer_pins(str(self.home))
+                current["executables"]["codex"]["version"] = (
+                    installed if installed == "malformed" else f"codex-cli {installed}"
+                )
+                with mock.patch.object(drift, "inventory", return_value=current), \
+                     mock.patch.object(drift, "_npm_version_for_executable", return_value=None):
+                    report = drift.doctor(str(self.config), home=str(self.home), live_components=set())
+                check = report["checks"]["consumer_pins"]
+                self.assertIs(check["ok"], allowed)
+                self.assertEqual(check["status"], "ok" if allowed else "needs_you")
+                self.assertEqual(report["consumers"][0]["floor"], floor)
+                self.assertEqual(report["consumers"][0]["version"], "0.160.1")
+                message = " ".join(report["needs_you"])
+                self.assertNotIn("update that pin", message)
+                if not allowed:
+                    self.assertIn(f"at or above {floor}. Installed Codex version is {installed}.", message)
+
+    def test_doctor_checks_installed_codex_copies_only_with_a_consumer(self) -> None:
+        selected = self.home / "selected-codex"
+        selected.touch()
+        on_path = self.bin / "codex"
+        on_path.touch()
+        on_path.chmod(0o700)
+        current = self.inventory(codex=selected)
+        current["executables"]["codex"]["version"] = "codex-cli 0.160.1"
+        for consumers in ([], [{"name": "firm-tools codex-job-runner", "version": "0.160.1"}]):
+            with self.subTest(has_consumer=bool(consumers)):
+                current["consumers"] = consumers
+                runner = mock.Mock(return_value=completed("codex-cli 0.160.2"))
+                with mock.patch.object(drift, "inventory", return_value=current):
+                    report = drift.doctor(str(self.config), home=str(self.home), live_components=set(),
+                                          runner=runner)
+                self.assertEqual(report["checks"]["consumer_pins"]["ok"], not consumers)
+                self.assertEqual("Installed Codex versions disagree" in " ".join(report["needs_you"]),
+                                 bool(consumers))
+                version_calls = [call.args[0] for call in runner.call_args_list
+                                 if call.args[0][-1:] == ["--version"]]
+                self.assertEqual(version_calls, [[str(on_path), "--version"]] if consumers else [])
 
     def test_doctor_reports_a_launcher_record_failure_without_aborting(self) -> None:
         current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
@@ -326,7 +381,8 @@ class IsolatedDriftTests(unittest.TestCase):
                      mock.patch.object(drift, "_npm_version_for_executable", return_value="0.160.1"):
                     report = drift.doctor(str(self.config), home=str(self.home))
                 self.assertEqual(report["checks"]["consumer_pins"]["ok"], matches)
-                self.assertEqual(any("update that pin" in line for line in report["needs_you"]), not matches)
+                self.assertEqual(any("requires a stable Codex version" in line for line in report["needs_you"]),
+                                 not matches)
                 self.assertEqual(report["consumers"][0]["version"], pin)
 
     def test_prefixed_consumer_still_blocks_an_update(self) -> None:
@@ -580,7 +636,7 @@ class IsolatedDriftTests(unittest.TestCase):
 
     def test_passing_gemma_check_records_ollama_inventory(self) -> None:
         old, current = self.inventory(), self.inventory()
-        current["ollama"] = {"version": "1", "model_present": True}
+        current["ollama"] = {"version": "1", "configured_digest": "abc", "model_present": True}
         drift._write_baseline(str(self.home), old)
         with mock.patch.object(drift, "inventory", return_value=current), \
              mock.patch.object(drift, "run_gemma_check", return_value={"ok": True}) as gemma:
@@ -594,7 +650,7 @@ class IsolatedDriftTests(unittest.TestCase):
 
     def test_failed_gemma_check_preserves_model_baseline(self) -> None:
         old, current = self.inventory(), self.inventory()
-        current["ollama"] = {"version": "1", "model_present": True}
+        current["ollama"] = {"version": "1", "configured_digest": "abc", "model_present": True}
         # A passing CLI check forces a baseline merge despite Gemma's failure.
         current["executables"]["claude"]["sha256"] = "new"
         drift._write_baseline(str(self.home), old)
@@ -725,6 +781,32 @@ class IsolatedDriftTests(unittest.TestCase):
                     self.assertNotIn("ollama", report["local_blocking_changed"])
                     if field == "path":
                         self.assertTrue(any("Ollama" in line for line in report["attention"]))
+
+    def test_unpinned_model_and_runtime_changes_are_recorded_without_a_hold(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        baseline["ollama"] = {"path": "/ollama", "client_version": "1", "version": "1",
+                              "running": True, "configured_digest": "a" * 64, "model_present": True}
+        current = {**baseline, "ollama": {**baseline["ollama"], "configured_digest": None,
+                                         "model_present": "unknown",
+                                         "installed_model_digests": ["b" * 64]}}
+        drift._write_baseline(str(self.home), baseline)
+        with mock.patch.object(drift, "inventory", return_value=current):
+            unpinned = drift.quick_check(str(self.config), home=str(self.home), force_refresh=True)
+            self.assertEqual(unpinned["local_blocking_changed"], [])
+            self.assertEqual(unpinned["attention"], [])
+            self.assertEqual(drift._read_baseline(str(self.home))["ollama"], current["ollama"])
+
+            current["ollama"].update(version="2", client_version="2",
+                                     installed_model_digests=["c" * 64])
+            report = drift.quick_check(str(self.config), home=str(self.home), force_refresh=True)
+            self.assertEqual(report["changed"], ["ollama", "ollama_models"])
+            self.assertEqual(report["local_blocking_changed"], [])
+            self.assertEqual(report["attention"], [])
+            self.assertEqual(drift._read_baseline(str(self.home))["ollama"], current["ollama"])
+        audit = Path(drift.paths(str(self.home))["audit"]).read_text(encoding="utf-8").splitlines()
+        last = json.loads(audit[-1])
+        self.assertEqual(last["action"], "local_model_changed")
+        self.assertEqual(last["model"]["installed_model_digests"], ["c" * 64])
 
     def test_machine_without_ollama_is_not_held(self) -> None:
         baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
@@ -1791,6 +1873,24 @@ class IsolatedDriftTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self, *args): return False
         with mock.patch("agent_bridge.drift.urllib.request.urlopen", side_effect=[Reply({"version": "1"}), Reply({"models": [{"digest": "sha256:no"}, {"digest": "sha256:yes"}]})]): self.assertTrue(drift._ollama({"gemma_model_digest": "yes"})["model_present"])
+
+        a, b = "a" * 64, "b" * 64
+        with mock.patch("agent_bridge.drift.urllib.request.urlopen", return_value=Reply({"version": "1"})), \
+             mock.patch.object(drift, "_local_ollama_models", return_value=[
+                 {"digest": b}, {"digest": f"sha256:{a}"}, {"digest": a}, {"digest": "invalid"}]):
+            self.assertEqual(drift._ollama({})["installed_model_digests"], [a, b])
+
+    def test_unpinned_model_inventory_uses_loopback_without_redirects(self) -> None:
+        with mock.patch("http.client.HTTPConnection") as connection:
+            with self.assertRaises(ValueError):
+                drift._local_ollama_models("http://example.invalid:11434")
+            connection.assert_not_called()
+            response = connection.return_value.getresponse.return_value
+            response.status = 302
+            self.assertIsNone(drift._local_ollama_models("http://localhost:11434"))
+            connection.assert_called_once_with("127.0.0.1", 11434, timeout=2)
+            connection.return_value.request.assert_called_once_with("GET", "/api/tags")
+            response.read.assert_not_called()
 
     def test_update_never_escalates(self) -> None:
         self.assertNotIn("su" + "do", Path(drift.__file__).read_text())

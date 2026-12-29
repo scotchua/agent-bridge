@@ -186,8 +186,9 @@ def params_refusal(params: dict[str, Any], task: str = "summarize") -> str | Non
 
 
 def invoke(payload: dict[str, Any], *, delegate: str, python: str,
-           receipt_root: str, receipt_validator: str, model_digest: str,
+           receipt_root: str, receipt_validator: str,
            delegate_sha256: str, validator_sha256: str,
+           model_digest: str | None = None,
            timeout: float = 600.0, thinking: str | None = None) -> dict[str, Any]:
     """Invoke the certified delegate and validate each attempt's exact receipt."""
     task = payload.get("task_type")
@@ -213,8 +214,9 @@ def invoke(payload: dict[str, Any], *, delegate: str, python: str,
         raise ValueError("timeout_invalid")
     if thinking not in (None, "low", "medium", "high"):
         raise ValueError("thinking_invalid")
-    for name, digest in (("model_digest", model_digest),
-                         ("delegate_sha256", delegate_sha256),
+    if model_digest is not None and not _hex64(model_digest):
+        raise ValueError("model_digest_invalid")
+    for name, digest in (("delegate_sha256", delegate_sha256),
                          ("validator_sha256", validator_sha256)):
         if not _hex64(digest):
             raise ValueError(f"{name}_invalid")
@@ -243,6 +245,8 @@ def invoke(payload: dict[str, Any], *, delegate: str, python: str,
                     thinking=thinking)
                 if call["output"]["text"].strip():
                     return call
+                if model_digest is None:
+                    model_digest = call["model_digest"]
                 if attempt == 1:
                     raise GemmaRefusal("summary_empty_output")
         if task == "classify":
@@ -385,7 +389,7 @@ def _delegate_receipt_refusal(raw: bytes, *, invocation_id: str, task: str,
 
 def _invoke_validated(text: str, job_id: str, delegate_path: Path,
                       python_path: Path, receipt_root_path: Path,
-                      model_digest: str, timeout: float, validator: Any,
+                      model_digest: str | None, timeout: float, validator: Any,
                       task: str = "summarize",
                       capture_timeout: float | None = None,
                       thinking: str | None = None) -> dict[str, Any]:
@@ -484,7 +488,8 @@ def _invoke_validated(text: str, job_id: str, delegate_path: Path,
         raise GemmaReceiptError("receipt_task_mismatch")
     if record.get("result_status") != "success":
         raise GemmaReceiptError("receipt_not_success")
-    if record.get("model_digest") != model_digest:
+    receipt_digest = record.get("model_digest")
+    if not _hex64(receipt_digest) or (model_digest is not None and receipt_digest != model_digest):
         raise GemmaReceiptError("receipt_model_digest_mismatch")
     if record.get("output_hash_kind") != "stdout":
         raise GemmaReceiptError("receipt_output_hash_kind_invalid")
@@ -505,7 +510,7 @@ def _invoke_validated(text: str, job_id: str, delegate_path: Path,
                    if task == "summarize" else {"task": task, "text": output_text}),
         "provider": "gemma_certified",
         "task": task,
-        "model_digest": record["model_digest"],
+        "model_digest": receipt_digest,
         "invocation_id": invocation_id,
         "input_sha256": record["input_sha256"],
         "output_sha256": record["output_sha256"],
@@ -594,13 +599,13 @@ def _extract_records(output: str, text: str, position: int) -> list[dict[str, An
 
 
 def _extract(text: str, documents: Any, job_id: str, delegate: Path, python: Path,
-             receipt_root: Path, model_digest: str, timeout: float, validator: Any,
+             receipt_root: Path, model_digest: str | None, timeout: float, validator: Any,
              thinking: str | None = None) -> dict[str, Any]:
     """Process explicit documents; retry an unusable draft once within the batch deadline."""
     valid_documents = _document_params(documents)
     deadline = time.monotonic() + timeout
     output_documents = []
-    batch_model_digest: str | None = None
+    batch_model_digest = model_digest
     for position, document in enumerate(valid_documents):
         for attempt in range(2):
             # min(): float rounding of (now + timeout) - now can exceed timeout.
@@ -610,12 +615,14 @@ def _extract(text: str, documents: Any, job_id: str, delegate: Path, python: Pat
             try:
                 # Keep the certified options and exact source bytes on retry.
                 call = _invoke_validated(document["text"], f"{job_id}:{position}", delegate,
-                                         python, receipt_root, model_digest, timeout, validator,
+                                         python, receipt_root, batch_model_digest, timeout, validator,
                                          "extract", capture_timeout=remaining, thinking=thinking)
             except (GemmaRefusal, GemmaReceiptError, ValueError) as exc:
                 # Receipt, certification and execution failures are final.
                 raise GemmaRefusal(
                     f"extract_document_{position}_failed:{_failure_reason(exc)}") from exc
+            if batch_model_digest is None:
+                batch_model_digest = call["model_digest"]
             try:
                 records = _extract_records(call["output"]["text"], document["text"], position)
                 break
@@ -623,12 +630,6 @@ def _extract(text: str, documents: Any, job_id: str, delegate: Path, python: Pat
                 if attempt == 1:
                     raise
         status = "no_record" if not records else "ok" if len(records) == 1 else "multiple_records"
-        if call["model_digest"] != model_digest:
-            raise GemmaRefusal(f"extract_document_{position}_failed:receipt_model_digest_mismatch")
-        if batch_model_digest is None:
-            batch_model_digest = call["model_digest"]
-        elif call["model_digest"] != batch_model_digest:
-            raise GemmaRefusal(f"extract_document_{position}_failed:receipt_model_digest_mismatch")
         output_documents.append({"position": position, "id": document["id"],
                                  "sha256": hashlib.sha256(document["text"].encode()).hexdigest(),
                                  "record_status": status, "records": records,
@@ -642,7 +643,7 @@ def _extract(text: str, documents: Any, job_id: str, delegate: Path, python: Pat
 
 
 def _classify(text: str, job_id: str, delegate: Path, python: Path, receipt_root: Path,
-              model_digest: str, timeout: float, validator: Any,
+              model_digest: str | None, timeout: float, validator: Any,
               thinking: str | None = None) -> dict[str, Any]:
     try:
         call = _invoke_validated(text, job_id, delegate, python, receipt_root, model_digest,
@@ -684,7 +685,7 @@ def _triage_input_ids(text: str) -> set[str]:
 
 
 def _log_triage(text: str, job_id: str, delegate: Path, python: Path, receipt_root: Path,
-                model_digest: str, timeout: float, validator: Any,
+                model_digest: str | None, timeout: float, validator: Any,
                 thinking: str | None = None) -> dict[str, Any]:
     ids = _triage_input_ids(text)
     call = _invoke_validated(text, job_id, delegate, python, receipt_root, model_digest,
@@ -729,7 +730,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--receipt-validator", required=True)
     parser.add_argument("--delegate-sha256", required=True)
     parser.add_argument("--validator-sha256", required=True)
-    parser.add_argument("--model-digest", required=True)
+    parser.add_argument("--model-digest")
     parser.add_argument("--timeout", type=float, default=600.0)
     parser.add_argument("--thinking", choices=("low", "medium", "high"))
     args = parser.parse_args(argv)

@@ -51,8 +51,7 @@ class GemmaPinSource:
                       "client_data_health_command", "client_data_health_path",
                       "client_data_health_timeout_seconds", "client_data_health_record")
     PIN_FLAGS = {"gemma_delegate_sha256": "--delegate-sha256",
-                 "gemma_receipt_validator_sha256": "--validator-sha256",
-                 "gemma_model_digest": "--model-digest"}
+                 "gemma_receipt_validator_sha256": "--validator-sha256"}
 
     def __init__(self, cfg: Any, config_path: str | Path):
         self.config_path = Path(config_path).expanduser().absolute()
@@ -119,6 +118,11 @@ class RefreshingGemmaBackend(SubprocessBackend):
         command = list(self.command)
         for field, flag in self.pins.PIN_FLAGS.items():
             command[command.index(flag) + 1] = str(getattr(cfg, field))
+        if "--model-digest" in command:
+            index = command.index("--model-digest")
+            del command[index:index + 2]
+        if cfg.gemma_model_digest is not None:
+            command += ["--model-digest", cfg.gemma_model_digest]
         child = SubprocessBackend(command, capture_limit_bytes=self.capture_limit_bytes,
                                   bridge_child=self.bridge_child)
         # Share the active process registry so inherited cancel() still kills
@@ -179,8 +183,7 @@ def build_backend_and_caps(cfg: Any, queue_root: str) -> "tuple[Backend, QueueCa
         raise BackendSelectionError("gemma_certified_platform_unsupported")
     required = ("gemma_delegate_executable", "gemma_python_executable",
                "gemma_receipt_root", "gemma_receipt_validator_executable",
-               "gemma_delegate_sha256", "gemma_receipt_validator_sha256",
-               "gemma_model_digest")
+               "gemma_delegate_sha256", "gemma_receipt_validator_sha256")
     missing = [field for field in required if getattr(cfg, field, None) is None]
     if missing:
         raise BackendSelectionError("gemma_certified_configuration_incomplete")
@@ -192,8 +195,10 @@ def build_backend_and_caps(cfg: Any, queue_root: str) -> "tuple[Backend, QueueCa
               "--receipt-validator", str(cfg.gemma_receipt_validator_executable),
               "--delegate-sha256", str(cfg.gemma_delegate_sha256),
               "--validator-sha256", str(cfg.gemma_receipt_validator_sha256),
-              "--model-digest", str(cfg.gemma_model_digest),
               "--timeout", str(timeout)]
+    model_digest = getattr(cfg, "gemma_model_digest", None)
+    if model_digest is not None:
+        command += ["--model-digest", model_digest]
     thinking = getattr(cfg, "local_model_thinking", None)
     if thinking is not None:
         command += ["--thinking", str(thinking)]

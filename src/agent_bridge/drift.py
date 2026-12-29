@@ -72,6 +72,8 @@ CLAUDE_FLAGS = (
 DEFAULT_QUARANTINE_HOURS = 72.0
 _VERSION_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?$")
 TRACKED_PEERS = ("claude", "codex", "gemini")
+OLLAMA_PIN_FIELDS = ("configured_digest", "model_present")
+OLLAMA_MODELS_FIELD = "installed_model_digests"
 
 
 def _home(home: str | None = None) -> str:
@@ -439,6 +441,24 @@ def _normal_digest(value: Any) -> str | None:
     return value if value else None
 
 
+def _local_ollama_models(endpoint: str) -> Any:
+    from http.client import HTTPConnection
+    from urllib.parse import urlsplit
+
+    from .local_worker import validate_endpoint
+
+    target = urlsplit(validate_endpoint(endpoint))
+    connection = HTTPConnection(target.hostname, target.port, timeout=2)
+    try:
+        connection.request("GET", "/api/tags")
+        response = connection.getresponse()
+        if response.status == 200:
+            return json.loads(response.read()).get("models")
+    finally:
+        connection.close()
+    return None
+
+
 def _ollama(raw: dict[str, Any], runner: Any | None = None) -> dict[str, Any]:
     executable = shutil.which("ollama")
     endpoint = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
@@ -457,17 +477,40 @@ def _ollama(raw: dict[str, Any], runner: Any | None = None) -> dict[str, Any]:
     except Exception:
         pass
     configured = _normal_digest(raw.get("gemma_model_digest"))
-    if not configured:
+    if not configured and not answer["running"]:
         return answer
     try:
-        with urllib.request.urlopen(endpoint + "/api/tags", timeout=2) as reply:
-            models = json.loads(reply.read().decode("utf-8")).get("models", [])
+        if configured:
+            with urllib.request.urlopen(endpoint + "/api/tags", timeout=2) as reply:
+                models = json.loads(reply.read().decode("utf-8")).get("models", [])
+        else:
+            models = _local_ollama_models(endpoint)
         if isinstance(models, list):
             digests = {_normal_digest(item.get("digest")) for item in models if isinstance(item, dict)}
-            answer["model_present"] = configured in digests
+            if configured:
+                answer["model_present"] = configured in digests
+            else:
+                answer[OLLAMA_MODELS_FIELD] = sorted(
+                    digest for digest in digests if digest and re.fullmatch(r"[a-f0-9]{64}", digest))
     except Exception:
         pass
     return answer
+
+
+def _merge_ollama(old: dict[str, Any], current: dict[str, Any], *,
+                  model_qualified: bool = False) -> dict[str, Any]:
+    merged = dict(current)
+    if current.get("configured_digest"):
+        if not model_qualified:
+            for field in OLLAMA_PIN_FIELDS:
+                if field in old:
+                    merged[field] = old[field]
+                else:
+                    merged.pop(field, None)
+    elif OLLAMA_MODELS_FIELD in old:
+        # A failed tags probe leaves the last observed inventory in place.
+        merged.setdefault(OLLAMA_MODELS_FIELD, old[OLLAMA_MODELS_FIELD])
+    return merged
 
 
 def _hook_state(home: str) -> dict[str, Any]:
@@ -615,11 +658,17 @@ def changes(current: dict[str, Any], baseline: dict[str, Any] | None) -> list[st
             continue
         if not _same_executable(current["executables"].get(name), baseline.get("executables", {}).get(name)): answer.append(name)
     old_ollama, new_ollama = baseline.get("ollama") or {}, current.get("ollama") or {}
-    model_fields = ("configured_digest", "model_present")
-    if (new_ollama.get("configured_digest") != old_ollama.get("configured_digest") or
+    model_fields = (*OLLAMA_PIN_FIELDS, OLLAMA_MODELS_FIELD)
+    if new_ollama.get("configured_digest") and (
+            new_ollama.get("configured_digest") != old_ollama.get("configured_digest") or
             (new_ollama.get("model_present") != "unknown" and
              new_ollama.get("model_present") != old_ollama.get("model_present"))):
         answer.append("gemma_model")
+    if not new_ollama.get("configured_digest") and (
+            old_ollama.get("configured_digest") or
+            (OLLAMA_MODELS_FIELD in new_ollama and
+             new_ollama[OLLAMA_MODELS_FIELD] != old_ollama.get(OLLAMA_MODELS_FIELD))):
+        answer.append("ollama_models")
     if any(new_ollama.get(k) != old_ollama.get(k) for k in set(new_ollama) | set(old_ollama) if k not in model_fields):
         answer.append("ollama")
     for name in ("delegate", "validator"):
@@ -733,13 +782,9 @@ def _merge_good_baseline(old: dict[str, Any] | None, current: dict[str, Any], pa
         if name in passed or _same_executable(entry, old.get("executables", {}).get(name)):
             merged.setdefault("executables", {})[name] = entry
     allowed = live_components
-    merged["ollama"] = dict(current["ollama"])
-    if "gemma" not in passed or (allowed is not None and "gemma_model" not in allowed):
-        for field in ("configured_digest", "model_present"):
-            if field in old.get("ollama", {}):
-                merged["ollama"][field] = old["ollama"][field]
-            else:
-                merged["ollama"].pop(field, None)
+    merged["ollama"] = _merge_ollama(
+        old.get("ollama") or {}, current["ollama"],
+        model_qualified="gemma" in passed and (allowed is None or "gemma_model" in allowed))
     for name in ("delegate", "validator"):
         component = "gemma_" + name
         if (("gemma" in passed and (allowed is None or component in allowed))
@@ -1284,7 +1329,18 @@ def _consumer_pins(home: str) -> list[dict[str, str]]:
         except OSError:
             continue
         if match:
-            answer.append({"name": "firm-tools codex-job-runner", "version": match.group(1),
+            pin = match.group(1)
+            promotion = source.parent / "upgrade" / "promotion.py"
+            try:
+                declared = re.search(
+                    r"(?m)^[ \t]*MIN_CODEX_VERSION[ \t]*=[ \t]*"
+                    r"\(\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s*,?\s*\)[ \t]*(?:#.*)?$",
+                    promotion.read_text(encoding="utf-8"),
+                )
+            except (OSError, UnicodeError):
+                declared = None
+            floor = ".".join(declared.groups()) if declared else pin
+            answer.append({"name": "firm-tools codex-job-runner", "version": pin, "floor": floor,
                            "source": "platform/firm-claude-plugins", "path": str(source)})
     return answer
 
@@ -1395,7 +1451,7 @@ def run_gemma_check(config_path: str, *, home: str | None = None) -> dict[str, A
         except OSError as exc:
             return {"ok": False, "reason": "diagnostic_receipt_store_unavailable", "errno": exc.errno}
         evidence["receipt_directory"] = receipts
-        result = gemma_child.invoke({"job_id": "drift-synthetic", "task_type": "summarize", "input": GEMMA_CHECK_TEXT, "params": {"instruction": ""}}, delegate=str(cfg.gemma_delegate_executable), python=str(cfg.gemma_python_executable), receipt_root=receipts, receipt_validator=str(cfg.gemma_receipt_validator_executable), model_digest=str(cfg.gemma_model_digest), delegate_sha256=delegate_hash, validator_sha256=validator_hash, timeout=cfg.gemma_timeout_seconds, thinking=cfg.local_model_thinking)
+        result = gemma_child.invoke({"job_id": "drift-synthetic", "task_type": "summarize", "input": GEMMA_CHECK_TEXT, "params": {"instruction": ""}}, delegate=str(cfg.gemma_delegate_executable), python=str(cfg.gemma_python_executable), receipt_root=receipts, receipt_validator=str(cfg.gemma_receipt_validator_executable), model_digest=cfg.gemma_model_digest, delegate_sha256=delegate_hash, validator_sha256=validator_hash, timeout=cfg.gemma_timeout_seconds, thinking=cfg.local_model_thinking)
         return {"ok": True, "receipt_id": result.get("invocation_id"), **evidence}
     except Exception as exc:
         return {"ok": False, "reason": str(exc) or type(exc).__name__, **evidence}
@@ -1410,7 +1466,7 @@ def _audit(home: str, **entry: Any) -> None:
 
 def _log_local_model_change(home: str, baseline: dict[str, Any] | None, current: dict[str, Any]) -> None:
     """Record each local model change once. Logging never affects the work."""
-    fields = ("configured_digest", "model_present")
+    fields = (*OLLAMA_PIN_FIELDS, OLLAMA_MODELS_FIELD)
     new = {key: (current.get("ollama") or {}).get(key) for key in fields}
     old = {key: ((baseline or {}).get("ollama") or {}).get(key) for key in fields}
     try:
@@ -1428,7 +1484,8 @@ def _log_local_model_change(home: str, baseline: dict[str, Any] | None, current:
                         if isinstance(row, dict) and row.get("action") == "local_model_changed":
                             last = row
             seen = last.get("model") if last is not None and last.get("previous") == old else None
-            if isinstance(seen, dict) and seen.get("configured_digest") == new["configured_digest"]:
+            if (isinstance(seen, dict) and seen.get("configured_digest") == new["configured_digest"]
+                    and seen.get(OLLAMA_MODELS_FIELD) == new[OLLAMA_MODELS_FIELD]):
                 # Ollama stopping or starting again is not another change.
                 pair = (seen.get("model_present"), new["model_present"])
                 if pair[0] == pair[1] or pair[1] == "unknown" or pair == ("unknown", True):
@@ -1504,17 +1561,8 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
         # otherwise reuse a prior staged qualification.
         checked["codex"] = {"ok": False, "reason": "model_check_failed"}
         checked["codex_default"] = {"ok": False, "reason": "model_check_failed"}
-    installed = _npm_version_for_executable(current["executables"]["codex"].get("path"), runner)
-    consumers = current.get("consumers", [])
-    if installed is None:
-        checked["consumer_pins"] = {"ok": None, "status": "unknown",
-                                    "reason": "installed_version_unknown", "consumers": consumers}
-    else:
-        mismatches = [consumer for consumer in consumers if _consumer_version(consumer.get("version")) != installed]
-        checked["consumer_pins"] = {"ok": not mismatches, "status": "ok" if not mismatches else "needs_you",
-                                    "installed": installed, "consumers": consumers}
-        for consumer in mismatches:
-            needs.append(_consumer_message(str(consumer.get("version")), installed))
+    checked["consumer_pins"], version_needs = _codex_version_monitor(current, runner)
+    needs.extend(version_needs)
     for name in sorted(to_check):
         if name == "codex" and (checked["codex_models"].get("ok") is False or checked["codex_models"].get("status") == "pending"):
             checked[name] = {"ok": None, "reason": "model_check_pending"} if checked["codex_models"].get("status") == "pending" else {"ok": False, "reason": "model_check_failed"}
@@ -1560,7 +1608,10 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     metadata_refreshed = baseline is not None and any(
         name not in changed and current["executables"].get(name) != baseline.get("executables", {}).get(name)
         for name in ("claude", "codex"))
-    if (baseline is None or passed or metadata_refreshed or "ollama" in changed) and not _unavailable_versions(current):
+    if "ollama_models" in changed:
+        _log_local_model_change(home, baseline, current)
+    if (baseline is None or passed or metadata_refreshed
+            or {"ollama", "ollama_models"} & set(changed)) and not _unavailable_versions(current):
         _write_baseline(home, _merge_good_baseline(baseline, current, passed,
                                                     live_components=selected_live))
     # A foreground doctor is the explicit resolution action.  Do not leave a
@@ -1743,20 +1794,21 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
     # fails at the worker with its own error instead of waiting here.
     ollama = current.get("ollama", {})
     updates = []
+    if "ollama_models" in names:
+        _log_local_model_change(home, baseline, current)
+        updates.append("Ollama model inventory changed.")
     if baseline is not None and "ollama" in names:
         if (baseline.get("ollama") or {}).get("path") and not ollama.get("path"):
             attention.append("Ollama is no longer on PATH. Restore it to run local jobs.")
         updates.append("Ollama runtime identity changed; local work can continue if the runtime is available.")
-        # Preserve the certified model identity until its own check passes.
-        if ollama.get("path") and ollama.get("client_version") and ollama.get("running"):
-            updated = json.loads(json.dumps(baseline))
-            previous = updated.get("ollama") or {}
-            updated["ollama"] = {**previous, **{k: v for k, v in ollama.items()
-                                               if k not in ("configured_digest", "model_present")}}
-            try:
-                _write_baseline(home, updated)
-            except OSError:
-                attention.append("Could not record the Ollama runtime identity in the drift baseline.")
+    if baseline is not None and ("ollama_models" in names or (
+            "ollama" in names and ollama.get("path") and ollama.get("client_version")
+            and ollama.get("running"))):
+        updated = {**baseline, "ollama": _merge_ollama(baseline.get("ollama") or {}, ollama)}
+        try:
+            _write_baseline(home, updated)
+        except OSError:
+            attention.append("Could not record the Ollama runtime identity in the drift baseline.")
     result = {"ok": not names, "changed": sorted(set(names)), "moved": _moved(current, baseline),
               "blocking_changed": blocking, "blocking_reasons": blocking_reasons,
               "local_blocking_changed": local_blocking, "inventory": current,
@@ -2223,6 +2275,54 @@ def _consumer_message(pin: str, candidate: str) -> str:
 def _consumer_version(value: Any) -> Any:
     # The consumer pins CLI --version output; npm reports the package version.
     return value.strip().removeprefix("codex-cli ").strip() if isinstance(value, str) else value
+
+
+def _stable_codex_version(value: str) -> tuple[int, ...] | None:
+    match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value)
+    return tuple(map(int, match.groups())) if match else None
+
+
+def _codex_version_monitor(current: dict[str, Any], runner: Any) -> tuple[dict[str, Any], list[str]]:
+    consumers = current.get("consumers", [])
+    codex = current["executables"]["codex"]
+    executable = codex.get("path")
+    reported = codex.get("version") if executable else None
+    npm_version = _npm_version_for_executable(executable, runner) if consumers else None
+    installed = _consumer_version(reported or npm_version)
+    if not installed:
+        return {"ok": None, "status": "unknown", "reason": "installed_version_unknown",
+                "consumers": consumers}, []
+    if not consumers:
+        return {"ok": True, "status": "ok", "installed": installed, "consumers": consumers}, []
+
+    needs = []
+    copies_disagree = bool(npm_version and npm_version != installed)
+    if not copies_disagree and executable and os.path.isfile(executable):
+        seen_paths = {os.path.realpath(executable)}
+        for directory in os.get_exec_path():
+            other = shutil.which("codex", path=directory)
+            if not other:
+                continue
+            resolved = os.path.realpath(other)
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            other_version = _consumer_version(_version(other, runner))
+            if other_version and other_version != installed:
+                copies_disagree = True
+                break
+    if copies_disagree:
+        needs.append("Installed Codex versions disagree. Check which installation each launcher uses.")
+
+    installed_version = _stable_codex_version(installed)
+    for consumer in consumers:
+        floor = _consumer_version(consumer.get("floor", consumer["version"]))
+        floor_version = _stable_codex_version(floor)
+        if installed_version is None or floor_version is None or installed_version < floor_version:
+            needs.append(f"{consumer['name']} requires a stable Codex version at or above "
+                         f"{floor}. Installed Codex version is {installed}.")
+    return {"ok": not needs, "status": "needs_you" if needs else "ok",
+            "installed": installed, "consumers": consumers}, needs
 
 
 def _staging_checks(executable: str, *, bridge: Any | None, default_model: str | None,
