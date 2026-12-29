@@ -553,8 +553,8 @@ def _bytes(path: str) -> bytes | None:
         return None  # A file that is there but can't be opened is never taken for a missing one.
 
 
-def _backup(path: str, read: Callable[[str], bytes | None]) -> str | None:
-    original = read(path)
+def _backup(path: str, read: Callable[[str], bytes | None] | None = None) -> str | None:
+    original = (read or _bytes)(path)
     if original is None:
         return None
     backup = path + f".agent-bridge.{time.time_ns()}.bak"
