@@ -270,6 +270,9 @@ MCP over stdio, so a terminal run is for checking that it starts.
 
 ## When Claude, Codex or Ollama updates
 
+If you used easy setup, there is nothing to do. The bridge keeps working with the
+new version. The rest of this section is for manual setups.
+
 Run `python3 setup_bridge.py doctor` when you need to inspect an update. It is for a machine that
 already has the bridge installed with automatic delegation. On a machine with
 no install it reports a missing orchestration config and missing gate hooks,
@@ -651,8 +654,9 @@ a newly cleared continuation to recover.
   distinguish requested settings from observed information where available;
   unavailable information remains unknown. Shared guidance is not a guarantee
   that every host will enforce a model choice.
-- **CLI updates can invalidate verification.** Setup pins versions, and version
-  drift requires revalidation. A passing test is evidence for the configuration
+- **CLI updates can invalidate verification.** Easy setup keeps working when
+  Claude, Codex or Gemini updates, without a new live check. Manual setup pins
+  versions, and version drift requires revalidation. A passing test is evidence for the configuration
   tested, not every future CLI release.
 - **Stopping a local process does not prove a provider stopped processing.**
   Process-tree cleanup is best effort. An interrupted call can leave a

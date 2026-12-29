@@ -1,6 +1,7 @@
 """Bridge adapters for the Agent Room and Review Desk."""
 from pathlib import Path
 from .. import broker, config, health, setup_cmd, store
+from ..errors import ErrorCategory
 from .desk_rules import TOO_LONG
 
 
@@ -69,17 +70,14 @@ class DeskAdapter:
             return {'state': 'not_allowed', 'detail': 'Agent Bridge is set not to share your own work with this tool.',
                     'next_step': _SETUP + ' It asks what may be shared.'}
 
-        for path in (Path.home() / '.agent-bridge' / 'canary-results').glob('*.json'):
-            try:
-                setup_cmd.validate_promotion(cfg, store.read_json(str(path)), accept_short=True)
-            except (OSError, ValueError, KeyError, TypeError, RecursionError):
-                continue
-            break
-        else:
-            return {'state': 'not_checked', 'detail': 'Agent Bridge has not passed its live check with these settings.',
-                    'next_step': _SETUP + ' It ends with a short live check.'}
+        if not cfg.peer(self.target).get('executable'):
+            return {'state': 'not_set_up', 'detail': 'Agent Bridge is not set up on this computer yet.',
+                    'next_step': _SETUP}
 
         report = health.inspect_peer(cfg, self.target)
+        if report.get('preflight') == ErrorCategory.PREFLIGHT_VERSION_MISMATCH.value:
+            return {'state': 'updated', 'detail': 'This tool was updated, and your bridge settings allow only the earlier version.',
+                    'next_step': _SETUP + ' After that, updates work by themselves.'}
         if report.get('preflight') != 'ok':
             return self._failed()
         state = report.get('auth', {}).get('state')

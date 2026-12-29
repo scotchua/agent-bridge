@@ -25,7 +25,9 @@ Use **See what will be sent** to read the first request. The first time you
 send work from My work, the desk asks you to agree to send it to the named
 tools and shows their companies. The review needs the request and draft.
 The revision needs those and the notes. The item shows the text sent for
-each step. The tools need a passing Agent Bridge setup check.
+each step. The desk uses a tool when Agent Bridge is set up, you allow
+sharing with that tool, and it runs and is signed in. Updating Claude or
+Codex doesn't stop it.
 
 The desk can't tell if you typed client or private information. Check **Keep
 private** on an item, or mark all of **My work** private at the top of the

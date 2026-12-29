@@ -447,20 +447,22 @@ class LauncherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = active_in(tmp)
             candidate = os.path.join(tmp, "isolated.json")
+            # Its own home, so a Review Desk this person turned on adds no tool here.
+            env = {**os.environ, "HOME": tmp, "USERPROFILE": tmp}
             store.atomic_write_json(candidate, cfg.raw)
             requests = "\n".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": {}})
                                   for i, method in ((1, "initialize"), (2, "tools/list"))) + "\n"
             for caller, peer in (("codex", "claude"), ("claude", "codex")):
                 proc = subprocess.run([sys.executable, str(ROOT / "setup_bridge.py"), "serve-peer",
                                        "--caller", caller, "--config", candidate], input=requests,
-                                      capture_output=True, text=True, encoding="utf-8", cwd=tmp, timeout=15)
+                                      capture_output=True, text=True, encoding="utf-8", cwd=tmp, env=env, timeout=15)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 messages = [json.loads(line) for line in proc.stdout.splitlines()]
                 names = {t["name"] for m in messages if m.get("id") == 2 for t in m["result"]["tools"]}
                 self.assertEqual(names, {peer + "_" + verb for verb in ("start", "continue", "poll", "cancel", "read", "close")})
             proc = subprocess.run([sys.executable, str(ROOT / "setup_bridge.py"), "serve-local",
                                    "--endpoint", "http://127.0.0.1:11434", "--model", "synthetic-fixture"],
-                                  input=requests, capture_output=True, text=True, encoding="utf-8", cwd=tmp, timeout=15)
+                                  input=requests, capture_output=True, text=True, encoding="utf-8", cwd=tmp, env=env, timeout=15)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             messages = [json.loads(line) for line in proc.stdout.splitlines()]
             names = {t["name"] for m in messages if m.get("id") == 2 for t in m["result"]["tools"]}

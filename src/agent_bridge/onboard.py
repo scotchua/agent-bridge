@@ -378,7 +378,7 @@ def refuse_unmentioned_gemini(answers: dict[str, Any], active: config.Config) ->
 
 
 def stage(answers: dict[str, Any], candidate_path: str, root: str = config.REPO_ROOT,
-          *, home: str | None = None) -> dict[str, Any]:
+          *, home: str | None = None, follow_updates: bool = False) -> dict[str, Any]:
     if answers["privacy"]["mode"] == "custom" and any(
             "synthetic" not in labels for labels in answers["privacy"]["peers"].values()):
         raise ValueError("custom privacy excluding synthetic cannot complete the required full canaries; change the explicit choice before staging")
@@ -394,6 +394,9 @@ def stage(answers: dict[str, Any], candidate_path: str, root: str = config.REPO_
     overlay["peers"] = {**overlay.get("peers", {}),
                         **{peer: {**overlay.get("peers", {}).get(peer, {}), **_peer_pin(peer, active)}
                            for peer in chosen_peers(answers)}}
+    if follow_updates:
+        for peer in chosen_peers(answers):
+            overlay["peers"][peer]["follow_updates"] = True
     if "gemini" in answers:  # A no is written down too: the bridge itself turns Gemini away then.
         overlay["peers"].setdefault("gemini", {})["enabled"] = answers["gemini"]["enabled"]
     candidate = setup_cmd.write_candidate(candidate_path, overlay, active)
