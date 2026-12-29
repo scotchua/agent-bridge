@@ -219,6 +219,19 @@ class FirstRunTests(unittest.TestCase):
             pc.go()  # Goes on from the answers given before.
             self.assertEqual(sorted(operator_settings.client_derived_routes(pc.home, {})), routes)
 
+    def test_a_no_holds_at_once_over_an_older_setup_that_allowed_it(self):
+        for theirs in (None, {"allow_client_derived": True}):
+            pc = Computer(self)
+            path = operator_settings.settings_path(pc.home, {})
+            if theirs:
+                store.atomic_write_json(path, theirs)
+            with mock.patch.object(easy_setup, "live_check", side_effect=easy_setup.Stop("stopped")):
+                with self.assertRaises(easy_setup.Stop):
+                    pc.go("y", "")
+            found = operator_settings.resolve(pc.home, {}, legacy=[["peer"]])
+            self.assertEqual((found.routes, found.source), (frozenset(), operator_settings.SOURCE_OPERATOR))
+            self.assertEqual(store.read_json(path).get("allow_client_derived"), theirs and True)
+
     def test_a_refusal_says_how_to_turn_client_data_on(self):
         pc = Computer(self)
         pc.go()
@@ -901,6 +914,29 @@ class SecondRunTests(unittest.TestCase):
         with mock.patch.object(store, "file_lock", late), self.assertRaisesRegex(easy_setup.Stop, "left as it is"):
             self.pc.go("n", "y", "n")
         self.assertEqual(path.read_text(), theirs)
+
+    def test_other_things_in_the_settings_file_are_kept(self):
+        path = operator_settings.settings_path(self.pc.home, {})
+        mine = {"version": 1, "client_derived_routes": ["execution"], "note": "made-up"}
+        store.atomic_write_json(path, mine)
+        self.pc.go("n", "y", "y")
+        self.assertEqual(store.read_json(path), {**mine, "client_derived_routes": ["execution", "peer"]})
+        self.pc.go("n", "y", "n")
+        self.assertEqual(store.read_json(path), mine)
+
+    @unittest.skipIf(os.name == "nt", "mode bits")
+    def test_a_setting_that_stopped_being_trusted_meanwhile_is_not_replaced(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        mine = path.read_bytes()
+        real = onboard.apply
+
+        def late(*args, **kwargs):
+            path.chmod(0o620)
+            real(*args, **kwargs)
+
+        with mock.patch.object(onboard, "apply", late), self.assertRaisesRegex(ValueError, "changed while"):
+            self.pc.go("n", "y", "y")
+        self.assertEqual((path.read_bytes(), path.stat().st_mode & 0o777), (mine, 0o620))
 
     def test_a_setting_changed_meanwhile_is_not_replaced_by_the_answer(self):
         path = Path(operator_settings.settings_path(self.pc.home, {}))

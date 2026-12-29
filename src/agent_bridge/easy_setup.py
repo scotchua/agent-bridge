@@ -315,14 +315,15 @@ def client_data_answer(home: str, answers: dict[str, Any], before: bytes | None)
             raise Stop("The bridge can't trust the file that holds the client data setting, so nothing was "
                        f"changed. Ask Claude or Codex to check it, or answer no to client data: {path}")
         keep_private(os.path.dirname(path))
-    if routes - new:
-        content = operator_settings.render(new, operator_settings.existing_allow_client_derived(home))
+    # Where the file doesn't decide, an older setup's own setting still counts, so a no is written there too.
+    if routes - new or "peer" not in new and setting.source != operator_settings.SOURCE_OPERATOR:
         with store.file_lock(os.path.join(home, ".agent-bridge", "onboarding", "install.lock")):
             if client_file(home) != before:
                 raise Stop("The client data setting changed while setup was running, so it was left as it is. "
                            "Run this again.")
-            store.atomic_write_bytes(path, content)
-        print("Client data is off now.")
+            store.atomic_write_bytes(path, operator_settings.with_routes(new, home))
+        if "peer" in routes:
+            print("Client data is off now.")
         return False
     return new != routes
 

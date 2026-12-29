@@ -921,7 +921,7 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     ``keep_operator_settings`` leaves that file alone once it is there. The
     person may have changed it a moment ago.
     ``operator_settings_before`` is what it held when the person answered: any
-    other content now is theirs, and is not replaced.
+    other content now is theirs, and is not replaced. Nor is a file the bridge can't trust.
     """
     if os.path.realpath(root) != os.path.realpath(config.REPO_ROOT):
         raise ValueError("apply must use the checkout whose setup_bridge.py is running")
@@ -1155,16 +1155,17 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
             add(paths["delegation_receipt"], new_delegation_receipt_bytes)
 
     # The one switch for client-derived cloud routes. It replaces the three
-    # legacy keys, which new installs no longer write. A legacy
-    # allow_client_derived value the job runner owns is carried over as found.
+    # legacy keys, which new installs no longer write. Anything else in the
+    # file, such as the job runner's allow_client_derived, is kept as found.
     own_home = _same_directory(home, os.path.expanduser("~"))
     operator_environ = os.environ if own_home else {}
-    operator_bytes = operator_settings.render(
-        answers["client_derived_routes"],
-        operator_settings.existing_allow_client_derived(home, operator_environ))
+    operator_bytes = operator_settings.with_routes(answers["client_derived_routes"], home, operator_environ)
     if (originals[paths["operator_settings"]] != operator_bytes
             and not (keep_operator_settings and originals[paths["operator_settings"]] is not None)):
-        if operator_settings_before not in (False, originals[paths["operator_settings"]]):
+        if operator_settings_before is not False and (
+                operator_settings_before != originals[paths["operator_settings"]]
+                or operator_settings_before is not None
+                and operator_settings.resolve(home, operator_environ).fail_closed):
             raise ValueError("The client data setting changed while setup was running, so nothing was "
                              "changed now. Run this again.")
         updates[paths["operator_settings"]] = operator_bytes

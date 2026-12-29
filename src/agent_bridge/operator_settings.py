@@ -365,6 +365,14 @@ def render(routes: Iterable[str], allow_client_derived: Any = None) -> bytes:
     return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
+def with_routes(routes: Iterable[str], home: str | os.PathLike[str] | None = None,
+                environ: Mapping[str, str] | None = None) -> bytes:
+    """The file's bytes with these routes. Whatever else a trusted file holds is kept."""
+    document, _ = _read_document(settings_path(home, environ))
+    document = {**(document or {}), "version": SETTINGS_VERSION, "client_derived_routes": sorted(set(routes))}
+    return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
 def create(routes: Iterable[str], home: str | os.PathLike[str] | None = None,
            environ: Mapping[str, str] | None = None) -> str:
     """Create the file with owner-only permissions (mode 0600). Never replaces.
