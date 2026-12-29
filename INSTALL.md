@@ -278,9 +278,11 @@ verification fail for that peer.
 Substitute whichever peer is on the weaker plan. Doing nothing keeps both sides
 equal, which is the right default only if your plans really are equal.
 
-**Client-derived material is off by default.** Turn it on only if your
-provider agreements allow it. Three places are involved, and the same choice
-applies to Claude and Codex:
+**Client-derived material is off until you turn it on.** That is your call:
+once on, it goes to the companies you connected, through your own accounts. The
+easy setup asks about it in plain words and turns on `"peer"` only. In a manual
+setup three places are involved, and the same choice applies to every connected
+service:
 
 - **Questionnaire.** `onboard questionnaire` asks "Allow client-derived work to
   go to Claude and Codex through this bridge". The default is no.
@@ -302,8 +304,8 @@ applies to Claude and Codex:
   untrusted, unreadable or malformed turns the routes off. With no file, the
   routes stay off unless an older install still carries the key in its own
   configuration (`bin/agent-bridge-admin operator-settings migrate` folds that
-  into the file). On Windows a present file is treated as unsupported and
-  the routes stay off.
+  into the file). On Windows the file and its folder must be reachable only by
+  your account, SYSTEM and Administrators, or the routes stay off.
 
 Labels are still checked rather than content. Secrets and credentials stay
 refused whatever you choose. The local worker has its own conditions for

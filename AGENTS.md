@@ -54,7 +54,9 @@ Use the commands below as written.
 
 3. Tell them where setup is running, and to answer its questions there.
    Don't run setup inside this chat, answer its questions for them, sign in for
-   them, or ask for a password or code.
+   them, or ask for a password or code. One question is whether to share client
+   data. It is their decision: if they ask, say it would go to the companies they
+   connected, through their own accounts, and let them answer.
 4. If setup stops, ask what message it shows, and tell them to leave out any
    sign-in link or code. Help fix that, and open the same file again. It
    continues where it left off. If it says Agent Bridge is already set up another
@@ -65,6 +67,10 @@ Use the commands below as written.
    it in a new chat: "Ask Codex what 6 times 7 is" in Claude, or "Ask Claude
    what 6 times 7 is" in Codex. It is working when the other one's answer comes
    back.
+
+If they later want to change what may be shared, client data included, open setup
+again as in step 2. They answer no to keeping the earlier choice, then choose.
+Don't change that setting for them.
 
 Use [the manual setup](docs/SETUP-WITH-AN-AGENT.md) only if they ask to choose
 each setting themselves.

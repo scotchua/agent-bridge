@@ -217,14 +217,14 @@ def install_missing(peers: tuple[str, ...], ask: Callable[[str], str], run: Call
                        "then run this again.")
 
 
-def keep_private(codex_home: str) -> None:
+def keep_private(*folders: str) -> None:
     """The sign-in and the settings go here, so check first that only this person can read them."""
-    for folder in (config.load().state_root, codex_home):
+    for folder in folders:
         try:
             preflight.assert_folder_secure(folder)
         except BrokerError:
-            raise Stop("Other people who use this computer may be able to read this folder, so nothing was "
-                       "signed in. Ask whoever looks after this computer to make it readable only by you, "
+            raise Stop("Other people who use this computer may be able to read this folder, so setup "
+                       "stopped. Ask whoever looks after this computer to make it readable only by you, "
                        f"then run this again: {folder}") from None
 
 
@@ -260,22 +260,31 @@ def choices(home: str, record: dict[str, Any], gemini: bool | None,
     saved = onboard.validate_answers(record["answers"]) if record.get("answers") else None
     # Where Gemini isn't offered, a yes from before must not stay.
     third = ({"gemini": {"enabled": bool(gemini)}} if gemini is not None or "gemini" in (saved or {}) else {})
-    # Once set up, that file belongs to the person. What they chose there stays.
-    routes = sorted(operator_settings.client_derived_routes(home)) if record.get("settings") else []
+    # Once set up, that file belongs to the person. What they chose there stays until they answer again.
+    routes = (sorted(operator_settings.client_derived_routes(home)) if record.get("settings")
+              else saved["client_derived_routes"] if saved else [])
+    clients = "peer" in routes
     names = together([peer.title() for peer in onboard.chosen_peers(third)])
     # Adding Gemini shows work to one more company, so the whole question is asked again.
     if saved and not (gemini and "gemini" not in onboard.chosen_peers(saved)):
-        last = (f"{names} may share your own work" if saved["privacy"]["mode"] == "baseline"
-                else "the bridge refuses anything marked as your own work")
+        last = (f"{names} may share your own work, {'and' if clients else 'but not'} client data"
+                if saved["privacy"]["mode"] == "baseline" else "the bridge refuses anything marked as your own work"
+                + (", but not client data" if clients else " or client data"))
         if yes(f"\nYour choice last time: {last}. Keep that choice?", ask):
             return {**saved, "client_derived_routes": routes, **third}
     who = ("belong to three companies, Anthropic, OpenAI and Google. They can ask each other, so "
            "count every question as seen by all three" if gemini else
            "belong to two companies, Anthropic and OpenAI. When one asks the other, both see the question")
     share = yes(f"\n{names} {who}, and Codex may be able to read other files on this computer.\n"
-                "The bridge can't tell what is private, so never ask about client data or passwords.\n"
-                "May they share your own work? If not, the bridge refuses anything marked as your work, "
-                "but it goes by that mark, not by what the text says.", ask)
+                "The bridge can't spot passwords, so leave those out.\n"
+                "May they share your own work? If not, the bridge refuses anything marked as your work or "
+                "client data, but it goes by that mark, not by what the text says.", ask)
+    companies = "Anthropic, OpenAI and Google" if gemini else "Anthropic and OpenAI"
+    clients = share and yes(
+        f"\nMay they share client data too? It goes to {companies} through your own accounts.\n"
+        "Even then, the bridge refuses a client question when it finds an ID, account or phone number or an "
+        "email address in it.\nTo change this later, open setup again.", ask, clients)
+    routes = sorted({*routes, "peer"} if clients else {*routes} - {"peer"})
     desktop = (saved["targets"]["claude_desktop"] if saved
                else os.path.isdir(os.path.dirname(onboard._paths(home)["desktop_json"])))
     return onboard.validate_answers({
@@ -284,6 +293,26 @@ def choices(home: str, record: dict[str, Any], gemini: bool | None,
         "privacy": {"mode": "baseline" if share else "strict", "peers": {}},
         "local_ollama": {"enabled": False}, "automatic_delegation": {"enabled": False},
         "client_derived_routes": routes, **third})
+
+
+def client_data_answer(home: str, record: dict[str, Any], answers: dict[str, Any], before: str | None) -> bool:
+    """Whether a new answer about client data must be saved at the end. A no is saved at once."""
+    routes = operator_settings.client_derived_routes(home)
+    new = frozenset(answers["client_derived_routes"])
+    path = operator_settings.settings_path(home)
+    if new - routes:
+        keep_private(os.path.dirname(path))
+    if not record.get("settings"):
+        return True
+    if routes - new:
+        if operator_settings.read_text(home) != before:
+            raise Stop("The client data setting changed while setup was running, so it was left as it is. "
+                       "Run this again.")
+        store.atomic_write_bytes(path, operator_settings.render(
+            new, operator_settings.existing_allow_client_derived(home)))
+        print("Client data is off now.")
+        return False
+    return new != routes
 
 
 def live_check(candidate_path: str, results_path: str, already_on: bool,
@@ -360,9 +389,11 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     peers = onboard.chosen_peers({"gemini": {"enabled": bool(gemini)}})
     install_missing(peers, ask, run)
     codex_home = os.path.expanduser(str(config.load().peer("codex").get("codex_home", "~/.agent-bridge/codex-home")))
-    keep_private(codex_home)
+    keep_private(config.load().state_root, codex_home)
     sign_in(peers, codex_home, ask, run)
+    client_text = operator_settings.read_text(home)
     answers = choices(home, record, gemini, ask)
+    client_answer = client_data_answer(home, record, answers, client_text)
     if not already_on:
         record = {**record, "answers": answers}
         save_record(home, record)
@@ -376,7 +407,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     live_check(candidate_path, results_path, already_on, ask, run)
     planned = onboard.settings_bytes(setup_cmd.candidate_overlay(config.load_effective(candidate_path)))
     notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
-    if settings_now() != before:
+    if settings_now() != before or client_answer and operator_settings.read_text(home) != client_text:
         raise Stop("The bridge's settings changed while setup was running, so nothing was changed now. "
                    "Ask Claude or Codex to check Agent Bridge.")
     # Written first, with both fingerprints, so a window closed halfway can still be continued.
@@ -387,7 +418,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         with contextlib.redirect_stdout(io.StringIO()):  # its report is for the manual route
             onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home,
                           accept_short=True, earlier=earlier,
-                          keep_operator_settings=bool(record.get("settings")))
+                          keep_operator_settings=not client_answer)
     except Exception:
         if settings_now() == before:  # Else it could not all be undone, and running this again finishes it.
             save_record(home, record)

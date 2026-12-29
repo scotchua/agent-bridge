@@ -125,6 +125,45 @@ class _Refused(Exception):
         self.reason = reason
 
 
+def owner_only_on_windows(path: str) -> bool:
+    """True when only this account, SYSTEM and Administrators can reach ``path`` and its folder.
+
+    The folder is checked first: once nobody else can change it, nobody else
+    can swap the file between this check and its use. A link is refused.
+    """
+    from .platform import platform
+
+    observe = getattr(platform, "observe_owner_only_acl", None)
+    if observe is None:
+        return False
+    try:
+        return all(observe(target, allow_inherited=True)[0]
+                   for target in (os.path.dirname(os.path.abspath(path)), path))
+    except OSError:
+        return False
+
+
+def _read_trusted_windows(path: str) -> str | None:
+    """The same promise where there are no mode bits: absence is only ENOENT, any doubt refuses."""
+    from .platform import platform
+
+    try:
+        found = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise _Refused(REASON_UNREADABLE) from None
+    if not hasattr(platform, "observe_owner_only_acl"):
+        raise _Refused(REASON_UNSUPPORTED_PLATFORM)
+    if not stat.S_ISREG(found.st_mode) or not owner_only_on_windows(path):
+        raise _Refused(REASON_UNTRUSTED)
+    try:
+        with open(path, "rb") as source:
+            return source.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise _Refused(REASON_UNREADABLE) from None
+
+
 def _read_trusted(path: str, *, owner_only: bool = False) -> str | None:
     """The file's text, None when it is absent, or _Refused when it cannot be trusted.
 
@@ -133,14 +172,7 @@ def _read_trusted(path: str, *, owner_only: bool = False) -> str | None:
     is only what an open reports as ENOENT; every other failure refuses.
     """
     if not _HAS_SAFE_OPEN:
-        # Absence is still only ENOENT; a present file cannot be read safely.
-        try:
-            os.lstat(path)
-        except FileNotFoundError:
-            return None
-        except OSError:
-            raise _Refused(REASON_UNREADABLE) from None
-        raise _Refused(REASON_UNSUPPORTED_PLATFORM)
+        return _read_trusted_windows(path)
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         # The state folder itself must not be a symlink. Its ancestors may be

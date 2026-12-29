@@ -65,9 +65,10 @@ checkout, normally under `~/.agent-bridge/`.
 - **Would you like additional privacy restrictions?** Explain the baseline:
   public material, invented examples and the user's own non-client internal
   work may be sent to either provider. Client-derived material is refused
-  unless the operator turns on `client_derived_routes`, which is off by default
-  (the questionnaire asks, and the setup is described in
-  [INSTALL.md](../INSTALL.md#4b-decide-what-each-side-is-allowed-to-receive)).
+  unless the operator turns on `client_derived_routes`, which is off by default.
+  The questionnaire asks. Say that it goes to the companies they connected,
+  through their own accounts, and let them decide. The setup is described in
+  [INSTALL.md](../INSTALL.md#4b-decide-what-each-side-is-allowed-to-receive).
   Confidential material and secrets are never admitted through this bridge. Strict mode admits only public
   material and invented examples. Custom mode narrows each receiving peer
   separately. These are enforced label checks, not content inspection or a

@@ -219,9 +219,20 @@ Setup asks what may be sent to each receiving peer:
 | Strict | Public material and invented examples only. |
 | Custom | A narrower list for each peer; synthetic examples remain necessary for full setup verification. |
 
-Client-derived material is refused by default. An operator who wants Claude
-and Codex to have the same client-data access sets `client_derived_routes`
-(`peer` and/or `execution`) once, in `operator-settings.json` in the operator
+Setup also asks whether they may share client data. That is your call. If you
+say yes, client data in a question goes to the companies you connected
+(Anthropic, OpenAI and, if you added it, Google) through your own accounts. It
+stays off until you say yes, and an update never changes your answer. To change
+it, open setup again and answer no to keeping your earlier choice.
+
+A yes covers questions the assistants ask each other, and questions to them in
+Agent Room. It does not cover background building or a local model, which have
+their own settings. Even after a yes, a client question is refused when the
+bridge finds an ID, account or phone number or an email address in it, or when
+it asks for web research.
+
+In a manual setup, the setting is `client_derived_routes`
+(`peer` and/or `execution`), in `operator-settings.json` in the operator
 state home. The questionnaire key, the answers key, the file schema and its
 location are in [INSTALL.md](INSTALL.md#4b-decide-what-each-side-is-allowed-to-receive).
 Every part of the bridge reads that one file, and a file that is untrusted or

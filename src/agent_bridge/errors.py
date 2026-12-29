@@ -134,8 +134,13 @@ _HINTS: dict[ErrorCategory, str] = {
     ErrorCategory.INPUT_UNKNOWN_FIELD: "Request contained a field this tool does not accept.",
     ErrorCategory.INPUT_TOO_LARGE: "Request exceeded a configured size limit.",
     ErrorCategory.SOURCE_CLASSIFICATION_REFUSED: (
-        "This source_classification is refused in contract version 1. "
-        "Allowed values are internal, synthetic, public."
+        "Refused because of its label or what is in it. Do not relabel it to get it through. "
+        "Labels accepted from the start are internal, synthetic and public. Client data "
+        "(client_derived) is off until the person turns it on: open Agent Bridge setup again, "
+        "answer no to keeping the earlier choice, then yes to client data. That answer is theirs "
+        "to give. The plugin and setups made by hand use client_derived_routes instead (see INSTALL.md). "
+        "Even when it is on, client data is refused with web research, or when it holds an ID, "
+        "account or phone number or an email address."
     ),
     ErrorCategory.LOCAL_FIRST_REQUIRED: (
         "This prompt is at or above the read-gate threshold and local-first "
