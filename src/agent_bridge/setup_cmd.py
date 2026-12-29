@@ -224,6 +224,11 @@ def write_candidate(path: str, proposed_overlay: dict[str, Any],
         raise ValueError("candidate path must not be an active config path")
     current = active or config.load()
     raw = config.merge(current.raw, proposed_overlay)
+    for peer, spec in proposed_overlay.get("peers", {}).items():
+        # Easy setup lets versions change. That choice must not outlive it and
+        # quietly switch off a version pinned here.
+        if "allowed_versions" in spec and "follow_updates" not in spec:
+            raw["peers"][peer].pop("follow_updates", None)
     candidate = config.Config(raw, path)
     store.atomic_write_json(path, candidate.raw)
     return candidate

@@ -61,7 +61,7 @@ def _pin_codex(active: config.Config) -> dict[str, Any]:
     for path in candidates:
         version = setup_cmd.version_of(path)
         if version and setup_cmd.codex_signed_in(path, codex_home) is True:
-            return {"executable": path, "allowed_versions": [version]}
+            return {"executable": path, "allowed_versions": [version], "follow_updates": True}
     raise ValueError("Codex needs a durable installed CLI with a confirmed browser login before setup")
 
 

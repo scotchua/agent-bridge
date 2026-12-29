@@ -152,19 +152,8 @@ def resolve_executable(cfg: Config | None, peer: str) -> str | None:
     return discover_executable(peer)
 
 
-def check_peer(cfg: Config, peer: str, *, deadline: float | None = None) -> dict[str, Any]:
-    """Verify the peer executable exists and its version is in the allow-list."""
-    spec = cfg.peer(peer)
-    executable = resolve_executable(cfg, peer) or ""
-    if not executable or not os.path.isfile(executable) or not os.access(executable, os.X_OK):
-        raise BrokerError(ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING)
-    version = observed_version(
-        executable,
-        list(spec.get("version_argv") or ["--version"]),
-        extra_env=cfg.peer_extra_env(peer),
-        deadline=deadline,
-    )
-    allowed = list(spec.get("allowed_versions") or [])
+def _require_known_version(cfg: Config, peer: str, executable: str, version: str,
+                           allowed: list[str]) -> None:
     # Once a version has an identity record, its version pin is no longer
     # sufficient evidence for a different executable bearing the same string.
     from . import consultation_admission
@@ -185,12 +174,32 @@ def check_peer(cfg: Config, peer: str, *, deadline: float | None = None) -> dict
             raise BrokerError(ErrorCategory.PREFLIGHT_VERSION_MISMATCH)
     except (OSError, ValueError, RecursionError) as exc:
         raise BrokerError(ErrorCategory.PREFLIGHT_VERSION_MISMATCH) from exc
+
+
+def check_peer(cfg: Config, peer: str, *, deadline: float | None = None) -> dict[str, Any]:
+    """Verify the peer executable runs and its version is allowed, unless updates are followed."""
+    spec = cfg.peer(peer)
+    executable = resolve_executable(cfg, peer) or ""
+    if not executable or not os.path.isfile(executable) or not os.access(executable, os.X_OK):
+        raise BrokerError(ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING)
+    version = observed_version(
+        executable,
+        list(spec.get("version_argv") or ["--version"]),
+        extra_env=cfg.peer_extra_env(peer),
+        deadline=deadline,
+    )
+    allowed = list(spec.get("allowed_versions") or [])
+    # Easy setup records the version its live check used, but lets the person's
+    # tools update: a new version must never stop the bridge.
+    follows = spec.get("follow_updates") is True
+    if not follows:
+        _require_known_version(cfg, peer, executable, version, allowed)
     return {
         "executable": executable,
         "observed_version": version,
         "realpath": os.path.realpath(executable),
         "allowed_versions": allowed,
-        "version_pinned": bool(allowed),
+        "version_pinned": bool(allowed) and not follows,
     }
 
 

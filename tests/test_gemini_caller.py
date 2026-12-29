@@ -58,7 +58,9 @@ class GeminiToolSurfaceTests(unittest.TestCase):
         tools = mcp_server._build_peer_tools("claude", caller="gemini")
         self.assertEqual(set(tools["claude_start"]["inputSchema"]["properties"]["source_classification"]["enum"]), {"internal", "synthetic", "public"})
 
-    def test_server_initialize_and_tools_list(self) -> None:
+    # A Review Desk this person turned on must not change what is counted here.
+    @mock.patch("agent_bridge.chat.desk_store.desk_enabled", return_value=False)
+    def test_server_initialize_and_tools_list(self, _desk) -> None:
         cfg = mock.Mock()
         cfg.peer_allowed_classifications.return_value = ("internal", "synthetic")
         cfg.prompt_budget.side_effect = {"start": 80, "continue": 40}.get

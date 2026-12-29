@@ -16,7 +16,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from agent_bridge import config, mcp_server, packaged, packaged_setup, revision, store  # noqa: E402
+from agent_bridge import config, mcp_server, packaged, packaged_setup, preflight, revision, setup_cmd, store  # noqa: E402
 
 
 class PluginInstallTests(unittest.TestCase):
@@ -46,6 +46,16 @@ class PluginInstallTests(unittest.TestCase):
              mock.patch.object(config, "DEFAULT_CONFIG_PATH", self.defaults), \
              mock.patch.object(config, "REPO_ROOT", self.tmp.name):
             yield
+
+    def test_a_codex_update_does_not_stop_the_plugin(self) -> None:
+        with mock.patch.object(setup_cmd, "find_all", return_value=[sys.executable]), \
+             mock.patch.object(setup_cmd, "is_durable", return_value=True), \
+             mock.patch.object(setup_cmd, "version_of", return_value="1.0"), \
+             mock.patch.object(setup_cmd, "codex_signed_in", return_value=True):
+            pinned = packaged_setup._pin_codex(config.Config(self.base, self.defaults))
+        settings = config.Config(config.merge(self.base, {"peers": {"codex": pinned}}), self.defaults)
+        with mock.patch.object(preflight, "observed_version", return_value="2.0"):
+            self.assertEqual(preflight.check_peer(settings, "codex")["observed_version"], "2.0")
 
     def test_packaged_config_precedence_and_clone_isolation(self) -> None:
         clone_one = os.path.join(self.tmp.name, "one", "config")
