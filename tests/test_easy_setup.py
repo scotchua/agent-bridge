@@ -248,6 +248,25 @@ class FirstRunTests(unittest.TestCase):
         self.assertIn("[y/N]", "".join(question for question in pc.asked if "client data too" in question))
         self.assertEqual(operator_settings.client_derived_routes(pc.home, {}), frozenset())
 
+    def test_after_an_unfinished_run_enter_keeps_what_the_file_says_now(self):
+        for answer, first, later, left in (("n", None, ["peer"], ["peer"]), ("y", ["peer"], None, []),
+                                           ("y", None, None, [])):
+            pc = Computer(self)
+            path = operator_settings.settings_path(pc.home, {})
+            if first is not None:
+                store.atomic_write_json(path, {"version": 1, "client_derived_routes": first})
+            with mock.patch.object(easy_setup, "live_check", side_effect=easy_setup.Stop("stopped")):
+                with self.assertRaises(easy_setup.Stop):
+                    pc.go("y", answer)
+            if later is not None:
+                store.atomic_write_json(path, {"version": 1, "client_derived_routes": later})
+            elif os.path.exists(path):
+                os.unlink(path)
+            pc.asked.clear()
+            self.assertIn("Done.", pc.go("y"))
+            self.assertNotIn("last time", "".join(pc.asked))
+            self.assertEqual(sorted(operator_settings.client_derived_routes(pc.home, {})), left)
+
     def test_a_refusal_says_how_to_turn_client_data_on(self):
         pc = Computer(self)
         pc.go()
@@ -881,17 +900,44 @@ class SecondRunTests(unittest.TestCase):
                 self.assertEqual(path.read_text(), later)
                 self.assertIn("Done.", self.pc.go("n", "y", answer))
 
+    @unittest.skipIf(os.name == "nt", "permission bits")
+    def test_a_settings_file_opened_to_others_during_the_save_is_not_replaced(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        path.write_text(json.dumps({"version": 1, "client_derived_routes": []}))
+        before = path.read_text()
+        real = onboard._backup
+
+        def opened(name):
+            os.chmod(path, 0o666)
+            return real(name)
+
+        with mock.patch.object(onboard, "_backup", opened):
+            with self.assertRaisesRegex(ValueError, "left it alone"):
+                self.pc.go("n", "y", "y")
+        self.assertEqual((path.read_text(), stat.S_IMODE(path.stat().st_mode)), (before, 0o666))
+
+    def test_a_file_that_stops_being_usable_at_the_end_is_never_taken_for_a_no(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        real = onboard.apply
+
+        def damaged(*args, **kwargs):
+            real(*args, **kwargs)
+            path.write_text("{")
+
+        with mock.patch.object(onboard, "apply", damaged):
+            with self.assertRaisesRegex(easy_setup.Stop, "changed while setup was running"):
+                self.pc.go("n", "y", "n")
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes")
     def test_a_pipe_in_place_of_any_file_never_hangs_setup(self):
         path = operator_settings.settings_path(self.pc.home, {})
         real = onboard._backup
 
         def swapped(name):
-            result = real(name)
             if not stat.S_ISFIFO(os.lstat(path).st_mode):
                 os.unlink(path)
                 os.mkfifo(path, 0o600)
-            return result
+            return real(name)
 
         with mock.patch.object(onboard, "_backup", swapped):
             with self.assertRaisesRegex(ValueError, "not an ordinary file"):

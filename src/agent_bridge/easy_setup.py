@@ -264,15 +264,12 @@ def choices(home: str, record: dict[str, Any], gemini: bool | None,
     saved = onboard.validate_answers(record["answers"]) if record.get("answers") else None
     # Where Gemini isn't offered, a yes from before must not stay.
     third = ({"gemini": {"enabled": bool(gemini)}} if gemini is not None or "gemini" in (saved or {}) else {})
-    # Once set up, that file belongs to the person. What they chose there stays until they answer again.
-    # The first time, only an answer from an unfinished run counts, and other routes there are left alone.
-    setting = operator_settings.resolve(home)
-    routes = sorted(setting.routes)
-    clients = "peer" in (routes if record.get("settings") else saved["client_derived_routes"] if saved else [])
-    # A yes from an unfinished run never wins over a no that is in the file: then it is asked again.
-    outdated = clients and "peer" not in routes and setting.source == operator_settings.SOURCE_OPERATOR
-    clients = clients and not outdated
-    routes = sorted({*routes, "peer"} if clients else {*routes} - {"peer"})
+    # That file belongs to the person. What it says stays until they answer again, and other routes there
+    # are left alone. The first time, a yes that was already there is not offered as their answer.
+    routes = sorted(operator_settings.client_derived_routes(home))
+    clients = bool(saved) and "peer" in routes
+    # An answer from an unfinished run that the file doesn't agree with is asked again, never offered.
+    outdated = saved and not record.get("settings") and ("peer" in saved["client_derived_routes"]) != clients
     names = together([peer.title() for peer in onboard.chosen_peers(third)])
     # Adding Gemini shows work to one more company, so the whole question is asked again.
     one_more = saved and gemini and "gemini" not in onboard.chosen_peers(saved)
@@ -443,8 +440,8 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         raise
     save_record(home, {**notes, "settings": [settings_now()]})
     # The last look, so Done is never said over a different answer, however late it was changed.
-    operator_settings.usable_document(home)
-    if operator_settings.client_derived_routes(home) != frozenset(answers["client_derived_routes"]):
+    setting = operator_settings.resolve(home)
+    if setting.fail_closed or setting.routes != frozenset(answers["client_derived_routes"]):
         raise Stop(CLIENT_DATA_CHANGED)
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""

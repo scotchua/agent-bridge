@@ -564,7 +564,8 @@ def _backup(path: str) -> str | None:
 
 def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None],
                     *, shared_paths: frozenset[str] = frozenset(),
-                    keep_earlier: bool = False) -> list[str]:
+                    keep_earlier: bool = False,
+                    read: Callable[[str], bytes | None] = _bytes) -> list[str]:
     """Write every update atomically, or put back what was written.
 
     A file another program changed since, or that can't be opened any more, is
@@ -579,6 +580,9 @@ def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None
     access (e.g. SYSTEM, Administrators on Windows) that file already had.
     Every other path keeps the owner-only guarantee this project's own state
     depends on.
+
+    ``read`` looks at a file right before it is replaced, and refuses one that
+    must not be.
     """
     # Host apps do not honor our installer lock, so also compare immediately
     # before each replacement. On failure restore only still-owned writes.
@@ -589,7 +593,7 @@ def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None
     started = []
     try:
         for path, content in updates.items():
-            if _bytes(path) != originals[path]:
+            if read(path) != originals[path]:
                 raise ValueError(f"configuration changed during installation: {path}")
             started.append(path)  # Before the write: Ctrl-C can arrive once the file is in place.
             store.atomic_write_bytes(path, content, owner_only=path not in shared_paths)
@@ -1179,7 +1183,14 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     # stopping halfway never leaves it running with the shipped defaults.
     first = [path for path in (active_path, paths["operator_settings"]) if path in updates]
     updates = {path: updates[path] for path in [*first, *(p for p in updates if p not in first)]}
-    backups = _commit_updates(updates, originals, shared_paths=_host_owned_paths(paths), keep_earlier=True)
+
+    def read(path: str) -> bytes | None:
+        if path == paths["operator_settings"]:  # Others may have been let in since the plan was made.
+            operator_settings.usable_document(home, operator_environ)
+        return _bytes(path)
+
+    backups = _commit_updates(updates, originals, shared_paths=_host_owned_paths(paths), keep_earlier=True,
+                              read=read)
     if drop_gemini:
         # On its own, after the no is saved: a list that can't be changed never stops the no.
         assert gemini_list is not None
