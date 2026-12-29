@@ -553,8 +553,8 @@ def _bytes(path: str) -> bytes | None:
         return None  # A file that is there but can't be opened is never taken for a missing one.
 
 
-def _backup(path: str) -> str | None:
-    original = _bytes(path)
+def _backup(path: str, read: Callable[[str], bytes | None]) -> str | None:
+    original = read(path)
     if original is None:
         return None
     backup = path + f".agent-bridge.{time.time_ns()}.bak"
@@ -565,7 +565,7 @@ def _backup(path: str) -> str | None:
 def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None],
                     *, shared_paths: frozenset[str] = frozenset(),
                     keep_earlier: bool = False,
-                    read: Callable[[str], bytes | None] = _bytes) -> list[str]:
+                    read: Callable[[str], bytes | None] | None = None) -> list[str]:
     """Write every update atomically, or put back what was written.
 
     A file another program changed since, or that can't be opened any more, is
@@ -581,15 +581,16 @@ def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None
     Every other path keeps the owner-only guarantee this project's own state
     depends on.
 
-    ``read`` looks at a file right before it is replaced, and refuses one that
-    must not be.
+    ``read`` is how every file is looked at, here and when it is put back. It
+    refuses one that must not be replaced.
     """
+    read = read or _bytes
     # Host apps do not honor our installer lock, so also compare immediately
     # before each replacement. On failure restore only still-owned writes.
     for path in updates:
-        if _bytes(path) != originals[path]:
+        if read(path) != originals[path]:
             raise ValueError(f"configuration changed during planning: {path}; rerun preview")
-    backups = [saved for path in updates if (saved := _backup(path))]
+    backups = [saved for path in updates if (saved := _backup(path, read))]
     started = []
     try:
         for path, content in updates.items():
@@ -601,7 +602,7 @@ def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None
         stuck = []
         for path in reversed(started):
             try:
-                current = _bytes(path)
+                current = read(path)
                 if current == originals[path]:
                     continue
                 ours = current == updates[path]

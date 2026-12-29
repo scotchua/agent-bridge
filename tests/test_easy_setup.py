@@ -907,14 +907,70 @@ class SecondRunTests(unittest.TestCase):
         before = path.read_text()
         real = onboard._backup
 
-        def opened(name):
+        def opened(name, read):
             os.chmod(path, 0o666)
-            return real(name)
+            return real(name, read)
 
         with mock.patch.object(onboard, "_backup", opened):
             with self.assertRaisesRegex(ValueError, "left it alone"):
                 self.pc.go("n", "y", "y")
         self.assertEqual((path.read_text(), stat.S_IMODE(path.stat().st_mode)), (before, 0o666))
+
+    @unittest.skipIf(os.name == "nt", "permission bits")
+    def test_a_folder_opened_to_others_stops_setup_before_it_is_made_private_again(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        path.write_text(json.dumps({"version": 1, "client_derived_routes": []}))
+        before = path.read_text()
+        for place, name in ((easy_setup, "choices"), (onboard, "_host_owned_paths")):
+            real = getattr(place, name)
+
+            def opened(*args, **kwargs):
+                result = real(*args, **kwargs)
+                os.chmod(path.parent, 0o777)
+                return result
+
+            with mock.patch.object(place, name, opened):
+                with self.assertRaisesRegex(ValueError, "left it alone"):
+                    self.pc.go("n", "y", "y")
+            self.assertEqual((path.read_text(), stat.S_IMODE(path.parent.stat().st_mode)), (before, 0o777))
+            os.chmod(path.parent, 0o700)
+
+    @unittest.skipIf(os.name == "nt", "permission bits")
+    def test_undoing_leaves_a_settings_file_opened_to_others_alone(self):
+        real = store.atomic_write_bytes
+        for first in (None, []):
+            pc = Computer(self)
+            path = Path(operator_settings.settings_path(pc.home, {}))
+            if first is not None:
+                store.atomic_write_json(str(path), {"version": 1, "client_derived_routes": first})
+
+            def fails(name, data, **kwargs):
+                if name == onboard._paths(pc.home)["claude_json"]:
+                    os.chmod(path, 0o666)
+                    raise OSError("stopped")
+                real(name, data, **kwargs)
+
+            with mock.patch.object(store, "atomic_write_bytes", fails), \
+                    contextlib.redirect_stderr(io.StringIO()) as said:
+                with self.assertRaisesRegex(OSError, "stopped"):
+                    pc.go("y", "y")
+            self.assertIn(str(path), said.getvalue())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o666)
+            self.assertEqual(json.loads(path.read_text())["client_derived_routes"], ["peer"])
+
+    def test_a_no_that_is_gone_from_the_file_at_the_end_is_never_done(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        real = onboard.apply
+        for left in (None, {"allow_client_derived": True}):
+            def lost(*args, **kwargs):
+                real(*args, **kwargs)
+                path.unlink()
+                if left is not None:
+                    path.write_text(json.dumps(left))
+
+            with mock.patch.object(onboard, "apply", lost):
+                with self.assertRaisesRegex(easy_setup.Stop, "changed while setup was running"):
+                    self.pc.go("n", "y", "n")
 
     def test_a_file_that_stops_being_usable_at_the_end_is_never_taken_for_a_no(self):
         path = Path(operator_settings.settings_path(self.pc.home, {}))
@@ -933,11 +989,11 @@ class SecondRunTests(unittest.TestCase):
         path = operator_settings.settings_path(self.pc.home, {})
         real = onboard._backup
 
-        def swapped(name):
+        def swapped(name, read):
             if not stat.S_ISFIFO(os.lstat(path).st_mode):
                 os.unlink(path)
                 os.mkfifo(path, 0o600)
-            return real(name)
+            return real(name, onboard._bytes)
 
         with mock.patch.object(onboard, "_backup", swapped):
             with self.assertRaisesRegex(ValueError, "not an ordinary file"):

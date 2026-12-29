@@ -311,6 +311,8 @@ def client_file(home: str) -> bytes | None:
 
 def client_data_answer(home: str, answers: dict[str, Any], before: bytes | None) -> bytes | None:
     """What that file must still hold at the end. A no is saved at once, a yes only then."""
+    if client_file(home) != before:  # First, because the steps below make its folder private again.
+        raise Stop(CLIENT_DATA_CHANGED)
     setting = operator_settings.resolve(home)
     routes, new = setting.routes, frozenset(answers["client_derived_routes"])
     if new - routes:
@@ -439,9 +441,11 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
             save_record(home, record)
         raise
     save_record(home, {**notes, "settings": [settings_now()]})
-    # The last look, so Done is never said over a different answer, however late it was changed.
+    # The last look, so Done is never said over a different answer, however late it was changed. The answer
+    # must be in the file itself: without it, an older setup's own setting counts again.
     setting = operator_settings.resolve(home)
-    if setting.fail_closed or setting.routes != frozenset(answers["client_derived_routes"]):
+    if (setting.fail_closed or setting.source != operator_settings.SOURCE_OPERATOR
+            or setting.routes != frozenset(answers["client_derived_routes"])):
         raise Stop(CLIENT_DATA_CHANGED)
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""
