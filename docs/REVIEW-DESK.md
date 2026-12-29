@@ -1,10 +1,7 @@
 # Review Desk
 
-Use Review Desk to write and check a draft. Type a request and the desk shows
-who will write and who will review. The reviewer gets one pass. If it has
-notes, the writer revises once and says what it did with each note. You can edit
-the draft as you read it. Approve marks it done on your desk. Nothing is sent
-or published when you approve.
+Review Desk brings requests and drafts together so you can review them in one
+place. Use **Agent Room** in the menu to get back to your chats.
 
 ## Open or close the desk
 
@@ -14,44 +11,77 @@ In the Agent Bridge folder, run:
 python3 start_chat.py --desk --open
 ```
 
-Use `python` on Windows. The browser opens the desk. You can still get to your
-chats from the **Agent Room** link. To turn the desk off, stop the launcher
-with Ctrl+C and run `python3 start_chat.py --no-desk --open`. Your desk data
-stays on disk. The launcher remembers your choice the next time.
+Use `python` on Windows. To turn the desk off, stop the launcher with Ctrl+C
+and run `python3 start_chat.py --no-desk --open`. Your desk data stays on disk.
+The launcher remembers your choice the next time.
 
-## What goes to a tool
+## Ask the team
 
-Use **See what will be sent** to read the first request. The first time you
-send work from My work, the desk asks you to agree to send it to the named
-tools and shows their companies. The review needs the request and draft.
-The revision needs those and the notes. The item shows the text sent for
-each step. The desk uses a tool when Agent Bridge is set up, you allow
-sharing with that tool, and it runs and is signed in. Updating Claude or
-Codex doesn't stop it, unless you set up Agent Bridge by hand and fixed the
-versions it may use.
+On **Home**, type what you're working on. The desk suggests a workspace and
+shows who will write and who will review. You can pick the workspace and lead
+yourself. Gemini is available if you've enabled it in Agent Bridge. Select a
+tool under **Your team** to check its status and see what to do if it isn't
+ready.
 
-The desk can't tell if you typed client or private information. Check **Keep
-private** on an item, or mark all of **My work** private at the top of the
-page, to block sends. Nothing in **Unsorted** can go to a tool. Read the
-final draft yourself. The writer's last changes have not been reviewed.
+Use **See what will be sent** to read the first request. The first time you send
+work from a workspace, the desk asks you to agree to send it to the named tools
+and shows their companies. Reviewers receive the request and draft. If they
+leave notes, the writer gets one chance to revise using those notes. On the
+item, you can read the notes, see the text sent for each step, and edit the
+draft. Read the final draft yourself before using it.
 
-## Add a draft from a scheduled job
+The desk can't recognize client or private information. Use **Keep private**
+on an item or mark a workspace private in **Edit workspace** to block sends.
+Items in **Unsorted** stay on the desk until you move them.
 
-Have your job call the Agent Bridge tool `add_to_desk` with `title`, `draft`,
-`job` (the job's name), and `item_id` (an ID the job uses for the same draft
-every time). It can also give an HTTP or HTTPS `link` back to its source.
-The desk must be on, and the page can be closed. New sources go to Unsorted.
-Use **Move to My work** to put the item and future drafts from its job there.
-The desk waits for you to click **Get a review**. If a new version arrives,
-you can compare it with your draft and choose which to keep.
+## Organize your work
+
+Make workspaces such as **Newsletter** or **Client work** from **Add a
+workspace**. Give each one a color and add words or phrases that should pick
+it automatically. Mark a workspace as a backlog to keep its active items off
+Home. Removing a workspace moves its items and sources to **Unsorted**.
+
+Open an item from a list to work on it. **Approve** moves it to **Done** on
+the desk. **Not needed** moves it to **Passed**. To come back to an item
+tomorrow, next Monday, or on a date you choose, use **Later**. **Bring back**
+returns it early. Use **Move to a workspace** to change where it belongs.
+For incoming drafts, new drafts from the same source will go there too.
+
+## See what's working
+
+**Working now** shows requests the desk is working on. Choose **Show my
+sessions** to also see recent Claude and Codex sessions on this computer.
+The desk reads session names and status. Nothing is sent to an AI. Use
+**Hide** to turn this off. Cloud sessions don't show. Gemini shows only
+work it does through Agent Bridge.
+
+## Bring drafts to the desk
+
+- From a chat, say “add this to my desk.” Move the first draft out of
+  **Unsorted** to choose where future drafts from that source should go.
+- From **Add to desk**, paste a draft or choose a Markdown or text file.
+  Give it a title and choose a workspace.
+- Under **Sources and connections**, use **Make a drafts folder for me**
+  or **Use another folder**. The desk reads Markdown and text files at the top
+  level. New versions appear on the same item for you to compare. Removing a
+  folder from the desk keeps the drafts already there.
+
+**Sources and connections** shows when each source last added an item. You
+can change its workspace or turn it off. Add links there to open them from
+Home.
+
+To send a draft from a scheduled job, call the Agent Bridge tool `add_to_desk`
+with `title`, `draft`, `job` (the job's name), and `item_id` (the same ID for
+new versions of a draft). You can include an HTTP or HTTPS `link` to the
+source. The desk must be on. You can close the page while the job runs.
 
 ## Where the data is
 
 The chat state folder is `~/.agent-bridge/chat` by default. `desk.json` saves
 your on or off choice. `desk.sqlite` keeps requests, drafts, notes, exact
-prompts and decisions. Chat history stays in `chat.sqlite`. The bridge also
-keeps its own records of tool calls. Anyone signed in as you can read these
-files. Scheduled jobs use the default chat state folder.
+prompts, decisions and desk settings. Chat history stays in `chat.sqlite`.
+The bridge also keeps its own records of tool calls. Anyone signed in as you
+can read these files. Scheduled jobs use the default chat state folder.
 
 ## What has been tested
 

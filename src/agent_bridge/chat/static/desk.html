@@ -5,104 +5,266 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Review Desk</title>
   <link rel="stylesheet" href="/desk.css">
+  <script src="/desk-item.js" defer></script>
   <script src="/desk.js" defer></script>
 </head>
 <body>
+<header class="mobile-bar">
+  <span>Review Desk</span>
+  <button type="button" id="menu-button" aria-expanded="false" aria-controls="sidebar">Menu</button>
+</header>
+<nav id="sidebar" aria-label="Review Desk" data-open="false">
+  <p class="brand">Review Desk</p>
+  <a class="new-request" href="#new">New request</a>
+  <a class="menu-link" href="#home">Home</a>
+  <a class="menu-link" href="#working">Working now<span id="count-working" class="soft">0</span></a>
+  <a class="menu-link" href="#review">All reviews<span id="count-review" class="soft">0</span></a>
+  <a class="menu-link" href="#later">Later<span id="count-later" class="soft">0</span></a>
+  <a class="menu-link" href="#done">Done<span id="count-done" class="soft">0</span></a>
+  <a class="menu-link" href="#passed">Passed<span id="count-passed" class="soft">0</span></a>
+  <h2>Workspaces</h2>
+  <div id="workspace-menu"></div>
+  <button class="menu-link menu-action" type="button" id="add-workspace">Add a workspace</button>
+  <h2>Your team</h2>
+  <div id="team-menu"></div>
+  <a class="menu-link setup-link" href="#sources">Sources and connections</a>
+  <a class="menu-link" href="/room">Agent Room</a>
+</nav>
 <main>
-  <header class="row">
-    <h1>Review Desk</h1>
-    <div class="desk-settings soft">
-      <a href="/room">Agent Room</a>
-      <label><input type="checkbox" id="workspace-private" disabled> My work has client or private material. Never send it to a tool.</label>
-    </div>
-  </header>
-  <form class="card box" id="request-form">
-    <h2><label for="request">What are you working on?</label></h2>
-    <textarea id="request" rows="3" required></textarea>
-    <p class="soft">Your request goes to the tools named here. Leave out client and private information. The desk can't recognize it for you.</p>
-    <div class="row">
-      <div class="plan soft">
-        <span id="plan" aria-live="polite"></span>
-        <button type="button" class="text-button" id="change-lead" aria-expanded="false" aria-controls="lead-label">Change</button>
-        <label id="lead-label" hidden>Lead <select id="lead">
-          <option value="">Choose for me</option><option value="claude">Claude</option><option value="codex">Codex</option>
-        </select></label>
-        <button type="button" class="text-button" id="preview" aria-expanded="false" aria-controls="request-preview">See what will be sent</button>
-      </div>
-      <button type="submit" class="go" id="start">Start</button>
-    </div>
-    <section id="request-preview" hidden aria-label="What will be sent">
-      <p class="soft">The review and revision steps send the same request plus the draft and any notes for that step. The bridge adds its own fixed instructions around this text.</p>
-      <pre id="preview-prompt"></pre>
-    </section>
-  </form>
   <p id="notice" role="status" class="notice"></p>
-  <div class="columns">
-    <section aria-label="List">
-      <div id="queue"></div>
-      <div id="tools" class="soft" aria-live="polite">Checking Claude and Codex…</div>
-    </section>
-    <section class="card item-panel" aria-label="Item">
-      <p id="empty">Pick an item or start a request.</p>
-      <article id="item" hidden>
-        <h2 id="title" tabindex="-1"></h2>
-        <a id="source-link" class="source-link" target="_blank" rel="noopener noreferrer" hidden></a>
-        <p id="credits" class="soft"></p>
-        <p id="run-message" class="soft" aria-live="polite"></p>
-        <details id="asked" hidden>
-          <summary>Your request</summary>
-          <pre id="asked-text"></pre>
-          <button type="button" id="edit-request">Edit as a new request</button>
-        </details>
-        <details id="revision" hidden><summary>See changes</summary><pre id="revision-diff"></pre></details>
-        <details id="sent" hidden>
-          <summary>See what was sent</summary>
-          <p class="soft">The bridge adds its own fixed instructions around this text.</p>
-          <div id="sent-steps"></div>
-        </details>
+  <section id="home-view" hidden>
+    <div class="home-tools"><a class="button" href="#add">Add to desk</a></div>
+    <h1 id="request-heading" tabindex="-1"><label for="request">What are you working on?</label></h1>
+    <form class="card box" id="request-form">
+      <textarea id="request" rows="3" required placeholder="Type a request. One AI writes it and another checks it."></textarea>
+      <div class="row">
+        <div class="choices">
+          <select id="request-workspace" aria-label="Request workspace"><option value="">Auto workspace</option></select>
+          <select id="lead" aria-label="Lead tool"><option value="">Auto lead</option></select>
+        </div>
+        <button type="submit" class="go" id="start" disabled>Ask the team</button>
+      </div>
+      <p class="soft" id="plan" aria-live="polite"></p>
+      <button type="button" class="text-button" id="preview" aria-expanded="false" aria-controls="request-preview">See what will be sent</button>
+      <section id="request-preview" hidden aria-label="What will be sent">
+        <p class="soft">Leave out client and private information. The desk can't recognize it for you. Review and revision send the request, draft and any notes for that step. The bridge adds fixed instructions around this text.</p>
+        <pre id="preview-prompt"></pre>
+      </section>
+    </form>
+    <div id="home-summary" hidden>
+      <section id="first-use" hidden>
+        <p>Review Desk brings requests and drafts together so you can review them in one place.
+          Showing sessions reads their names and status on this computer.</p>
+        <button type="button" data-sessions="on">Show my sessions</button>
+      </section>
+      <section>
+        <div class="section-head"><h2>Working now</h2><a href="#working" id="all-working">See all 0</a></div>
+        <div id="home-working"></div>
+      </section>
+      <section>
+        <div class="section-head"><h2>Up for review</h2><a href="#review" id="all-reviews">See all 0</a></div>
+        <div id="home-reviews"></div>
+      </section>
+      <section id="home-links-section" hidden>
+        <div class="section-head"><h2>Your links</h2></div>
+        <ul class="plain-list" id="home-links"></ul>
+      </section>
+    </div>
+  </section>
 
-        <div class="row draft-label">
-          <label for="draft">Draft</label>
-          <span id="saved" class="soft" role="status"></span>
-          <button type="button" id="save" hidden>Save draft</button>
-        </div>
-        <textarea id="draft" rows="8"></textarea>
-        <section id="pending" hidden>
-          <h3 id="pending-title"></h3>
-          <pre id="pending-diff"></pre>
-          <div class="actions">
-            <button type="button" id="use-new-version">Use new version</button>
-            <button type="button" id="keep-mine">Keep mine</button>
-          </div>
-        </section>
-        <section id="notes-section" hidden><h3>Review notes</h3><div id="notes"></div></section>
-        <div class="actions">
-          <button type="button" class="go" id="approve">Approve</button>
-          <button type="button" id="changes" aria-expanded="false" aria-controls="change-form">Ask for changes</button>
-          <button type="button" id="not-needed">Not needed</button>
-          <button type="button" id="copy">Copy</button>
-          <button type="button" id="keep-private" aria-pressed="false">Keep private</button>
-        </div>
-        <p class="soft">Approve only marks this as done here. Nothing is sent or published.</p>
-        <form id="change-form" hidden>
-          <label for="instructions">What should change?</label>
-          <textarea id="instructions" rows="3" required></textarea>
-          <div class="actions"><button class="go" type="submit">Start</button><button type="button" id="cancel-changes">Cancel</button></div>
-        </form>
-        <div class="actions">
-          <button type="button" id="review">Get a review</button>
-          <button type="button" id="stop-showing">Stop showing this</button>
-          <button type="button" id="move">Move to My work</button>
-          <button type="button" id="retry-request">Try again</button>
-          <button type="button" id="retry-changes">Edit your changes and try again</button>
-          <button type="button" id="try-again">Try again</button>
-          <button type="button" id="finish">Finish this</button>
-        </div>
-        <p id="not-sent" class="soft"></p>
-      </article>
+  <section id="working-view" hidden>
+    <h1 id="working-heading" tabindex="-1">Working now</h1>
+    <div id="sessions-off" hidden>
+      <p>See what your Claude and Codex sessions are doing. This reads their names and status on this computer. Nothing is sent to an AI.</p>
+      <button type="button" data-sessions="on">Show my sessions</button>
+    </div>
+    <div id="sessions-on" hidden>
+      <button type="button" data-sessions="off" aria-label="Hide sessions">Hide</button>
+      <div id="session-warnings" class="soft"></div>
+      <div id="live-rows"></div>
+      <p id="session-note" class="soft"></p>
+    </div>
+    <section id="desk-working-section" hidden>
+      <div class="section-head"><h2>Desk requests</h2></div>
+      <div id="desk-working"></div>
     </section>
-  </div>
+  </section>
+
+  <section id="list-view" hidden>
+    <div class="row">
+      <h1 id="list-heading" tabindex="-1"></h1>
+      <button type="button" id="edit-workspace" hidden>Edit workspace</button>
+    </div>
+    <div id="queue"></div>
+  </section>
+
+  <section id="team-view" hidden>
+    <h1 id="team-heading" tabindex="-1"></h1>
+    <div id="team-detail"></div>
+  </section>
+
+  <section id="sources-view" hidden>
+    <h1 id="sources-heading" tabindex="-1">Sources and connections</h1>
+    <section>
+      <div class="section-head"><h2>Your team</h2></div>
+      <div id="source-tools"></div>
+    </section>
+    <section>
+      <div class="section-head"><h2>Sources</h2></div>
+      <p>Say: add this to my desk</p>
+      <div id="sources"></div>
+    </section>
+    <section>
+      <div class="section-head"><h2>Drafts folders</h2></div>
+      <div class="actions">
+        <button type="button" id="make-folder">Make a drafts folder for me</button>
+        <button type="button" id="use-folder">Use another folder</button>
+      </div>
+      <div id="folders"></div>
+    </section>
+    <section>
+      <div class="section-head"><h2>Your links</h2><button type="button" id="add-link">Add a link</button></div>
+      <ul class="plain-list" id="setup-links"></ul>
+    </section>
+  </section>
+
+  <section id="add-view" hidden>
+    <h1 id="add-heading" tabindex="-1">Add to desk</h1>
+    <form class="card fields" id="add-form">
+      <label>Title <input id="add-title" required></label>
+      <label>Draft <textarea id="add-text" rows="8" required></textarea></label>
+      <label>Or choose a .md or .txt file <input type="file" id="add-file" accept=".md,.txt"></label>
+      <label>Workspace <select id="add-target" required></select></label>
+      <div class="actions"><button class="go" type="submit" id="add-submit">Add to desk</button><a href="#home">Cancel</a></div>
+    </form>
+  </section>
+
+  <section id="item-view" hidden>
+    <a id="back-to-list" href="#review">Back to All reviews</a>
+    <p id="item-loading" tabindex="-1">Opening item…</p>
+    <label id="hidden-draft" hidden>Unsaved draft <textarea id="hidden-text" rows="8" readonly></textarea></label>
+    <article id="item" hidden>
+      <h1 id="title" tabindex="-1"></h1>
+      <p id="item-location" class="soft"></p>
+      <a id="source-link" class="source-link" target="_blank" rel="noopener noreferrer" hidden></a>
+      <p id="credits" class="soft"></p>
+      <p id="run-message" class="soft" aria-live="polite"></p>
+      <details id="asked" hidden>
+        <summary>Your request</summary>
+        <pre id="asked-text"></pre>
+        <button type="button" id="edit-request">Edit as a new request</button>
+      </details>
+      <details id="revision" hidden><summary>See changes</summary><pre id="revision-diff"></pre></details>
+      <details id="sent" hidden>
+        <summary>See what was sent</summary>
+        <p class="soft">The bridge adds its own fixed instructions around this text.</p>
+        <div id="sent-steps"></div>
+      </details>
+
+      <div class="row draft-label">
+        <label for="draft">Draft</label>
+        <span id="saved" class="soft" role="status"></span>
+        <button type="button" id="save" hidden>Save draft</button>
+      </div>
+      <textarea id="draft" rows="8"></textarea>
+      <section id="pending" hidden>
+        <h3 id="pending-title"></h3>
+        <pre id="pending-diff"></pre>
+        <div class="actions">
+          <button type="button" id="use-new-version">Use new version</button>
+          <button type="button" id="keep-mine">Keep mine</button>
+        </div>
+      </section>
+      <section id="notes-section" hidden><h3>Review notes</h3><div id="notes"></div></section>
+      <div class="actions">
+        <button type="button" class="go" id="approve">Approve</button>
+        <button type="button" id="changes" aria-expanded="false" aria-controls="change-form">Ask for changes</button>
+        <button type="button" id="not-needed">Not needed</button>
+        <button type="button" id="copy">Copy</button>
+        <button type="button" id="keep-private" aria-pressed="false">Keep private</button>
+      </div>
+      <p class="soft">Approve only marks this as done here. Nothing is sent or published.</p>
+      <form id="change-form" hidden>
+        <label for="instructions">What should change?</label>
+        <textarea id="instructions" rows="3" required></textarea>
+        <div class="actions"><button class="go" type="submit">Start</button><button type="button" id="cancel-changes">Cancel</button></div>
+      </form>
+      <div class="actions">
+        <button type="button" id="review">Get a review</button>
+        <button type="button" id="stop-showing">Stop showing this</button>
+        <button type="button" id="move">Move to a workspace</button>
+        <button type="button" id="later">Later</button>
+        <button type="button" id="bring-back">Bring back</button>
+        <button type="button" id="retry-request">Try again</button>
+        <button type="button" id="retry-changes">Edit your changes and try again</button>
+        <button type="button" id="try-again">Try again</button>
+        <button type="button" id="finish">Finish this</button>
+      </div>
+      <p id="not-sent" class="soft"></p>
+    </article>
+  </section>
 </main>
+<dialog id="workspace-dialog" aria-labelledby="workspace-heading">
+  <form id="workspace-form" class="fields">
+    <h2 id="workspace-heading"></h2>
+    <label>Name <input id="workspace-name" required placeholder="Newsletter"></label>
+    <label>Color <select id="workspace-color">
+      <option value="blue">Blue</option><option value="orange">Orange</option>
+      <option value="purple">Purple</option><option value="green">Green</option>
+      <option value="red">Red</option><option value="gray">Gray</option>
+    </select></label>
+    <label>Words that pick this workspace, one word or phrase per line
+      <textarea id="workspace-words" rows="3"></textarea>
+    </label>
+    <label class="check"><input type="checkbox" id="workspace-private"> This workspace has client or private material. Never send it to a tool.</label>
+    <label class="check"><input type="checkbox" id="workspace-backlog"> Keep this as a backlog, off Home</label>
+    <p class="form-error" role="status"></p>
+    <div class="actions">
+      <button class="go" type="submit">Save workspace</button>
+      <button type="button" data-close>Cancel</button>
+      <button type="button" id="remove-workspace" hidden>Remove workspace</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="later-dialog" aria-labelledby="later-heading">
+  <form id="later-form" class="fields">
+    <h2 id="later-heading">When should this come back?</h2>
+    <label>Bring back <select id="later-choice">
+      <option value="tomorrow">Tomorrow</option>
+      <option value="monday">Next Monday</option>
+      <option value="date">Pick a date</option>
+    </select></label>
+    <label id="later-date-label" hidden>Date <input id="later-date" type="date" disabled></label>
+    <p class="form-error" role="status"></p>
+    <div class="actions"><button class="go" type="submit">Put in Later</button><button type="button" data-close>Cancel</button></div>
+  </form>
+</dialog>
+<dialog id="move-dialog" aria-labelledby="move-heading">
+  <form id="move-form" class="fields">
+    <h2 id="move-heading">Move to a workspace</h2>
+    <label>Workspace <select id="move-target" required></select></label>
+    <p id="move-note" class="soft"></p>
+    <p class="form-error" role="status"></p>
+    <div class="actions"><button class="go" type="submit">Move</button><button type="button" data-close>Cancel</button></div>
+  </form>
+</dialog>
+<dialog id="folder-dialog" aria-labelledby="folder-heading">
+  <form id="folder-form" class="fields">
+    <h2 id="folder-heading">Use another folder</h2>
+    <label>Full path to an existing folder <input id="folder-path" required></label>
+    <p class="form-error" role="status"></p>
+    <div class="actions"><button class="go" type="submit">Add folder</button><button type="button" data-close>Cancel</button></div>
+  </form>
+</dialog>
+<dialog id="link-dialog" aria-labelledby="link-heading">
+  <form id="link-form" class="fields">
+    <h2 id="link-heading">Add a link</h2>
+    <label>Name <input id="link-name" required></label>
+    <label>Web address <input id="link-url" type="url" required></label>
+    <p class="form-error" role="status"></p>
+    <div class="actions"><button class="go" type="submit">Save link</button><button type="button" data-close>Cancel</button></div>
+  </form>
+</dialog>
 <dialog id="permission" aria-labelledby="permission-message">
   <form method="dialog">
     <p id="permission-message"></p>

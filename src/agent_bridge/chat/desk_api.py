@@ -17,6 +17,7 @@ STATIC = Path(__file__).parent / 'static'
 ASSETS = {
     '/': ('desk.html', 'text/html'),
     '/desk.js': ('desk.js', 'text/javascript'),
+    '/desk-item.js': ('desk-item.js', 'text/javascript'),
     '/desk.css': ('desk.css', 'text/css'),
     '/room': ('index.html', 'text/html'),
     '/peer-rounds': ('peer-rounds.html', 'text/html'),
