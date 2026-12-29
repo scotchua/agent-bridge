@@ -43,7 +43,9 @@ def make_git_repo(path: Path) -> Path:
     env = git_env()
     (path / "tracked.txt").write_text("base\n", encoding="utf-8")
     # An empty template copies no hooks; the commit skips hooks and signing.
-    for argv in (("git", "init", "--quiet", "--template="), ("git", "add", "tracked.txt"),
+    # Background maintenance could still be writing while a test deletes the folder.
+    for argv in (("git", "init", "--quiet", "--template="), ("git", "config", "maintenance.auto", "false"),
+                 ("git", "add", "tracked.txt"),
                  ("git", "commit", "--quiet", "--no-verify", "--no-gpg-sign", "-m", "base")):
         subprocess.run(argv, cwd=path, check=True, env=env, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, shell=False)
