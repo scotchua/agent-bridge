@@ -221,8 +221,9 @@ function itemLink(item) {
 function activityRow(row) {
   const element = node('div', undefined, 'activity-row');
   const minutes = Math.max(0, Math.floor((Date.now() / 1000 - row.last_active) / 60));
-  const ago = minutes ? minutes + ' min ago' : 'just now';
-  const state = row.state === 'quiet' ? 'Quiet for ' + minutes + ' min'
+  const length = minutes < 60 ? minutes + ' min' : Math.floor(minutes / 60) + ' hr';
+  const ago = minutes ? length + ' ago' : 'just now';
+  const state = row.state === 'quiet' ? 'Quiet for ' + length
     : (row.state === 'your_turn' ? 'Your turn' : 'Working') + ', ' + ago;
   const title = row.id ? link(row.title, 'item/' + row.id) : node('span', row.title);
   const time = node('time', state, 'activity-state ' + row.state);
