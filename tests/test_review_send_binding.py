@@ -678,14 +678,43 @@ class ReviewSendTests(unittest.TestCase):
         self.assertEqual(result["scan_errors"], {"review_check_failed": 1})
 
 
-@unittest.skipUnless(os.name == "nt", "the Windows send log limit")
+@unittest.skipUnless(os.name == "nt", "access lists")
 class WindowsSendLogTests(unittest.TestCase):
-    def test_logged_send_is_refused(self):
-        """No trusted log on Windows, so a logged client-derived send never goes out."""
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+    """The send log is trusted on Windows only while no other account can reach it."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.log = self.root / "send-decisions.jsonl"
+
+    def share(self, path):
+        subprocess.run(["icacls", str(path), "/grant", "*S-1-1-0:(M)"], check=True, capture_output=True)
+
+    def assert_refused(self):
+        before = self.log.read_bytes() if self.log.exists() else b""
         with self.assertRaises(send_binding.SendRefused) as exc:
-            send_binding._log(str(root / "send-decisions.jsonl"), "bound", {})
+            send_binding._log(str(self.log), "bound", {})
         self.assertEqual(str(exc.exception), send_binding.REFUSED_LOG)
+        self.assertEqual(self.log.read_bytes(), before)
+
+    def test_a_private_log_takes_each_send(self):
+        for _ in range(2):
+            send_binding._log(str(self.log), "bound", {})
+        lines = self.log.read_bytes().splitlines()
+        self.assertEqual([json.loads(line)["event"] for line in lines], ["bound", "bound"])
+
+    def test_a_log_others_can_change_refuses_the_send(self):
+        send_binding._log(str(self.log), "bound", {})
+        self.share(self.log)
+        self.assert_refused()
+
+    def test_a_log_in_a_folder_others_can_change_refuses_the_send(self):
+        self.share(self.root)
+        self.assert_refused()
+
+    def test_an_edited_log_refuses_the_send(self):
+        send_binding._log(str(self.log), "bound", {})
+        self.log.write_bytes(self.log.read_bytes().replace(b"bound", b"bouna"))
+        self.assert_refused()
 
 
 class ReviewScanTests(unittest.TestCase):
