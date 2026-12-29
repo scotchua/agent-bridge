@@ -27,7 +27,7 @@ them to "Start setup yourself instead" in [README.md](README.md).
    Windows, in PowerShell:
 
    ```
-   $f = (New-TemporaryFile).FullName; curl.exe -fsSLo $f https://github.com/scotchua/agent-bridge/archive/refs/heads/main.tar.gz; if ($LASTEXITCODE -eq 0) { & "$env:SystemRoot\System32\tar.exe" -xzf $f -C $HOME }; if ($LASTEXITCODE -eq 0) { "Downloaded" } else { "The download failed" }; Remove-Item $f
+   $ok = $false; $f = (New-TemporaryFile).FullName; curl.exe -fsSLo $f https://github.com/scotchua/agent-bridge/archive/refs/heads/main.tar.gz; if ($?) { & "$env:SystemRoot\System32\tar.exe" -xzf $f -C $HOME; $ok = $? }; Remove-Item $f; if ($ok) { "Downloaded" } else { "The download failed" }
    ```
 
 2. Only if step 1 worked, open setup in its own window.

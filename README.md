@@ -87,6 +87,10 @@ website can't install this, because it can't reach your computer.
 <details>
 <summary>Start setup yourself instead</summary>
 
+These steps also update an earlier copy and keep its settings. If you edited the
+program's own files in `agent-bridge-main`, save a copy of them first: an update
+replaces them.
+
 **On a Mac:** press Command and Space, type `Terminal` and press Return. Paste
 this line and press Return:
 
@@ -96,6 +100,8 @@ cd && f=$(mktemp) && curl -fsSLo "$f" https://github.com/scotchua/agent-bridge/a
 
 Use this line rather than a downloaded zip file. macOS blocks the setup file
 when a browser downloaded it.
+
+**On Linux:** paste the same line in a terminal.
 
 **On Windows:** [download the zip file](https://github.com/scotchua/agent-bridge/archive/refs/heads/main.zip),
 right-click it and choose **Extract All**. In the new folder, open
@@ -116,7 +122,7 @@ In Claude Code, install the public marketplace and plugin:
 ```
 
 Then run `/agent-bridge:setup`. It sets up Claude to consult Codex only. It
-runs on macOS, Linux, and WSL; on native Windows use the clone install. It
+runs on macOS, Linux, and WSL; on native Windows use the easy setup above. It
 requires Python 3.11 or newer and an installed Codex CLI. Complete any Codex
 browser login yourself. The setup asks before its synthetic live verification,
 which uses your Codex subscription. It never asks for passwords, API keys,
