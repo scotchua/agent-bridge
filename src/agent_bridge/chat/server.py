@@ -10,12 +10,13 @@ from urllib.parse import urlsplit
 from .storage import PARTICIPANTS
 from .policy import RoomPolicy
 from .session_view import render as render_sessions
+from . import desk_api
 
 ASSETS = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'), '/pending.js': ('pending.js', 'text/javascript'), '/style.css': ('style.css', 'text/css')}
 ASSETS.update({'/peer-rounds': ('peer-rounds.html', 'text/html'), '/peer-rounds.js': ('peer-rounds.js', 'text/javascript')})
 
 
-def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rounds=None, rounds_token=None, *, session_messaging_enabled=False, session_coordinator=None, session_coordinator_factory=None) -> ThreadingHTTPServer:
+def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rounds=None, rounds_token=None, *, session_messaging_enabled=False, session_coordinator=None, session_coordinator_factory=None, desk=None) -> ThreadingHTTPServer:
     if session_messaging_enabled is True and session_coordinator is None and session_coordinator_factory is not None:
         session_coordinator = session_coordinator_factory()
     session_ui = session_messaging_enabled is True and session_coordinator is not None
@@ -69,6 +70,11 @@ def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rou
             # foreign Origin is still refused, and POST below remains strict.
             if path.startswith('/api/') and self.headers.get('Origin') not in (None, origin):
                 return self.send(403, {'error': 'Local origin required'})
+            if desk is not None and self.command == 'GET':
+                asset = desk_api.asset(path, sessions=session_ui)
+                if asset is not None:
+                    mime, content = asset
+                    return self.send(200, content, mime)
             if self.command == 'GET' and session_ui and path in ('/sessions', '/sessions.js'):
                 name = 'sessions.html' if path == '/sessions' else 'sessions.js'
                 mime = 'text/html' if path == '/sessions' else 'text/javascript'
@@ -88,6 +94,8 @@ def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rou
                 return self.send(403, {'error': 'Peer round client authentication required'})
             if self.command == 'POST' and self.headers.get('Origin') != origin:
                 return self.send(403, {'error': 'Local origin required'})
+            if desk is not None and desk_api.matches(path):
+                return self.send(*desk.handle(self.command, path, self.headers, self.rfile))
             try:
                 body = {}
                 if self.command == 'POST':
@@ -195,5 +203,13 @@ def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rou
 
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     server.session_coordinator = session_coordinator
+    if desk is not None:
+        original_close = server.server_close
+
+        def close():
+            desk.runner.close()
+            original_close()
+
+        server.server_close = close
     server.daemon_threads = True
     return server
