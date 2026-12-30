@@ -394,12 +394,16 @@ class CeilingOverrideGateTests(GateCase):
                         "bin/agent-bridge-admin --config /c.json approve-limit codex",
                         "script -q /dev/null agent-bridge-admin approve-limit codex",
                         "echo own | '/a b/agent-bridge-admin' approve-project /x",
-                        "agent-bridge-admin 'approve-review' 0123"):
+                        "agent-bridge-admin 'approve-review' 0123",
+                        "grep x y; agent-bridge-admin approve-limit codex",
+                        "rg x $(agent-bridge-admin approve-limit codex)",
+                        "rg --pre 'agent-bridge-admin approve-limit codex' x"):
             for client in gate.CLIENTS:
                 with self.subTest(client=client, command=command):
                     decision = self.judge(client, next(iter(gate.SHELL_TOOLS[client])), {"command": command})
                     self.assertEqual((decision.allowed, decision.code), (False, "operator_only_approval"))
-        self.assertTrue(self.judge("claude", "Bash", {"command": "agent-bridge-admin approvals"}).allowed)
+        for command in ("agent-bridge-admin approvals", 'rg -F "agent-bridge-admin approve-project" docs'):
+            self.assertTrue(self.judge("claude", "Bash", {"command": command}).allowed, command)
 
     def test_reading_the_ceiling_override_documentation_stays_allowed(self):
         for client in gate.CLIENTS:

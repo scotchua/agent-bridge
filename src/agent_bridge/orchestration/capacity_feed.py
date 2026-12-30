@@ -522,7 +522,11 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
         susp = _suspension_for(router, route, legacy_suspended)
         if honored is None:
             approved_until = router.ceiling_approved_until(route, now)
-            current = over + (susp["causes"] if susp is not None else [])
+            # A window at 100% that this snapshot leaves out has not reset. The
+            # last refusal still names it, unless a reset or a yes ended it.
+            last = router.refusal_causes(route)
+            current = (over + (susp["causes"] if susp is not None else [])
+                       + ((_causes(last["causes"]) or []) if last is not None and last["ended_at"] is None else []))
             if approved_until is not None and current and not windows_used_up(current, now):
                 honored = {"expires_at": approved_until}
                 ceiling_returns_at = approved_until

@@ -2693,6 +2693,7 @@ def _ceiling_override_invocation(command: str) -> bool:
     return False
 
 
+_PLAIN_SEARCH = re.compile(r"\s*(?:rg|grep)\s[^\n;|&<>$`()]*\Z")
 _APPROVE_COMMAND = re.compile(r"agent-bridge-admin[^\n;|&]*?\sapprove-(?:project|limit|review)\b", re.I)
 
 
@@ -2701,8 +2702,10 @@ def _approve_invocation(command: str) -> bool:
 
     They also refuse to run without a terminal. Like the ceiling check above,
     this stops an agent approving its own request in passing, not one that is
-    determined to.
+    determined to. Searching for the words is fine.
     """
+    if _PLAIN_SEARCH.match(command) and "--pre" not in command:
+        return False
     return bool(_APPROVE_COMMAND.search(command)
                 or _APPROVE_COMMAND.search(re.sub(r"[\"'\\]", "", command)))
 

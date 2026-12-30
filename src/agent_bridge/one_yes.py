@@ -40,8 +40,12 @@ def _seen(*parts: object) -> str:
 
 def _approvals_folder(state_root: str) -> None:
     folder = os.path.join(state_root, "approvals")
-    if os.path.lexists(folder) and not stat.S_ISDIR(os.lstat(folder).st_mode):
-        raise ApprovalError("The bridge's approvals folder is a link or a file, so nothing was saved there.")
+    if os.path.lexists(folder):
+        if not stat.S_ISDIR(os.lstat(folder).st_mode):
+            raise ApprovalError("The bridge's approvals folder is a link or a file, so nothing was saved there.")
+        # Closing it now would bring back whatever someone else may have put in it.
+        if not operator_settings.only_owner_can_change(folder):
+            raise ApprovalError("Other accounts can change the bridge's approvals folder, so nothing was saved there.")
     store.secure_mkdir(folder)
 
 
@@ -52,6 +56,14 @@ def _log(state_root: str, entry: dict) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    if os.name != "nt":  # A new file's name is saved with its folder.
+        folder = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
 
 
 def project_request(state_root: str, folder: str) -> dict:
@@ -195,7 +207,11 @@ def limit_request(capacity_db: str, service: str, *, snapshot_dir: str | None = 
 
 
 def _same_windows(shown: str, current: str) -> bool:
-    """Services move their reset times by a few seconds. A later window is a different question."""
+    """Services move their reset times by a few seconds. A later window is a different question.
+
+    Only the windows over the limit are part of it. One that is under the limit
+    can start over while the question waits without changing what was asked.
+    """
     try:
         (service, until, resets), (service_now, until_now, resets_now) = json.loads(shown), json.loads(current)
         return (service == service_now and resets.keys() == resets_now.keys()
@@ -224,6 +240,8 @@ def approve_limit(state_root: str, capacity_db: str, service: str, *, seen: str,
             router.suspend_ceiling(service, until=max(cause["resets_at"] for cause in causes),
                                    causes=capacity_feed._merge_causes(causes))
             router.end_refusal(service, source=capacity_feed.FEED_SOURCE, observed_at=row["observed_at"], now=now)
-    except (OSError, RoutingError, capacity_router.sqlite3.Error):
+    except (OSError, RoutingError, capacity_router.sqlite3.Error) as exc:
+        if str(exc) == "approval_exists":
+            raise ApprovalError(f"{SERVICES[service]} got your yes a moment ago. This answer was not used.") from None
         raise ApprovalError("The approval could not be saved.") from None
     return request

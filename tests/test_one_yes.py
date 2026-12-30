@@ -108,6 +108,27 @@ class ProjectTests(ProjectCase):
             self.approve()
         self.assertEqual((list(other.iterdir()), other.stat().st_mode & 0o777), ([], 0o755))
 
+    @unittest.skipIf(os.name == "nt", "mode bits")
+    def test_a_folder_others_could_change_is_refused_and_left_alone(self):
+        self.approve()
+        folder = self.root / "approvals"
+        os.chmod(folder, 0o770)
+        self.assertEqual(self.access().rule, "none")
+        with self.assertRaisesRegex(one_yes.ApprovalError, "Other accounts"):
+            self.approve()
+        self.assertEqual((folder.stat().st_mode & 0o777, self.access().rule), (0o770, "none"))
+
+    def test_an_incomplete_approval_counts_for_nothing(self):
+        self.approve()
+        path = self.root / autoroute.APPROVED_PROJECTS
+        document = json.loads(path.read_text(encoding="utf-8"))
+        for field in ("approved_at", "approval_ref", "identity", "classification"):
+            broken = json.loads(json.dumps(document))
+            del next(iter(broken["projects"].values()))[field]
+            path.write_text(json.dumps(broken), encoding="utf-8")
+            with self.subTest(field=field):
+                self.assertEqual(self.access().rule, "none")
+
     def test_it_does_not_reach_a_project_inside_it(self):
         self.approve()
         self.assertEqual(self.access(self.make("app/inner")).rule, "none")
@@ -251,6 +272,41 @@ class LimitTests(unittest.TestCase):
         self.feed(codex_bucket(100))
         self.assertTrue(self.stopped())
 
+    def test_a_used_up_week_stays_stopped_when_a_later_reading_leaves_it_out(self):
+        def weekly(used):
+            return codex_bucket(used, scope="secondary", window_minutes=10080, resets_in=WEEK)
+        self.feed(codex_bucket(95), weekly(95))
+        self.approve()
+        self.feed(codex_bucket(95), weekly(100), at=NOW + 600)
+        self.assertTrue(self.stopped())
+        self.feed(codex_bucket(96), at=NOW + 1200)
+        self.assertTrue(self.stopped())
+        self.feed(codex_bucket(5, resets_in=6 * 3600), at=NOW + 3700)
+        self.assertTrue(self.stopped())
+        # Hours later, after the first refusal has run out by itself.
+        self.feed(codex_bucket(95, resets_in=6 * 3600), at=NOW + 15100)
+        self.assertTrue(self.stopped())
+
+    def test_the_first_of_two_open_questions_stands(self):
+        self.feed(codex_bucket(95))
+        shown = self.request()
+        self.approve()
+        later = {**shown, "until": shown["until"] + 300, "seen": shown["seen"]}
+        with mock.patch.object(one_yes, "limit_request", return_value=later), \
+                self.assertRaisesRegex(one_yes.ApprovalError, "a moment ago"):
+            one_yes.approve_limit(str(self.root), self.db, "codex", seen=shown["seen"], approval_ref="t",
+                                  now=self.clock.now)
+        self.assertEqual(self.router.ceiling_approved_until("codex", self.clock.now), shown["until"])
+
+    def test_a_window_under_the_limit_can_start_over_while_the_question_waits(self):
+        weekly = codex_bucket(95, scope="secondary", window_minutes=10080, resets_in=WEEK)
+        self.feed(codex_bucket(20), weekly)
+        shown = self.request()
+        self.feed(codex_bucket(1, resets_in=6 * 3600), weekly, at=NOW + 3700)
+        done = one_yes.approve_limit(str(self.root), self.db, "codex", seen=shown["seen"], approval_ref="test",
+                                     snapshot_dir=str(self.snaps), now=self.clock.now)
+        self.assertEqual(done["until"], shown["until"])
+
     def test_a_refusal_by_the_service_itself_is_not_lifted(self):
         self.router.record_refusal(CapacityObservation(
             route="codex", observed_at=NOW, fresh_until=NOW + 3600, available=False, source="provider:refused"),
@@ -321,6 +377,14 @@ class LimitTests(unittest.TestCase):
         self.approve()
         self.assertFalse(self.stopped())
         os.chmod(self.db, 0o666)
+        self.assertTrue(self.stopped())
+
+    @unittest.skipUnless(os.name == "nt", "Windows permissions")
+    def test_a_database_file_shared_on_windows_holds_no_approval(self):
+        self.feed(codex_bucket(95))
+        self.approve()
+        self.assertFalse(self.stopped())
+        subprocess.run(["icacls", self.db, "/grant", "*S-1-5-32-545:(M)"], check=True, capture_output=True)
         self.assertTrue(self.stopped())
 
     def test_a_newer_reading_at_the_very_end_refuses(self):

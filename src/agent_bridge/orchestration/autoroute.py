@@ -1365,6 +1365,7 @@ def approved_projects(state_root: str) -> dict[str, dict[str, Any]]:
             if os.path.isabs(path) and isinstance(entry, dict)
             and entry.get("classification") in APPROVED_CLASSIFICATIONS
             and isinstance(entry.get("identity"), list)
+            and type(entry.get("approved_at")) in (int, float)
             and isinstance(entry.get("approval_ref"), str) and entry["approval_ref"]}
 
 

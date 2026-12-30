@@ -343,6 +343,10 @@ class StageRouter:
             if not _private_database(db) or (old is not None and not _sound_approval(*old)):
                 db.execute("ROLLBACK")
                 raise RoutingError("approval_store_untrusted")
+            if old is not None and old[0] > now and old[1] <= now + 60:
+                # Two questions can be open at once. The first answer stands.
+                db.execute("ROLLBACK")
+                raise RoutingError("approval_exists")
             db.execute("""INSERT INTO ceiling_approvals(route,until,approved_at,approval_ref)
                 VALUES(?,?,?,?) ON CONFLICT(route) DO UPDATE SET until=excluded.until,
                 approved_at=excluded.approved_at, approval_ref=excluded.approval_ref""",
@@ -1105,15 +1109,7 @@ def upsert_observation(db: sqlite3.Connection, observation: CapacityObservation,
 def _private_database(db: sqlite3.Connection) -> bool:
     """Whether only this account can change the database file and its folder."""
     path = next((row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"), "")
-    if not path:
-        return False
-    try:
-        if os.name == "nt":
-            from .platform import platform
-            return bool(platform.observe_owner_only_acl(os.path.dirname(path), allow_inherited=True)[0])
-        return all(operator_settings._trusted(os.stat(item)) for item in (path, os.path.dirname(path)))
-    except (AttributeError, OSError):
-        return False
+    return bool(path) and all(map(operator_settings.only_owner_can_change, (path, os.path.dirname(path))))
 
 
 def _sound_approval(until: object, approved_at: object, approval_ref: object) -> bool:
