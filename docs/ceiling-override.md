@@ -23,8 +23,9 @@ limited time.
 ## A simpler way for most people
 
 `./bin/agent-bridge-admin approve-limit codex` raises the limit for one service to
-100% with one typed yes and no administrator password. It counts from the next
-usage check and lasts until about 10 minutes before the usage resets. If a check
+100% with one typed yes and no administrator password. It starts at the
+next usage check that has a current reading, usually within 10 minutes, and
+lasts until about 10 minutes before the usage resets. If a check
 runs late, for example after the computer slept, your limit returns with that
 check. The service still stops at 100%.
 The tradeoff is where the yes is kept: in

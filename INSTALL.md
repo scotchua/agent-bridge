@@ -744,9 +744,9 @@ Run these as `./bin/agent-bridge-admin <command>`. On Windows use
   these projects, and `approvals --forget FOLDER` takes one back.
 - `approve-limit claude|codex|gemini`: raises your usage limit for one
   service to 100% until its usage resets, for the week where the service has a
-  weekly limit. It counts from the next usage check. The service still stops at
-  100%, so this cannot lead to extra charges. The end is always shown before you
-  answer.
+  weekly limit. It starts at the next usage check that has a current reading,
+  usually within 10 minutes. The service still stops at 100%, so this cannot
+  lead to extra charges. The end is always shown before you answer.
 - `claude-token`: shows or maintains the non-secret Claude token date record
   (`status`, `mark-set`, `clear-date`). See
   [docs/bridge-health.md](docs/bridge-health.md).

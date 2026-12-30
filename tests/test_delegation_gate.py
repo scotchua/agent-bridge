@@ -402,8 +402,13 @@ class CeilingOverrideGateTests(GateCase):
                 with self.subTest(client=client, command=command):
                     decision = self.judge(client, next(iter(gate.SHELL_TOOLS[client])), {"command": command})
                     self.assertEqual((decision.allowed, decision.code), (False, "operator_only_approval"))
+                    # The default mode checks no other command.
+                    decision = gate.judge_protected_files(
+                        client, next(iter(gate.SHELL_TOOLS[client])), {"command": command}, "/", ())
+                    self.assertEqual((decision.allowed, decision.code), (False, "operator_only_approval"))
         for command in ("agent-bridge-admin approvals", 'rg -F "agent-bridge-admin approve-project" docs'):
             self.assertTrue(self.judge("claude", "Bash", {"command": command}).allowed, command)
+            self.assertTrue(gate.judge_protected_files("claude", "Bash", {"command": command}, "/", ()).allowed)
 
     def test_reading_the_ceiling_override_documentation_stays_allowed(self):
         for client in gate.CLIENTS:

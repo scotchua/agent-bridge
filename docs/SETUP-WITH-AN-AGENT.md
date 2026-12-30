@@ -281,15 +281,17 @@ with its own receipt and backups, and reports the result under
 * **What it does.** It stops the assistants' editing tools from changing a
   short list of [protected files](DELEGATION-GATE.md#protected-files): the
   bridge's own records and the hook settings. Everything else goes ahead.
-* **What it cannot do.** It does not check commands, so a command can still
-  change one of those files.
+* **What it cannot do.** Apart from refusing to let an assistant run the
+  approval commands, it does not check commands, so a command can still change
+  one of those files.
 * **What they must do next.** Start Codex once and accept the hook in `/hooks`,
   or it does not run for Codex. To let one assistant hand work in a project to
   another, give them `./bin/agent-bridge-admin approve-project <folder>` to run
-  in their own terminal from the bridge's folder, one project at a time. On
-  Windows it is `.\bin\agent-bridge-admin.cmd`. Fill in both full folder
-  paths for them. It asks whether the project has client files. Never answer
-  that for them.
+  in their own terminal from the bridge's folder, one project at a time. Fill
+  in both full folder paths for them. It asks whether the project has client
+  files. Never answer that for them. Skip this on Windows, where handing over
+  work is not available yet. Asking another assistant a question works there
+  and needs no approval.
 
 ### Optional: automatic routing
 

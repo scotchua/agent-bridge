@@ -2710,6 +2710,12 @@ def _approve_invocation(command: str) -> bool:
                 or _APPROVE_COMMAND.search(re.sub(r"[\"'\\]", "", command)))
 
 
+def _only_the_operator_approves() -> Decision:
+    return Decision("deny", "operator_only_approval",
+                    "agent-bridge: only the operator can approve this. Ask them, and give "
+                    "them the command to run in their own terminal")
+
+
 def classify(client: str, tool_name: str, tool_input: Any, cwd: str) -> tuple[str, list[str]]:
     """``("edit", paths)``, ``("read", paths)`` for a whole-file read,
     ``("shell", targets)`` for a writing command, ``("shell_read",
@@ -4422,9 +4428,7 @@ def judge(client: str, tool_name: str, tool_input: Any, cwd: str, *,
             return Decision("deny", "operator_only_ceiling_override",
                             "delegation-first gate: only Scott runs the ceiling override")
         if _approve_invocation(command):
-            return Decision("deny", "operator_only_approval",
-                            "delegation-first gate: only the operator can approve this. Ask them, and give "
-                            "them the command to run in their own terminal")
+            return _only_the_operator_approves()
         if _git_landing_read(command):
             # These calls still mutate Git/worktree state. Preserve the old
             # protected-target check before the receipt-free read fast path.
@@ -4534,12 +4538,14 @@ def judge_protected_files(client: str, tool_name: str, tool_input: Any, cwd: str
                           protected: tuple[str, ...]) -> Decision:
     """The ``protected_files`` mode: refuse an edit to a protected file, allow the rest.
 
-    No routing, receipts, ownership or read digests, and commands are not
-    checked. An allowed edit is still logged, so :func:`overlapping_writes` can
+    No routing, receipts, ownership or read digests. The one command refused is
+    the operator's own approval. An allowed edit is still logged, so :func:`overlapping_writes` can
     show work two sessions touched.
     """
     from . import protected_files
 
+    if client in CLIENTS and tool_name in SHELL_TOOLS[client] and _approve_invocation(_command_text(tool_input)):
+        return _only_the_operator_approves()
     if client not in CLIENTS or tool_name not in EDIT_TOOLS[client]:
         return Decision("allow", "not_gated", "not an editing tool", logged=False)
     if not _named_paths(client, tool_input):

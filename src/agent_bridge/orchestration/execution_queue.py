@@ -2897,9 +2897,10 @@ class ExecutionQueue:
         attempt = receipt.get("resume_count", 0)
 
         def before_spawn() -> None:
-            self._recheck_project_access(request)
             self._require_live_stage_binding(request, launch=True)
             _append_step(selected, "stage_rechecked", "commit", self.clock(), attempt)
+            # Last, because the checks above can wait and a yes can be taken back meanwhile.
+            self._recheck_project_access(request)
 
         try:
             request = _read_json(selected / "request.json")

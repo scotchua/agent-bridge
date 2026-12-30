@@ -2533,6 +2533,22 @@ class ExplicitProjectAccessTests(unittest.TestCase):
                 if again:
                     self.assertEqual(self.receipt(job_id)["error_detail"], "project_access_changed")
 
+    def test_a_yes_taken_back_during_the_last_checks_stops_the_launch(self):
+        self.write_policy()
+        repo = make_git_repo(self.projects / "last-checks")
+        root = str(self.policy_file.parents[1])
+        seen = one_yes.project_request(root, str(repo))["seen"]
+        one_yes.approve_project(root, str(repo), "own", seen=seen, approval_ref="test")
+        job_id, ran = self.queue_job(repo, "review", classification="internal_nonclient")
+        require = self.queue._require_live_stage_binding
+
+        def waited(request, *, launch):
+            require(request, launch=launch)
+            one_yes.forget_project(root, str(repo))
+        with mock.patch.object(self.queue, "_require_live_stage_binding", side_effect=waited):
+            self.queue.run_once("worker")
+        self.assertEqual((ran, self.receipt(job_id)["error_detail"]), ([], "project_access_changed"))
+
     def test_a_yes_taken_back_while_work_is_sent_admits_nothing(self):
         self.write_policy()
         repo = make_git_repo(self.projects / "taken-back")
