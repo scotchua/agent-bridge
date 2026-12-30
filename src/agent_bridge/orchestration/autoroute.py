@@ -1336,6 +1336,18 @@ APPROVED_PROJECTS = os.path.join("approvals", "projects.json")
 APPROVED_CLASSIFICATIONS = ("internal_nonclient", "client_derived")
 
 
+def project_identity(project: str | os.PathLike[str]) -> list[int]:
+    """Tells this checkout from another one put in the same folder later."""
+    return [os.stat(project).st_ino, os.stat(os.path.join(project, ".git")).st_ino]
+
+
+def _still_there(path: str, entry: Mapping[str, Any]) -> bool:
+    try:
+        return entry.get("identity") == project_identity(path)
+    except OSError:
+        return False
+
+
 def approved_projects(state_root: str) -> dict[str, dict[str, Any]]:
     """The saved yes for each project. Anything doubtful reads as no yes."""
     from .. import operator_settings
@@ -1352,6 +1364,7 @@ def approved_projects(state_root: str) -> dict[str, dict[str, Any]]:
     return {path: entry for path, entry in projects.items()
             if os.path.isabs(path) and isinstance(entry, dict)
             and entry.get("classification") in APPROVED_CLASSIFICATIONS
+            and isinstance(entry.get("identity"), list)
             and isinstance(entry.get("approval_ref"), str) and entry["approval_ref"]}
 
 
@@ -1366,7 +1379,7 @@ def load_policy(state_root: str) -> Policy:
     """
     policy = load_policy_and_fingerprint(state_root)[0]
     approved = {path: RepoPolicy(entry["classification"], PROVIDER_ROUTES)
-                for path, entry in approved_projects(state_root).items()}
+                for path, entry in approved_projects(state_root).items() if _still_there(path, entry)}
     return replace(policy, approved=approved) if approved else policy
 
 

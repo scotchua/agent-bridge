@@ -82,6 +82,32 @@ class ProjectTests(ProjectCase):
         git("worktree", "add", "-q", str(self.base / "side"), cwd=self.repo)
         self.assertEqual(self.access(self.base / "side").rule, "approved")
 
+    def test_another_project_put_in_the_same_folder_is_not_covered(self):
+        self.approve()
+        self.repo.rename(self.base / "aside")
+        self.make("app")
+        self.assertEqual(self.access().rule, "none")
+        self.approve()
+        self.assertEqual(self.access().rule, "approved")
+
+    def test_the_first_of_two_open_questions_stands(self):
+        seen = one_yes.project_request(str(self.root), str(self.repo))
+        with settings("execution"):
+            self.approve("client")
+            with mock.patch.object(one_yes, "project_request", return_value=seen), \
+                    self.assertRaisesRegex(one_yes.ApprovalError, "a moment ago"):
+                one_yes.approve_project(str(self.root), str(self.repo), "own", seen=seen["seen"], approval_ref="t")
+            self.assertEqual(self.access().entry.classification, "client_derived")
+
+    @unittest.skipIf(os.name == "nt", "links need a privilege")
+    def test_a_linked_approvals_folder_is_refused_untouched(self):
+        other = self.base / "elsewhere"
+        other.mkdir(mode=0o755)
+        (self.root / "approvals").symlink_to(other)
+        with self.assertRaisesRegex(one_yes.ApprovalError, "is a link"):
+            self.approve()
+        self.assertEqual((list(other.iterdir()), other.stat().st_mode & 0o777), ([], 0o755))
+
     def test_it_does_not_reach_a_project_inside_it(self):
         self.approve()
         self.assertEqual(self.access(self.make("app/inner")).rule, "none")
@@ -126,6 +152,12 @@ class ProjectTests(ProjectCase):
         self.assertTrue(one_yes.forget_project(str(self.root), str(self.repo)))
         self.assertEqual(self.access().rule, "none")
         self.assertFalse(one_yes.forget_project(str(self.root), str(self.repo)))
+
+    def test_a_worktree_takes_back_the_yes_it_was_given(self):
+        git("worktree", "add", "-q", str(self.base / "side"), cwd=self.repo)
+        self.approve(repo=self.base / "side")
+        self.assertTrue(one_yes.forget_project(str(self.root), str(self.base / "side")))
+        self.assertEqual(self.access().rule, "none")
 
     def test_every_yes_is_logged(self):
         self.approve()
@@ -183,7 +215,7 @@ class LimitTests(unittest.TestCase):
 
     def approve(self, service="codex"):
         shown = self.request(service)
-        return one_yes.approve_limit(str(self.root), self.db, service, seen=shown["seen"], until=shown["until"],
+        return one_yes.approve_limit(str(self.root), self.db, service, seen=shown["seen"],
                                      snapshot_dir=str(self.snaps), approval_ref="test", now=self.clock.now)
 
     def test_a_yes_works_at_once_and_ends_at_the_weekly_reset(self):
@@ -233,18 +265,21 @@ class LimitTests(unittest.TestCase):
     def test_what_was_shown_must_still_be_true(self):
         self.feed(codex_bucket(95))
         shown = self.request()
-        for seen, until in (("0" * 64, shown["until"]), (shown["seen"], shown["until"] + WEEK),
-                            (shown["seen"], shown["until"] - 3000), (shown["seen"], float("nan"))):
-            with self.subTest(until=until), self.assertRaisesRegex(one_yes.ApprovalError, "changed after"):
-                one_yes.approve_limit(str(self.root), self.db, "codex", seen=seen, until=until,
+        service, until, resets = json.loads(shown["seen"])
+        for seen in ("0" * 64, "[]", "null", json.dumps(["claude", until, resets]),
+                     json.dumps([service, until + WEEK, resets]), json.dumps([service, float("nan"), resets]),
+                     json.dumps([service, until, {}]),
+                     json.dumps([service, until, {key: value - 5 * 3600 for key, value in resets.items()}])):
+            with self.subTest(seen=seen), self.assertRaisesRegex(one_yes.ApprovalError, "changed after"):
+                one_yes.approve_limit(str(self.root), self.db, "codex", seen=seen,
                                       approval_ref="test", now=self.clock.now)
         self.assertTrue(self.stopped())
 
     def test_a_reset_time_that_moves_a_little_keeps_the_yes_and_the_earlier_end(self):
         self.feed(codex_bucket(95))
         shown = self.request()
-        self.feed(codex_bucket(96, resets_in=3605))
-        done = one_yes.approve_limit(str(self.root), self.db, "codex", seen=shown["seen"], until=shown["until"],
+        self.feed(codex_bucket(96, resets_in=3665))
+        done = one_yes.approve_limit(str(self.root), self.db, "codex", seen=shown["seen"],
                                      approval_ref="test", now=self.clock.now)
         self.assertEqual(done["until"], shown["until"])
         self.assertFalse(self.stopped())
@@ -258,12 +293,52 @@ class LimitTests(unittest.TestCase):
         with self.assertRaisesRegex(one_yes.ApprovalError, "already has your yes"):
             self.request()
 
-    def test_an_approval_that_outlasts_the_longest_allowed_is_ignored(self):
+    def test_a_damaged_approval_is_ignored_and_not_overwritten(self):
+        for field, value in (("until", NOW + 400 * 24 * 3600), ("until", "soon"), ("approved_at", "x"),
+                             ("approval_ref", "")):
+            with self.subTest(field=field, value=value):
+                self.db = str(self.root / f"{field}-{value}.sqlite3")
+                self.router = StageRouter(self.db, clock=self.clock)
+                self.feed(codex_bucket(95))
+                self.approve()
+                self.assertFalse(self.stopped())
+                with self.router._db() as db:
+                    db.execute(f"UPDATE ceiling_approvals SET {field}=?", (value,))
+                self.assertTrue(self.stopped())
+                with self.assertRaises(one_yes.ApprovalError):
+                    self.approve()
+                with self.router._db() as db:
+                    self.assertEqual(db.execute(f"SELECT {field} FROM ceiling_approvals").fetchone()[0], value)
+
+    @unittest.skipIf(os.name == "nt", "mode bits")
+    def test_a_database_others_can_change_holds_no_approval(self):
         self.feed(codex_bucket(95))
+        for path in (self.db, self.root):
+            os.chmod(path, 0o777)
+            with self.subTest(path=path), self.assertRaises(one_yes.ApprovalError):
+                self.approve()
+            os.chmod(path, 0o700)
         self.approve()
-        with self.router._db() as db:
-            db.execute("UPDATE ceiling_approvals SET until=?", (NOW + 400 * 24 * 3600,))
+        self.assertFalse(self.stopped())
+        os.chmod(self.db, 0o666)
         self.assertTrue(self.stopped())
+
+    def test_a_newer_reading_at_the_very_end_refuses(self):
+        self.feed(codex_bucket(95))
+        weekly = codex_bucket(100, scope="secondary", window_minutes=10080, resets_in=WEEK)
+        (self.snaps / "codex.json").write_text(json.dumps(snapshot("codex", [weekly])), encoding="utf-8")
+        with self.assertRaisesRegex(one_yes.ApprovalError, "cost money"):
+            self.request()
+
+    def test_the_short_window_starting_over_is_a_new_question(self):
+        weekly = codex_bucket(95, scope="secondary", window_minutes=10080, resets_in=WEEK)
+        self.feed(codex_bucket(95), weekly)
+        shown = self.request()
+        self.feed(codex_bucket(95, resets_in=6 * 3600), weekly, at=NOW + 3700)
+        self.assertEqual(self.request()["until"], shown["until"])
+        with self.assertRaisesRegex(one_yes.ApprovalError, "changed after"):
+            one_yes.approve_limit(str(self.root), self.db, "codex", seen=shown["seen"], approval_ref="test",
+                                  snapshot_dir=str(self.snaps), now=self.clock.now)
 
     def test_it_is_logged(self):
         self.feed(codex_bucket(95))

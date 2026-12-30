@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import time
 from pathlib import Path
 
@@ -37,10 +38,17 @@ def _seen(*parts: object) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _approvals_folder(state_root: str) -> None:
+    folder = os.path.join(state_root, "approvals")
+    if os.path.lexists(folder) and not stat.S_ISDIR(os.lstat(folder).st_mode):
+        raise ApprovalError("The bridge's approvals folder is a link or a file, so nothing was saved there.")
+    store.secure_mkdir(folder)
+
+
 def _log(state_root: str, entry: dict) -> None:
     """Every yes is on record before it takes effect."""
     path = os.path.join(state_root, LOG_FILE)
-    store.secure_mkdir(os.path.dirname(path))
+    _approvals_folder(state_root)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, sort_keys=True) + "\n")
@@ -62,14 +70,17 @@ def project_request(state_root: str, folder: str) -> dict:
     project = Path(access.project)
     if project == project.parent or os.path.realpath(project) == os.path.realpath(os.path.expanduser("~")):
         raise ApprovalError("A whole disk or home folder cannot be approved.")
-    found = os.stat(project)
+    try:
+        identity = autoroute.project_identity(project)
+    except OSError:
+        raise ApprovalError("That project's folder could not be checked.") from None
     return {"kind": "project", "project": str(project), "client_work_allowed": "execution" in policy.client_derived_routes,
-            "seen": _seen("project", str(project), found.st_dev, found.st_ino)}
+            "identity": identity, "seen": _seen("project", str(project), identity)}
 
 
 def _save_projects(state_root: str, change) -> None:
     path = os.path.join(state_root, autoroute.APPROVED_PROJECTS)
-    store.secure_mkdir(os.path.dirname(path))
+    _approvals_folder(state_root)
     with store.file_lock(path + ".lock"):
         projects = autoroute.approved_projects(state_root)
         # Saving over anything that was not understood would drop it without a word.
@@ -94,11 +105,19 @@ def approve_project(state_root: str, folder: str, answer: str, *, seen: str, app
     if answer == "client" and not request["client_work_allowed"]:
         raise ApprovalError("This computer is set to keep client files away from the other assistants. "
                             "Run setup again to change that first.")
-    entry = {"classification": PROJECT_ANSWERS[answer], "approval_ref": approval_ref, "approved_at": time.time()}
+    entry = {"classification": PROJECT_ANSWERS[answer], "approval_ref": approval_ref, "approved_at": time.time(),
+             "identity": request["identity"]}
+
+    def add(projects: dict) -> None:
+        # Two questions can be open at once. The first answer stands.
+        if projects.get(request["project"], {}).get("identity") == request["identity"]:
+            raise ApprovalError("That project was approved a moment ago. This answer was not used.")
+        projects[request["project"]] = entry
+
     try:
         _log(state_root, {"kind": "project", "project": request["project"], "answer": answer,
                           "approval_ref": approval_ref, "at": entry["approved_at"]})
-        _save_projects(state_root, lambda projects: projects.update({request["project"]: entry}))
+        _save_projects(state_root, add)
         access = autoroute.load_policy(state_root).for_explicit_repo(request["project"])
     except (OSError, ValueError):
         raise ApprovalError("The approval could not be saved.") from None
@@ -112,8 +131,13 @@ def approve_project(state_root: str, folder: str, answer: str, *, seen: str, app
 def forget_project(state_root: str, project: str) -> bool:
     """Take back a yes. Work that has not started yet is stopped too."""
     known = autoroute.approved_projects(state_root)
-    key = project if project in known else autoroute.disk_path(project)
-    if key not in known:
+    choices = [project, autoroute.disk_path(project)]
+    try:  # Any of its worktrees names the project too.
+        choices.append(autoroute.load_policy(state_root).for_explicit_repo(project).project)
+    except (OSError, ValueError):
+        pass
+    key = next((choice for choice in choices if choice in known), None)
+    if key is None:
         return False
     _save_projects(state_root, lambda projects: projects.pop(key, None))
     return True
@@ -150,32 +174,45 @@ def limit_request(capacity_db: str, service: str, *, snapshot_dir: str | None = 
     causes = [cause for cause in causes if cause["resets_at"] > now]
     if not causes:
         raise ApprovalError(f"{SERVICES[service]} is not stopped by your usage limit.")
-    if capacity_router.windows_used_up(causes, now):
-        raise ApprovalError(f"{SERVICES[service]} has no usage left. Going on could cost money, "
-                            "so a yes cannot allow it. It works again when its usage resets.")
-    resets = [cause["resets_at"] for cause in causes]
+    windows: list[dict] = []
     if snapshot_dir:
-        # The weekly window, so one yes lasts the week and not five hours.
         source = next(name for name, route in capacity_feed.SOURCES.items() if route == service)
         _reason, windows = capacity_feed.usable_buckets(
             capacity_feed.load_snapshot(Path(snapshot_dir), source), source, now,
             max_age_seconds=capacity_feed.MAX_AGE_SECONDS_BY_ROUTE.get(service, capacity_feed.MAX_AGE_SECONDS))
-        resets += [window["resets_at"] for window in windows]
-    until = min(max(resets), now + capacity_router.MAX_APPROVAL_SECONDS)
+    if capacity_router.windows_used_up(causes + windows, now):
+        raise ApprovalError(f"{SERVICES[service]} has no usage left. Going on could cost money, "
+                            "so a yes cannot allow it. It works again when its usage resets.")
+    # The snapshot adds the weekly window, so one yes lasts the week and not
+    # five hours. Whole minutes, so the end that is shown is the end that is saved.
+    until = min(max(window["resets_at"] for window in causes + windows), now + capacity_router.MAX_APPROVAL_SECONDS)
+    until = until // 60 * 60
+    if until <= now:
+        raise ApprovalError(f"{SERVICES[service]} works again in a minute, when its usage resets.")
     return {"kind": "limit", "service": service, "until": until,
             "used_percent": max(cause["used_percent"] for cause in causes),
-            "seen": _seen("limit", service, sorted(cause["key"] for cause in causes))}
+            "seen": json.dumps([service, until, {cause["key"]: cause["resets_at"] for cause in causes}])}
 
 
-def approve_limit(state_root: str, capacity_db: str, service: str, *, seen: str, until: float, approval_ref: str,
+def _same_windows(shown: str, current: str) -> bool:
+    """Services move their reset times by a few seconds. A later window is a different question."""
+    try:
+        (service, until, resets), (service_now, until_now, resets_now) = json.loads(shown), json.loads(current)
+        return (service == service_now and resets.keys() == resets_now.keys()
+                and abs(until - until_now) <= RESET_DRIFT_SECONDS
+                and all(abs(resets[key] - resets_now[key]) <= RESET_DRIFT_SECONDS for key in resets))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def approve_limit(state_root: str, capacity_db: str, service: str, *, seen: str, approval_ref: str,
                   snapshot_dir: str | None = None, now: float | None = None) -> dict:
-    """Let ``service`` go past the operator's usage limit until ``until``, the end that was shown."""
+    """Let ``service`` go past the operator's usage limit, no longer than was shown."""
     now = time.time() if now is None else now
     request = limit_request(capacity_db, service, snapshot_dir=snapshot_dir, now=now)
-    # Services move their reset times by a few seconds. A different window is a different question.
-    if request["seen"] != seen or not abs(request["until"] - until) <= RESET_DRIFT_SECONDS:
+    if not _same_windows(seen, request["seen"]):
         raise ApprovalError("The usage changed after it was shown. Nothing was approved.")
-    request["until"] = min(request["until"], until)
+    request["until"] = min(request["until"], json.loads(seen)[1])
     try:
         _log(state_root, {"kind": "limit", "service": service, "until": request["until"],
                           "approval_ref": approval_ref, "at": now})

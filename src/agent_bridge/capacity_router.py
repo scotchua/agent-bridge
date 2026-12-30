@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -32,6 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
+from . import operator_settings
 from .orchestration import ceiling_override
 from .orchestration.ceiling_override import OVERRIDE_LEAD_SECONDS
 
@@ -335,10 +337,17 @@ class StageRouter:
         if not isinstance(approval_ref, str) or not approval_ref:
             raise RoutingError("approval_ref_invalid")
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            old = db.execute("SELECT until, approved_at, approval_ref FROM ceiling_approvals WHERE route=?",
+                             (route,)).fetchone()
+            if not _private_database(db) or (old is not None and not _sound_approval(*old)):
+                db.execute("ROLLBACK")
+                raise RoutingError("approval_store_untrusted")
             db.execute("""INSERT INTO ceiling_approvals(route,until,approved_at,approval_ref)
                 VALUES(?,?,?,?) ON CONFLICT(route) DO UPDATE SET until=excluded.until,
                 approved_at=excluded.approved_at, approval_ref=excluded.approval_ref""",
                        (route, float(until), float(now), approval_ref))
+            db.execute("COMMIT")
 
     def ceiling_approved_until(self, route: str, now: float) -> float | None:
         """When the operator's live yes for ``route`` ends, or None."""
@@ -1093,21 +1102,42 @@ def upsert_observation(db: sqlite3.Connection, observation: CapacityObservation,
                 observation.source, int(bool(trusted))))
 
 
+def _private_database(db: sqlite3.Connection) -> bool:
+    """Whether only this account can change the database file and its folder."""
+    path = next((row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"), "")
+    if not path:
+        return False
+    try:
+        if os.name == "nt":
+            from .platform import platform
+            return bool(platform.observe_owner_only_acl(os.path.dirname(path), allow_inherited=True)[0])
+        return all(operator_settings._trusted(os.stat(item)) for item in (path, os.path.dirname(path)))
+    except (AttributeError, OSError):
+        return False
+
+
+def _sound_approval(until: object, approved_at: object, approval_ref: object) -> bool:
+    """Whether a saved approval is complete and no longer than one may be."""
+    return (all(isinstance(value, (int, float)) and math.isfinite(value) for value in (until, approved_at))
+            and isinstance(approval_ref, str) and approval_ref != ""
+            and 0 < until - approved_at <= MAX_APPROVAL_SECONDS)
+
+
 def live_ceiling_approvals(db: sqlite3.Connection, now: float) -> dict[str, float]:
     """When each live operator approval ends, by route.
 
-    One that claims to outlast the longest allowed approval is ignored. An
+    One that is damaged, or kept where others could change it, is ignored. An
     older read-only database has no table, which means no approvals.
     """
     try:
-        rows = db.execute("SELECT route, until, approved_at FROM ceiling_approvals "
-                          "WHERE until>? AND approved_at<=?", (now, now + 60)).fetchall()
+        rows = db.execute("SELECT route, until, approved_at, approval_ref FROM ceiling_approvals").fetchall()
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc).lower():
             return {}
         raise
-    return {str(row[0]): float(row[1]) for row in rows
-            if float(row[1]) - float(row[2]) <= MAX_APPROVAL_SECONDS}
+    live = {str(row[0]): float(row[1]) for row in rows
+            if _sound_approval(row[1], row[2], row[3]) and row[2] <= now + 60 and row[1] > now}
+    return live if live and _private_database(db) else {}
 
 
 def windows_used_up(causes: object, now: float) -> bool:

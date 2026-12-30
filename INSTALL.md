@@ -745,7 +745,8 @@ Run these as `./bin/agent-bridge-admin <command>`. On Windows use
 - `approve-limit claude|codex|gemini`: lets one service go past your usage
   limit until its usage resets. It never applies once the service has no usage
   left, so it cannot lead to extra charges. With `--snapshot-dir`, the folder
-  the usage check reads, the yes lasts until the weekly reset.
+  the usage check reads, the yes lasts until the weekly reset if a recent
+  reading shows one. The end is always shown before you answer.
 - `claude-token`: shows or maintains the non-secret Claude token date record
   (`status`, `mark-set`, `clear-date`). See
   [docs/bridge-health.md](docs/bridge-health.md).

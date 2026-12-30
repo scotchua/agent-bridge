@@ -889,7 +889,7 @@ def cmd_one_yes(args: argparse.Namespace) -> int:
             print(f"{one_yes.SERVICES[args.service]} has used {request['used_percent']:g}% and stopped at your "
                   f"limit.\nYour yes lets it keep going until {until}. It never buys extra usage.")
             if _ask_at_terminal("Type yes to approve: ") == "yes":
-                one_yes.approve_limit(root, database, args.service, seen=request["seen"], until=request["until"],
+                one_yes.approve_limit(root, database, args.service, seen=request["seen"],
                                       snapshot_dir=args.snapshot_dir, approval_ref=f"operator-terminal:{stamp}")
                 print("Approved.")
                 return 0
