@@ -223,7 +223,8 @@ def auto_model(provider: str, tier: str, effort: str, candidates: Mapping[str, l
 
     A reserved model is saved for when it is needed, not forbidden. The usual tier
     comes first, without reserved models. When it has nothing available, a stronger
-    tier is used, reserved or not, then a weaker one down to ``floor``.
+    tier is used, reserved or not, then a weaker one down to ``floor``, and last a
+    reserved model in any of those.
     """
     from . import drift
 
@@ -263,12 +264,13 @@ def auto_model(provider: str, tier: str, effort: str, candidates: Mapping[str, l
     tiers = profile_candidates if refined else candidates
     missed = []
     missed_candidates = []
-    usual = config.TIERS.index(tier)
-    weaker = reversed(config.TIERS[config.TIERS.index(floor):usual])
-    for current, spare in ((tier, True), *((name, False) for name in config.TIERS[usual + 1:]),
-                           *((name, True) for name in weaker), (tier, False)):
+    lowest = config.TIERS.index(floor)
+    usual = max(config.TIERS.index(tier), lowest)
+    here = config.TIERS[lowest:usual + 1][::-1]
+    for current, spare in ((here[0], True), *((name, False) for name in config.TIERS[usual + 1:]),
+                           *((name, True) for name in here[1:]), *((name, False) for name in here)):
         # A row that names no stronger tier still goes up to the general one.
-        general = current not in tiers and config.TIERS.index(current) > usual
+        general = current not in tiers and config.TIERS.index(current) >= max(usual, config.TIERS.index(tier) + 1)
         for candidate in (candidates if general else tiers).get(current, ()):
             if candidate.casefold() not in blocked:
                 for slug in eligible:

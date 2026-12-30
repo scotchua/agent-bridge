@@ -288,6 +288,7 @@ while [ \"$#\" -gt 0 ]; do
   shift
 done
 printf '%s' '{\"verdict\":\"approve\",\"findings\":[]}' > \"$out\"
+echo '{"type":"turn.completed","usage":{}}'
 """, encoding="utf-8")
         fake.chmod(0o700)
         admission = codex_review.codex_promotion.Admission("no_record", fake)
@@ -345,6 +346,13 @@ exit {code}
                     self.assertRaisesRegex(codex_review.TaskError, "Codex review failed: .*at capacity"):
                 self.run_with_events(events, code)
 
+    def test_a_review_whose_last_turn_never_finished_is_never_kept(self) -> None:
+        begun, done = {"type": "turn.started"}, {"type": "turn.completed", "usage": {}}
+        for events in ([], self.STARTED[:2], [begun, done, begun]):
+            with self.subTest(events=[event["type"] for event in events]), \
+                    self.assertRaisesRegex(codex_review.TaskError, "Codex review failed"):
+                self.run_with_events(events)
+
     def test_trailer_author_uses_provider_display_name_and_ignores_humans(self) -> None:
         trailer_base = self.head
         self.git("commit", "--allow-empty", "-m", "review\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nCo-Authored-By: Jane Doe <jane@example.invalid>")
@@ -387,6 +395,7 @@ while [ \"$#\" -gt 0 ]; do
   shift
 done
 printf '%s' '{\"verdict\":\"approve\",\"findings\":[]}' > \"$out\"
+echo '{"type":"turn.completed","usage":{}}'
 exit 0
 """, encoding="utf-8")
         fake.chmod(0o700)

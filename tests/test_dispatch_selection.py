@@ -1,6 +1,7 @@
 """Subscription selection with offline catalogs and a durable execution queue."""
 import json
 import os
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -211,10 +212,10 @@ class SelectionTests(unittest.TestCase):
                                                      selection=loaded),
                                  (("gemini-4-neon-medium", "standard", None), "medium"))
 
-    def select(self, provider, models, *, tier="standard", effort="medium", reserved=(), excluded=()):
+    def select(self, provider, models, *, tier="standard", effort="medium", reserved=(), excluded=(), floor="light"):
         choices = config.build_effective().dispatch_selection["candidates"][provider]
         return model_resolver.auto_model(
-            provider, tier, effort, choices, catalog=models, excluded=excluded,
+            provider, tier, effort, choices, catalog=models, excluded=excluded, floor=floor,
             reserved=lambda slug: autoroute.reserved_model_match(slug, reserved))
 
     def test_claude_alias_and_reservation(self):
@@ -222,6 +223,18 @@ class SelectionTests(unittest.TestCase):
         choice = self.select("claude", None, tier="top", reserved=("opus",), excluded=("SONNET",))
         self.assertEqual(choice[:2], ("haiku", "light"))
         self.assertIn("top, standard", choice[2])
+
+    def test_a_reserved_model_is_the_last_choice_in_any_tier_down_to_the_floor(self):
+        light = catalog(**{"gpt-7-luna": ["medium"]})
+        self.assertEqual(self.select("codex", light, reserved=("luna",))[:2], ("gpt-7-luna", "light"))
+        both = catalog(**{"gpt-7-luna": ["medium"], "gpt-7-sol": ["medium"]})
+        self.assertEqual(self.select("codex", both, reserved=("sol",))[:2], ("gpt-7-luna", "light"))
+        self.assertIsNone(self.select("codex", light, reserved=("luna",), floor="standard"))
+
+    def test_a_row_below_the_floor_starts_at_the_floor(self):
+        self.assertEqual(self.select("claude", None, tier="light", floor="standard")[:2], ("sonnet", "standard"))
+        self.assertEqual(self.select("claude", None, tier="light", floor="standard", excluded=("sonnet",))[:2],
+                         ("opus", "top"))
 
     def test_codex_requires_catalog_and_effort(self):
         for models in (None, {}, catalog(), catalog(**{"gpt-5": ["low"]})):
@@ -549,6 +562,48 @@ class DispatchTests(unittest.TestCase):
                 self.assertFalse(self.queue.result(job).get("error"))
                 # Asking again for the same work still finds the finished job.
                 self.assertEqual(send(idempotency_key=name)["job_id"], job)
+
+    @unittest.skipIf(os.name != "posix", "POSIX subprocess harness")
+    def test_a_moved_job_runs_as_a_real_program_and_keeps_both_outputs(self):
+        levels = ["low", "medium", "high"]
+        self.models = catalog(**{"gpt-7-astra": levels, "gpt-7-sol": levels})
+        harness = self.queue.root.parent / "harness.py"
+        harness.write_text(
+            "import json, sys\n"
+            "if 'gpt-7-sol' in sys.argv:\n"
+            f"    print(json.dumps({{'ok': False, 'status': 'failed', 'error': 'TaskError', 'error_detail': {self.FULL!r}}}))\n"
+            "    sys.exit(1)\n"
+            "print(json.dumps({'ok': True, 'status': 'complete'}))\n", encoding="utf-8")
+        self.queue.executor = execution_queue.SubprocessHarnessExecutor(execution_queue.Harnesses(
+            codex=harness, claude=harness, python=Path(sys.executable)))
+        job = self.dispatch()["job_id"]
+        self.assertEqual(self.queue.run_once("worker")["state"], "queued")
+        self.assertEqual(self.queue.run_once("worker")["state"], "complete")
+        folder = self.queue.root / job
+        self.assertIn("at capacity", (folder / "harness.stdout.1").read_text(encoding="utf-8"))
+        self.assertNotIn("at capacity", (folder / "harness.stdout").read_text(encoding="utf-8"))
+
+    def test_a_moved_job_stopped_before_it_was_sent_goes_back_in_line(self):
+        levels = ["low", "medium", "high"]
+        self.models = catalog(**{"gpt-7-astra": levels, "gpt-7-sol": levels})
+        job = self.dispatch()["job_id"]
+        spawned = execution_queue.STEP_PROVIDER_SPAWNED
+
+        def full(_request, folder):
+            execution_queue._append_step(folder, spawned, "begin", 1.0, execution_queue._attempt_of(folder))
+            return {"returncode": 1, "harness_ok": False, "harness_status": "failed",
+                    "harness_verdict": "read_failure", "error": "TaskError", "error_detail": self.FULL}
+        self.queue.executor = full
+        self.queue.run_once("worker")
+        claim = self.queue.claim_next("worker")
+        self.queue._recover_interrupted()
+        self.assertEqual(self.queue.status(job)["state"], "queued")
+        # Once this run has been sent, it is held as before.
+        claim = self.queue.claim_next("worker")
+        execution_queue._append_step(claim.directory, spawned, "begin", 1.0,
+                                     execution_queue._attempt_of(claim.directory))
+        self.queue._recover_interrupted()
+        self.assertEqual(self.queue.status(job)["state"], "blocked")
 
     def test_a_job_stops_after_two_moves_and_keeps_the_reason(self):
         levels = ["low", "medium", "high"]

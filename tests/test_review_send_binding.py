@@ -90,10 +90,11 @@ class ReviewSendTests(unittest.TestCase):
         if argv[1:3] == ["login", "status"]:
             out = b"Logged in using ChatGPT\n"
         if input_bytes is not None:
-            if "--output-last-message" in argv:
-                Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(FINDINGS))
             out = json.dumps({"event": "result",
                               "result": {"status": "SUCCESS", "structured_output": FINDINGS}}).encode() + b"\n"
+            if "--output-last-message" in argv:
+                Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(FINDINGS))
+                out = b'{"type":"turn.completed","usage":{}}\n'
         return subprocess.CompletedProcess(argv, 0, out, b"")
 
     def invoke(self, provider, base, head, *, classification="client_derived", brief=b"Review the fixture.\n"):

@@ -419,10 +419,9 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
             receipt["model_observed"] = _observed(events, "model")
             receipt["reasoning_effort_observed"] = _observed(events, "reasoning_effort")
             # Codex reports a dropped connection as an error, reconnects and finishes.
-            # Only a turn that did not finish loses the review.
-            finished = [event.get("type") for event in events
-                        if event.get("type") in ("turn.completed", "turn.failed")][-1:]
-            if result.returncode or finished == ["turn.failed"] or (errors and not finished):
+            # Only a last turn that did not complete loses the review.
+            turns = [event["type"] for event in events if str(event.get("type")).startswith("turn.")]
+            if result.returncode or turns[-1:] != ["turn.completed"]:
                 rejection = codex_task.model_rejection.codex(
                     result.stdout, result.stderr, result.returncode,
                     argv[argv.index("-m") + 1] if "-m" in argv else None)

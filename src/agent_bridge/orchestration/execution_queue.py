@@ -221,6 +221,15 @@ HARNESS_PROCESS_FILENAME = "harness.process.json"
 ORPHAN_REAP_GRACE_SECONDS = 2.0
 
 
+def _send_began(job_dir: Path, steps: list[dict[str, Any]] | None, attempt: Any) -> bool:
+    """Whether this run reached a provider. An earlier run that ended says nothing about this one."""
+    begun = [step.get("step_id") for step in steps or ()
+             if step.get("step") == STEP_PROVIDER_SPAWNED and step.get("phase") == "begin"]
+    if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0:
+        return bool(begun)  # The run can't be told apart, so assume it did.
+    return _step_id(job_dir.name, STEP_PROVIDER_SPAWNED, attempt) in begun
+
+
 def _record_harness_process(job_dir: Path, pid: int) -> bool:
     """Record the harness's process group so a restarted worker can reap it.
 
@@ -1449,10 +1458,8 @@ class ExecutionQueue:
         receipt_path = directory / "receipt.json"
         steps = _read_steps(directory)
         last_step = steps[-1].get("step") if steps else None
-        spawn_began = self._has_process_record(directory) or any(
-            r.get("step") == STEP_PROVIDER_SPAWNED and r.get("phase") == "begin"
-            for r in steps or ())
         resumes = receipt.get("resume_count", 0)
+        spawn_began = self._has_process_record(directory) or _send_began(directory, steps, resumes)
         if (spawn_began or steps is None or not isinstance(resumes, int) or isinstance(resumes, bool)
                 or resumes < 0 or resumes >= MAX_RESUMES):
             if last_step is not None:
@@ -1552,6 +1559,10 @@ class ExecutionQueue:
         with self._lock, store.file_lock(self._receipt_lock_path):
             # Request first: if this stops part way, the job is held, never run twice.
             _atomic_json(directory / "request.json", {**_read_json(directory / "request.json"), **change})
+            for name in ("harness.stdout", "harness.stderr"):
+                # Kept under another name. The next run must create its own.
+                if (directory / name).exists():
+                    os.replace(directory / name, directory / f"{name}.{runs + 1}")
             (directory / "claim.lock").unlink()
             for key in ("worker_id", "started_at", "harness"):
                 receipt.pop(key, None)
@@ -3026,9 +3037,8 @@ class ExecutionQueue:
                 # The same unreadable policy file, met by an earlier check.
                 reason = "project_policy_unavailable"
             if (not claim.launch_started and isinstance(exc, ExecutionAdmissionError)
-                    and reason in WAIT_AT_LAUNCH and not any(
-                        step.get("step") == STEP_PROVIDER_SPAWNED and step.get("phase") == "begin"
-                        for step in _read_steps(selected) or ())):
+                    and reason in WAIT_AT_LAUNCH
+                    and not _send_began(selected, _read_steps(selected), attempt)):
                 with self._lock, store.file_lock(self._receipt_lock_path):
                     (selected / "claim.lock").unlink()
                     receipt.pop("worker_id", None)
