@@ -35,7 +35,10 @@ class ApprovalError(Exception):
 
 
 def _read_receipt(job: Path) -> dict | None:
-    """The job's only review receipt. A link could lead outside the queue."""
+    """The job's review receipt. A link could lead outside the queue.
+
+    A job that moved to another model has one for each run. Only the last can be refused.
+    """
     harness = job / "harness"
     if job.is_symlink() or harness.is_symlink() or not harness.is_dir():
         return None
@@ -46,11 +49,10 @@ def _read_receipt(job: Path) -> dict | None:
             if folder.is_symlink() or path.is_symlink():
                 return None
             if path.is_file():
-                found.append(path)
-    if len(found) != 1:
-        return None
-    receipt = json.loads(found[0].read_text(encoding="utf-8"))
-    return receipt if isinstance(receipt, dict) else None
+                found.append(json.loads(path.read_text(encoding="utf-8")))
+    if len(found) > 1:
+        found = [receipt for receipt in found if isinstance(receipt, dict) and receipt.get("status") == "refused"]
+    return found[0] if len(found) == 1 and isinstance(found[0], dict) else None
 
 
 def _valid_place(place) -> bool:
