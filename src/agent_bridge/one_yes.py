@@ -104,7 +104,8 @@ def _save_projects(state_root: str, change) -> None:
         # Saving over anything that was not understood would drop it without a word.
         if os.path.lexists(path):
             try:
-                if (json.loads(operator_settings._read_trusted(path) or "")
+                if (not operator_settings.only_owner_can_change(path)
+                        or json.loads(operator_settings._read_trusted(path) or "")
                         != {"version": 1, "projects": projects}):
                     raise ValueError
             except (operator_settings._Refused, ValueError, RecursionError):

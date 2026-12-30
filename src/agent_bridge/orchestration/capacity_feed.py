@@ -349,19 +349,22 @@ def last_windows(router: StageRouter, route: str, now: float) -> list[dict]:
     """Each usage window as it was last read, until it resets."""
     try:
         saved = json.loads(router.usage_windows(route) or "[]")
-    except ValueError:
+    except (TypeError, ValueError, RecursionError):
         return []
-    return [one for one in saved if isinstance(one, dict) and isinstance(one.get("key"), str)
-            and all(_number(one.get(name), low=0, high=MAX_EPOCH) is not None
-                    for name in ("resets_at", "used_percent", "seen_at")) and one["resets_at"] > now]
+    return [one for one in (saved if isinstance(saved, list) else []) if isinstance(one, dict)
+            and _number(one.get("seen_at"), low=0, high=MAX_EPOCH) is not None
+            and _validate_causes([_cause(one)]) and one["resets_at"] > now]
 
 
-def _remember(router: StageRouter, route: str, usable: list[dict], now: float) -> list[dict]:
-    """Every window as last read, with this reading's own first applied."""
+def _cause(window: dict) -> dict:
+    return {name: window.get(name) for name in ("key", "resets_at", "used_percent")}
+
+
+def _remember(router: StageRouter, route: str, usable: list[dict], read_at: float, now: float) -> list[dict]:
+    """Every window as last read, this reading included."""
     windows = {one["key"]: one for one in last_windows(router, route, now)}
     for bucket in sorted(usable, key=lambda one: one["used_percent"]):
-        windows[bucket["key"]] = {"key": bucket["key"], "resets_at": bucket["resets_at"],
-                                  "used_percent": bucket["used_percent"], "seen_at": now}
+        windows[bucket["key"]] = _cause(bucket) | {"seen_at": read_at}
     return list(windows.values())
 
 
@@ -578,14 +581,15 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
             snapshot_data, source, now,
             max_age_seconds=MAX_AGE_SECONDS_BY_ROUTE.get(route, MAX_AGE_SECONDS))
         over = [b for b in usable if b["used_percent"] >= effective_ceiling]
-        windows = _remember(router, route, usable, now)
+        # The time of the reading, not of this check, which may repeat an old one.
+        windows = _remember(router, route, usable, snapshot_data["received_at"] if usable else now, now)
         if not dry_run:
             router.save_usage_windows(route, json.dumps(windows))
-        if approval_end is not None:
+        if honored is None and approval_end is not None:
             # A window read before the yes ended, and left out since, still
             # counts as it was last read. Without a yes, nothing changes.
             read = {bucket["key"] for bucket in usable}
-            over += [one for one in windows if one["key"] not in read and one["seen_at"] < approval_end
+            over += [_cause(one) for one in windows if one["key"] not in read and one["seen_at"] < approval_end
                      and one["used_percent"] >= effective_ceiling]
         result: dict[str, Any] = {"route": route, "action": "none", "reason": reason,
                                   "ceiling_percent": effective_ceiling,

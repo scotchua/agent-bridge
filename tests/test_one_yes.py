@@ -128,6 +128,15 @@ class ProjectTests(ProjectCase):
             self.approve(repo=self.make("another"))
         self.assertEqual((path.read_bytes(), path.stat().st_nlink), (before, 2))
 
+    def test_an_empty_hard_linked_record_is_left_alone(self):
+        self.approve()
+        self.assertTrue(one_yes.forget_project(str(self.root), str(self.repo)))
+        path = self.root / autoroute.APPROVED_PROJECTS
+        os.link(path, self.root / "backup.json")
+        with self.assertRaises(one_yes.ApprovalError):
+            self.approve()
+        self.assertEqual(path.stat().st_nlink, 2)
+
     def test_an_impossible_path_does_not_stop_the_other_projects(self):
         self.approve()
         path = self.root / autoroute.APPROVED_PROJECTS
@@ -378,6 +387,47 @@ class LimitTests(unittest.TestCase):
         self.feed(codex_bucket(20), self.week(100))
         self.feed(codex_bucket(20, resets_in=10 * 3600), at=NOW + 5 * 3600)
         self.assertFalse(self.stopped())
+
+    def test_a_stop_from_memory_ends_when_the_week_starts_over(self):
+        self.feed(codex_bucket(95), self.week(95))
+        self.approve()
+        self.feed(codex_bucket(95), self.week(100), at=NOW + 600)
+        self.feed(codex_bucket(95, resets_in=10 * 3600), at=NOW + 6 * 3600)
+        self.assertTrue(self.stopped())
+        self.feed(codex_bucket(20, resets_in=11 * 3600), codex_bucket(
+            1, scope="secondary", window_minutes=10080, resets_in=WEEK + 6 * 3600), at=NOW + 6.2 * 3600)
+        self.assertFalse(self.stopped())
+
+    def test_a_reading_repeated_after_the_yes_ended_still_counts(self):
+        self.feed(codex_bucket(95))
+        end = self.approve()["until"]
+        self.feed(codex_bucket(95), self.week(95), at=end - 700)
+        self.assertFalse(self.stopped())
+        self.pass_at(end + 60)  # The same file, read again.
+        (self.snaps / "codex.json").unlink()
+        self.pass_at(end + 5 * 3600)
+        self.assertTrue(self.stopped())
+
+    def test_a_damaged_memory_reads_as_none(self):
+        good = {"key": "a", "resets_at": NOW + 60, "used_percent": 5, "seen_at": NOW}
+        for saved in ("null", "7", "{", '{"a": 1}', "[1, null]", "[" * 100_000, b"\xff",
+                      json.dumps([good | {"used_percent": 500}]), json.dumps([good | {"seen_at": None}])):
+            with self.subTest(saved=saved[:20]):
+                self.router.save_usage_windows("codex", saved)
+                self.assertEqual(capacity_feed.last_windows(self.router, "codex", NOW), [])
+                self.feed(codex_bucket(95))
+                self.assertTrue(self.stopped())
+        self.assertEqual(len(capacity_feed.last_windows(self.router, "codex", NOW)), 1)
+
+    def test_a_yes_does_not_change_what_the_administrator_override_holds(self):
+        self.feed(codex_bucket(95), self.week(95))
+        self.approve()
+        self.feed(codex_bucket(95), self.week(95), at=NOW + 600)
+        self.assertFalse(self.stopped())
+        override = {"expires_at": NOW + 9000}
+        with mock.patch.object(capacity_feed.ceiling_override, "active_override", return_value=override):
+            self.feed(codex_bucket(5), at=NOW + 1200)
+        self.assertIsNone(self.router.ceiling_suspension("codex"))
 
     def test_a_yes_that_ended_changes_nothing_later(self):
         self.feed(codex_bucket(95))
