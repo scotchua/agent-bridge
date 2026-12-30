@@ -389,6 +389,18 @@ class CeilingOverrideGateTests(GateCase):
                     self.assertEqual(decision.reason,
                                      "delegation-first gate: only Scott runs the ceiling override")
 
+    def test_an_agent_cannot_run_the_approve_commands(self):
+        for command in ("agent-bridge-admin approve-project /x",
+                        "bin/agent-bridge-admin --config /c.json approve-limit codex",
+                        "script -q /dev/null agent-bridge-admin approve-limit codex",
+                        "echo own | '/a b/agent-bridge-admin' approve-project /x",
+                        "agent-bridge-admin 'approve-review' 0123"):
+            for client in gate.CLIENTS:
+                with self.subTest(client=client, command=command):
+                    decision = self.judge(client, next(iter(gate.SHELL_TOOLS[client])), {"command": command})
+                    self.assertEqual((decision.allowed, decision.code), (False, "operator_only_approval"))
+        self.assertTrue(self.judge("claude", "Bash", {"command": "agent-bridge-admin approvals"}).allowed)
+
     def test_reading_the_ceiling_override_documentation_stays_allowed(self):
         for client in gate.CLIENTS:
             tool = next(iter(gate.SHELL_TOOLS[client]))

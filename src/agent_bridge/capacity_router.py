@@ -46,6 +46,8 @@ TERMINAL_STATES = frozenset({"complete", "blocked"})
 #: routing lease, because nothing else in this system claims validity for
 #: longer than that and a capacity claim has no reason to be the exception.
 MAX_FRESHNESS_SECONDS = 4 * 3600.0
+#: The longest one operator approval can last: a weekly window and a day.
+MAX_APPROVAL_SECONDS = 8 * 24 * 3600.0
 
 #: Source recorded when the gate hook notices that the client calling it is,
 #: by definition, running.  Named here rather than in ``autodecide`` because
@@ -168,6 +170,9 @@ class StageRouter:
             db.execute("""CREATE TABLE IF NOT EXISTS ceiling_suspensions (
                 route TEXT PRIMARY KEY, until REAL NOT NULL,
                 causes TEXT NOT NULL, created_at REAL NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS ceiling_approvals (
+                route TEXT PRIMARY KEY, until REAL NOT NULL,
+                approved_at REAL NOT NULL, approval_ref TEXT NOT NULL)""")
             # An installed ledger predates the column.  Adding it with a
             # default of 0 is the migration and also the fix: every row an
             # earlier version accepted through the model-facing tool becomes
@@ -318,6 +323,27 @@ class StageRouter:
                 causes=excluded.causes""",
                        (route, float(until), causes, float(now)))
             db.execute("COMMIT")
+
+    def approve_ceiling(self, route: str, *, until: float, approval_ref: str) -> None:
+        """Record the operator's yes to pass the usage limit until ``until``."""
+        if route not in ROUTES:
+            raise RoutingError("route_invalid")
+        now = self.clock()
+        if (isinstance(until, bool) or not isinstance(until, (int, float)) or not math.isfinite(until)
+                or not now < until <= now + MAX_APPROVAL_SECONDS):
+            raise RoutingError("approval_until_invalid")
+        if not isinstance(approval_ref, str) or not approval_ref:
+            raise RoutingError("approval_ref_invalid")
+        with self._db() as db:
+            db.execute("""INSERT INTO ceiling_approvals(route,until,approved_at,approval_ref)
+                VALUES(?,?,?,?) ON CONFLICT(route) DO UPDATE SET until=excluded.until,
+                approved_at=excluded.approved_at, approval_ref=excluded.approval_ref""",
+                       (route, float(until), float(now), approval_ref))
+
+    def ceiling_approved_until(self, route: str, now: float) -> float | None:
+        """When the operator's live yes for ``route`` ends, or None."""
+        with self._db() as db:
+            return live_ceiling_approvals(db, now).get(route)
 
     def ceiling_suspension(self, route: str) -> dict | None:
         """Return one route's ceiling suspension row, if any."""
@@ -1067,10 +1093,46 @@ def upsert_observation(db: sqlite3.Connection, observation: CapacityObservation,
                 observation.source, int(bool(trusted))))
 
 
+def live_ceiling_approvals(db: sqlite3.Connection, now: float) -> dict[str, float]:
+    """When each live operator approval ends, by route.
+
+    One that claims to outlast the longest allowed approval is ignored. An
+    older read-only database has no table, which means no approvals.
+    """
+    try:
+        rows = db.execute("SELECT route, until, approved_at FROM ceiling_approvals "
+                          "WHERE until>? AND approved_at<=?", (now, now + 60)).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return {}
+        raise
+    return {str(row[0]): float(row[1]) for row in rows
+            if float(row[1]) - float(row[2]) <= MAX_APPROVAL_SECONDS}
+
+
+def windows_used_up(causes: object, now: float) -> bool:
+    """Whether any window that has not reset is completely used.
+
+    Past that point more work could be charged for, which an approval never
+    allows. Causes that cannot be read count as used up.
+    """
+    if isinstance(causes, str):
+        try:
+            causes = json.loads(causes)
+        except ValueError:
+            return True
+    try:
+        return not causes or any(float(cause["used_percent"]) >= 100 and float(cause["resets_at"]) > now
+                                 for cause in causes)
+    except (KeyError, TypeError, ValueError):
+        return True
+
+
 def live_ceiling_suspensions(db: sqlite3.Connection, now: float) -> dict[str, dict]:
     """Return live ``ceiling_suspensions`` rows (``until > now``) keyed by route.
 
-    Tolerates an older read-only database that predates the table.
+    A route the operator approved also carries ``approved_until``. Tolerates an
+    older read-only database that predates the table.
     """
     try:
         rows = db.execute(
@@ -1088,6 +1150,10 @@ def live_ceiling_suspensions(db: sqlite3.Connection, now: float) -> dict[str, di
         else:
             entry = {"route": row[0], "until": row[1], "causes": row[2], "created_at": row[3]}
         result[str(entry["route"])] = entry
+    if result:
+        for route, until in live_ceiling_approvals(db, now).items():
+            if route in result:
+                result[route]["approved_until"] = until
     return result
 
 
@@ -1113,6 +1179,9 @@ def enforced_ceiling_routes(
     enforced: set[str] = set()
     for row in live:
         route = str(row["route"])
+        if (float(row.get("approved_until", 0.0)) > now
+                and not windows_used_up(row.get("causes"), now)):
+            continue
         override = ceiling_override.active_override(
             route,
             now,

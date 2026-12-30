@@ -55,7 +55,7 @@ from typing import Any
 
 from .. import runner
 from ..capacity_router import (CapacityObservation, MAX_FRESHNESS_SECONDS,
-                               RoutingError, StageRouter)
+                               RoutingError, StageRouter, windows_used_up)
 from . import ceiling_override
 from .ceiling_override import OVERRIDE_LEAD_SECONDS
 from .config import OrchestrationConfigError, load
@@ -501,6 +501,11 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
     results = []
     for source, route in sorted(SOURCES.items()):
         effective_ceiling = validated_ceilings.get(route, float(ceiling_percent))
+        snapshot_data = load_snapshot(snapshot_dir, source)
+        reason, usable = usable_buckets(
+            snapshot_data, source, now,
+            max_age_seconds=MAX_AGE_SECONDS_BY_ROUTE.get(route, MAX_AGE_SECONDS))
+        over = [b for b in usable if b["used_percent"] >= effective_ceiling]
         override = ceiling_override.active_override(
             route, now, override_dir=effective_override_dir,
             owner_uid=override_owner_uid, trust_root=effective_trust_root,
@@ -515,6 +520,12 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
             else None
         )
         susp = _suspension_for(router, route, legacy_suspended)
+        if honored is None:
+            approved_until = router.ceiling_approved_until(route, now)
+            current = over or (susp["causes"] if susp is not None else [])
+            if approved_until is not None and current and not windows_used_up(current, now):
+                honored = {"expires_at": approved_until}
+                ceiling_returns_at = approved_until
         override_ended: str | None = None
         if honored is None and susp is not None:
             existing = _fresh_refusal(router.capacity_rows(), route, now)
@@ -543,11 +554,6 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
                         and existing["source"] == FEED_SOURCE
                         and existing["fresh_until"] >= min(now + MAX_FRESHNESS_SECONDS, susp["until"])):
                     router.clear_ceiling_suspension(route)
-        snapshot_data = load_snapshot(snapshot_dir, source)
-        reason, usable = usable_buckets(
-            snapshot_data, source, now,
-            max_age_seconds=MAX_AGE_SECONDS_BY_ROUTE.get(route, MAX_AGE_SECONDS))
-        over = [b for b in usable if b["used_percent"] >= effective_ceiling]
         result: dict[str, Any] = {"route": route, "action": "none", "reason": reason,
                                   "ceiling_percent": effective_ceiling,
                                   "usable_windows": len(usable), "over_ceiling": len(over)}

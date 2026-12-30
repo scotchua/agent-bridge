@@ -24,7 +24,7 @@ import platform_support
 from agent_bridge.capacity_router import CapacityObservation, RoutingError, StageRouter
 from agent_bridge.execution import job_source
 from agent_bridge.localq.spool import FakeBackend, LocalQueue, ResourceSnapshot
-from agent_bridge import admin, operator_settings
+from agent_bridge import admin, one_yes, operator_settings
 from agent_bridge.orchestration import autodecide, autoroute, delegation, execution_queue, gate, mcp
 from agent_bridge.orchestration.execution_queue import (
     UNEXPECTED_FAILURE_DETAIL, ExecutionAdmissionError, ExecutionQueue, _atomic_json,
@@ -2010,6 +2010,19 @@ class ExplicitProjectAccessTests(unittest.TestCase):
                             self.queue.submit(**direct)
                         self.assertEqual(error.exception.project_refusal,
                                          {key: response[key] for key in ("reason", "hint")})
+
+    def test_one_yes_lets_a_new_project_through_and_taking_it_back_stops_queued_work(self):
+        repo = make_git_repo(self.projects / "new")
+        self.write_policy(repos={})
+        self.check_dispatch(repo, classification="internal_nonclient", reason="project_not_listed")
+        seen = one_yes.project_request(str(self.state), str(repo))["seen"]
+        one_yes.approve_project(str(self.state), str(repo), "own", seen=seen, approval_ref="test")
+        self.check_dispatch(repo, classification="internal_nonclient")
+        request = json.loads(next(self.queue.root.glob("*/request.json")).read_bytes())
+        self.queue._recheck_project_access(request)
+        self.assertTrue(one_yes.forget_project(str(self.state), str(repo)))
+        with self.assertRaisesRegex(ExecutionAdmissionError, "^project_access_changed$"):
+            self.queue._recheck_project_access(request)
 
     def test_main_entry_grants_explicit_routes_and_leaves_automatic_routing_local_only(self):
         repo = make_git_repo(self.projects / "main")

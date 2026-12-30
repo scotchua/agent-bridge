@@ -738,6 +738,14 @@ Run these as `./bin/agent-bridge-admin <command>`. On Windows use
   match, never the value, and asks you to type `allow once`. Then have the same
   review sent again unchanged. The approval covers that exact brief, commit
   range and reviewer, works for one send and expires after 7 days.
+- `approve-project FOLDER`: lets Claude, Codex and Gemini work on one project
+  the bridge has no rule for. It asks whether the project is your own work or
+  has client files. It never changes a rule you already set. `approvals` lists
+  these projects, and `approvals --forget FOLDER` takes one back.
+- `approve-limit claude|codex|gemini`: lets one service go past your usage
+  limit until its usage resets. It never applies once the service has no usage
+  left, so it cannot lead to extra charges. With `--snapshot-dir`, the folder
+  the usage check reads, the yes lasts until the weekly reset.
 - `claude-token`: shows or maintains the non-secret Claude token date record
   (`status`, `mark-set`, `clear-date`). See
   [docs/bridge-health.md](docs/bridge-health.md).

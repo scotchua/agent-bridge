@@ -249,7 +249,8 @@ def _parse_local_first(document: object) -> LocalFirstConfig:
 
 
 PROJECT_ACCESS_HINTS = {
-    "project_not_listed": "Verify the Git checkout and add its repository or parent folder to the routing policy.",
+    "project_not_listed": "Nobody has allowed this project yet. Ask the operator. They can say yes with "
+                          "agent-bridge-admin approve-project and its folder, or add it to the routing policy.",
     "route_not_allowed_for_project": "Add the requested route to this project's matching policy entry if appropriate.",
     "classification_not_allowed_for_route": "Check this project's classification and the route's classification settings and opt-in. A linked worktree counts as client work until the project it was made from is listed too.",
 }
@@ -295,6 +296,9 @@ class Policy:
     #: automatic routing use a provider execution lane; ``peer`` is retained
     #: here too so one policy vocabulary describes both bridge surfaces.
     client_derived_routes: frozenset[str] = frozenset()
+    #: Projects the operator said yes to, one at a time. They count only where
+    #: ``repos`` and ``repo_roots`` say nothing, so a yes never loosens a rule.
+    approved: Mapping[str, RepoPolicy] = field(default_factory=dict)
     #: Per-route narrowing of ``peer_classifications``. A route absent here
     #: uses the global set unchanged. Exists because the two peers can be
     #: different companies under different accounts, possibly different
@@ -413,7 +417,10 @@ class Policy:
         folder_entry = self._folder_entry(project, seen)
         if folder_entry is not None:
             return ProjectAccess(folder_entry, "folder_rule", str(project))
-        return ProjectAccess()
+        approved = _listed(self.approved, str(project))
+        if approved is not None:
+            return ProjectAccess(self._checked_label(approved, project), "approved", str(project))
+        return ProjectAccess(project=str(project))
 
     def _checked_label(self, entry: RepoPolicy, repo: Path) -> RepoPolicy:
         """``entry`` as it counts for ``repo``, a checkout that has its own entry.
@@ -449,7 +456,7 @@ class Policy:
             if not absent(folder / ".git"):
                 outer = self.for_explicit_repo(str(folder), _seen=seen)
                 rule = self._folder_entry(folder, seen)
-                if rule is None or outer.rule == "none":
+                if rule is None or outer.rule in ("none", "approved"):
                     return None
                 return replace(
                     rule,
@@ -1324,6 +1331,30 @@ def model_reserved_for(state_root: str) -> Callable[[str], str | None]:
     return matcher
 
 
+#: The operator's yes to single projects. The routing policy itself stays locked.
+APPROVED_PROJECTS = os.path.join("approvals", "projects.json")
+APPROVED_CLASSIFICATIONS = ("internal_nonclient", "client_derived")
+
+
+def approved_projects(state_root: str) -> dict[str, dict[str, Any]]:
+    """The saved yes for each project. Anything doubtful reads as no yes."""
+    from .. import operator_settings
+    try:
+        text = operator_settings._read_trusted(os.path.join(str(state_root), APPROVED_PROJECTS))
+        document = json.loads(text) if text else None
+    except (operator_settings._Refused, OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(document, dict) or document.get("version") != 1:
+        return {}
+    projects = document.get("projects")
+    if not isinstance(projects, dict):
+        return {}
+    return {path: entry for path, entry in projects.items()
+            if os.path.isabs(path) and isinstance(entry, dict)
+            and entry.get("classification") in APPROVED_CLASSIFICATIONS
+            and isinstance(entry.get("approval_ref"), str) and entry["approval_ref"]}
+
+
 def load_policy(state_root: str) -> Policy:
     """The operator's policy, or the retain-everything default when absent.
 
@@ -1333,7 +1364,10 @@ def load_policy(state_root: str) -> Policy:
     malformed file *is* an error, and it propagates: the gate turns it into a
     deny rather than proceeding under a policy it could not read.
     """
-    return load_policy_and_fingerprint(state_root)[0]
+    policy = load_policy_and_fingerprint(state_root)[0]
+    approved = {path: RepoPolicy(entry["classification"], PROVIDER_ROUTES)
+                for path, entry in approved_projects(state_root).items()}
+    return replace(policy, approved=approved) if approved else policy
 
 
 def load_policy_and_fingerprint(state_root: str) -> tuple[Policy, str]:

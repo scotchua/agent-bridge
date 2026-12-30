@@ -409,6 +409,16 @@ project route list and deciding rule. Runtime checks such as capacity and
 stage ownership still run at dispatch. The command can also take
 `--config <orchestration-config>` before the subcommand.
 
+A project the policy says nothing about can also be allowed with one yes:
+`agent-bridge-admin approve-project <folder>`, run by the operator in a
+terminal. The yes is saved in `<state_root>/approvals/projects.json` and never
+in the policy. It counts only while no `repos` or `repo_roots` rule covers the
+project, and only for work someone asks for by name. Automatic routing ignores
+it. Editing tools cannot change that folder, and the gate refuses an agent's
+own `approve-` commands. As with `approve-review`, a program already running as
+your user could still write the file, so each yes is also added to
+`approvals/log.jsonl`.
+
 Upgrade the bridge before adding `repo_roots`. Older bridge versions reject
 policies containing the key.
 
