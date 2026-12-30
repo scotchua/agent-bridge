@@ -59,9 +59,15 @@ def _log(state_root: str, entry: dict) -> None:
                 or not operator_settings.only_owner_can_change(path)):
             raise ApprovalError("The bridge's log of your approvals is a link, or other accounts can change it, "
                                 "so nothing was approved.")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry, sort_keys=True) + "\n")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "ab+") as handle:
+        # A line cut short by a crash must not swallow this one.
+        if handle.seek(0, os.SEEK_END):
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                handle.write(b"\n")
+        handle.write(json.dumps(entry, sort_keys=True).encode("utf-8") + b"\n")
         handle.flush()
         os.fsync(handle.fileno())
     if os.name != "nt":  # A new file's name is saved with its folder.
@@ -141,7 +147,9 @@ def approve_project(state_root: str, folder: str, answer: str, *, seen: str, app
     except (OSError, ValueError):
         raise ApprovalError("The approval could not be saved.") from None
     if access.rule != "approved" or access.entry.classification != entry["classification"]:
-        _save_projects(state_root, lambda projects: projects.pop(request["project"], None))
+        # Remove only this yes. Another answer may have replaced it by now.
+        _save_projects(state_root, lambda projects: projects.get(request["project"]) == entry
+                       and projects.pop(request["project"]))
         raise ApprovalError("The approval could not be used, so it was removed. This project may keep its data "
                             "inside another project. If so, approve it as one that has client files.")
     return request

@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -145,6 +146,21 @@ class ProjectTests(ProjectCase):
         document["projects"][str(self.root / "a") + "\0b"] = entry
         path.write_text(json.dumps(document), encoding="utf-8")
         self.assertEqual(self.access().rule, "approved")
+
+    def test_a_slow_first_yes_does_not_remove_a_newer_one(self):
+        load, calls = autoroute.load_policy, []
+
+        def replaced(root):
+            calls.append(root)
+            if len(calls) == 3:  # The first yes is saved and about to be confirmed.
+                one_yes.forget_project(str(self.root), str(self.repo))
+                self.approve("client")
+            return load(root)
+        with mock.patch.object(autoroute, "load_policy", side_effect=replaced), \
+                self.assertRaises(one_yes.ApprovalError):
+            self.approve("own")
+        saved = autoroute.approved_projects(str(self.root))
+        self.assertEqual([entry["classification"] for entry in saved.values()], ["client_derived"])
 
     def test_an_incomplete_approval_counts_for_nothing(self):
         self.approve()
@@ -411,7 +427,7 @@ class LimitTests(unittest.TestCase):
     def test_a_damaged_memory_reads_as_none(self):
         good = {"key": "a", "resets_at": NOW + 60, "used_percent": 5, "seen_at": NOW}
         for saved in ("null", "7", "{", '{"a": 1}', "[1, null]", "[" * 100_000, b"\xff",
-                      json.dumps([good | {"used_percent": 500}]), json.dumps([good | {"seen_at": None}])):
+                      json.dumps([good | {"used_percent": 500}]), json.dumps([good | {"seen_at": None}]), json.dumps([good | {"seen_at": 10 ** 310}])):
             with self.subTest(saved=saved[:20]):
                 self.router.save_usage_windows("codex", saved)
                 self.assertEqual(capacity_feed.last_windows(self.router, "codex", NOW), [])
@@ -543,6 +559,28 @@ class LimitTests(unittest.TestCase):
         self.approve()
         os.link(self.db, self.root / "backup.sqlite3")
         self.assertIsNone(self.router.ceiling_approved_until("codex", NOW))
+
+    @unittest.skipIf(os.name == "nt", "mode bits")
+    def test_a_side_file_others_can_change_holds_no_approval(self):
+        self.feed(codex_bucket(95))
+        with contextlib.closing(sqlite3.connect(self.db)) as held:
+            held.execute("SELECT * FROM ceiling_approvals").fetchall()
+            self.approve()  # Stays in the side file while ``held`` is open.
+            self.assertIsNotNone(self.router.ceiling_approved_until("codex", NOW))
+            os.chmod(self.db + "-wal", 0o666)
+            self.assertIsNone(self.router.ceiling_approved_until("codex", NOW))
+
+    def test_a_log_line_cut_short_does_not_swallow_the_next(self):
+        self.feed(codex_bucket(95))
+        folder = self.root / "approvals"
+        folder.mkdir(mode=0o700)
+        log = folder / "log.jsonl"
+        log.write_bytes(b'{"kind": "lim')
+        os.chmod(log, 0o600)
+        self.approve()
+        lines = log.read_bytes().split(b"\n")
+        self.assertEqual((lines[0], len(lines), lines[2]), (b'{"kind": "lim', 3, b""))
+        self.assertEqual(json.loads(lines[1])["service"], "codex")
 
     @unittest.skipUnless(os.name == "nt", "Windows permissions")
     def test_a_database_file_shared_on_windows_holds_no_approval(self):

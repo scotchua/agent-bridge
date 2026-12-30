@@ -1128,9 +1128,11 @@ def upsert_observation(db: sqlite3.Connection, observation: CapacityObservation,
 
 
 def _private_database(db: sqlite3.Connection) -> bool:
-    """Whether only this account can change the database file and its folder."""
+    """Whether only this account can change the database, its side files and its folder."""
     path = next((row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"), "")
-    return bool(path) and all(map(operator_settings.only_owner_can_change, (path, os.path.dirname(path))))
+    side_files = [name for name in (path + "-wal", path + "-shm") if os.path.lexists(name)]
+    return bool(path) and all(map(operator_settings.only_owner_can_change,
+                                  (path, os.path.dirname(path), *side_files)))
 
 
 def _sound_approval(until: object, approved_at: object, approval_ref: object, now: float) -> bool:

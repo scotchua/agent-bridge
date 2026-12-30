@@ -89,7 +89,12 @@ SUSPENDED_FILE = "ceiling-override-suspended.json"
 def _number(value: Any, *, low: float | None = None,
             high: float | None = None) -> int | float | None:
     """A finite JSON number in bounds, never a string or a bool."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        if not math.isfinite(value):
+            return None
+    except OverflowError:  # A whole number too large to be a float.
         return None
     if (low is not None and value < low) or (high is not None and value > high):
         return None
