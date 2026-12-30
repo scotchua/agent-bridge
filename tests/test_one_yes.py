@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from agent_bridge import admin, one_yes, operator_settings
 from agent_bridge.capacity_router import CapacityObservation, StageRouter
-from agent_bridge.orchestration import autoroute, capacity_feed
+from agent_bridge.orchestration import autoroute, capacity_feed, gate
 from test_capacity_feed import NOW, Clock, claude_bucket, codex_bucket, snapshot
 
 WEEK = 6 * 24 * 3600
@@ -153,10 +153,13 @@ class ProjectTests(ProjectCase):
         def replaced(root):
             calls.append(root)
             if len(calls) == 3:  # The first yes is saved and about to be confirmed.
-                one_yes.forget_project(str(self.root), str(self.repo))
-                self.approve("client")
+                try:
+                    self.assertTrue(one_yes.forget_project(str(self.root), str(self.repo)))
+                    self.approve("client")
+                except one_yes.ApprovalError as exc:
+                    raise AssertionError("the newer yes was not saved") from exc
             return load(root)
-        with mock.patch.object(autoroute, "load_policy", side_effect=replaced), \
+        with settings("execution"), mock.patch.object(autoroute, "load_policy", side_effect=replaced), \
                 self.assertRaises(one_yes.ApprovalError):
             self.approve("own")
         saved = autoroute.approved_projects(str(self.root))
@@ -274,6 +277,16 @@ class LimitTests(unittest.TestCase):
         data["received_at"] += shift
         (self.snaps / f"{source}.json").write_text(json.dumps(data), encoding="utf-8")
         return {r["route"]: r for r in capacity_feed.feed(self.router, self.snaps, 90)}[source]
+
+    def test_a_yes_needs_no_newer_reading(self):
+        self.feed(codex_bucket(95))
+        self.assertTrue(self.stopped())
+        self.approve()
+        self.pass_at(NOW + 60)  # Codex is read once an hour. This is the same reading.
+        self.assertFalse(self.stopped())
+        self.feed(codex_bucket(100), at=NOW + 120)
+        self.pass_at(NOW + 180)
+        self.assertTrue(self.stopped())
 
     def pass_at(self, at):
         """One usage check with whatever reading is there."""
@@ -569,6 +582,33 @@ class LimitTests(unittest.TestCase):
             self.assertIsNotNone(self.router.ceiling_approved_until("codex", NOW))
             os.chmod(self.db + "-wal", 0o666)
             self.assertIsNone(self.router.ceiling_approved_until("codex", NOW))
+
+    @unittest.skipIf(os.name == "nt", "mode bits")
+    def test_a_restored_side_file_others_can_change_brings_no_approval(self):
+        self.feed(codex_bucket(95))
+        restored = self.root / "restored"
+        restored.mkdir(mode=0o700)
+        with contextlib.closing(sqlite3.connect(self.db)) as held:
+            held.execute("SELECT * FROM ceiling_approvals").fetchall()
+            self.approve()
+            copies = [(Path(self.db + end).name, Path(self.db + end).read_bytes()) for end in ("", "-wal")]
+
+        def restore(mode):
+            for name, content in copies:
+                (restored / name).unlink(missing_ok=True)
+                (restored / name).write_bytes(content)
+                os.chmod(restored / name, mode if name.endswith("-wal") else 0o600)
+            return str(restored / copies[0][0])
+        openers = {"feeder": StageRouter, "worker": lambda path: StageRouter(path, existing_only=True).report(),
+                   "gate": lambda path: gate._write_presence("codex", path, NOW)}
+        for name, opener in openers.items():
+            for mode, kept in ((0o600, True), (0o666, False)):
+                with self.subTest(name, mode=mode):
+                    path = restore(mode)
+                    opener(path)
+                    self.assertFalse(os.path.exists(path + "-wal"))
+                    router = StageRouter(path, read_only=True)
+                    self.assertEqual(router.ceiling_approved_until("codex", NOW) is not None, kept)
 
     def test_a_log_line_cut_short_does_not_swallow_the_next(self):
         self.feed(codex_bucket(95))

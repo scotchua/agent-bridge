@@ -607,8 +607,12 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
                 existing = _fresh_refusal(router.capacity_rows(), route, now)
                 if existing is not None and existing["source"] == FEED_SOURCE:
                     record, causes = _matching_record(router, route, existing)
-                    if approved and causes is not None:
+                    # What was over the old limit only needs no newer reading: the
+                    # limit changed, not the usage. Codex is read once an hour.
+                    lifted = False
+                    if approved and causes:
                         causes = [cause for cause in causes if cause["used_percent"] >= effective_ceiling]
+                        lifted = not causes
                     held = (_number(record["hold_until"], low=0, high=MAX_EPOCH)
                             if record is not None else None)
                     if causes is None:
@@ -617,7 +621,7 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
                     elif held is not None and held >= now:
                         result["action"] = "kept_existing_refusal"
                         result["reason"] = "covers_earlier_refusal"
-                    elif snapshot_data["received_at"] <= existing["observed_at"]:
+                    elif not lifted and snapshot_data["received_at"] <= existing["observed_at"]:
                         result["action"] = "kept_existing_refusal"
                         result["reason"] = "evidence_not_newer"
                     elif not _has_reset_evidence(causes, usable, effective_ceiling, now):

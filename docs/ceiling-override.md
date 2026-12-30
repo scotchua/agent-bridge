@@ -22,7 +22,7 @@ limited time.
 
 ## A simpler way for most people
 
-`agent-bridge-admin approve-limit codex` raises the limit for one service to
+`./bin/agent-bridge-admin approve-limit codex` raises the limit for one service to
 100% with one typed yes and no administrator password. It counts from the next
 usage check and lasts until about 10 minutes before the usage resets. If a check
 runs late, for example after the computer slept, your limit returns with that

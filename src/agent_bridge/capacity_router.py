@@ -140,6 +140,12 @@ class StageRouter:
         else:
             db = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
         db.row_factory = sqlite3.Row
+        if not self.read_only:
+            try:
+                drop_exposed_approvals(db)
+            except BaseException:
+                db.close()
+                raise
         return db
 
     @contextmanager
@@ -1127,10 +1133,31 @@ def upsert_observation(db: sqlite3.Connection, observation: CapacityObservation,
                 observation.source, int(bool(trusted))))
 
 
+def _database_files(db: sqlite3.Connection) -> tuple[str, list[str]]:
+    """The open database's path, and those of its side files that exist."""
+    path = next((row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"), "")
+    return path, [name for name in (path + "-wal", path + "-shm") if path and os.path.lexists(name)]
+
+
+def drop_exposed_approvals(db: sqlite3.Connection) -> None:
+    """Forget the approvals if others could have written one into a side file.
+
+    Closing the last connection moves what a side file holds into the database,
+    where it can no longer be told apart. Every program that opens the database
+    to write calls this first. The read keeps the side files in place meanwhile.
+    """
+    db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    if not all(map(operator_settings.only_owner_can_change, _database_files(db)[1])):
+        try:
+            db.execute("DELETE FROM ceiling_approvals")
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+
+
 def _private_database(db: sqlite3.Connection) -> bool:
     """Whether only this account can change the database, its side files and its folder."""
-    path = next((row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"), "")
-    side_files = [name for name in (path + "-wal", path + "-shm") if os.path.lexists(name)]
+    path, side_files = _database_files(db)
     return bool(path) and all(map(operator_settings.only_owner_can_change,
                                   (path, os.path.dirname(path), *side_files)))
 

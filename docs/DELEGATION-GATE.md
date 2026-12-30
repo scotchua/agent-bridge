@@ -410,8 +410,8 @@ stage ownership still run at dispatch. The command can also take
 `--config <orchestration-config>` before the subcommand.
 
 A project the policy says nothing about can also be allowed with one yes:
-`agent-bridge-admin approve-project <folder>`, run by the operator in a
-terminal. The yes is saved in `<state_root>/approvals/projects.json` and never
+`./bin/agent-bridge-admin approve-project <folder>`, run by the operator in a
+terminal from the bridge's folder (`.\bin\agent-bridge-admin.cmd` on Windows). The yes is saved in `<state_root>/approvals/projects.json` and never
 in the policy. It counts only while no `repos` or `repo_roots` rule covers the
 project, and only for work someone asks for by name. Automatic routing ignores
 it. Editing tools cannot change that folder, and the gate refuses an agent's

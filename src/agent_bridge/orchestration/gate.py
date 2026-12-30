@@ -69,7 +69,7 @@ from typing import Any
 from .. import python_runtime, store
 from ..capacity_router import (CapacityObservation, PRESENCE_SOURCE, RoutingError,
                               capacity_fingerprint, enforced_ceiling_routes,
-                              live_ceiling_suspensions, stage_superseded, upsert_observation,
+                              live_ceiling_suspensions, stage_superseded, drop_exposed_approvals, upsert_observation,
                               validate_observation)
 from . import (autoroute, claim_reconcile, close_publish, config as orchestration_config,
                delegation, literal_records, localfirst, release_install)
@@ -4846,6 +4846,7 @@ def _write_presence(client: str, capacity_db: str, now: float) -> None:
     db = sqlite3.connect(uri, uri=True, timeout=PRESENCE_WRITE_TIMEOUT_SECONDS,
                          isolation_level=None)
     try:
+        drop_exposed_approvals(db)
         db.execute("BEGIN IMMEDIATE")
         upsert_observation(db, observation, trusted=True, now=now)
         db.execute("COMMIT")

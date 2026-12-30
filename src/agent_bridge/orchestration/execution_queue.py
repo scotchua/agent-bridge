@@ -1749,7 +1749,12 @@ class ExecutionQueue:
         refusal = access.refusal(provider, allowed, submitted_classification=classification)
         if refusal:
             raise ExecutionAdmissionError("classification_not_eligible", project_refusal=refusal)
-        return access.project, self._approved_at(access.project) if access.rule == "approved" else None
+        if access.rule != "approved":
+            return access.project, None
+        approved_at = self._approved_at(access.project)
+        if approved_at is None:  # Taken back since the policy above was read.
+            raise ExecutionAdmissionError("project_access_changed")
+        return access.project, approved_at
 
     def _approved_at(self, project: str | None) -> float | None:
         return autoroute.approved_projects(self._resolver_state_root).get(project, {}).get("approved_at")
@@ -1766,7 +1771,8 @@ class ExecutionQueue:
         except ExecutionAdmissionError as exc:
             # Settings that cannot be read, or are half changed, decide nothing.
             raise ExecutionAdmissionError(
-                "project_access_changed" if exc.project_refusal else "project_policy_unavailable") from exc
+                "project_access_changed" if exc.project_refusal or str(exc) == "project_access_changed"
+                else "project_policy_unavailable") from exc
         if project is not None and current != project:
             raise ExecutionAdmissionError("project_access_changed")
         # Taking back a yes stops the work queued under it, whatever allows the project now.

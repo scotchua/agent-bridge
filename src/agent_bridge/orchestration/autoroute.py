@@ -248,9 +248,14 @@ def _parse_local_first(document: object) -> LocalFirstConfig:
     return LocalFirstConfig(**kwargs)
 
 
+#: Setup does not put the bridge's commands on PATH, so say where they are.
+_ADMIN = r".\bin\agent-bridge-admin.cmd" if os.name == "nt" else "./bin/agent-bridge-admin"
+
 PROJECT_ACCESS_HINTS = {
-    "project_not_listed": "Nobody has allowed this project yet. Ask the operator. They can say yes with "
-                          "agent-bridge-admin approve-project and its folder, or add it to the routing policy.",
+    "project_not_listed": "Nobody has allowed this project yet. Ask the operator. They can say yes in their own "
+                          f"terminal: in the folder {Path(__file__).resolve().parents[3]} they run "
+                          f"{_ADMIN} approve-project and then this project's folder. "
+                          "Or they can add it to the routing policy.",
     "route_not_allowed_for_project": "Add the requested route to this project's matching policy entry if appropriate.",
     "classification_not_allowed_for_route": "Check this project's classification and the route's classification settings and opt-in. A linked worktree counts as client work until the project it was made from is listed too.",
 }

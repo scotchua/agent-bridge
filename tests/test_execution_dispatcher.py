@@ -2533,6 +2533,23 @@ class ExplicitProjectAccessTests(unittest.TestCase):
                 if again:
                     self.assertEqual(self.receipt(job_id)["error_detail"], "project_access_changed")
 
+    def test_a_yes_taken_back_while_work_is_sent_admits_nothing(self):
+        self.write_policy()
+        repo = make_git_repo(self.projects / "taken-back")
+        root = str(self.policy_file.parents[1])
+        seen = one_yes.project_request(root, str(repo))["seen"]
+        one_yes.approve_project(root, str(repo), "own", seen=seen, approval_ref="test")
+        load, forget = autoroute.load_policy, [True]
+
+        def taken_back(state_root):
+            policy = load(state_root)  # Still holds the yes.
+            if forget and forget.pop():
+                self.assertTrue(one_yes.forget_project(root, str(repo)))
+            return policy
+        with mock.patch.object(autoroute, "load_policy", side_effect=taken_back), \
+                self.assertRaisesRegex(Exception, "project_access_changed"):
+            self.queue_job(repo, "review", classification="internal_nonclient")
+
     def test_job_waits_while_the_policy_cannot_be_read(self):
         repo = make_git_repo(self.projects / "main")
         self.write_policy(repo_roots=[self.folder()])

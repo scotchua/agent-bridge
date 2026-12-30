@@ -285,9 +285,11 @@ with its own receipt and backups, and reports the result under
   change one of those files.
 * **What they must do next.** Start Codex once and accept the hook in `/hooks`,
   or it does not run for Codex. To let one assistant hand work in a project to
-  another, give them `agent-bridge-admin approve-project <folder>` to run in
-  their own terminal, one project at a time. It asks whether the project has
-  client files. Never answer that for them.
+  another, give them `./bin/agent-bridge-admin approve-project <folder>` to run
+  in their own terminal from the bridge's folder, one project at a time. On
+  Windows it is `.\bin\agent-bridge-admin.cmd`. Fill in both full folder
+  paths for them. It asks whether the project has client files. Never answer
+  that for them.
 
 ### Optional: automatic routing
 
