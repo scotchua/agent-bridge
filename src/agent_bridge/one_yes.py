@@ -23,6 +23,7 @@ from .capacity_router import RoutingError, StageRouter
 from .orchestration import autoroute, capacity_feed
 
 LOG_FILE = os.path.join("approvals", "log.jsonl")
+RESET_DRIFT_SECONDS = 600
 SERVICES = {"claude": "Claude", "codex": "Codex", "gemini": "Gemini"}
 #: What the operator can answer for a project, and the label it becomes.
 PROJECT_ANSWERS = {"own": "internal_nonclient", "client": "client_derived"}
@@ -163,16 +164,18 @@ def limit_request(capacity_db: str, service: str, *, snapshot_dir: str | None = 
     until = min(max(resets), now + capacity_router.MAX_APPROVAL_SECONDS)
     return {"kind": "limit", "service": service, "until": until,
             "used_percent": max(cause["used_percent"] for cause in causes),
-            "seen": _seen("limit", service, sorted((cause["key"], cause["resets_at"]) for cause in causes))}
+            "seen": _seen("limit", service, sorted(cause["key"] for cause in causes))}
 
 
-def approve_limit(state_root: str, capacity_db: str, service: str, *, seen: str, approval_ref: str,
+def approve_limit(state_root: str, capacity_db: str, service: str, *, seen: str, until: float, approval_ref: str,
                   snapshot_dir: str | None = None, now: float | None = None) -> dict:
-    """Let ``service`` go past the operator's usage limit until its usage resets."""
+    """Let ``service`` go past the operator's usage limit until ``until``, the end that was shown."""
     now = time.time() if now is None else now
     request = limit_request(capacity_db, service, snapshot_dir=snapshot_dir, now=now)
-    if request["seen"] != seen:
+    # Services move their reset times by a few seconds. A different window is a different question.
+    if request["seen"] != seen or not abs(request["until"] - until) <= RESET_DRIFT_SECONDS:
         raise ApprovalError("The usage changed after it was shown. Nothing was approved.")
+    request["until"] = min(request["until"], until)
     try:
         _log(state_root, {"kind": "limit", "service": service, "until": request["until"],
                           "approval_ref": approval_ref, "at": now})

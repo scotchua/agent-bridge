@@ -522,7 +522,7 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
         susp = _suspension_for(router, route, legacy_suspended)
         if honored is None:
             approved_until = router.ceiling_approved_until(route, now)
-            current = over or (susp["causes"] if susp is not None else [])
+            current = over + (susp["causes"] if susp is not None else [])
             if approved_until is not None and current and not windows_used_up(current, now):
                 honored = {"expires_at": approved_until}
                 ceiling_returns_at = approved_until

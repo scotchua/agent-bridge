@@ -182,7 +182,8 @@ class LimitTests(unittest.TestCase):
         return one_yes.limit_request(self.db, service, snapshot_dir=str(self.snaps), now=self.clock.now)
 
     def approve(self, service="codex"):
-        return one_yes.approve_limit(str(self.root), self.db, service, seen=self.request(service)["seen"],
+        shown = self.request(service)
+        return one_yes.approve_limit(str(self.root), self.db, service, seen=shown["seen"], until=shown["until"],
                                      snapshot_dir=str(self.snaps), approval_ref="test", now=self.clock.now)
 
     def test_a_yes_works_at_once_and_ends_at_the_weekly_reset(self):
@@ -231,10 +232,22 @@ class LimitTests(unittest.TestCase):
 
     def test_what_was_shown_must_still_be_true(self):
         self.feed(codex_bucket(95))
-        with self.assertRaisesRegex(one_yes.ApprovalError, "changed after"):
-            one_yes.approve_limit(str(self.root), self.db, "codex", seen="0" * 64, approval_ref="test",
-                                  now=self.clock.now)
+        shown = self.request()
+        for seen, until in (("0" * 64, shown["until"]), (shown["seen"], shown["until"] + WEEK),
+                            (shown["seen"], shown["until"] - 3000), (shown["seen"], float("nan"))):
+            with self.subTest(until=until), self.assertRaisesRegex(one_yes.ApprovalError, "changed after"):
+                one_yes.approve_limit(str(self.root), self.db, "codex", seen=seen, until=until,
+                                      approval_ref="test", now=self.clock.now)
         self.assertTrue(self.stopped())
+
+    def test_a_reset_time_that_moves_a_little_keeps_the_yes_and_the_earlier_end(self):
+        self.feed(codex_bucket(95))
+        shown = self.request()
+        self.feed(codex_bucket(96, resets_in=3605))
+        done = one_yes.approve_limit(str(self.root), self.db, "codex", seen=shown["seen"], until=shown["until"],
+                                     approval_ref="test", now=self.clock.now)
+        self.assertEqual(done["until"], shown["until"])
+        self.assertFalse(self.stopped())
 
     def test_nothing_to_approve_below_the_limit_or_twice(self):
         self.feed(codex_bucket(10))
