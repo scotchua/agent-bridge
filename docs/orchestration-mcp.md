@@ -314,7 +314,7 @@ provider, and an attention line for each provider with a wait over 60 minutes.
 
 Neither `execution_dispatch` nor `review_dispatch` needs a stage. Leave out
 `item_id`, `stage`, `owner_id` and `stage_revision` and the job is queued as is.
-Project access, usage limits, reserved models and the rule that nobody reviews
+Project access, usage limits and the rule that nobody reviews
 their own work still apply. The same request sent again while the first is
 waiting or running returns that job, and a request that has waited 24 hours
 does not start (`queued_job_expired`).
@@ -562,10 +562,18 @@ still requires an explicit allowlisted model.
 For an automatic model, the bridge tries the provider's
 [ordered candidates](../INSTALL.md#automatic-dispatch-settings) for the
 selected tier. Codex and Gemini require a readable CLI catalog. Claude
-uses CLI aliases. Reserved, excluded, recently rejected and incompatible
+uses CLI aliases. Excluded, recently rejected and incompatible
 models are skipped. A Gemini effort suffix satisfies the matching effort,
-and orchestrator models are never chosen automatically. If necessary,
-selection descends from top to standard to light, keeping the effort.
+and orchestrator models are never chosen automatically. If the
+usual tier has no model available, a stronger tier is used, then a weaker one,
+keeping the effort. `step_down_reason` says so.
+
+`reserved_models` in the routing policy names models to save for when they are
+needed. Automatic choice uses one for a `named_risk` profile, or when the usual
+model is not available, and otherwise leaves it alone. A request that names the
+model runs on it. To never have a model chosen automatically, list it in
+`no_auto_models`.
+
 Exhaustion returns `auto_model_unavailable` before a job is created.
 There is no switch to another provider, paid lane or API key.
 

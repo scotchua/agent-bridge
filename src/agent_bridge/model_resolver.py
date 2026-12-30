@@ -219,7 +219,12 @@ def auto_model(provider: str, tier: str, effort: str, candidates: Mapping[str, l
                floor: str = "light",
                profile_candidates: Mapping[str, list[str]] | None = None
                ) -> tuple[str, str, str | None] | None:
-    """Select a concrete subscription model. Never follow a successor suggestion."""
+    """Select a concrete subscription model. Never follow a successor suggestion.
+
+    A reserved model is saved for when it is needed, not forbidden. The usual tier
+    comes first, without reserved models. When it has nothing available, a stronger
+    tier is used, reserved or not, then a weaker one down to ``floor``.
+    """
     from . import drift
 
     if provider == "claude" and catalog is None:
@@ -258,23 +263,27 @@ def auto_model(provider: str, tier: str, effort: str, candidates: Mapping[str, l
     tiers = profile_candidates if refined else candidates
     missed = []
     missed_candidates = []
-    for current in reversed(config.TIERS[:config.TIERS.index(tier) + 1]):
-        if config.TIERS.index(current) < config.TIERS.index(floor):
-            break
-        for candidate in tiers.get(current, ()):
+    usual = config.TIERS.index(tier)
+    weaker = reversed(config.TIERS[config.TIERS.index(floor):usual])
+    for current, spare in ((tier, True), *((name, False) for name in config.TIERS[usual + 1:]),
+                           *((name, True) for name in weaker), (tier, False)):
+        # A row that names no stronger tier still goes up to the general one.
+        general = current not in tiers and config.TIERS.index(current) > usual
+        for candidate in (candidates if general else tiers).get(current, ()):
             if candidate.casefold() not in blocked:
                 for slug in eligible:
-                    if (_dispatch_matches(provider, candidate, slug, refined=refined)
-                            and reserved(slug) is None):
+                    if (_dispatch_matches(provider, candidate, slug, refined=refined and not general)
+                            and not (spare and reserved(slug))):
                         reasons = []
                         if missed:
                             reasons.append(f"no eligible model in {', '.join(missed)}")
                         if missed_candidates:
                             reasons.append(f"no eligible model for {', '.join(missed_candidates)}")
                         return slug, current, ". ".join(reasons) or None
-            if refined:
+            if refined and candidate not in missed_candidates:
                 missed_candidates.append(candidate)
-        missed.append(current)
+        if current not in missed:
+            missed.append(current)
     return None
 
 

@@ -153,6 +153,40 @@ class SelectionTests(unittest.TestCase):
                         profile_candidates=selection["profile_candidates"]["codex"].get(key))
                     self.assertEqual(held[0], "gpt-6.2-sol" if "astra" in expected else expected)
 
+    def test_a_reserved_model_is_used_only_when_the_usual_one_is_not_available(self):
+        selection = config.build_effective().dispatch_selection
+        levels = ["low", "medium", "high"]
+        def pick(provider, key, *slugs, excluded=()):
+            tier, effort = selection["table"][key]
+            models = None if provider == "claude" else catalog(**{slug: levels for slug in slugs})
+            choice = model_resolver.auto_model(
+                provider, tier, effort, selection["candidates"][provider], catalog=models, excluded=excluded,
+                reserved=lambda slug: "saved" if "astra" in slug or slug == "opus" else None,
+                profile_candidates=selection["profile_candidates"].get(provider, {}).get(key),
+                floor="standard" if key.startswith("design") else "light")
+            return choice and choice[:2]
+        everything = ("gpt-7-astra", "gpt-7-sol", "gpt-7-luna")
+        for key, slugs, expected in (
+                ("review.hard", everything, ("gpt-7-sol", "standard")),
+                ("review.hard", ("gpt-7-astra", "gpt-7-luna"), ("gpt-7-astra", "top")),
+                ("review.hard", ("gpt-7-luna",), ("gpt-7-luna", "light")),
+                ("lookup.routine", everything, ("gpt-7-luna", "light")),
+                ("lookup.routine", ("gpt-7-astra", "gpt-7-sol"), ("gpt-7-sol", "standard")),
+                ("visual.hard", ("gpt-7-astra", "gpt-7-luna"), ("gpt-7-astra", "top")),
+                ("design.hard", everything, ("gpt-7-sol", "standard")),
+                ("design.hard", ("gpt-7-astra", "gpt-7-luna"), ("gpt-7-astra", "top"))):
+            with self.subTest(key=key, slugs=slugs):
+                self.assertEqual(pick("codex", key, *slugs), expected)
+        self.assertEqual(pick("claude", "review.hard"), ("sonnet", "standard"))
+        self.assertEqual(pick("claude", "review.hard", excluded={"sonnet"}), ("opus", "top"))
+        self.assertIsNone(pick("codex", "review.hard", "gpt-7-astra", excluded={"gpt-7-astra"}))
+
+    def test_gemini_goes_up_a_tier_when_its_row_names_no_stronger_one(self):
+        models = catalog(**{"gemini-4-neon-medium": ["medium"]})
+        (model, tier, reason), _ = self.select_profile("gemini", models, "review", "routine")
+        self.assertEqual((model, tier), ("gemini-4-neon-medium", "top"))
+        self.assertIn("no eligible model in standard", reason)
+
     def test_codex_visual_work_can_fall_back_to_the_light_tier(self):
         models = catalog(**{"gpt-6-luna": ["low", "medium", "high"]})
         for difficulty in ("routine", "hard"):
@@ -323,8 +357,8 @@ class DispatchTests(unittest.TestCase):
         for kind, difficulty, effort, missing, family, tier in (
                 ("lookup", "hard", "low", ("helium",), "hydrogen", "light"),
                 ("production", "routine", "medium", ("helium",), "hydrogen", "standard"),
-                ("review", "hard", "high", ("neon",), "helium", "light"),
-                ("visual", "hard", "medium", ("neon", "helium"), "hydrogen", "light"),
+                ("review", "hard", "high", ("neon",), "carbon", "top"),
+                ("visual", "hard", "medium", ("neon",), "carbon", "top"),
                 ("design", "routine", "high", ("carbon",), "neon", "standard"),
                 ("lookup", "named_risk", "high", ("carbon",), "neon", "standard")):
             with self.subTest(kind=kind, difficulty=difficulty):
@@ -461,8 +495,25 @@ class DispatchTests(unittest.TestCase):
                          ("caller_pinned", "manual", "low"))
         self.assertEqual(self.dispatch(model="manual")["effort"], "medium")
         self.assertEqual(self.dispatch(effort="high")["model"], "gpt-5")
-        self.assertIn("model_reserved_to_operator", self.dispatch(model="held", effort="high")["error"])
         self.assertIn("model_unavailable", self.dispatch(model="absent", effort="low")["error"])
+
+    def test_a_reserved_model_is_saved_for_a_named_risk_a_full_model_or_a_request(self):
+        policy = json.loads(self.policy.read_text())
+        self.policy.write_text(json.dumps({**policy, "reserved_models": ["astra"]}))
+        levels = ["low", "medium", "high"]
+        self.models = catalog(**{"gpt-7-astra": levels, "gpt-7-sol": levels})
+        review = self.tools["review_dispatch"]["handler"]
+        for name, send in (("execution", lambda **more: self.dispatch(**more)),
+                           ("review", lambda **more: review({**self.args, "head": "HEAD", **more}))):
+            kind = {"execution": "production", "review": "review"}[name]
+            hard, risk = ({"kind": kind, "difficulty": level} for level in ("hard", "named_risk"))
+            with self.subTest(name):
+                self.assertEqual(send(work_profile=hard)["model"], "gpt-7-sol")
+                self.assertEqual(send(work_profile=risk)["model"], "gpt-7-astra")
+                named = send(model="gpt-7-astra", effort="high")
+                self.assertEqual((named["model"], named["model_selection"]), ("gpt-7-astra", "caller_pinned"))
+                with patch("agent_bridge.model_rejection_memory.active", return_value={"gpt-7-sol"}):
+                    self.assertEqual(send(work_profile=hard, effort="medium")["model"], "gpt-7-astra")
 
     def test_auto_cannot_switch_to_paid_or_ignore_remembered_rejections(self):
         with patch("agent_bridge.model_rejection_memory.active", return_value={"gpt-5"}):

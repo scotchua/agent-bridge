@@ -36,8 +36,9 @@ class NamedRiskTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def reserve(self, *models):
-        patcher = mock.patch.object(consultation_model, "_reserved_models", return_value=models)
+    def exclude(self, *models):
+        patcher = mock.patch.object(consultation_model.model_resolver, "load_resolver_settings",
+                                    return_value=(frozenset(models), {}))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -121,15 +122,16 @@ class NamedRiskTests(unittest.TestCase):
         self.assertEqual(self.sb.wait(follow["job_id"])["status"], "complete")
         self.assertEqual(self.sb.ledger()[-1]["peer_requested_model"], "gpt-7.1-astra")
 
-    def test_a_later_reservation_applies_to_the_next_question(self):
+    def test_a_later_exclusion_applies_to_the_next_question(self):
         claude, _, _ = self.sb.run_to_completion("codex", named_risk=RISK)
         codex, _, _ = self.sb.run_to_completion("claude", named_risk=RISK)
-        with mock.patch.object(consultation_model, "_reserved_models", side_effect=ValueError):
+        with mock.patch.object(consultation_model.model_resolver, "load_resolver_settings",
+                               side_effect=ValueError):
             follow = self.follow_up("codex", "claude", claude["conversation_id"])
             self.assertEqual(self.used(follow["job_id"], "claude"), ("sonnet", "medium"))
             self.assertIn("used the configured model", follow["note"])
             registry.release_conversation_slot(self.sb.cfg, claude["conversation_id"], follow["job_id"])
-        self.reserve("astra", "opus")
+        self.exclude("gpt-7.1-astra", "opus")
         follow = self.follow_up("codex", "claude", claude["conversation_id"])
         self.assertEqual(self.used(follow["job_id"], "claude"), ("sonnet", "high"))
         with self.assertRaises(BrokerError) as caught:
@@ -159,9 +161,9 @@ class NamedRiskTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGENT_BRIDGE_CONFIG": os.path.join(path, "config.snapshot.json")}):
             return worker.execute(path)
 
-    def test_a_waiting_job_refuses_a_model_reserved_since(self):
+    def test_a_waiting_job_refuses_a_model_excluded_since(self):
         started = self.queue("claude", "codex", named_risk=RISK)
-        self.reserve("astra")
+        self.exclude("gpt-7.1-astra")
         with mock.patch.object(worker, "_run_peer") as run:
             self.assertEqual(self.run_worker(started["job_id"]), 1)
         run.assert_not_called()
@@ -212,7 +214,7 @@ class NamedRiskTests(unittest.TestCase):
 
         def claim(cfg, conversation_id, *args, **kwargs):
             registry.update_conversation(cfg, conversation_id, model_choice=saved)
-            self.reserve("opus", "sonnet")
+            self.exclude("opus", "sonnet")
             return real(cfg, conversation_id, *args, **kwargs)
         with mock.patch.object(registry, "claim_conversation_slot", side_effect=claim):
             follow = self.follow_up("codex", "claude", started["conversation_id"])
@@ -238,14 +240,13 @@ class NamedRiskTests(unittest.TestCase):
                     again = self.follow_up(caller, peer, conversation)
                     self.assertEqual(self.used(again["job_id"], peer), ("sonnet", "high"))
 
-    def test_reserved_models_are_never_picked(self):
-        self.reserve("astra", "opus")
+    def test_excluded_models_are_never_picked(self):
+        self.exclude("gpt-7.1-astra", "opus")
         self.assertEqual(consultation_model.choose(self.sb.cfg, "codex")["model"], "gpt-7-sol")
         self.assertEqual(consultation_model.choose(self.sb.cfg, "claude")["model"], "sonnet")
 
     def test_unsafe_choices_keep_the_configured_model_and_say_so(self):
-        broken = (mock.patch.object(consultation_model, "_reserved_models", side_effect=ValueError),
-                  mock.patch.object(drift, "_model_catalog", return_value=None),
+        broken = (mock.patch.object(drift, "_model_catalog", return_value=None),
                   mock.patch.object(consultation_model.model_resolver, "load_resolver_settings",
                                     side_effect=ValueError))
         for patcher in broken:

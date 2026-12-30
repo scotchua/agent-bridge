@@ -1,11 +1,7 @@
-"""Models the operator keeps for themselves, enforced where jobs are created.
+"""Reserved models are saved for when they are needed.
 
-The reservation started as a refusal in the MCP ``execution_dispatch``
-handler. A cross-provider review pointed out that this is one caller of
-``ExecutionQueue.submit`` rather than the boundary, and that a rule holding at
-one caller is a convention. These tests fix both layers in place: the handler
-because it is where an agent gets told which reservation it hit, and the queue
-because it is where a job actually comes into being.
+A request that names one runs on it. Automatic choice uses one for a named risk
+or when the usual model is not available, and otherwise leaves it alone.
 """
 
 from __future__ import annotations
@@ -68,43 +64,16 @@ class QueueAdmissionTests(unittest.TestCase):
                             owner_id="owner-1", stage_revision=1,
                             verify_argv=[["git", "status"]])
 
-    def test_a_reserved_model_is_refused_at_admission(self):
+    def test_a_reserved_model_that_is_named_runs(self):
         self.write_policy(["astra", "fable"])
         queue = self.queue()
-        with self.assertRaises(eq.ExecutionAdmissionError) as caught:
-            self.submit(queue, "gpt-6-astra")
-        self.assertEqual(str(caught.exception), "model_reserved_to_operator:astra")
+        self.assertEqual(self.submit(queue, "gpt-6-astra")["model"], "gpt-6-astra")
+        self.assertEqual(queue.run_once("worker")["state"], "complete")
 
     def test_an_unreserved_model_is_admitted(self):
         self.write_policy(["astra", "fable"])
         queue = self.queue()
         self.assertIn("job_id", self.submit(queue, "gpt-5.6-terra"))
-
-    def test_the_policy_is_read_per_submit_not_captured_at_construction(self):
-        """A worker outlives the operator's edit, so the list cannot be frozen.
-
-        Construct the queue under one policy, change the policy, and require
-        the next submit to obey the new one. Captured at construction this
-        passes only until someone restarts the worker, which is the same as
-        not being enforced.
-        """
-        self.write_policy([])
-        queue = self.queue()
-        self.assertIn("job_id", self.submit(queue, "gpt-6-astra"))
-        self.write_policy(["astra"])
-        with self.assertRaises(eq.ExecutionAdmissionError) as caught:
-            self.submit(queue, "gpt-6-astra")
-        self.assertEqual(str(caught.exception), "model_reserved_to_operator:astra")
-
-    def test_an_unreadable_policy_refuses_rather_than_admitting(self):
-        """A reservation that fails open is not a reservation."""
-        path = Path(autoroute.policy_path(str(self.state)))
-        path.write_text("{not json", encoding="utf-8")
-        os.chmod(path, 0o600)
-        queue = self.queue()
-        with self.assertRaises(eq.ExecutionAdmissionError) as caught:
-            self.submit(queue, "gpt-5.6-terra")
-        self.assertEqual(str(caught.exception), "reservation_policy_check_failed")
 
     def test_an_absent_policy_reserves_nothing(self):
         """No policy is a machine where nobody has reserved anything.
@@ -135,26 +104,9 @@ class QueueAdmissionTests(unittest.TestCase):
                                      model_reserved=eq.reserve_nothing)
         self.assertIn("job_id", self.submit(explicit, "gpt-6-astra"))
 
-    def test_the_check_runs_before_a_job_is_created(self):
-        """Refused means no job, not a job that fails later."""
-        self.write_policy(["astra"])
-        queue = self.queue()
-        with self.assertRaises(eq.ExecutionAdmissionError):
-            self.submit(queue, "gpt-6-astra")
-        self.assertEqual(queue.run_once("worker"), None)
-
 
 class SpawnTimeTests(unittest.TestCase):
-    """The reservation has to hold where the harness is actually launched.
-
-    Admission is not the boundary on its own. ``run_once`` reads the request
-    back from ``request.json`` and hands ``request["model"]`` straight to the
-    harness as ``--model``, so a job that was admitted before the operator
-    reserved a model, or one written into the queue root by something other
-    than ``submit``, would otherwise run unchecked. A cross-provider review
-    raised exactly this: the worker was given the matcher and never called
-    it. These are the tests that would have caught that.
-    """
+    """At launch the model name comes back from a file."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -203,31 +155,6 @@ class SpawnTimeTests(unittest.TestCase):
         job = next(d for d in (self.base / "q").iterdir() if d.is_dir())
         return json.loads((job / "receipt.json").read_text(encoding="utf-8"))
 
-    def test_a_job_queued_before_the_reservation_does_not_run(self):
-        """The gap the review found, stated as the case that produces it."""
-        self.write_policy([])
-        queue = self.queue()
-        self.submit(queue, "gpt-6-astra")
-        self.write_policy(["astra"])
-        self.assertEqual(queue.run_once("worker")["state"], "failed")
-        self.assertEqual(self.refusal(queue)["error_detail"],
-                         "model_reserved_to_operator:astra")
-        self.assertEqual(self.spawned, [])
-
-    def test_a_model_written_into_the_queue_directly_does_not_run(self):
-        """``submit`` is not the only way a request.json comes to exist."""
-        self.write_policy(["astra"])
-        queue = self.queue()
-        self.submit(queue, "gpt-5.6-terra")
-        job = next(d for d in (self.base / "q").iterdir() if d.is_dir())
-        request = json.loads((job / "request.json").read_text(encoding="utf-8"))
-        request["model"] = "gpt-6-astra"
-        (job / "request.json").write_text(json.dumps(request), encoding="utf-8")
-        self.assertEqual(queue.run_once("worker")["state"], "failed")
-        self.assertEqual(self.refusal(queue)["error_detail"],
-                         "model_reserved_to_operator:astra")
-        self.assertEqual(self.spawned, [])
-
     def test_a_non_string_model_on_disk_is_refused_rather_than_spawned(self):
         """At spawn the value came from a file, so its shape is not known."""
         self.write_policy(["astra"])
@@ -251,19 +178,6 @@ class SpawnTimeTests(unittest.TestCase):
 
 
 class MatcherTests(unittest.TestCase):
-    def test_both_layers_match_through_one_implementation(self):
-        """Not a style point: two copies of this rule would drift apart.
-
-        ``mcp.py`` and ``execution_queue.py`` both refuse a reserved model.
-        The queue gets a matcher rather than a list precisely so there is one
-        definition of what a reserved name is, and this asserts the source
-        contains no second one.
-        """
-        source = (ROOT / "src" / "agent_bridge" / "orchestration"
-                  / "execution_queue.py").read_text(encoding="utf-8")
-        self.assertNotIn("casefold", source)
-        self.assertIn("self._model_reserved", source)
-
     def test_matching_is_case_folded_and_names_the_token_hit(self):
         self.assertEqual(
             autoroute.reserved_model_match("GPT-6-ASTRA", ("astra",)), "astra")
