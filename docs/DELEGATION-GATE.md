@@ -5,7 +5,7 @@ A hook that runs before an assistant uses a tool. It has two modes, set by
 
 | `gate_mode` | What it refuses |
 |---|---|
-| `protected_files` (the default) | Only an edit to one of the protected files below. |
+| `protected_files` (the default) | An edit to one of the protected files below, and an assistant running the operator's own `approve-` commands. |
 | `routing` | Edits and commands that change a protected file, and also work routed to another client, commands it cannot work out, and whole-file reads owed a local digest. The rest of this document describes this mode. |
 
 To go back to the older behavior, set `"gate_mode": "routing"`. The next tool
@@ -42,7 +42,7 @@ runs out of time), the call goes ahead unless it is an edit that names a
 protected file. On Windows, if Python cannot start, the launcher cannot look
 for a protected file, so the call goes ahead.
 
-**Commands are not checked.** A shell command can change a protected file, and
+**Other commands are not checked.** A shell command can change a protected file, and
 nothing else in the bridge stops that. An editing tool says exactly which file
 it will change. A command does not, and there is always another way to write
 one, so a check that read commands missed changes and refused harmless work. To
@@ -408,6 +408,16 @@ Run `agent-bridge-admin project-access <path>` to read the classification,
 project route list and deciding rule. Runtime checks such as capacity and
 stage ownership still run at dispatch. The command can also take
 `--config <orchestration-config>` before the subcommand.
+
+A project the policy says nothing about can also be allowed with one yes:
+`./bin/agent-bridge-admin approve-project <folder>`, run by the operator in a
+terminal from the bridge's folder (`.\bin\agent-bridge-admin.cmd` on Windows). The yes is saved in `<state_root>/approvals/projects.json` and never
+in the policy. It counts only while no `repos` or `repo_roots` rule covers the
+project, and only for work someone asks for by name. Automatic routing ignores
+it. Editing tools cannot change that folder, and the gate refuses an agent's
+own `approve-` commands. As with `approve-review`, a program already running as
+your user could still write the file, so each yes is also added to
+`approvals/log.jsonl`.
 
 Upgrade the bridge before adding `repo_roots`. Older bridge versions reject
 policies containing the key.

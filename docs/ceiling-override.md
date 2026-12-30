@@ -20,6 +20,18 @@ limited time.
   kicks the capacity feed to refresh ledger state.
 - Paid fallback stays off.
 
+## A simpler way for most people
+
+`./bin/agent-bridge-admin approve-limit codex` raises the limit for one service to
+100% with one typed yes and no administrator password. It starts at the
+next usage check that has a current reading, usually within 10 minutes, and
+lasts until about 10 minutes before the usage resets. If a check
+runs late, for example after the computer slept, your limit returns with that
+check. The service still stops at 100%.
+The tradeoff is where the yes is kept: in
+the router database, which belongs to your user, so a program running as you
+could write one. Use `ceiling-override` if you want the stronger lock.
+
 ## What it does and does not protect
 
 - **Protected:** agents run as your macOS user without a password or TTY, so

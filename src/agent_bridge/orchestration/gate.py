@@ -69,7 +69,7 @@ from typing import Any
 from .. import python_runtime, store
 from ..capacity_router import (CapacityObservation, PRESENCE_SOURCE, RoutingError,
                               capacity_fingerprint, enforced_ceiling_routes,
-                              live_ceiling_suspensions, stage_superseded, upsert_observation,
+                              live_ceiling_suspensions, stage_superseded, drop_exposed_approvals, upsert_observation,
                               validate_observation)
 from . import (autoroute, claim_reconcile, close_publish, config as orchestration_config,
                delegation, literal_records, localfirst, release_install)
@@ -2693,6 +2693,29 @@ def _ceiling_override_invocation(command: str) -> bool:
     return False
 
 
+_PLAIN_SEARCH = re.compile(r"\s*(?:rg|grep)\s[^\n;|&<>$`()]*\Z")
+_APPROVE_COMMAND = re.compile(r"agent-bridge-admin[^\n;|&]*?\sapprove-(?:project|limit|review)\b", re.I)
+
+
+def _approve_invocation(command: str) -> bool:
+    """Whether a shell line runs one of the operator's own approve commands.
+
+    They also refuse to run without a terminal. Like the ceiling check above,
+    this stops an agent approving its own request in passing, not one that is
+    determined to. Searching for the words is fine.
+    """
+    if _PLAIN_SEARCH.match(command) and "--pre" not in command:
+        return False
+    return bool(_APPROVE_COMMAND.search(command)
+                or _APPROVE_COMMAND.search(re.sub(r"[\"'\\]", "", command)))
+
+
+def _only_the_operator_approves() -> Decision:
+    return Decision("deny", "operator_only_approval",
+                    "agent-bridge: only the operator can approve this. Ask them, and give "
+                    "them the command to run in their own terminal")
+
+
 def classify(client: str, tool_name: str, tool_input: Any, cwd: str) -> tuple[str, list[str]]:
     """``("edit", paths)``, ``("read", paths)`` for a whole-file read,
     ``("shell", targets)`` for a writing command, ``("shell_read",
@@ -4404,6 +4427,8 @@ def judge(client: str, tool_name: str, tool_input: Any, cwd: str, *,
         if _ceiling_override_invocation(command):
             return Decision("deny", "operator_only_ceiling_override",
                             "delegation-first gate: only Scott runs the ceiling override")
+        if _approve_invocation(command):
+            return _only_the_operator_approves()
         if _git_landing_read(command):
             # These calls still mutate Git/worktree state. Preserve the old
             # protected-target check before the receipt-free read fast path.
@@ -4513,12 +4538,14 @@ def judge_protected_files(client: str, tool_name: str, tool_input: Any, cwd: str
                           protected: tuple[str, ...]) -> Decision:
     """The ``protected_files`` mode: refuse an edit to a protected file, allow the rest.
 
-    No routing, receipts, ownership or read digests, and commands are not
-    checked. An allowed edit is still logged, so :func:`overlapping_writes` can
+    No routing, receipts, ownership or read digests. The one command refused is
+    the operator's own approval. An allowed edit is still logged, so :func:`overlapping_writes` can
     show work two sessions touched.
     """
     from . import protected_files
 
+    if client in CLIENTS and tool_name in SHELL_TOOLS[client] and _approve_invocation(_command_text(tool_input)):
+        return _only_the_operator_approves()
     if client not in CLIENTS or tool_name not in EDIT_TOOLS[client]:
         return Decision("allow", "not_gated", "not an editing tool", logged=False)
     if not _named_paths(client, tool_input):
@@ -4825,6 +4852,7 @@ def _write_presence(client: str, capacity_db: str, now: float) -> None:
     db = sqlite3.connect(uri, uri=True, timeout=PRESENCE_WRITE_TIMEOUT_SECONDS,
                          isolation_level=None)
     try:
+        drop_exposed_approvals(db)
         db.execute("BEGIN IMMEDIATE")
         upsert_observation(db, observation, trusted=True, now=now)
         db.execute("COMMIT")

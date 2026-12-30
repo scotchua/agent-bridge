@@ -839,6 +839,68 @@ def cmd_approve_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ask_at_terminal(question: str) -> str:
+    from .one_yes import ApprovalError
+
+    if not sys.stdin.isatty():
+        raise ApprovalError("Run this yourself in a terminal to approve it.")
+    try:
+        return input(question).strip().lower()
+    except EOFError:
+        return ""
+
+
+def cmd_one_yes(args: argparse.Namespace) -> int:
+    """Approve one project or usage limit, or list and take back project approvals."""
+    from . import one_yes
+
+    try:
+        path = drift.discover_config(args.config)
+        if path is None:
+            raise one_yes.ApprovalError("The bridge is not set up on this computer.")
+        config = orchestration_config.load(path)
+        root, database = str(config.state_root), str(config.capacity_db)
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if args.command == "approvals":
+            if args.forget is not None:
+                done = one_yes.forget_project(root, os.path.abspath(os.path.expanduser(args.forget)))
+                print("Taken back." if done else "That project has no approval to take back.")
+                return 0 if done else 1
+            projects = autoroute.approved_projects(root)
+            words = {label: answer for answer, label in one_yes.PROJECT_ANSWERS.items()}
+            for project, entry in sorted(projects.items()):
+                print(f"{words[entry['classification']]}: {ascii(project)}")
+            if not projects:
+                print("No projects have been approved this way.")
+            return 0
+        if args.command == "approve-project":
+            folder = os.path.abspath(os.path.expanduser(args.folder))
+            request = one_yes.project_request(root, folder)
+            print(f"Project: {ascii(request['project'])}\nYour yes lets Claude, Codex and Gemini work on it.")
+            answer = _ask_at_terminal("Type own if it is your own work, client if it has client files: ")
+            if answer in one_yes.PROJECT_ANSWERS:
+                one_yes.approve_project(root, folder, answer, seen=request["seen"],
+                                        approval_ref=f"operator-terminal:{stamp}")
+                print("Approved. Send the work again.")
+                return 0
+        else:
+            request = one_yes.limit_request(database, args.service)
+            until = dt.datetime.fromtimestamp(request["until"]).strftime("%A %B %d, %H:%M")
+            print(f"{one_yes.SERVICES[args.service]} has used {request['used_percent']:g}% and stopped at your "
+                  f"limit.\nYour yes lets it keep going until {until}. It never buys extra usage.")
+            if _ask_at_terminal("Type yes to approve: ") == "yes":
+                one_yes.approve_limit(root, database, args.service, seen=request["seen"],
+                                      approval_ref=f"operator-terminal:{stamp}")
+                print("Approved. It starts at the next usage check that has a current reading, "
+                      "usually within 10 minutes.")
+                return 0
+        print("Not approved. Nothing changed.")
+        return 1
+    except (one_yes.ApprovalError, OSError, ValueError) as exc:
+        print(exc if isinstance(exc, one_yes.ApprovalError) else "The bridge's settings could not be read.")
+        return 2
+
+
 def cmd_review_check_replay(args: argparse.Namespace) -> int:
     from .review_replay import replay
 
@@ -872,6 +934,12 @@ def main(argv: list[str] | None = None) -> int:
     approve.add_argument("job_id", help="The blocked review's job id.")
     approve.add_argument("--queue-dir", type=Path,
                          help="Execution queue folder. Defaults to the configured execution queue.")
+    project = sub.add_parser("approve-project", help="Allow one project the bridge has no rule for.")
+    project.add_argument("folder", help="The project's folder.")
+    limit = sub.add_parser("approve-limit", help="Let one service go past your usage limit until its usage resets.")
+    limit.add_argument("service", choices=("claude", "codex", "gemini"))
+    approvals = sub.add_parser("approvals", help="List the projects you approved one at a time.")
+    approvals.add_argument("--forget", metavar="FOLDER", help="Take back the approval for this project.")
     token = sub.add_parser("claude-token", help="Show or maintain the non-secret Claude token date record.")
     token_sub = token.add_subparsers(dest="claude_token_command", required=True)
     token_sub.add_parser("status", help="Show credential source and token mint date.")
@@ -932,6 +1000,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "review-check-replay":
         return cmd_review_check_replay(args)
+    if args.command in ("approve-project", "approve-limit", "approvals"):
+        return cmd_one_yes(args)
     if args.command == "approve-review":
         return cmd_approve_review(args)
     if args.command == "archive" and args.stage and not args.item:

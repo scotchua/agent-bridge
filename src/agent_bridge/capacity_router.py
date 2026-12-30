@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -32,6 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
+from . import operator_settings
 from .orchestration import ceiling_override
 from .orchestration.ceiling_override import OVERRIDE_LEAD_SECONDS
 
@@ -46,6 +48,8 @@ TERMINAL_STATES = frozenset({"complete", "blocked"})
 #: routing lease, because nothing else in this system claims validity for
 #: longer than that and a capacity claim has no reason to be the exception.
 MAX_FRESHNESS_SECONDS = 4 * 3600.0
+#: The longest one operator approval can last: a weekly window and a day.
+MAX_APPROVAL_SECONDS = 8 * 24 * 3600.0
 
 #: Source recorded when the gate hook notices that the client calling it is,
 #: by definition, running.  Named here rather than in ``autodecide`` because
@@ -136,6 +140,12 @@ class StageRouter:
         else:
             db = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
         db.row_factory = sqlite3.Row
+        if not self.read_only:
+            try:
+                drop_exposed_approvals(db)
+            except BaseException:
+                db.close()
+                raise
         return db
 
     @contextmanager
@@ -168,6 +178,12 @@ class StageRouter:
             db.execute("""CREATE TABLE IF NOT EXISTS ceiling_suspensions (
                 route TEXT PRIMARY KEY, until REAL NOT NULL,
                 causes TEXT NOT NULL, created_at REAL NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS ceiling_approvals (
+                route TEXT PRIMARY KEY, until REAL NOT NULL,
+                approved_at REAL NOT NULL, approval_ref TEXT NOT NULL)""")
+            # The feeder owns what is in ``windows``, as it does for causes.
+            db.execute("""CREATE TABLE IF NOT EXISTS usage_windows (
+                route TEXT PRIMARY KEY, windows TEXT NOT NULL)""")
             # An installed ledger predates the column.  Adding it with a
             # default of 0 is the migration and also the fix: every row an
             # earlier version accepted through the model-facing tool becomes
@@ -318,6 +334,56 @@ class StageRouter:
                 causes=excluded.causes""",
                        (route, float(until), causes, float(now)))
             db.execute("COMMIT")
+
+    def approve_ceiling(self, route: str, *, until: float, approval_ref: str) -> None:
+        """Record the operator's yes to pass the usage limit until ``until``."""
+        if route not in ROUTES:
+            raise RoutingError("route_invalid")
+        now = self.clock()
+        if (isinstance(until, bool) or not isinstance(until, (int, float)) or not math.isfinite(until)
+                or not now < until <= now + MAX_APPROVAL_SECONDS):
+            raise RoutingError("approval_until_invalid")
+        if not isinstance(approval_ref, str) or not approval_ref:
+            raise RoutingError("approval_ref_invalid")
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            old = db.execute("SELECT until, approved_at, approval_ref FROM ceiling_approvals WHERE route=?",
+                             (route,)).fetchone()
+            if not _private_database(db) or (old is not None and not _sound_approval(*old, now)):
+                db.execute("ROLLBACK")
+                raise RoutingError("approval_store_untrusted")
+            if old is not None and old[0] > now:
+                # Two questions can be open at once. The first answer stands.
+                db.execute("ROLLBACK")
+                raise RoutingError("approval_exists")
+            db.execute("""INSERT INTO ceiling_approvals(route,until,approved_at,approval_ref)
+                VALUES(?,?,?,?) ON CONFLICT(route) DO UPDATE SET until=excluded.until,
+                approved_at=excluded.approved_at, approval_ref=excluded.approval_ref""",
+                       (route, float(until), float(now), approval_ref))
+            db.execute("COMMIT")
+
+    def ceiling_approval_end(self, route: str, now: float) -> float | None:
+        """When the operator's last yes for ``route`` ends or ended, or None."""
+        with self._db() as db:
+            return ceiling_approval_ends(db, now).get(route)
+
+    def ceiling_approved_until(self, route: str, now: float) -> float | None:
+        """When the operator's live yes for ``route`` ends, or None."""
+        end = self.ceiling_approval_end(route, now)
+        return end if end is not None and end > now else None
+
+    def usage_windows(self, route: str) -> str | None:
+        """The feeder's own record of the windows it last read for ``route``."""
+        with self._db() as db:
+            row = db.execute("SELECT windows FROM usage_windows WHERE route=?", (route,)).fetchone()
+        return row[0] if row is not None else None
+
+    def save_usage_windows(self, route: str, windows: str) -> None:
+        if route not in ROUTES:
+            raise RoutingError("route_invalid")
+        with self._db() as db:
+            db.execute("INSERT INTO usage_windows(route,windows) VALUES(?,?) "
+                       "ON CONFLICT(route) DO UPDATE SET windows=excluded.windows", (route, windows))
 
     def ceiling_suspension(self, route: str) -> dict | None:
         """Return one route's ceiling suspension row, if any."""
@@ -1065,6 +1131,58 @@ def upsert_observation(db: sqlite3.Connection, observation: CapacityObservation,
                (observation.route, observation.observed_at,
                 observation.fresh_until, int(observation.available),
                 observation.source, int(bool(trusted))))
+
+
+def _database_files(db: sqlite3.Connection) -> tuple[str, list[str]]:
+    """The open database's path, and those of its side files that exist."""
+    path = next((row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"), "")
+    return path, [name for name in (path + "-wal", path + "-shm") if path and os.path.lexists(name)]
+
+
+def drop_exposed_approvals(db: sqlite3.Connection) -> None:
+    """Forget the approvals if others could have written one into a side file.
+
+    Closing the last connection moves what a side file holds into the database,
+    where it can no longer be told apart. Every program that opens the database
+    to write calls this first. The read keeps the side files in place meanwhile.
+    """
+    db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    if not all(map(operator_settings.only_owner_can_change, _database_files(db)[1])):
+        try:
+            db.execute("DELETE FROM ceiling_approvals")
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+
+
+def _private_database(db: sqlite3.Connection) -> bool:
+    """Whether only this account can change the database, its side files and its folder."""
+    path, side_files = _database_files(db)
+    return bool(path) and all(map(operator_settings.only_owner_can_change,
+                                  (path, os.path.dirname(path), *side_files)))
+
+
+def _sound_approval(until: object, approved_at: object, approval_ref: object, now: float) -> bool:
+    """Whether a saved approval is complete, no longer than one may be, and not from the future."""
+    return (all(isinstance(value, (int, float)) and math.isfinite(value) for value in (until, approved_at))
+            and isinstance(approval_ref, str) and approval_ref != ""
+            and approved_at <= now + 60 and 0 < until - approved_at <= MAX_APPROVAL_SECONDS)
+
+
+def ceiling_approval_ends(db: sqlite3.Connection, now: float) -> dict[str, float]:
+    """When each operator approval ends or ended, by route.
+
+    One that is damaged, or kept where others could change it, is ignored. An
+    older read-only database has no table, which means no approvals.
+    """
+    try:
+        rows = db.execute("SELECT route, until, approved_at, approval_ref FROM ceiling_approvals").fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return {}
+        raise
+    ends = {str(row[0]): float(row[1]) for row in rows if _sound_approval(row[1], row[2], row[3], now)}
+    return ends if ends and _private_database(db) else {}
 
 
 def live_ceiling_suspensions(db: sqlite3.Connection, now: float) -> dict[str, dict]:

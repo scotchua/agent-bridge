@@ -389,6 +389,27 @@ class CeilingOverrideGateTests(GateCase):
                     self.assertEqual(decision.reason,
                                      "delegation-first gate: only Scott runs the ceiling override")
 
+    def test_an_agent_cannot_run_the_approve_commands(self):
+        for command in ("agent-bridge-admin approve-project /x",
+                        "bin/agent-bridge-admin --config /c.json approve-limit codex",
+                        "script -q /dev/null agent-bridge-admin approve-limit codex",
+                        "echo own | '/a b/agent-bridge-admin' approve-project /x",
+                        "agent-bridge-admin 'approve-review' 0123",
+                        "grep x y; agent-bridge-admin approve-limit codex",
+                        "rg x $(agent-bridge-admin approve-limit codex)",
+                        "rg --pre 'agent-bridge-admin approve-limit codex' x"):
+            for client in gate.CLIENTS:
+                with self.subTest(client=client, command=command):
+                    decision = self.judge(client, next(iter(gate.SHELL_TOOLS[client])), {"command": command})
+                    self.assertEqual((decision.allowed, decision.code), (False, "operator_only_approval"))
+                    # The default mode checks no other command.
+                    decision = gate.judge_protected_files(
+                        client, next(iter(gate.SHELL_TOOLS[client])), {"command": command}, "/", ())
+                    self.assertEqual((decision.allowed, decision.code), (False, "operator_only_approval"))
+        for command in ("agent-bridge-admin approvals", 'rg -F "agent-bridge-admin approve-project" docs'):
+            self.assertTrue(self.judge("claude", "Bash", {"command": command}).allowed, command)
+            self.assertTrue(gate.judge_protected_files("claude", "Bash", {"command": command}, "/", ()).allowed)
+
     def test_reading_the_ceiling_override_documentation_stays_allowed(self):
         for client in gate.CLIENTS:
             tool = next(iter(gate.SHELL_TOOLS[client]))

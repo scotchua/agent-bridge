@@ -115,6 +115,20 @@ def _trusted(st: os.stat_result) -> bool:
     return not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
 
 
+def only_owner_can_change(path: str) -> bool:
+    """Whether ``path`` itself is this account's, closed to changes by others and not hard linked."""
+    try:
+        found = os.stat(path)
+        if stat.S_ISREG(found.st_mode) and found.st_nlink != 1:
+            return False
+        if os.name == "nt":
+            from .platform import platform
+            return bool(platform.observe_owner_only_acl(path, allow_inherited=True)[0])
+        return _trusted(found)
+    except (AttributeError, OSError):
+        return False
+
+
 _HAS_SAFE_OPEN = (all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_DIRECTORY"))
                   and os.open in os.supports_dir_fd)
 

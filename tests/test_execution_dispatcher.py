@@ -24,7 +24,7 @@ import platform_support
 from agent_bridge.capacity_router import CapacityObservation, RoutingError, StageRouter
 from agent_bridge.execution import job_source
 from agent_bridge.localq.spool import FakeBackend, LocalQueue, ResourceSnapshot
-from agent_bridge import admin, operator_settings
+from agent_bridge import admin, one_yes, operator_settings
 from agent_bridge.orchestration import autodecide, autoroute, delegation, execution_queue, gate, mcp
 from agent_bridge.orchestration.execution_queue import (
     UNEXPECTED_FAILURE_DETAIL, ExecutionAdmissionError, ExecutionQueue, _atomic_json,
@@ -2011,6 +2011,19 @@ class ExplicitProjectAccessTests(unittest.TestCase):
                         self.assertEqual(error.exception.project_refusal,
                                          {key: response[key] for key in ("reason", "hint")})
 
+    def test_one_yes_lets_a_new_project_through_and_taking_it_back_stops_queued_work(self):
+        repo = make_git_repo(self.projects / "new")
+        self.write_policy(repos={})
+        self.check_dispatch(repo, classification="internal_nonclient", reason="project_not_listed")
+        seen = one_yes.project_request(str(self.state), str(repo))["seen"]
+        one_yes.approve_project(str(self.state), str(repo), "own", seen=seen, approval_ref="test")
+        self.check_dispatch(repo, classification="internal_nonclient")
+        request = json.loads(next(self.queue.root.glob("*/request.json")).read_bytes())
+        self.queue._recheck_project_access(request)
+        self.assertTrue(one_yes.forget_project(str(self.state), str(repo)))
+        with self.assertRaisesRegex(ExecutionAdmissionError, "^project_access_changed$"):
+            self.queue._recheck_project_access(request)
+
     def test_main_entry_grants_explicit_routes_and_leaves_automatic_routing_local_only(self):
         repo = make_git_repo(self.projects / "main")
         linked = self.link(repo, self.root / "linked")
@@ -2496,6 +2509,62 @@ class ExplicitProjectAccessTests(unittest.TestCase):
                 else:
                     self.assertEqual((ran, receipt["state"], receipt.get("error_detail")),
                                      ([], "failed", "project_access_changed"))
+
+    def test_a_yes_taken_back_stops_its_queued_work_whatever_allows_the_project_now(self):
+        for kind, again in ((kind, again) for kind in ("execution", "review") for again in ("", "yes", "rule")):
+            self.write_policy()
+            repo = make_git_repo(self.projects / f"yes-{kind}-{again}")
+            with self.subTest(kind=kind, again=again):
+                root = str(self.policy_file.parents[1])
+
+                def approve():
+                    seen = one_yes.project_request(root, str(repo))["seen"]
+                    one_yes.approve_project(root, str(repo), "own", seen=seen, approval_ref="test")
+                approve()
+                job_id, ran = self.queue_job(repo, kind, classification="internal_nonclient")
+                if again:
+                    self.assertTrue(one_yes.forget_project(root, str(repo)))
+                if again == "yes":
+                    approve()
+                elif again == "rule":
+                    self.write_policy(repos={str(repo): self.entry("internal_nonclient")})
+                self.queue.run_once("worker")
+                self.assertEqual(ran, [] if again else [job_id])
+                if again:
+                    self.assertEqual(self.receipt(job_id)["error_detail"], "project_access_changed")
+
+    def test_a_yes_taken_back_during_the_last_checks_stops_the_launch(self):
+        self.write_policy()
+        repo = make_git_repo(self.projects / "last-checks")
+        root = str(self.policy_file.parents[1])
+        seen = one_yes.project_request(root, str(repo))["seen"]
+        one_yes.approve_project(root, str(repo), "own", seen=seen, approval_ref="test")
+        job_id, ran = self.queue_job(repo, "review", classification="internal_nonclient")
+        require = self.queue._require_live_stage_binding
+
+        def waited(request, *, launch):
+            require(request, launch=launch)
+            one_yes.forget_project(root, str(repo))
+        with mock.patch.object(self.queue, "_require_live_stage_binding", side_effect=waited):
+            self.queue.run_once("worker")
+        self.assertEqual((ran, self.receipt(job_id)["error_detail"]), ([], "project_access_changed"))
+
+    def test_a_yes_taken_back_while_work_is_sent_admits_nothing(self):
+        self.write_policy()
+        repo = make_git_repo(self.projects / "taken-back")
+        root = str(self.policy_file.parents[1])
+        seen = one_yes.project_request(root, str(repo))["seen"]
+        one_yes.approve_project(root, str(repo), "own", seen=seen, approval_ref="test")
+        load, forget = autoroute.load_policy, [True]
+
+        def taken_back(state_root):
+            policy = load(state_root)  # Still holds the yes.
+            if forget and forget.pop():
+                self.assertTrue(one_yes.forget_project(root, str(repo)))
+            return policy
+        with mock.patch.object(autoroute, "load_policy", side_effect=taken_back), \
+                self.assertRaisesRegex(Exception, "project_access_changed"):
+            self.queue_job(repo, "review", classification="internal_nonclient")
 
     def test_job_waits_while_the_policy_cannot_be_read(self):
         repo = make_git_repo(self.projects / "main")

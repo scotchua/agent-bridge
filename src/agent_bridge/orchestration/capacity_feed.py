@@ -89,7 +89,12 @@ SUSPENDED_FILE = "ceiling-override-suspended.json"
 def _number(value: Any, *, low: float | None = None,
             high: float | None = None) -> int | float | None:
     """A finite JSON number in bounds, never a string or a bool."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        if not math.isfinite(value):
+            return None
+    except OverflowError:  # A whole number too large to be a float.
         return None
     if (low is not None and value < low) or (high is not None and value > high):
         return None
@@ -303,6 +308,9 @@ def _merge_causes(*groups: list[dict]) -> str:
             old = merged.get(cause["key"])
             if old is None:
                 merged[cause["key"]] = dict(cause)
+            elif abs(cause["resets_at"] - old["resets_at"]) >= RESET_ADVANCE_SECONDS:
+                # The window started over, so the earlier one says nothing about it.
+                merged[cause["key"]] = dict(max(old, cause, key=lambda one: one["resets_at"]))
             else:
                 old["resets_at"] = max(old["resets_at"], cause["resets_at"])
                 old["used_percent"] = max(old["used_percent"], cause["used_percent"])
@@ -340,6 +348,29 @@ def _matching_record(router: StageRouter, route: str, existing: dict) -> tuple[d
             or record["observed_at"] != existing["observed_at"]):
         return record, None
     return record, _causes(record["causes"])
+
+
+def last_windows(router: StageRouter, route: str, now: float) -> list[dict]:
+    """Each usage window as it was last read, until it resets."""
+    try:
+        saved = json.loads(router.usage_windows(route) or "[]")
+    except (TypeError, ValueError, RecursionError):
+        return []
+    return [one for one in (saved if isinstance(saved, list) else []) if isinstance(one, dict)
+            and _number(one.get("seen_at"), low=0, high=MAX_EPOCH) is not None
+            and _validate_causes([_cause(one)]) and one["resets_at"] > now]
+
+
+def _cause(window: dict) -> dict:
+    return {name: window.get(name) for name in ("key", "resets_at", "used_percent")}
+
+
+def _remember(router: StageRouter, route: str, usable: list[dict], read_at: float, now: float) -> list[dict]:
+    """Every window as last read, this reading included."""
+    windows = {one["key"]: one for one in last_windows(router, route, now)}
+    for bucket in sorted(usable, key=lambda one: one["used_percent"]):
+        windows[bucket["key"]] = _cause(bucket) | {"seen_at": read_at}
+    return list(windows.values())
 
 
 def _hold_until(existing: dict | None, record: dict | None,
@@ -514,6 +545,13 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
             if override is not None and ceiling_returns_at is not None and now < ceiling_returns_at
             else None
         )
+        # The operator's yes raises the limit to 100%. Everything below then works
+        # as it does for a limit of 100%. Like an override, it ends early enough
+        # for this check to stop the route before the end the operator saw.
+        approval_end = router.ceiling_approval_end(route, now)
+        approved = honored is None and approval_end is not None and now < approval_end - OVERRIDE_LEAD_SECONDS
+        if approved:
+            effective_ceiling = 100.0
         susp = _suspension_for(router, route, legacy_suspended)
         override_ended: str | None = None
         if honored is None and susp is not None:
@@ -548,6 +586,16 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
             snapshot_data, source, now,
             max_age_seconds=MAX_AGE_SECONDS_BY_ROUTE.get(route, MAX_AGE_SECONDS))
         over = [b for b in usable if b["used_percent"] >= effective_ceiling]
+        # The time of the reading, not of this check, which may repeat an old one.
+        windows = _remember(router, route, usable, snapshot_data["received_at"] if usable else now, now)
+        if not dry_run:
+            router.save_usage_windows(route, json.dumps(windows))
+        if honored is None and approval_end is not None:
+            # A window read before the yes ended, and left out since, still
+            # counts as it was last read. Without a yes, nothing changes.
+            read = {bucket["key"] for bucket in usable}
+            over += [_cause(one) for one in windows if one["key"] not in read and one["seen_at"] < approval_end
+                     and one["used_percent"] >= effective_ceiling]
         result: dict[str, Any] = {"route": route, "action": "none", "reason": reason,
                                   "ceiling_percent": effective_ceiling,
                                   "usable_windows": len(usable), "over_ceiling": len(over)}
@@ -559,6 +607,12 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
                 existing = _fresh_refusal(router.capacity_rows(), route, now)
                 if existing is not None and existing["source"] == FEED_SOURCE:
                     record, causes = _matching_record(router, route, existing)
+                    # What was over the old limit only needs no newer reading: the
+                    # limit changed, not the usage. Codex is read once an hour.
+                    lifted = False
+                    if approved and causes:
+                        causes = [cause for cause in causes if cause["used_percent"] >= effective_ceiling]
+                        lifted = not causes
                     held = (_number(record["hold_until"], low=0, high=MAX_EPOCH)
                             if record is not None else None)
                     if causes is None:
@@ -567,7 +621,7 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
                     elif held is not None and held >= now:
                         result["action"] = "kept_existing_refusal"
                         result["reason"] = "covers_earlier_refusal"
-                    elif snapshot_data["received_at"] <= existing["observed_at"]:
+                    elif not lifted and snapshot_data["received_at"] <= existing["observed_at"]:
                         result["action"] = "kept_existing_refusal"
                         result["reason"] = "evidence_not_newer"
                     elif not _has_reset_evidence(causes, usable, effective_ceiling, now):
