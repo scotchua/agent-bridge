@@ -1461,7 +1461,7 @@ class ExecutionQueue:
         resumes = receipt.get("resume_count", 0)
         spawn_began = self._has_process_record(directory) or _send_began(directory, steps, resumes)
         if (spawn_began or steps is None or not isinstance(resumes, int) or isinstance(resumes, bool)
-                or resumes < 0 or resumes >= MAX_RESUMES):
+                or resumes < 0 or resumes - len(receipt.get("full_models", ())) >= MAX_RESUMES):
             if last_step is not None:
                 receipt["last_step"] = last_step
             if spawn_began:
@@ -1539,12 +1539,12 @@ class ExecutionQueue:
 
         Only when the bridge chose the model. A caller's own choice is never replaced.
         """
-        runs = receipt.get("resume_count", 0)
+        moved = receipt.get("full_models", [])
         if (outcome_is_success(outcome) or not MODEL_FULL.search(str(outcome.get("error_detail") or ""))
                 or request.get("model_selection") != "auto" or request.get("resume_session_id")
-                or runs >= MAX_RESUMES):
+                or len(moved) >= MAX_RESUMES):
             return False
-        provider, full = request["provider"], [*receipt.get("full_models", ()), request["model"]]
+        provider, full, runs = request["provider"], [*moved, request["model"]], receipt.get("resume_count", 0)
         try:
             remembered = model_rejection_memory.active(self._resolver_state_root, provider, self.clock())
             catalog = _without_models(self._model_catalog(provider) if self._model_catalog else None,

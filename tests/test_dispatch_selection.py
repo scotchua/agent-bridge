@@ -585,7 +585,7 @@ class DispatchTests(unittest.TestCase):
 
     def test_a_moved_job_stopped_before_it_was_sent_goes_back_in_line(self):
         levels = ["low", "medium", "high"]
-        self.models = catalog(**{"gpt-7-astra": levels, "gpt-7-sol": levels})
+        self.models = catalog(**{f"gpt-7-{name}": levels for name in ("astra", "sol", "luna")})
         job = self.dispatch()["job_id"]
         spawned = execution_queue.STEP_PROVIDER_SPAWNED
 
@@ -594,10 +594,14 @@ class DispatchTests(unittest.TestCase):
             return {"returncode": 1, "harness_ok": False, "harness_status": "failed",
                     "harness_verdict": "read_failure", "error": "TaskError", "error_detail": self.FULL}
         self.queue.executor = full
-        self.queue.run_once("worker")
-        claim = self.queue.claim_next("worker")
-        self.queue._recover_interrupted()
-        self.assertEqual(self.queue.status(job)["state"], "queued")
+        for _ in range(execution_queue.MAX_RESUMES):
+            self.queue.run_once("worker")
+            self.assertEqual(self.queue.status(job)["state"], "queued")
+        # Moves do not use up the restarts a job gets when its worker stops.
+        for _ in range(execution_queue.MAX_RESUMES):
+            self.queue.claim_next("worker")
+            self.queue._recover_interrupted()
+            self.assertEqual(self.queue.status(job)["state"], "queued")
         # Once this run has been sent, it is held as before.
         claim = self.queue.claim_next("worker")
         execution_queue._append_step(claim.directory, spawned, "begin", 1.0,
