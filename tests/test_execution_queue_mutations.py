@@ -157,10 +157,6 @@ class QueueMutationTests(unittest.TestCase):
         with self.assertRaisesRegex(eq.ExecutionAdmissionError, "field_invalid"):
             self.queue._clean_text("", "field")
 
-    def test_refuse_reserved_model_refuses_empty_model(self):
-        with self.assertRaisesRegex(eq.ExecutionAdmissionError, "model_invalid"):
-            self.queue._refuse_reserved_model("")
-
     def test_submit_uses_the_declared_default_timeout(self):
         job = self.submit()
         request = json.loads((self.queue.root / job["job_id"] / "request.json").read_text())

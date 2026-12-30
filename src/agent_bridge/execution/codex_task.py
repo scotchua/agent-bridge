@@ -959,7 +959,7 @@ def _run_admitted(*,brief:Path,repo:Path,task_root:Path,codex_bin:Path,admission
                     model_rejection_memory.record(rejection)
                     receipt["response_metadata"]={}
                     raise ModelUnavailable(MODEL_UNAVAILABLE_DETAIL, rejection)
-                raise TaskError(_with_error_detail(f"Codex exited with status {r.returncode}",error_messages))
+                raise TaskError(_with_error_detail(f"Codex exited with status {r.returncode}",error_messages[-1:]))
             if not thread_id: raise TaskError("Codex did not report a thread id")
             if not last_message.strip(): raise TaskError("Codex produced no final message")
             receipt["last_message_sha256"]=hashlib.sha256(last_message).hexdigest()

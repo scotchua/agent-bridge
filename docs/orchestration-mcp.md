@@ -566,7 +566,9 @@ uses CLI aliases. Excluded, recently rejected and incompatible
 models are skipped. A Gemini effort suffix satisfies the matching effort,
 and orchestrator models are never chosen automatically. If the
 usual tier has no model available, a stronger tier is used, then a weaker one,
-keeping the effort. `step_down_reason` says so.
+keeping the effort. `step_down_reason` says so. If the provider says an
+automatically chosen model has no room, the same job goes back in line on
+another model, at most twice. A model the caller named is never replaced.
 
 `reserved_models` in the routing policy names models to save for when they are
 needed. Automatic choice uses one for a `named_risk` profile, or when the usual

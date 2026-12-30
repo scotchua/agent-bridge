@@ -12,7 +12,7 @@ from test_execution_dispatcher import FakeExecutor
 from test_gemini_execution import _git, _init_repo
 from agent_bridge import config, drift, model_resolver, operator_settings
 from agent_bridge.execution import codex_review
-from agent_bridge.orchestration import autoroute, mcp
+from agent_bridge.orchestration import autoroute, execution_queue, mcp
 from agent_bridge.orchestration.execution_queue import ExecutionQueue, reserve_nothing
 import building_host  # noqa: E402
 
@@ -514,6 +514,71 @@ class DispatchTests(unittest.TestCase):
                 self.assertEqual((named["model"], named["model_selection"]), ("gpt-7-astra", "caller_pinned"))
                 with patch("agent_bridge.model_rejection_memory.active", return_value={"gpt-7-sol"}):
                     self.assertEqual(send(work_profile=hard, effort="medium")["model"], "gpt-7-astra")
+
+    FULL = "Codex review failed: Selected model is at capacity. Please try a different model."
+
+    def run_with(self, *details):
+        """Run the waiting job; each detail is one run's failure, None is a success."""
+        answers = iter(details)
+
+        def executor(request, _folder):
+            self.ran.append((request["model"], request["effort"]))
+            detail = next(answers)
+            if detail is None:
+                return FakeExecutor()(request, _folder)
+            return {"returncode": 1, "harness_ok": False, "harness_status": "failed",
+                    "harness_verdict": "read_failure", "error": "TaskError", "error_detail": detail}
+        self.ran, self.queue.executor = [], executor
+        for _ in details:
+            self.queue.run_once("worker")
+
+    def test_a_job_moves_to_another_model_when_its_own_is_full(self):
+        levels = ["low", "medium", "high"]
+        self.models = catalog(**{"gpt-7-astra": levels, "gpt-7-sol": levels, "gpt-7-luna": levels})
+        self.queue._model_reserved = lambda slug: "astra" if "astra" in slug else None
+        for name, send in (("execution", self.dispatch),
+                           ("review", lambda **more: self.tools["review_dispatch"]["handler"](
+                               {**self.args, "head": "HEAD", "stage": "review", **more}))):
+            with self.subTest(name):
+                job = send(idempotency_key=name)["job_id"]
+                self.run_with(self.FULL, None)
+                self.assertEqual(self.ran, [("gpt-7-sol", "medium"), ("gpt-7-astra", "medium")])
+                done = self.queue.status(job)
+                self.assertEqual((done["state"], done["model"], done["tier"], done["step_down_reason"]),
+                                 ("complete", "gpt-7-astra", "top", "gpt-7-sol had no room"))
+                self.assertFalse(self.queue.result(job).get("error"))
+                # Asking again for the same work still finds the finished job.
+                self.assertEqual(send(idempotency_key=name)["job_id"], job)
+
+    def test_a_job_stops_after_two_moves_and_keeps_the_reason(self):
+        levels = ["low", "medium", "high"]
+        self.models = catalog(**{f"gpt-7-{name}": levels for name in ("astra", "sol", "luna")} | {"gpt-7": levels})
+        job = self.dispatch()["job_id"]
+        self.run_with(self.FULL, self.FULL, self.FULL)
+        self.assertEqual(len({model for model, _ in self.ran}), 3)
+        self.assertEqual(self.queue.status(job)["state"], "failed")
+        self.assertIn("at capacity", self.queue.result(job)["harness"]["error_detail"])
+        self.assertIsNone(self.queue.run_once("worker"))
+
+    def test_only_a_full_model_the_bridge_chose_is_replaced(self):
+        levels = ["low", "medium", "high"]
+        self.models = catalog(**{"gpt-7-astra": levels, "gpt-7-sol": levels})
+        for index, (more, detail) in enumerate((
+                ({"model": "gpt-7-sol", "effort": "high"}, self.FULL),
+                ({}, "Codex review failed: some other problem"),
+                ({}, "Quota pool exhausted. Contact your administrator to enable overages."))):
+            with self.subTest(detail=detail, more=more):
+                job = self.dispatch(idempotency_key=f"kept-{index}", **more)["job_id"]
+                self.run_with(detail)
+                self.assertEqual(self.ran[0][0], "gpt-7-sol")
+                self.assertEqual(self.queue.status(job)["state"], "failed")
+
+    def test_every_provider_words_for_a_full_model_are_known(self):
+        for text in ("Codex exited with status 1: Selected model is at capacity. Please try a different model.",
+                     "UNAVAILABLE (code 503): The service is currently unavailable.",
+                     'Claude exited with status 1: API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}',
+                     "API Error: Repeated 529 Overloaded errors"):
+            self.assertRegex(text, execution_queue.MODEL_FULL)
 
     def test_auto_cannot_switch_to_paid_or_ignore_remembered_rejections(self):
         with patch("agent_bridge.model_rejection_memory.active", return_value={"gpt-5"}):

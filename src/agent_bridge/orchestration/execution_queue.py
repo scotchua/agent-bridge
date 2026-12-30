@@ -28,7 +28,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Collection, Iterator, Mapping
 
 _LOG = logging.getLogger(__name__)
 _GEMINI_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -88,6 +88,9 @@ _SELECTION_FIELDS = ("model_selection", "work_profile", "tier", "step_down_reaso
 DEFAULT_VERIFY_TIMEOUT_SECONDS = 300
 DEFAULT_CLEANUP_TIMEOUT_SECONDS = 60
 DEFAULT_JOB_OVERHEAD_SECONDS = 300
+#: How each provider says the model itself has no room. A used-up allowance is not this.
+MODEL_FULL = re.compile(r"Selected model is at capacity|UNAVAILABLE \(code 503\)|\b529\b.*overloaded|overloaded.*\b529\b",
+                        re.IGNORECASE)
 #: Written in a request only when given.
 OPTIONAL_IDENTITY = ("resume_session_id", "parent_job_id", "target_branch", "exception_id")
 #: What automatic selection decides. Two requests that both leave the choice to
@@ -1500,6 +1503,63 @@ class ExecutionQueue:
         except Exception as exc:  # noqa: BLE001  any failure is a refusal
             raise ExecutionAdmissionError("reservation_policy_check_failed") from exc
 
+    def _automatic_choice(self, provider: str, profile: Mapping[str, str], effort: str,
+                          selection: Mapping[str, Any], catalog: Any, skip: Collection[str],
+                          reserved_models: tuple[str, ...] = ()) -> tuple[str, str, str | None]:
+        try:
+            excluded, _ = model_resolver.load_resolver_settings(home=self._resolver_home)
+        except (OSError, ValueError) as exc:
+            raise ExecutionAdmissionError("auto_model_unavailable") from exc
+
+        def reserved(slug: str) -> str | None:
+            if profile["difficulty"] == "named_risk":
+                return None  # What a reserved model is saved for.
+            return autoroute.reserved_model_match(slug, reserved_models) or self._reservation(slug)
+
+        key = f"{profile['kind']}.{profile['difficulty']}"
+        choice = model_resolver.auto_model(
+            provider, selection["table"][key][0], effort, selection["candidates"][provider], catalog=catalog,
+            excluded=excluded.union(skip), reserved=reserved,
+            profile_candidates=selection.get("profile_candidates", {}).get(provider, {}).get(key),
+            floor="standard" if profile["kind"] == "design" or profile["difficulty"] == "named_risk" else "light")
+        if choice is None:
+            raise ExecutionAdmissionError("auto_model_unavailable")
+        return choice
+
+    def _move_to_another_model(self, directory: Path, request: dict[str, Any], receipt: dict[str, Any],
+                               outcome: Mapping[str, Any]) -> bool:
+        """Put a job back in line on another model when its own had no room.
+
+        Only when the bridge chose the model. A caller's own choice is never replaced.
+        """
+        runs = receipt.get("resume_count", 0)
+        if (outcome_is_success(outcome) or not MODEL_FULL.search(str(outcome.get("error_detail") or ""))
+                or request.get("model_selection") != "auto" or request.get("resume_session_id")
+                or runs >= MAX_RESUMES):
+            return False
+        provider, full = request["provider"], [*receipt.get("full_models", ()), request["model"]]
+        try:
+            remembered = model_rejection_memory.active(self._resolver_state_root, provider, self.clock())
+            catalog = _without_models(self._model_catalog(provider) if self._model_catalog else None,
+                                      remembered.union(full))
+            model, tier, _ = self._automatic_choice(
+                provider, request["work_profile"], request["effort"], bridge_config.load().dispatch_selection,
+                catalog, remembered.union(full))
+        except Exception:  # noqa: BLE001  no other model: the job fails as it would have
+            return False
+        change = {"model": model, "model_resolved": model, "tier": tier,
+                  "step_down_reason": f"{', '.join(full)} had no room"}
+        with self._lock, store.file_lock(self._receipt_lock_path):
+            # Request first: if this stops part way, the job is held, never run twice.
+            _atomic_json(directory / "request.json", {**_read_json(directory / "request.json"), **change})
+            (directory / "claim.lock").unlink()
+            for key in ("worker_id", "started_at", "harness"):
+                receipt.pop(key, None)
+            receipt.update(change, state="queued", full_models=full, resume_count=runs + 1,
+                           resume_reason="model_had_no_room")
+            _atomic_json(directory / "receipt.json", receipt)
+        return True
+
     def _suggestable(self, model: str | None) -> str | None:
         """A reserved model is never suggested as an ordinary replacement."""
         try:
@@ -1911,24 +1971,8 @@ class ExecutionQueue:
             requested = model
             step_down_reason = None
             if model == "auto":
-                try:
-                    excluded, _ = model_resolver.load_resolver_settings(home=self._resolver_home)
-                except (OSError, ValueError) as exc:
-                    raise ExecutionAdmissionError("auto_model_unavailable") from exc
-
-                def reserved(slug: str) -> str | None:
-                    if profile["difficulty"] == "named_risk":
-                        return None  # What a reserved model is saved for.
-                    return autoroute.reserved_model_match(slug, reserved_models) or self._reservation(slug)
-
-                choice = model_resolver.auto_model(
-                    provider, tier, effort, selection["candidates"][provider], catalog=filtered,
-                    excluded=excluded.union(remembered), reserved=reserved,
-                    profile_candidates=selection.get("profile_candidates", {}).get(provider, {}).get(profile_key),
-                    floor="standard" if profile["kind"] == "design" or profile["difficulty"] == "named_risk" else "light")
-                if choice is None:
-                    raise ExecutionAdmissionError("auto_model_unavailable")
-                model, tier, step_down_reason = choice
+                model, tier, step_down_reason = self._automatic_choice(
+                    provider, profile, effort, selection, filtered, remembered, reserved_models)
                 if provider == "gemini" and effort == "default":
                     effort = model_resolver.dispatch_effort(provider, model, effort)
             else:
@@ -2946,6 +2990,8 @@ class ExecutionQueue:
             if "rulebook" in outcome:
                 outcome = dict(outcome)
                 receipt["rulebook"] = outcome.pop("rulebook")
+            if self._move_to_another_model(selected, request, receipt, outcome):
+                return self.status(selected.name)
             receipt.update(
                 state="complete" if outcome_is_success(outcome) else "failed",
                 harness=outcome, finished_at=self.clock())
