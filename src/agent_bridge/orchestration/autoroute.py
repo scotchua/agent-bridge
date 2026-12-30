@@ -1344,15 +1344,18 @@ def project_identity(project: str | os.PathLike[str]) -> list[int]:
 def _still_there(path: str, entry: Mapping[str, Any]) -> bool:
     try:
         return entry.get("identity") == project_identity(path)
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
 def approved_projects(state_root: str) -> dict[str, dict[str, Any]]:
     """The saved yes for each project. Anything doubtful reads as no yes."""
     from .. import operator_settings
+    path = os.path.join(str(state_root), APPROVED_PROJECTS)
+    if not os.path.lexists(path) or not operator_settings.only_owner_can_change(path):
+        return {}
     try:
-        text = operator_settings._read_trusted(os.path.join(str(state_root), APPROVED_PROJECTS))
+        text = operator_settings._read_trusted(path)
         document = json.loads(text) if text else None
     except (operator_settings._Refused, OSError, ValueError, RecursionError):
         return {}

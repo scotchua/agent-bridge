@@ -116,12 +116,15 @@ def _trusted(st: os.stat_result) -> bool:
 
 
 def only_owner_can_change(path: str) -> bool:
-    """Whether ``path`` itself is this account's and closed to changes by others."""
+    """Whether ``path`` itself is this account's, closed to changes by others and not hard linked."""
     try:
+        found = os.stat(path)
+        if stat.S_ISREG(found.st_mode) and found.st_nlink != 1:
+            return False
         if os.name == "nt":
             from .platform import platform
             return bool(platform.observe_owner_only_acl(path, allow_inherited=True)[0])
-        return _trusted(os.stat(path))
+        return _trusted(found)
     except (AttributeError, OSError):
         return False
 

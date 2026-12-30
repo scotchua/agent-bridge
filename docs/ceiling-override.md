@@ -24,7 +24,8 @@ limited time.
 
 `agent-bridge-admin approve-limit codex` raises the limit for one service to
 100% with one typed yes and no administrator password. It counts from the next
-usage check and lasts until the usage resets. The service still stops at 100%.
+usage check and lasts until about 10 minutes before the usage resets. The
+service still stops at 100%.
 The tradeoff is where the yes is kept: in
 the router database, which belongs to your user, so a program running as you
 could write one. Use `ceiling-override` if you want the stronger lock.

@@ -2510,11 +2510,11 @@ class ExplicitProjectAccessTests(unittest.TestCase):
                     self.assertEqual((ran, receipt["state"], receipt.get("error_detail")),
                                      ([], "failed", "project_access_changed"))
 
-    def test_a_yes_taken_back_stops_its_queued_work_even_after_a_new_yes(self):
-        self.write_policy()
-        for kind in ("execution", "review"):
-            repo = make_git_repo(self.projects / f"yes-{kind}")
-            for again in (False, True):
+    def test_a_yes_taken_back_stops_its_queued_work_whatever_allows_the_project_now(self):
+        for kind, again in ((kind, again) for kind in ("execution", "review") for again in ("", "yes", "rule")):
+            self.write_policy()
+            repo = make_git_repo(self.projects / f"yes-{kind}-{again}")
+            with self.subTest(kind=kind, again=again):
                 root = str(self.policy_file.parents[1])
 
                 def approve():
@@ -2524,13 +2524,14 @@ class ExplicitProjectAccessTests(unittest.TestCase):
                 job_id, ran = self.queue_job(repo, kind, classification="internal_nonclient")
                 if again:
                     self.assertTrue(one_yes.forget_project(root, str(repo)))
+                if again == "yes":
                     approve()
-                with self.subTest(kind=kind, again=again):
-                    self.queue.run_once("worker")
-                    self.assertEqual(ran, [] if again else [job_id])
-                    if again:
-                        self.assertEqual(self.receipt(job_id)["error_detail"], "project_access_changed")
-                one_yes.forget_project(root, str(repo))
+                elif again == "rule":
+                    self.write_policy(repos={str(repo): self.entry("internal_nonclient")})
+                self.queue.run_once("worker")
+                self.assertEqual(ran, [] if again else [job_id])
+                if again:
+                    self.assertEqual(self.receipt(job_id)["error_detail"], "project_access_changed")
 
     def test_job_waits_while_the_policy_cannot_be_read(self):
         repo = make_git_repo(self.projects / "main")

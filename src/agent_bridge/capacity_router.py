@@ -175,6 +175,9 @@ class StageRouter:
             db.execute("""CREATE TABLE IF NOT EXISTS ceiling_approvals (
                 route TEXT PRIMARY KEY, until REAL NOT NULL,
                 approved_at REAL NOT NULL, approval_ref TEXT NOT NULL)""")
+            # The feeder owns what is in ``windows``, as it does for causes.
+            db.execute("""CREATE TABLE IF NOT EXISTS usage_windows (
+                route TEXT PRIMARY KEY, windows TEXT NOT NULL)""")
             # An installed ledger predates the column.  Adding it with a
             # default of 0 is the migration and also the fix: every row an
             # earlier version accepted through the model-facing tool becomes
@@ -353,10 +356,28 @@ class StageRouter:
                        (route, float(until), float(now), approval_ref))
             db.execute("COMMIT")
 
+    def ceiling_approval_end(self, route: str, now: float) -> float | None:
+        """When the operator's last yes for ``route`` ends or ended, or None."""
+        with self._db() as db:
+            return ceiling_approval_ends(db, now).get(route)
+
     def ceiling_approved_until(self, route: str, now: float) -> float | None:
         """When the operator's live yes for ``route`` ends, or None."""
+        end = self.ceiling_approval_end(route, now)
+        return end if end is not None and end > now else None
+
+    def usage_windows(self, route: str) -> str | None:
+        """The feeder's own record of the windows it last read for ``route``."""
         with self._db() as db:
-            return live_ceiling_approvals(db, now).get(route)
+            row = db.execute("SELECT windows FROM usage_windows WHERE route=?", (route,)).fetchone()
+        return row[0] if row is not None else None
+
+    def save_usage_windows(self, route: str, windows: str) -> None:
+        if route not in ROUTES:
+            raise RoutingError("route_invalid")
+        with self._db() as db:
+            db.execute("INSERT INTO usage_windows(route,windows) VALUES(?,?) "
+                       "ON CONFLICT(route) DO UPDATE SET windows=excluded.windows", (route, windows))
 
     def ceiling_suspension(self, route: str) -> dict | None:
         """Return one route's ceiling suspension row, if any."""
@@ -1119,8 +1140,8 @@ def _sound_approval(until: object, approved_at: object, approval_ref: object, no
             and approved_at <= now + 60 and 0 < until - approved_at <= MAX_APPROVAL_SECONDS)
 
 
-def live_ceiling_approvals(db: sqlite3.Connection, now: float) -> dict[str, float]:
-    """When each live operator approval ends, by route.
+def ceiling_approval_ends(db: sqlite3.Connection, now: float) -> dict[str, float]:
+    """When each operator approval ends or ended, by route.
 
     One that is damaged, or kept where others could change it, is ignored. An
     older read-only database has no table, which means no approvals.
@@ -1131,9 +1152,8 @@ def live_ceiling_approvals(db: sqlite3.Connection, now: float) -> dict[str, floa
         if "no such table" in str(exc).lower():
             return {}
         raise
-    live = {str(row[0]): float(row[1]) for row in rows
-            if _sound_approval(row[1], row[2], row[3], now) and row[1] > now}
-    return live if live and _private_database(db) else {}
+    ends = {str(row[0]): float(row[1]) for row in rows if _sound_approval(row[1], row[2], row[3], now)}
+    return ends if ends and _private_database(db) else {}
 
 
 def live_ceiling_suspensions(db: sqlite3.Connection, now: float) -> dict[str, dict]:

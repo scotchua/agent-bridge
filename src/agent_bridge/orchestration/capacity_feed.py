@@ -345,14 +345,24 @@ def _matching_record(router: StageRouter, route: str, existing: dict) -> tuple[d
     return record, _causes(record["causes"])
 
 
-def _used_up_but_unread(router: StageRouter, route: str, usable: list[dict], now: float) -> list[dict]:
-    """Windows last seen completely used that have not reset and are missing from this reading."""
-    record = router.refusal_causes(route)
-    if record is None or record["ended_at"] is not None:
+def last_windows(router: StageRouter, route: str, now: float) -> list[dict]:
+    """Each usage window as it was last read, until it resets."""
+    try:
+        saved = json.loads(router.usage_windows(route) or "[]")
+    except ValueError:
         return []
-    read = {bucket["key"] for bucket in usable}
-    return [cause for cause in _causes(record["causes"]) or []
-            if cause["used_percent"] >= 100 and cause["resets_at"] > now and cause["key"] not in read]
+    return [one for one in saved if isinstance(one, dict) and isinstance(one.get("key"), str)
+            and all(_number(one.get(name), low=0, high=MAX_EPOCH) is not None
+                    for name in ("resets_at", "used_percent", "seen_at")) and one["resets_at"] > now]
+
+
+def _remember(router: StageRouter, route: str, usable: list[dict], now: float) -> list[dict]:
+    """Every window as last read, with this reading's own first applied."""
+    windows = {one["key"]: one for one in last_windows(router, route, now)}
+    for bucket in sorted(usable, key=lambda one: one["used_percent"]):
+        windows[bucket["key"]] = {"key": bucket["key"], "resets_at": bucket["resets_at"],
+                                  "used_percent": bucket["used_percent"], "seen_at": now}
+    return list(windows.values())
 
 
 def _hold_until(existing: dict | None, record: dict | None,
@@ -514,11 +524,6 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
     results = []
     for source, route in sorted(SOURCES.items()):
         effective_ceiling = validated_ceilings.get(route, float(ceiling_percent))
-        # The operator's yes raises the limit to 100% until it ends. Everything
-        # below then works as it does for a limit of 100%.
-        approved = router.ceiling_approved_until(route, now) is not None
-        if approved:
-            effective_ceiling = 100.0
         override = ceiling_override.active_override(
             route, now, override_dir=effective_override_dir,
             owner_uid=override_owner_uid, trust_root=effective_trust_root,
@@ -532,6 +537,13 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
             if override is not None and ceiling_returns_at is not None and now < ceiling_returns_at
             else None
         )
+        # The operator's yes raises the limit to 100%. Everything below then works
+        # as it does for a limit of 100%. Like an override, it ends early enough
+        # for this check to stop the route before the end the operator saw.
+        approval_end = router.ceiling_approval_end(route, now)
+        approved = honored is None and approval_end is not None and now < approval_end - OVERRIDE_LEAD_SECONDS
+        if approved:
+            effective_ceiling = 100.0
         susp = _suspension_for(router, route, legacy_suspended)
         override_ended: str | None = None
         if honored is None and susp is not None:
@@ -566,8 +578,15 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
             snapshot_data, source, now,
             max_age_seconds=MAX_AGE_SECONDS_BY_ROUTE.get(route, MAX_AGE_SECONDS))
         over = [b for b in usable if b["used_percent"] >= effective_ceiling]
-        if approved:
-            over += _used_up_but_unread(router, route, usable, now)
+        windows = _remember(router, route, usable, now)
+        if not dry_run:
+            router.save_usage_windows(route, json.dumps(windows))
+        if approval_end is not None:
+            # A window read before the yes ended, and left out since, still
+            # counts as it was last read. Without a yes, nothing changes.
+            read = {bucket["key"] for bucket in usable}
+            over += [one for one in windows if one["key"] not in read and one["seen_at"] < approval_end
+                     and one["used_percent"] >= effective_ceiling]
         result: dict[str, Any] = {"route": route, "action": "none", "reason": reason,
                                   "ceiling_percent": effective_ceiling,
                                   "usable_windows": len(usable), "over_ceiling": len(over)}

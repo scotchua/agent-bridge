@@ -118,6 +118,25 @@ class ProjectTests(ProjectCase):
             self.approve()
         self.assertEqual((folder.stat().st_mode & 0o777, self.access().rule), (0o770, "none"))
 
+    def test_a_hard_linked_record_counts_for_nothing_and_is_left_alone(self):
+        self.approve()
+        path = self.root / autoroute.APPROVED_PROJECTS
+        os.link(path, self.root / "backup.json")
+        before = path.read_bytes()
+        self.assertEqual(self.access().rule, "none")
+        with self.assertRaises(one_yes.ApprovalError):
+            self.approve(repo=self.make("another"))
+        self.assertEqual((path.read_bytes(), path.stat().st_nlink), (before, 2))
+
+    def test_an_impossible_path_does_not_stop_the_other_projects(self):
+        self.approve()
+        path = self.root / autoroute.APPROVED_PROJECTS
+        document = json.loads(path.read_text(encoding="utf-8"))
+        entry = next(iter(document["projects"].values()))
+        document["projects"][str(self.root / "a") + "\0b"] = entry
+        path.write_text(json.dumps(document), encoding="utf-8")
+        self.assertEqual(self.access().rule, "approved")
+
     def test_an_incomplete_approval_counts_for_nothing(self):
         self.approve()
         path = self.root / autoroute.APPROVED_PROJECTS
@@ -231,17 +250,22 @@ class LimitTests(unittest.TestCase):
         (self.snaps / f"{source}.json").write_text(json.dumps(data), encoding="utf-8")
         return {r["route"]: r for r in capacity_feed.feed(self.router, self.snaps, 90)}[source]
 
+    def pass_at(self, at):
+        """One usage check with whatever reading is there."""
+        self.clock.now = at
+        capacity_feed.feed(self.router, self.snaps, 90)
+
     def stopped(self, service="codex"):
         row = self.router.report()["capacity"].get(service, {})
         return row.get("status") == "unavailable"
 
     def request(self, service="codex"):
-        return one_yes.limit_request(self.db, service, snapshot_dir=str(self.snaps), now=self.clock.now)
+        return one_yes.limit_request(self.db, service, now=self.clock.now)
 
     def approve(self, service="codex"):
         shown = self.request(service)
         return one_yes.approve_limit(str(self.root), self.db, service, seen=shown["seen"],
-                                     snapshot_dir=str(self.snaps), approval_ref="test", now=self.clock.now)
+                                     approval_ref="test", now=self.clock.now)
 
     def week(self, used):
         return codex_bucket(used, scope="secondary", window_minutes=10080, resets_in=WEEK)
@@ -322,11 +346,57 @@ class LimitTests(unittest.TestCase):
         with self.assertRaisesRegex(one_yes.ApprovalError, "cost money"):
             self.request()
 
-    def test_a_newer_reading_at_the_very_end_refuses(self):
+    def test_a_used_up_week_is_remembered_after_a_long_sleep(self):
+        self.feed(codex_bucket(50), self.week(100))
+        # Asleep for longer than a stop lasts. The new readings leave the week out.
+        for hours in (5, 5.2):
+            self.feed(codex_bucket(95, resets_in=10 * 3600), at=NOW + hours * 3600)
+            with self.assertRaisesRegex(one_yes.ApprovalError, "cost money"):
+                self.request()
+        # A yes given for something else meets the same memory.
+        with self.router._db() as db:
+            db.execute("INSERT INTO ceiling_approvals VALUES('codex',?,?,'test')", (NOW + WEEK, self.clock.now))
+        self.feed(codex_bucket(95, resets_in=10 * 3600), at=NOW + 5.4 * 3600)
+        self.assertTrue(self.stopped())
+
+    def test_the_limit_is_back_before_the_yes_ends_even_with_no_readings(self):
         self.feed(codex_bucket(95))
-        (self.snaps / "codex.json").write_text(json.dumps(snapshot("codex", [self.week(100)])), encoding="utf-8")
-        with self.assertRaisesRegex(one_yes.ApprovalError, "cost money"):
-            self.request()
+        end = self.approve()["until"]
+        self.feed(codex_bucket(95), self.week(96), at=NOW + 600)
+        self.assertFalse(self.stopped())
+        (self.snaps / "codex.json").unlink()
+        self.pass_at(end - 1200)
+        self.assertFalse(self.stopped())
+        for after in (-300, 3600, 5 * 3600, 30 * 3600):
+            self.pass_at(end + after)
+            with self.subTest(after=after):
+                self.assertTrue(self.stopped())
+        self.pass_at(NOW + WEEK + 700)
+        self.assertFalse(self.stopped())
+
+    def test_nothing_is_remembered_against_a_service_that_never_had_a_yes(self):
+        self.feed(codex_bucket(20), self.week(100))
+        self.feed(codex_bucket(20, resets_in=10 * 3600), at=NOW + 5 * 3600)
+        self.assertFalse(self.stopped())
+
+    def test_a_yes_that_ended_changes_nothing_later(self):
+        self.feed(codex_bucket(95))
+        end = self.approve()["until"]
+        self.feed(codex_bucket(20, resets_in=6 * 3600), self.week(100), at=end + 600)
+        self.assertTrue(self.stopped())
+        # As with no yes at all, the stop runs out if nothing supports it.
+        self.feed(codex_bucket(20, resets_in=12 * 3600), at=end + 6 * 3600)
+        self.assertFalse(self.stopped())
+
+    def test_the_administrator_override_still_restores_the_limit(self):
+        self.feed(codex_bucket(95), self.week(40))
+        end = self.approve()["until"]
+        self.assertGreater(end, NOW + WEEK - 60)
+        override = {"expires_at": NOW + 7200}
+        with mock.patch.object(capacity_feed.ceiling_override, "active_override", return_value=override):
+            self.feed(codex_bucket(95), self.week(95), at=NOW + 600)
+        self.assertEqual({one["key"] for one in json.loads(self.router.ceiling_suspension("codex")["causes"])},
+                         {one["key"] for one in capacity_feed.last_windows(self.router, "codex", NOW + 600)})
 
     def test_a_refusal_by_the_service_itself_is_not_lifted(self):
         self.feed(codex_bucket(95))
@@ -368,7 +438,7 @@ class LimitTests(unittest.TestCase):
         self.feed(codex_bucket(20), self.week(95))
         shown = self.request()
         self.feed(codex_bucket(1, resets_in=6 * 3600), self.week(95), at=NOW + 3700)
-        self.assertEqual(self.confirm(shown["seen"], snapshot_dir=str(self.snaps))["until"], shown["until"])
+        self.assertEqual(self.confirm(shown["seen"])["until"], shown["until"])
 
     def test_nothing_to_approve_below_the_limit_or_twice(self):
         self.feed(codex_bucket(10))
@@ -417,6 +487,12 @@ class LimitTests(unittest.TestCase):
         os.chmod(self.db, 0o666)
         self.feed(codex_bucket(95), at=NOW + 600)
         self.assertTrue(self.stopped())
+
+    def test_a_hard_linked_database_holds_no_approval(self):
+        self.feed(codex_bucket(95))
+        self.approve()
+        os.link(self.db, self.root / "backup.sqlite3")
+        self.assertIsNone(self.router.ceiling_approved_until("codex", NOW))
 
     @unittest.skipUnless(os.name == "nt", "Windows permissions")
     def test_a_database_file_shared_on_windows_holds_no_approval(self):

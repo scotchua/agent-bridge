@@ -884,13 +884,13 @@ def cmd_one_yes(args: argparse.Namespace) -> int:
                 print("Approved. Send the work again.")
                 return 0
         else:
-            request = one_yes.limit_request(database, args.service, snapshot_dir=args.snapshot_dir)
+            request = one_yes.limit_request(database, args.service)
             until = dt.datetime.fromtimestamp(request["until"]).strftime("%A %B %d, %H:%M")
             print(f"{one_yes.SERVICES[args.service]} has used {request['used_percent']:g}% and stopped at your "
                   f"limit.\nYour yes lets it keep going until {until}. It never buys extra usage.")
             if _ask_at_terminal("Type yes to approve: ") == "yes":
                 one_yes.approve_limit(root, database, args.service, seen=request["seen"],
-                                      snapshot_dir=args.snapshot_dir, approval_ref=f"operator-terminal:{stamp}")
+                                      approval_ref=f"operator-terminal:{stamp}")
                 print("Approved. It counts from the next usage check.")
                 return 0
         print("Not approved. Nothing changed.")
@@ -937,7 +937,6 @@ def main(argv: list[str] | None = None) -> int:
     project.add_argument("folder", help="The project's folder.")
     limit = sub.add_parser("approve-limit", help="Let one service go past your usage limit until its usage resets.")
     limit.add_argument("service", choices=("claude", "codex", "gemini"))
-    limit.add_argument("--snapshot-dir", help="The usage check's snapshot folder, so the yes lasts the whole week.")
     approvals = sub.add_parser("approvals", help="List the projects you approved one at a time.")
     approvals.add_argument("--forget", metavar="FOLDER", help="Take back the approval for this project.")
     token = sub.add_parser("claude-token", help="Show or maintain the non-secret Claude token date record.")
