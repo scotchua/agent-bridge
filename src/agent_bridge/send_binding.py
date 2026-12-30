@@ -72,7 +72,7 @@ from bisect import bisect_right
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Mapping
 
-from . import operator_settings
+from . import operator_settings, store
 from .platform import platform
 
 SCHEMA_VERSION = 1
@@ -634,13 +634,16 @@ def _log(log_path: str | None, event: str, entry: Mapping) -> None:
     try:
         parent = os.stat(os.path.dirname(os.path.abspath(log_path)))
         fd = os.open(log_path, os.O_RDWR | os.O_CREAT | os.O_APPEND
-                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
     except OSError:
         raise SendRefused(REFUSED_LOG) from None
+    windows = os.name == "nt"
     try:
         st = os.fstat(fd)
-        if (not stat.S_ISREG(st.st_mode) or not _owned(st, 0o077)
-                or not stat.S_ISDIR(parent.st_mode) or not _owned(parent, 0o022)):
+        # Windows has no mode bits, so there the access list is read instead.
+        private = (operator_settings.owner_only_on_windows(log_path, fd) if windows
+                   else _owned(st, 0o077) and _owned(parent, 0o022))
+        if not stat.S_ISREG(st.st_mode) or not stat.S_ISDIR(parent.st_mode) or not private:
             raise SendRefused(REFUSED_LOG)
         # One writer at a time, and only onto an intact log (F11): a fragment
         # left by a failed append is cut back, and a damaged or edited record
@@ -648,7 +651,9 @@ def _log(log_path: str | None, event: str, entry: Mapping) -> None:
         # log is moved aside. Each new line ends with an unkeyed running
         # SHA-256 over prior bytes and the line so far; see _log_intact for the
         # limits of this check.
-        with platform.lock_exclusive(fd, log_path, 10.0):
+        # A Windows lock writes a byte into an empty file, so it gets its own.
+        with (store.file_lock(log_path + ".lock") if windows
+              else platform.lock_exclusive(fd, log_path, 10.0)):
             start = os.fstat(fd).st_size
             if start:
                 running = _log_intact(fd, start)

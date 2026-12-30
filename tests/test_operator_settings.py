@@ -123,7 +123,7 @@ class FailClosedTests(StateCase):
     def test_invalid_utf8(self):
         self.path.write_bytes(b"\xff\xfe\x00")
         os.chmod(self.path, 0o600)
-        self.assertClosed("bad_json" if not POSIX else "unreadable")
+        self.assertClosed("unreadable")
 
     def test_not_an_object(self):
         self.write("[]")
@@ -275,6 +275,7 @@ class FailClosedTests(StateCase):
         os.mkdir(self.path, 0o700)
         self.assertClosed("untrusted")
 
+    @unittest.skipUnless(POSIX, "Windows reads the access list instead")
     def test_platform_without_safe_open_refuses_a_present_file(self):
         self.write({"version": 1, "client_derived_routes": ["peer"]})
         with mock.patch.object(operator_settings, "_HAS_SAFE_OPEN", False):

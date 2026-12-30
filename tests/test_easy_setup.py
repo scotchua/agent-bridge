@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,8 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge.errors import BrokerError, ErrorCategory  # noqa: E402
-from agent_bridge import (config, easy_setup, mcp_server, onboard, operator_settings, packaged,  # noqa: E402
-                          preflight, python_runtime, setup_cmd, store)
+from agent_bridge import (broker, config, easy_setup, mcp_server, onboard, operator_settings, packaged,  # noqa: E402
+                          preflight, python_runtime, send_binding, setup_cmd, store)
 from agent_bridge.backends import gemini_backend  # noqa: E402
 from agent_bridge.orchestration import server as orchestration_server  # noqa: E402
 
@@ -182,6 +183,144 @@ class FirstRunTests(unittest.TestCase):
         routes = json.loads(Path(operator_settings.settings_path(pc.home, {})).read_text())
         self.assertEqual(routes["client_derived_routes"], [])
 
+    def test_a_yes_to_client_data_lets_a_client_question_through_and_nothing_more(self):
+        pc = Computer(self)
+        pc.go("y", "y")
+        self.assertIn("It goes to Anthropic and OpenAI through your own accounts", pc.asked[1])
+        self.assertIn("[y/N]", pc.asked[1])
+        self.assertEqual(operator_settings.client_derived_routes(pc.home, {}), {"peer"})
+        settings = config.load(pc.local)
+        question = {"prompt": "Made-up client question", "source_classification": "client_derived"}
+        broker._validate_common(settings, question, broker.START_FIELDS, "codex")
+        for refused in ({**question, "research": True}, {**question, "source_classification": "secret"},
+                        {**question, "source_classification": "confidential"}):
+            with self.assertRaises(BrokerError):
+                broker._validate_common(settings, refused, broker.START_FIELDS, "codex")
+        store.secure_mkdir(settings.state_root)
+        send = dict(route="peer", provider="codex", classification="client_derived",
+                    log_path=settings.state("send-decisions.jsonl"))
+        for _ in range(3):  # Each send also proves the log so far is whole.
+            send_binding.guard(question["prompt"], **send)
+        with self.assertRaises(send_binding.SendRefused) as refused:
+            send_binding.guard("Reach test.person@example.invalid", **send)
+        self.assertEqual(refused.exception.reason, send_binding.REFUSED_IDENTIFIERS)
+        send_binding.guard(question["prompt"], **send)
+        with self.assertRaises(send_binding.SendRefused):
+            send_binding.guard(question["prompt"], **{**send, "route": "execution"})
+
+    def test_a_setting_that_was_there_first_keeps_background_work_and_a_no_holds_at_once(self):
+        for replies, routes in ((("y", ""), ["execution"]), (("y", "y"), ["execution", "peer"])):
+            pc = Computer(self)
+            path = operator_settings.settings_path(pc.home, {})
+            store.atomic_write_json(path, {"version": 1, "client_derived_routes": ["peer", "execution"]})
+            with mock.patch.object(easy_setup, "live_check", side_effect=easy_setup.Stop("stopped")):
+                with self.assertRaises(easy_setup.Stop):
+                    pc.go(*replies)
+            self.assertEqual(sorted(operator_settings.client_derived_routes(pc.home, {})), routes)
+            pc.go()  # Goes on from the answers given before.
+            self.assertEqual(sorted(operator_settings.client_derived_routes(pc.home, {})), routes)
+
+    def test_a_no_holds_at_once_over_an_older_setup_that_allowed_it(self):
+        for theirs in (None, {"allow_client_derived": True}):
+            pc = Computer(self)
+            path = operator_settings.settings_path(pc.home, {})
+            if theirs:
+                store.atomic_write_json(path, theirs)
+            with mock.patch.object(easy_setup, "live_check", side_effect=easy_setup.Stop("stopped")):
+                with self.assertRaises(easy_setup.Stop):
+                    pc.go("y", "")
+            found = operator_settings.resolve(pc.home, {}, legacy=[["peer"]])
+            self.assertEqual((found.routes, found.source), (frozenset(), operator_settings.SOURCE_OPERATOR))
+            self.assertEqual(store.read_json(path).get("allow_client_derived"), theirs and True)
+
+    def test_a_yes_from_an_unfinished_run_never_wins_over_a_newer_no(self):
+        pc = Computer(self)
+        path = operator_settings.settings_path(pc.home, {})
+
+        def says_no(*args, **kwargs):
+            store.atomic_write_json(path, {"version": 1, "client_derived_routes": []})
+
+        with mock.patch.object(easy_setup, "live_check", says_no):
+            with self.assertRaisesRegex(easy_setup.Stop, "changed while setup was running"):
+                pc.go("y", "y")
+        self.assertIn("Done.", pc.go())
+        self.assertNotIn("last time", "".join(pc.asked))
+        self.assertIn("[y/N]", "".join(question for question in pc.asked if "client data too" in question))
+        self.assertEqual(operator_settings.client_derived_routes(pc.home, {}), frozenset())
+
+    def test_after_an_unfinished_run_enter_keeps_what_the_file_says_now(self):
+        for answer, first, later, left in (("n", None, ["peer"], ["peer"]), ("y", ["peer"], None, []),
+                                           ("y", None, None, [])):
+            pc = Computer(self)
+            path = operator_settings.settings_path(pc.home, {})
+            if first is not None:
+                store.atomic_write_json(path, {"version": 1, "client_derived_routes": first})
+            with mock.patch.object(easy_setup, "live_check", side_effect=easy_setup.Stop("stopped")):
+                with self.assertRaises(easy_setup.Stop):
+                    pc.go("y", answer)
+            if later is not None:
+                store.atomic_write_json(path, {"version": 1, "client_derived_routes": later})
+            elif os.path.exists(path):
+                os.unlink(path)
+            pc.asked.clear()
+            self.assertIn("Done.", pc.go("y"))
+            self.assertNotIn("last time", "".join(pc.asked))
+            self.assertEqual(sorted(operator_settings.client_derived_routes(pc.home, {})), left)
+
+    def test_a_refusal_says_how_to_turn_client_data_on(self):
+        pc = Computer(self)
+        pc.go()
+        with self.assertRaises(BrokerError) as refused:
+            broker._validate_common(config.load(pc.local), {
+                "prompt": "Made-up", "source_classification": "client_derived"}, broker.START_FIELDS, "codex")
+        words = broker.error_response(refused.exception.category)["error_hint"]
+        for part in ("open Agent Bridge setup again", "Do not relabel it", "theirs to give"):
+            self.assertIn(part, words)
+
+    @unittest.skipUnless(os.name == "nt", "access lists")
+    def test_a_windows_setting_others_can_change_is_not_trusted(self):
+        pc = Computer(self)
+        pc.go("y", "y")
+        path = operator_settings.settings_path(pc.home, {})
+        subprocess.run(["icacls", path, "/grant", "*S-1-1-0:(M)"], check=True, capture_output=True)
+        found = operator_settings.resolve(pc.home, {})
+        self.assertEqual((found.routes, found.reason), (frozenset(), "untrusted"))
+        for answer in ("y", "n"):
+            with self.assertRaisesRegex(ValueError, "left it alone"):
+                pc.go("n", "y", answer)
+
+    @unittest.skipUnless(os.name == "nt", "access lists")
+    def test_a_windows_setting_that_vanishes_while_read_is_a_doubt(self):
+        pc = Computer(self)
+        pc.go()
+        with mock.patch("builtins.open", side_effect=FileNotFoundError):
+            found = operator_settings.resolve(pc.home, {}, legacy=[["peer"]])
+        self.assertEqual((found.routes, found.reason), (frozenset(), "unreadable"))
+
+    @unittest.skipUnless(os.name == "nt", "access lists")
+    def test_a_windows_log_reached_through_a_link_is_refused(self):
+        pc = Computer(self)
+        pc.go("y", "y")
+        log = config.load(pc.local).state("send-decisions.jsonl")
+        store.atomic_write_bytes(log + ".elsewhere", b"")
+        try:
+            os.symlink(log + ".elsewhere", log)
+        except OSError:
+            self.skipTest("this account can't make links")
+        with self.assertRaises(send_binding.SendRefused) as refused:
+            send_binding.guard("Made-up", route="peer", provider="codex", classification="client_derived", log_path=log)
+        self.assertEqual(refused.exception.reason, send_binding.REFUSED_LOG)
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_a_linked_windows_settings_folder_is_not_trusted_even_when_empty(self):
+        pc = Computer(self)
+        empty = os.path.join(pc.home, "elsewhere")
+        os.mkdir(empty)
+        folder = os.path.dirname(operator_settings.settings_path(pc.home, {}))
+        subprocess.run(["cmd.exe", "/c", "mklink", "/J", folder, empty], check=True, capture_output=True)
+        found = operator_settings.resolve(pc.home, {}, legacy=[["peer"]])
+        self.assertEqual((found.routes, found.fail_closed), (frozenset(), True))
+
     def test_no_to_sharing_keeps_only_public_and_made_up_material(self):
         pc = Computer(self)
         pc.go("n", "y")
@@ -236,7 +375,7 @@ class FirstRunTests(unittest.TestCase):
     def test_every_no_stops_there(self):
         cases = (({"programs": (), "windows": True}, ["n"], "Nothing was installed"),
                  ({"signed": ()}, ["n"], "not signed in"),
-                 ({}, ["y", "n"], "not finished yet"))
+                 ({}, ["y", "n", "n"], "not finished yet"))
         for start, replies, message in cases:
             with self.subTest(message):
                 pc = Computer(self, **start)
@@ -288,7 +427,7 @@ class FirstRunTests(unittest.TestCase):
                     raise BrokerError(ErrorCategory.STATE_ROOT_INSECURE)
 
             with mock.patch.object(preflight, "assert_folder_secure", side_effect=check), \
-                    self.assertRaisesRegex(easy_setup.Stop, "nothing was signed in"):
+                    self.assertRaisesRegex(easy_setup.Stop, "setup stopped"):
                 pc.go()
             self.assertEqual(pc.ran, [])
 
@@ -719,16 +858,164 @@ class SecondRunTests(unittest.TestCase):
             self.pc.go()
         self.assertEqual(self.pythons(), {python + "-mine"})
 
-    def test_client_work_the_person_stops_during_the_live_check_stays_off(self):
+    def test_a_client_setting_changed_during_the_live_check_stands_and_setup_never_says_done(self):
         path = Path(operator_settings.settings_path(self.pc.home, {}))
-        path.write_text(json.dumps({"version": 1, "client_derived_routes": ["peer"]}))
+        off, on = (json.dumps({"version": 1, "client_derived_routes": routes}) for routes in ([], ["peer"]))
+        for first, replies, later in ((on, (), off), (off, (), on), (off, ("n", "y", "n"), on),
+                                      (on, ("n", "y", "n"), on)):
+            path.write_text(first)
+            with mock.patch.object(easy_setup, "live_check", lambda *args, **kwargs: path.write_text(later)):
+                with self.assertRaisesRegex(easy_setup.Stop, "changed while setup was running"):
+                    self.pc.go(*replies)
+            self.assertEqual(path.read_text(), later)
+            path.write_text(first)
+            real = onboard.apply
 
-        def check(*args, **kwargs):
-            path.write_text(json.dumps({"version": 1, "client_derived_routes": []}))
+            def late(*args, **kwargs):
+                path.write_text(later)
+                real(*args, **kwargs)
 
-        with mock.patch.object(easy_setup, "live_check", check):
-            self.assertIn("Done.", self.pc.go())
-        self.assertEqual(json.loads(path.read_text())["client_derived_routes"], [])
+            with mock.patch.object(onboard, "apply", late), self.assertRaisesRegex(ValueError, "changed while"):
+                self.pc.go(*replies)
+            self.assertEqual(path.read_text(), later)
+        self.assertIn("Done.", self.pc.go())
+
+    def test_done_is_never_said_over_a_different_answer_however_late_it_changed(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        off, on = (json.dumps({"version": 1, "client_derived_routes": routes}) for routes in ([], ["peer"]))
+        # While the other changes are planned, while they are written, and after them.
+        for place, name in ((onboard.setup_cmd, "candidate_overlay"), (onboard, "_commit_updates"), (onboard, "apply")):
+            for first, answer, later in ((off, "n", on), (on, "y", off)):
+                real = getattr(place, name)
+
+                def changed(*args, **kwargs):
+                    result = real(*args, **kwargs)
+                    path.write_text(later)
+                    return result
+
+                path.write_text(first)
+                with mock.patch.object(place, name, changed):
+                    with self.assertRaisesRegex((easy_setup.Stop, ValueError), "changed while setup was running"):
+                        self.pc.go("n", "y", answer)
+                self.assertEqual(path.read_text(), later)
+                self.assertIn("Done.", self.pc.go("n", "y", answer))
+
+    @unittest.skipIf(os.name == "nt", "permission bits")
+    def test_a_settings_file_opened_to_others_during_the_save_is_not_replaced(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        path.write_text(json.dumps({"version": 1, "client_derived_routes": []}))
+        before = path.read_text()
+        real = onboard._backup
+
+        def opened(name, read):
+            os.chmod(path, 0o666)
+            return real(name, read)
+
+        with mock.patch.object(onboard, "_backup", opened):
+            with self.assertRaisesRegex(ValueError, "left it alone"):
+                self.pc.go("n", "y", "y")
+        self.assertEqual((path.read_text(), stat.S_IMODE(path.stat().st_mode)), (before, 0o666))
+
+    @unittest.skipIf(os.name == "nt", "permission bits")
+    def test_a_folder_opened_to_others_stops_setup_before_it_is_made_private_again(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        path.write_text(json.dumps({"version": 1, "client_derived_routes": []}))
+        before = path.read_text()
+        for place, name in ((easy_setup, "choices"), (onboard, "_host_owned_paths")):
+            real = getattr(place, name)
+
+            def opened(*args, **kwargs):
+                result = real(*args, **kwargs)
+                os.chmod(path.parent, 0o777)
+                return result
+
+            with mock.patch.object(place, name, opened):
+                with self.assertRaisesRegex(ValueError, "left it alone"):
+                    self.pc.go("n", "y", "y")
+            self.assertEqual((path.read_text(), stat.S_IMODE(path.parent.stat().st_mode)), (before, 0o777))
+            os.chmod(path.parent, 0o700)
+
+    @unittest.skipIf(os.name == "nt", "permission bits")
+    def test_undoing_leaves_a_settings_file_opened_to_others_alone(self):
+        real = store.atomic_write_bytes
+        for first in (None, []):
+            pc = Computer(self)
+            path = Path(operator_settings.settings_path(pc.home, {}))
+            if first is not None:
+                store.atomic_write_json(str(path), {"version": 1, "client_derived_routes": first})
+
+            def fails(name, data, **kwargs):
+                if name == onboard._paths(pc.home)["claude_json"]:
+                    os.chmod(path, 0o666)
+                    raise OSError("stopped")
+                real(name, data, **kwargs)
+
+            with mock.patch.object(store, "atomic_write_bytes", fails), \
+                    contextlib.redirect_stderr(io.StringIO()) as said:
+                with self.assertRaisesRegex(OSError, "stopped"):
+                    pc.go("y", "y")
+            self.assertIn(str(path), said.getvalue())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o666)
+            self.assertEqual(json.loads(path.read_text())["client_derived_routes"], ["peer"])
+
+    def test_a_no_that_is_gone_from_the_file_at_the_end_is_never_done(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        real = onboard.apply
+        for left in (None, {"allow_client_derived": True}):
+            def lost(*args, **kwargs):
+                real(*args, **kwargs)
+                path.unlink()
+                if left is not None:
+                    path.write_text(json.dumps(left))
+
+            with mock.patch.object(onboard, "apply", lost):
+                with self.assertRaisesRegex(easy_setup.Stop, "changed while setup was running"):
+                    self.pc.go("n", "y", "n")
+
+    def test_a_file_that_stops_being_usable_at_the_end_is_never_taken_for_a_no(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        real = onboard.apply
+
+        def damaged(*args, **kwargs):
+            real(*args, **kwargs)
+            path.write_text("{")
+
+        with mock.patch.object(onboard, "apply", damaged):
+            with self.assertRaisesRegex(easy_setup.Stop, "changed while setup was running"):
+                self.pc.go("n", "y", "n")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes")
+    def test_a_pipe_in_place_of_any_file_never_hangs_setup(self):
+        path = operator_settings.settings_path(self.pc.home, {})
+        real = onboard._backup
+
+        def swapped(name, read):
+            if not stat.S_ISFIFO(os.lstat(path).st_mode):
+                os.unlink(path)
+                os.mkfifo(path, 0o600)
+            return real(name, onboard._bytes)
+
+        with mock.patch.object(onboard, "_backup", swapped):
+            with self.assertRaisesRegex(ValueError, "not an ordinary file"):
+                self.pc.go("n", "y", "y")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes")
+    def test_a_settings_file_swapped_for_a_pipe_never_hangs_setup(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        for step in ("sign_in", "choices", "live_check"):
+            real = getattr(easy_setup, step)
+
+            def swapped(*args, **kwargs):
+                result = real(*args, **kwargs)
+                path.unlink()
+                os.mkfifo(path, 0o600)
+                return result
+
+            with mock.patch.object(easy_setup, step, swapped):
+                with self.assertRaisesRegex(ValueError, "left it alone"):
+                    self.pc.go("n", "y", "y")
+            path.unlink()
+            self.assertIn("Done.", self.pc.go("n", "y", "n"))
 
     def app_lists(self):
         paths = onboard._paths(self.pc.home)
@@ -744,15 +1031,152 @@ class SecondRunTests(unittest.TestCase):
         servers = [self.pc.codex_settings()["mcp_servers"], json.loads(self.app_lists()[1].read_text())["mcpServers"]]
         return {entry["command"] for entries in servers for entry in entries.values()}
 
-    @unittest.skipUnless(operator_settings._HAS_SAFE_OPEN, "this file never allows anything there")
+    def client_routes(self):
+        return sorted(operator_settings.client_derived_routes(self.pc.home, {}))
+
     def test_client_work_the_person_allowed_later_stays_allowed(self):
         path = Path(operator_settings.settings_path(self.pc.home, {}))
         for routes in (["peer"], ["execution", "peer"], []):
-            path.write_text(json.dumps({"version": 1, "client_derived_routes": routes}))
-            for replies in ((), ("n", "n"), ("n", "y")):
+            for replies in ((), ("n", "y")):  # Kept, or asked again and answered by pressing Enter.
+                path.write_text(json.dumps({"version": 1, "client_derived_routes": routes}))
                 with self.subTest(routes=routes, replies=replies):
                     self.assertIn("Done.", self.pc.go(*replies))
-                    self.assertEqual(json.loads(path.read_text())["client_derived_routes"], routes)
+                    self.assertEqual(self.client_routes(), routes)
+
+    def test_the_answer_about_client_data_can_be_changed_later(self):
+        self.pc.go()
+        self.assertIn("own work, but not client data", self.pc.asked[0])
+        self.pc.go("n", "y", "y")
+        self.assertEqual((self.client_routes(), self.pc.ran), (["peer"], []))
+        shared = Path(onboard._paths(self.pc.home)["shared"])
+        self.assertIn("accepted for consultations only", shared.read_text())
+        self.pc.go()
+        self.assertIn("own work, and client data", self.pc.asked[0])
+        self.assertEqual(self.client_routes(), ["peer"])
+        self.assertIn("Client data is off now.", self.pc.go("n", "y", "n"))
+        self.assertEqual(self.client_routes(), [])
+        self.assertIn("Never route client-derived", shared.read_text())
+
+    def test_a_no_leaves_the_setting_for_background_work_alone(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        for replies in (("n", "y", "n"), ("n", "n")):  # No to client data, and no to sharing any own work.
+            path.write_text(json.dumps({"version": 1, "client_derived_routes": ["execution", "peer"]}))
+            self.pc.go(*replies)
+            self.assertEqual(self.client_routes(), ["execution"])
+
+    def test_a_no_to_client_data_holds_at_once_and_a_yes_waits_for_the_live_check(self):
+        self.pc.go("n", "y", "y")
+        self.pc.version, self.pc.check_passes = "2.0", False
+        with mock.patch.object(easy_setup, "live_check", side_effect=easy_setup.Stop("stopped")):
+            with self.assertRaises(easy_setup.Stop):
+                self.pc.go("n", "y", "n")
+            self.assertEqual(self.client_routes(), [])
+            with self.assertRaises(easy_setup.Stop):
+                self.pc.go("n", "y", "y")
+            self.assertEqual(self.client_routes(), [])
+
+    @unittest.skipIf(os.name == "nt", "mode bits")
+    def test_a_settings_file_that_cannot_be_used_stops_setup_before_the_question(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        mine = json.dumps({"version": 1, "client_derived_routes": ["execution", "peer"]})
+
+        def shared():
+            path.write_text(mine)
+            path.chmod(0o620)
+
+        def linked():
+            path.with_name("elsewhere").write_text(mine)
+            path.symlink_to("elsewhere")
+
+        for spoil in (shared, linked, lambda: path.symlink_to("missing"), lambda: path.write_text("{")):
+            path.unlink()
+            spoil()
+            found = (path.is_symlink(), path.exists() and path.read_text())
+            for answer in ("y", "n", ""):
+                with self.assertRaisesRegex(ValueError, "left it alone"):
+                    self.pc.go("n", "y", answer)
+                self.assertFalse([question for question in self.pc.asked if "client data" in question])
+            self.assertEqual((path.is_symlink(), path.exists() and path.read_text()), found)
+
+    @unittest.skipIf(os.name == "nt", "mode bits")
+    def test_a_no_never_finishes_when_the_file_stops_being_usable(self):
+        self.pc.go("n", "y", "y")
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        mine = json.dumps({"version": 1, "client_derived_routes": ["peer"], "note": "made-up"})
+        path.write_text(mine)
+        real_lock, real_answer = store.file_lock, easy_setup.client_data_answer
+
+        def waiting(lock, *args, **kwargs):
+            if lock.endswith("install.lock"):
+                path.chmod(0o620)
+            return real_lock(lock, *args, **kwargs)
+
+        def asked(*args):
+            path.chmod(0o620)
+            return real_answer(*args)
+
+        for patch in (mock.patch.object(store, "file_lock", waiting),
+                      mock.patch.object(easy_setup, "client_data_answer", asked)):
+            path.chmod(0o600)
+            with patch, self.assertRaisesRegex(ValueError, "left it alone"):
+                self.pc.go("n", "y", "n")
+            self.assertEqual(path.read_text(), mine)
+
+    def test_a_no_does_not_replace_a_change_made_while_it_waited(self):
+        self.pc.go("n", "y", "y")
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        theirs = json.dumps({"version": 1, "client_derived_routes": ["execution", "peer"]})
+        real = store.file_lock
+
+        def late(lock, *args, **kwargs):
+            if lock.endswith("install.lock"):
+                path.write_text(theirs)
+            return real(lock, *args, **kwargs)
+
+        with mock.patch.object(store, "file_lock", late), self.assertRaisesRegex(easy_setup.Stop, "left it as it is"):
+            self.pc.go("n", "y", "n")
+        self.assertEqual(path.read_text(), theirs)
+
+    def test_other_things_in_the_settings_file_are_kept(self):
+        path = operator_settings.settings_path(self.pc.home, {})
+        mine = {"version": 1, "client_derived_routes": ["execution"], "note": "made-up"}
+        store.atomic_write_json(path, mine)
+        self.pc.go("n", "y", "y")
+        self.assertEqual(store.read_json(path), {**mine, "client_derived_routes": ["execution", "peer"]})
+        self.pc.go("n", "y", "n")
+        self.assertEqual(store.read_json(path), mine)
+
+    @unittest.skipIf(os.name == "nt", "mode bits")
+    def test_a_setting_that_stopped_being_trusted_meanwhile_is_not_replaced(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        mine = path.read_bytes()
+        real = onboard.apply
+
+        def late(*args, **kwargs):
+            path.chmod(0o620)
+            real(*args, **kwargs)
+
+        with mock.patch.object(onboard, "apply", late), self.assertRaisesRegex(ValueError, "left it alone"):
+            self.pc.go("n", "y", "y")
+        self.assertEqual((path.read_bytes(), path.stat().st_mode & 0o777), (mine, 0o620))
+
+    def test_a_setting_changed_meanwhile_is_not_replaced_by_the_answer(self):
+        path = Path(operator_settings.settings_path(self.pc.home, {}))
+        mine = json.dumps({"version": 1, "client_derived_routes": ["execution"]})
+        with mock.patch.object(easy_setup, "live_check", lambda *args, **kwargs: path.write_text(mine)):
+            with self.assertRaisesRegex(easy_setup.Stop, "changed while setup was running"):
+                self.pc.go("n", "y", "y")
+        self.assertEqual(path.read_text(), mine)
+        real = onboard.apply
+
+        def late(*args, **kwargs):  # As when setup had to wait for another installer.
+            path.write_text(theirs)
+            real(*args, **kwargs)
+
+        theirs = json.dumps({"version": 1, "client_derived_routes": []})
+        with mock.patch.object(onboard, "apply", late), self.assertRaisesRegex(ValueError, "changed while"):
+            self.pc.go("n", "y", "y")
+        self.assertEqual(path.read_text(), theirs)
 
 
 def with_gemini(test, **kwargs):
@@ -805,6 +1229,15 @@ class GeminiTests(unittest.TestCase):
             self.assertIn("Done.", pc.go())
             self.assertIn("[y/N]", pc.gemini_asked[-1])
             self.assertFalse(config.load(config.local_config_path()).peer_enabled("gemini"))
+
+    def test_a_no_to_gemini_holds_when_the_client_data_file_is_damaged(self):
+        pc = with_gemini(self)
+        pc.go()
+        Path(operator_settings.settings_path(pc.home, {})).write_text("{")
+        pc.gemini_reply = "n"
+        with self.assertRaisesRegex(ValueError, "left it alone"):
+            pc.go()
+        self.assertFalse(config.load(pc.local).peer_enabled("gemini"))
 
     def test_a_no_keeps_settings_saved_meanwhile(self):
         pc = with_gemini(self)
@@ -866,9 +1299,13 @@ class GeminiTests(unittest.TestCase):
         self.assertEqual((pc.ran, pc.settings()), ([], before))
         other = {"command": "x", "args": []}
         store.atomic_write_json(str(pc.gemini_file()), {"theme": 1, "mcpServers": {"other": other}})
+        pc.go("n", "y", "y")  # Client data for Claude and Codex says nothing about Google.
+        self.assertEqual(operator_settings.client_derived_routes(pc.home, {}), {"peer"})
         pc.gemini_reply = "y"
         pc.go()
+        self.assertIn("[y/N]", pc.asked[1])
         self.assertIn("seen by all three", pc.asked[0])
+        self.assertEqual(operator_settings.client_derived_routes(pc.home, {}), frozenset())
         self.assertEqual(sorted(pc.gemini_servers()), ["agent-bridge", "other"])
         pc.gemini_reply = ""
         pc.go()  # The yes is kept.

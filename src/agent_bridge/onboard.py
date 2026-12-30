@@ -11,10 +11,11 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import time
 import tomllib
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, Literal, NamedTuple
 
 from . import config, operator_settings, setup_cmd, store
 from .orchestration import autoroute, delegation, gate as delegation_gate
@@ -543,14 +544,17 @@ def _bytes(path: str) -> bytes | None:
     if os.path.islink(path):
         raise ValueError(f"refusing to replace symlink {path}; use its explicit target after review")
     try:
-        with open(path, "rb") as source:
+        # Without waiting: a named pipe would otherwise hold this up for ever.
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0))) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError(f"refusing to replace {path}; it is not an ordinary file")
             return source.read()
     except (FileNotFoundError, NotADirectoryError):
         return None  # A file that is there but can't be opened is never taken for a missing one.
 
 
-def _backup(path: str) -> str | None:
-    original = _bytes(path)
+def _backup(path: str, read: Callable[[str], bytes | None] | None = None) -> str | None:
+    original = (read or _bytes)(path)
     if original is None:
         return None
     backup = path + f".agent-bridge.{time.time_ns()}.bak"
@@ -560,7 +564,8 @@ def _backup(path: str) -> str | None:
 
 def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None],
                     *, shared_paths: frozenset[str] = frozenset(),
-                    keep_earlier: bool = False) -> list[str]:
+                    keep_earlier: bool = False,
+                    read: Callable[[str], bytes | None] | None = None) -> list[str]:
     """Write every update atomically, or put back what was written.
 
     A file another program changed since, or that can't be opened any more, is
@@ -575,17 +580,21 @@ def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None
     access (e.g. SYSTEM, Administrators on Windows) that file already had.
     Every other path keeps the owner-only guarantee this project's own state
     depends on.
+
+    ``read`` is how every file is looked at, here and when it is put back. It
+    refuses one that must not be replaced.
     """
+    read = read or _bytes
     # Host apps do not honor our installer lock, so also compare immediately
     # before each replacement. On failure restore only still-owned writes.
     for path in updates:
-        if _bytes(path) != originals[path]:
+        if read(path) != originals[path]:
             raise ValueError(f"configuration changed during planning: {path}; rerun preview")
-    backups = [saved for path in updates if (saved := _backup(path))]
+    backups = [saved for path in updates if (saved := _backup(path, read))]
     started = []
     try:
         for path, content in updates.items():
-            if _bytes(path) != originals[path]:
+            if read(path) != originals[path]:
                 raise ValueError(f"configuration changed during installation: {path}")
             started.append(path)  # Before the write: Ctrl-C can arrive once the file is in place.
             store.atomic_write_bytes(path, content, owner_only=path not in shared_paths)
@@ -593,7 +602,7 @@ def _commit_updates(updates: dict[str, bytes], originals: dict[str, bytes | None
         stuck = []
         for path in reversed(started):
             try:
-                current = _bytes(path)
+                current = read(path)
                 if current == originals[path]:
                     continue
                 ours = current == updates[path]
@@ -914,11 +923,12 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
           home: str | None = None, desktop_path: str | None = None,
            delegation_results: str | None = None, earlier_sha: str | None = None, *,
            check_only: bool = False, accept_short: bool = False,
-           earlier: Earlier | None = None, keep_operator_settings: bool = False) -> None:
+           earlier: Earlier | None = None,
+           operator_settings_before: bytes | None | Literal[False] = False) -> None:
     """``earlier`` says how the bridge was started before: entries that still say so are ours to update.
 
-    ``keep_operator_settings`` leaves that file alone once it is there. The
-    person may have changed it a moment ago.
+    ``operator_settings_before`` is what that file held when the person
+    answered. Anything else there now is theirs: it stays, and this stops.
     """
     if os.path.realpath(root) != os.path.realpath(config.REPO_ROOT):
         raise ValueError("apply must use the checkout whose setup_bridge.py is running")
@@ -972,6 +982,9 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     gemini_stale = gemini_entry is not None and gemini_entry == started_by(gemini_command, earlier)
     gemini_there = gemini_entry == gemini_command or no_gemini and gemini_stale
     drop_gemini = no_gemini and gemini_there and gemini_ours and not os.path.islink(paths["gemini_json"])
+    own_home = _same_directory(home, os.path.expanduser("~"))
+    operator_environ = os.environ if own_home else {}
+    operator_settings.usable_document(home, operator_environ)
     # With our entry already there, the list needs no change, so it may also be a link or read-only.
     originals = {path: _bytes(path) for key, path in paths.items()
                  if key != "gemini_json" or gemini and not gemini_there}
@@ -1152,15 +1165,12 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
             add(paths["delegation_receipt"], new_delegation_receipt_bytes)
 
     # The one switch for client-derived cloud routes. It replaces the three
-    # legacy keys, which new installs no longer write. A legacy
-    # allow_client_derived value the job runner owns is carried over as found.
-    own_home = _same_directory(home, os.path.expanduser("~"))
-    operator_environ = os.environ if own_home else {}
-    operator_bytes = operator_settings.render(
-        answers["client_derived_routes"],
-        operator_settings.existing_allow_client_derived(home, operator_environ))
-    if (originals[paths["operator_settings"]] != operator_bytes
-            and not (keep_operator_settings and originals[paths["operator_settings"]] is not None)):
+    # legacy keys, which new installs no longer write. Anything else in the
+    # file, such as the job runner's allow_client_derived, is kept as found.
+    operator_bytes = operator_settings.with_routes(answers["client_derived_routes"], home, operator_environ)
+    if operator_settings_before not in (False, originals[paths["operator_settings"]]):
+        raise ValueError("the client data setting changed while setup was running, so it was left as it is")
+    if originals[paths["operator_settings"]] != operator_bytes:
         updates[paths["operator_settings"]] = operator_bytes
 
     if check_only:
@@ -1174,7 +1184,14 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     # stopping halfway never leaves it running with the shipped defaults.
     first = [path for path in (active_path, paths["operator_settings"]) if path in updates]
     updates = {path: updates[path] for path in [*first, *(p for p in updates if p not in first)]}
-    backups = _commit_updates(updates, originals, shared_paths=_host_owned_paths(paths), keep_earlier=True)
+
+    def read(path: str) -> bytes | None:
+        if path == paths["operator_settings"]:  # Others may have been let in since the plan was made.
+            operator_settings.usable_document(home, operator_environ)
+        return _bytes(path)
+
+    backups = _commit_updates(updates, originals, shared_paths=_host_owned_paths(paths), keep_earlier=True,
+                              read=read)
     if drop_gemini:
         # On its own, after the no is saved: a list that can't be changed never stops the no.
         assert gemini_list is not None
@@ -1329,12 +1346,12 @@ def apply(answers: dict[str, Any], candidate_path: str, results_path: str, root:
           home: str | None = None, desktop_path: str | None = None,
           delegation_results: str | None = None, earlier_sha: str | None = None, *,
           accept_short: bool = False, earlier: Earlier | None = None,
-          keep_operator_settings: bool = False) -> None:
+          operator_settings_before: bytes | None | Literal[False] = False) -> None:
     lock = os.path.join(home or os.path.expanduser("~"), ".agent-bridge", "onboarding", "install.lock")
     with store.file_lock(lock):
         _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results,
                earlier_sha, accept_short=accept_short, earlier=earlier,
-               keep_operator_settings=keep_operator_settings)
+               operator_settings_before=operator_settings_before)
 
 
 def check_apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,

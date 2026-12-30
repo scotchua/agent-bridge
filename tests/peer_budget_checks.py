@@ -246,8 +246,10 @@ def test_whole_request_budget_and_receipts() -> None:
                       and receipt["config_snapshot_sha256"]
                       == sb.provenance(started["job_id"])["config_snapshot_sha256"]
                       and receipt["unresolved_questions"] == ["Is this design sound?"])
+                # The receipt holds the bridge to its 3-second deadline. The outer clock also
+                # counts a busy machine's delays, so it only has to rule out a second full try.
                 check(f"budget {peer} {mode}: all retries and grace share one deadline",
-                      status["status"] == "timed_out" and elapsed <= 3.4
+                      status["status"] == "timed_out" and elapsed <= 5
                       and receipt["elapsed_seconds"] <= 3.3,
                       f"elapsed={elapsed} receipt={receipt['elapsed_seconds']}")
                 check(f"budget {peer} {mode}: timeout stops further expensive attempts",

@@ -125,6 +125,52 @@ class _Refused(Exception):
         self.reason = reason
 
 
+def owner_only_on_windows(path: str, fd: int) -> bool:
+    """True when only this account, SYSTEM and Administrators can reach the open file and its folder.
+
+    The file is judged through ``fd``, so what is read or written through that
+    descriptor is what was judged, wherever the path leads by now. A linked
+    file is refused: the link itself is then not the file that was opened.
+    """
+    from .platform import platform
+
+    try:
+        return (os.path.samestat(os.lstat(path), os.fstat(fd))
+                and platform.observe_owner_only_acl(os.path.dirname(os.path.abspath(path)), allow_inherited=True)[0]
+                and platform.observe_owner_only_descriptor(fd, allow_inherited=True)[0])
+    except (AttributeError, OSError):
+        return False
+
+
+def _read_trusted_windows(path: str) -> str | None:
+    """The same promise where there are no mode bits: absence is only ENOENT, any doubt refuses."""
+    from .platform import platform
+
+    folder = os.path.dirname(os.path.abspath(path))
+    try:
+        os.lstat(folder)
+        # A linked or shared folder refuses even when the file is not in it.
+        observe = getattr(platform, "observe_owner_only_acl", None)
+        if observe is not None and not observe(folder, allow_inherited=True)[0]:
+            raise _Refused(REASON_UNTRUSTED)
+        found = os.lstat(path)
+        if observe is None:
+            raise _Refused(REASON_UNSUPPORTED_PLATFORM)
+        if not stat.S_ISREG(found.st_mode):
+            raise _Refused(REASON_UNTRUSTED)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise _Refused(REASON_UNREADABLE) from None
+    try:  # It was there a moment ago, so from here a missing file is a doubt too.
+        with open(path, "rb") as source:
+            if not owner_only_on_windows(path, source.fileno()):
+                raise _Refused(REASON_UNTRUSTED)
+            return source.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise _Refused(REASON_UNREADABLE) from None
+
+
 def _read_trusted(path: str, *, owner_only: bool = False) -> str | None:
     """The file's text, None when it is absent, or _Refused when it cannot be trusted.
 
@@ -133,14 +179,7 @@ def _read_trusted(path: str, *, owner_only: bool = False) -> str | None:
     is only what an open reports as ENOENT; every other failure refuses.
     """
     if not _HAS_SAFE_OPEN:
-        # Absence is still only ENOENT; a present file cannot be read safely.
-        try:
-            os.lstat(path)
-        except FileNotFoundError:
-            return None
-        except OSError:
-            raise _Refused(REASON_UNREADABLE) from None
-        raise _Refused(REASON_UNSUPPORTED_PLATFORM)
+        return _read_trusted_windows(path)
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         # The state folder itself must not be a symlink. Its ancestors may be
@@ -323,6 +362,26 @@ def render(routes: Iterable[str], allow_client_derived: Any = None) -> bytes:
                                 "client_derived_routes": sorted(set(routes))}
     if allow_client_derived is not None:
         document["allow_client_derived"] = allow_client_derived
+    return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def usable_document(home: str | os.PathLike[str] | None = None,
+                    environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """What the file holds, empty when there is none. Setup never writes over one the bridge refuses to use."""
+    setting = resolve(home, environ)
+    document, reason = _read_document(setting.path)
+    if setting.fail_closed or document is None and reason != REASON_ABSENT:
+        raise ValueError("The file that keeps your client data choice is linked to another place, can be changed "
+                         "by others, or is damaged, so setup left it alone. Ask Claude or Codex to repair this "
+                         f"file: {setting.path}")
+    return document or {}
+
+
+def with_routes(routes: Iterable[str], home: str | os.PathLike[str] | None = None,
+                environ: Mapping[str, str] | None = None) -> bytes:
+    """The file's bytes with these routes. Whatever else it holds is kept, so a file that can't be used stops this."""
+    document = usable_document(home, environ)
+    document = {**document, "version": SETTINGS_VERSION, "client_derived_routes": sorted(set(routes))}
     return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 

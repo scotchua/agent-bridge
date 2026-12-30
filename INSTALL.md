@@ -278,10 +278,14 @@ verification fail for that peer.
 Substitute whichever peer is on the weaker plan. Doing nothing keeps both sides
 equal, which is the right default only if your plans really are equal.
 
-**Client-derived material is off by default.** Turn it on only if your
-provider agreements allow it. Three places are involved, and the same choice
-applies to Claude and Codex:
+**Client-derived material is off until you turn it on.** That is your call:
+once on, it goes to the companies you connected, through your own accounts. The
+easy setup asks about it in plain words and turns on `"peer"` only. In a manual
+setup these places are involved, and the same choice applies to every connected
+service:
 
+- **What it covers.** `"peer"` covers questions the assistants ask each other
+  and questions to them in Agent Room.
 - **Questionnaire.** `onboard questionnaire` asks "Allow client-derived work to
   go to Claude and Codex through this bridge". The default is no.
 - **Answers file.** The answer is stored under `client_derived_routes`, a list
@@ -302,11 +306,12 @@ applies to Claude and Codex:
   untrusted, unreadable or malformed turns the routes off. With no file, the
   routes stay off unless an older install still carries the key in its own
   configuration (`bin/agent-bridge-admin operator-settings migrate` folds that
-  into the file). On Windows a present file is treated as unsupported and
-  the routes stay off.
+  into the file). On Windows the file and its folder must be reachable only by
+  your account, SYSTEM and Administrators, or the routes stay off.
 
-Labels are still checked rather than content. Secrets and credentials stay
-refused whatever you choose. The local worker has its own conditions for
+The bridge goes by the label, with one addition: text labelled as client data is
+also refused when it holds an ID, account or phone number or an email address.
+Text labelled secret or credential stays refused whatever you choose. The local worker has its own conditions for
 client-derived text; see
 [Orchestration and local-worker MCP](docs/orchestration-mcp.md#client-derived-text-and-the-local-lane).
 
