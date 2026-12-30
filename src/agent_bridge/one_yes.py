@@ -2,9 +2,9 @@
 
 Each request is described first, with a ``seen`` value. The yes must bring that
 value back, so it covers only what was shown. A yes to a project counts only
-where the routing policy says nothing. A yes to a usage limit ends when the
-usage window resets, and never applies once a window is completely used, so it
-cannot lead to extra charges.
+where the routing policy says nothing. A yes to a usage limit raises that limit
+to 100% until the usage window resets. The usage check still stops the service
+at 100%, so a yes cannot lead to extra charges.
 
 Like ``review_approval``, this is not a boundary against a program already
 running as the same user, which could write these records itself.
@@ -53,6 +53,12 @@ def _log(state_root: str, entry: dict) -> None:
     """Every yes is on record before it takes effect."""
     path = os.path.join(state_root, LOG_FILE)
     _approvals_folder(state_root)
+    if os.path.lexists(path):
+        found = os.lstat(path)
+        if (not stat.S_ISREG(found.st_mode) or found.st_nlink != 1
+                or not operator_settings.only_owner_can_change(path)):
+            raise ApprovalError("The bridge's log of your approvals is a link, or other accounts can change it, "
+                                "so nothing was approved.")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, sort_keys=True) + "\n")
@@ -155,19 +161,16 @@ def forget_project(state_root: str, project: str) -> bool:
     return True
 
 
-def _stopped_by_limit(router: StageRouter, service: str, now: float) -> tuple[list[dict], dict | None]:
-    """The windows over the operator's limit, and the live refusal if there is one."""
+def _stopped_by_limit(router: StageRouter, service: str, now: float) -> list[dict]:
+    """The windows for which the operator's own limit is stopping ``service`` now."""
     row = capacity_feed._fresh_refusal(router.capacity_rows(), service, now)
-    if row is not None and row["source"] == capacity_feed.FEED_SOURCE:
-        record, causes = capacity_feed._matching_record(router, service, row)
-        held = record.get("hold_until") if record is not None else None
-        if causes and not (held is not None and held >= now):
-            return causes, row
-    elif row is None:
-        paused = router.ceiling_suspension(service)
-        if paused is not None and paused["until"] > now:
-            return capacity_feed._causes(paused["causes"]) or [], None
-    return [], None
+    if row is None or row["source"] != capacity_feed.FEED_SOURCE:
+        return []
+    record, causes = capacity_feed._matching_record(router, service, row)
+    held = record.get("hold_until") if record is not None else None
+    if held is not None and held >= now:
+        return []
+    return [cause for cause in causes or [] if cause["resets_at"] > now]
 
 
 def limit_request(capacity_db: str, service: str, *, snapshot_dir: str | None = None,
@@ -175,71 +178,61 @@ def limit_request(capacity_db: str, service: str, *, snapshot_dir: str | None = 
     """The usage limit that is stopping ``service``, and when a yes would end."""
     if service not in SERVICES:
         raise ApprovalError("Choose claude, codex or gemini.")
-    now = time.time() if now is None else now
+    name, now = SERVICES[service], time.time() if now is None else now
     try:
         router = StageRouter(capacity_db, existing_only=True, clock=lambda: now)
         if router.ceiling_approved_until(service, now) is not None:
-            raise ApprovalError(f"{SERVICES[service]} already has your yes until its usage resets.")
-        causes, _row = _stopped_by_limit(router, service, now)
+            raise ApprovalError(f"{name} already has your yes. It counts from the next usage check until its usage "
+                                "resets, or until nothing is left.")
+        causes = _stopped_by_limit(router, service, now)
     except (OSError, RoutingError, capacity_router.sqlite3.Error):
         raise ApprovalError("The usage records could not be read.") from None
-    causes = [cause for cause in causes if cause["resets_at"] > now]
     if not causes:
-        raise ApprovalError(f"{SERVICES[service]} is not stopped by your usage limit.")
+        raise ApprovalError(f"{name} is not stopped by your usage limit.")
     windows: list[dict] = []
     if snapshot_dir:
-        source = next(name for name, route in capacity_feed.SOURCES.items() if route == service)
+        # This adds the weekly window, so one yes lasts the week and not five hours.
+        source = next(source for source, route in capacity_feed.SOURCES.items() if route == service)
         _reason, windows = capacity_feed.usable_buckets(
             capacity_feed.load_snapshot(Path(snapshot_dir), source), source, now,
             max_age_seconds=capacity_feed.MAX_AGE_SECONDS_BY_ROUTE.get(service, capacity_feed.MAX_AGE_SECONDS))
-    if capacity_router.windows_used_up(causes + windows, now):
-        raise ApprovalError(f"{SERVICES[service]} has no usage left. Going on could cost money, "
+    # The usage check stops a used-up service whatever was approved. This only
+    # saves the operator a yes that would do nothing.
+    if any(window["used_percent"] >= 100 for window in causes + windows):
+        raise ApprovalError(f"{name} has no usage left. Going on could cost money, "
                             "so a yes cannot allow it. It works again when its usage resets.")
-    # The snapshot adds the weekly window, so one yes lasts the week and not
-    # five hours. Whole minutes, so the end that is shown is the end that is saved.
+    # Whole minutes, so the end that is shown is the end that is saved.
     until = min(max(window["resets_at"] for window in causes + windows), now + capacity_router.MAX_APPROVAL_SECONDS)
     until = until // 60 * 60
     if until <= now:
-        raise ApprovalError(f"{SERVICES[service]} works again in a minute, when its usage resets.")
+        raise ApprovalError(f"{name} works again in a minute, when its usage resets.")
     return {"kind": "limit", "service": service, "until": until,
-            "used_percent": max(cause["used_percent"] for cause in causes),
-            "seen": json.dumps([service, until, {cause["key"]: cause["resets_at"] for cause in causes}])}
-
-
-def _same_windows(shown: str, current: str) -> bool:
-    """Services move their reset times by a few seconds. A later window is a different question.
-
-    Only the windows over the limit are part of it. One that is under the limit
-    can start over while the question waits without changing what was asked.
-    """
-    try:
-        (service, until, resets), (service_now, until_now, resets_now) = json.loads(shown), json.loads(current)
-        return (service == service_now and resets.keys() == resets_now.keys()
-                and abs(until - until_now) <= RESET_DRIFT_SECONDS
-                and all(abs(resets[key] - resets_now[key]) <= RESET_DRIFT_SECONDS for key in resets))
-    except (AttributeError, TypeError, ValueError):
-        return False
+            "used_percent": max(cause["used_percent"] for cause in causes), "seen": json.dumps([service, until])}
 
 
 def approve_limit(state_root: str, capacity_db: str, service: str, *, seen: str, approval_ref: str,
                   snapshot_dir: str | None = None, now: float | None = None) -> dict:
-    """Let ``service`` go past the operator's usage limit, no longer than was shown."""
+    """Raise the operator's limit for ``service`` to 100%, no longer than was shown.
+
+    This only saves the yes. The next usage check applies it to what it reads
+    then, so nothing here can start a service on old numbers.
+    """
     now = time.time() if now is None else now
     request = limit_request(capacity_db, service, snapshot_dir=snapshot_dir, now=now)
-    if not _same_windows(seen, request["seen"]):
+    try:
+        shown_service, shown_until = json.loads(seen)
+        # Services move their reset times by a few seconds.
+        same = shown_service == service and abs(shown_until - request["until"]) <= RESET_DRIFT_SECONDS
+    except (TypeError, ValueError):
+        same = False
+    if not same:
         raise ApprovalError("The usage changed after it was shown. Nothing was approved.")
-    request["until"] = min(request["until"], json.loads(seen)[1])
+    request["until"] = min(request["until"], shown_until)
     try:
         _log(state_root, {"kind": "limit", "service": service, "until": request["until"],
                           "approval_ref": approval_ref, "at": now})
-        router = StageRouter(capacity_db, clock=lambda: now)
-        router.approve_ceiling(service, until=request["until"], approval_ref=approval_ref)
-        causes, row = _stopped_by_limit(router, service, now)
-        if row is not None:
-            # What the usage check does on its next pass, done now.
-            router.suspend_ceiling(service, until=max(cause["resets_at"] for cause in causes),
-                                   causes=capacity_feed._merge_causes(causes))
-            router.end_refusal(service, source=capacity_feed.FEED_SOURCE, observed_at=row["observed_at"], now=now)
+        StageRouter(capacity_db, clock=lambda: now).approve_ceiling(
+            service, until=request["until"], approval_ref=approval_ref)
     except (OSError, RoutingError, capacity_router.sqlite3.Error) as exc:
         if str(exc) == "approval_exists":
             raise ApprovalError(f"{SERVICES[service]} got your yes a moment ago. This answer was not used.") from None

@@ -55,7 +55,7 @@ from typing import Any
 
 from .. import runner
 from ..capacity_router import (CapacityObservation, MAX_FRESHNESS_SECONDS,
-                               RoutingError, StageRouter, windows_used_up)
+                               RoutingError, StageRouter)
 from . import ceiling_override
 from .ceiling_override import OVERRIDE_LEAD_SECONDS
 from .config import OrchestrationConfigError, load
@@ -303,6 +303,9 @@ def _merge_causes(*groups: list[dict]) -> str:
             old = merged.get(cause["key"])
             if old is None:
                 merged[cause["key"]] = dict(cause)
+            elif abs(cause["resets_at"] - old["resets_at"]) >= RESET_ADVANCE_SECONDS:
+                # The window started over, so the earlier one says nothing about it.
+                merged[cause["key"]] = dict(max(old, cause, key=lambda one: one["resets_at"]))
             else:
                 old["resets_at"] = max(old["resets_at"], cause["resets_at"])
                 old["used_percent"] = max(old["used_percent"], cause["used_percent"])
@@ -340,6 +343,16 @@ def _matching_record(router: StageRouter, route: str, existing: dict) -> tuple[d
             or record["observed_at"] != existing["observed_at"]):
         return record, None
     return record, _causes(record["causes"])
+
+
+def _used_up_but_unread(router: StageRouter, route: str, usable: list[dict], now: float) -> list[dict]:
+    """Windows last seen completely used that have not reset and are missing from this reading."""
+    record = router.refusal_causes(route)
+    if record is None or record["ended_at"] is not None:
+        return []
+    read = {bucket["key"] for bucket in usable}
+    return [cause for cause in _causes(record["causes"]) or []
+            if cause["used_percent"] >= 100 and cause["resets_at"] > now and cause["key"] not in read]
 
 
 def _hold_until(existing: dict | None, record: dict | None,
@@ -501,11 +514,11 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
     results = []
     for source, route in sorted(SOURCES.items()):
         effective_ceiling = validated_ceilings.get(route, float(ceiling_percent))
-        snapshot_data = load_snapshot(snapshot_dir, source)
-        reason, usable = usable_buckets(
-            snapshot_data, source, now,
-            max_age_seconds=MAX_AGE_SECONDS_BY_ROUTE.get(route, MAX_AGE_SECONDS))
-        over = [b for b in usable if b["used_percent"] >= effective_ceiling]
+        # The operator's yes raises the limit to 100% until it ends. Everything
+        # below then works as it does for a limit of 100%.
+        approved = router.ceiling_approved_until(route, now) is not None
+        if approved:
+            effective_ceiling = 100.0
         override = ceiling_override.active_override(
             route, now, override_dir=effective_override_dir,
             owner_uid=override_owner_uid, trust_root=effective_trust_root,
@@ -520,16 +533,6 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
             else None
         )
         susp = _suspension_for(router, route, legacy_suspended)
-        if honored is None:
-            approved_until = router.ceiling_approved_until(route, now)
-            # A window at 100% that this snapshot leaves out has not reset. The
-            # last refusal still names it, unless a reset or a yes ended it.
-            last = router.refusal_causes(route)
-            current = (over + (susp["causes"] if susp is not None else [])
-                       + ((_causes(last["causes"]) or []) if last is not None and last["ended_at"] is None else []))
-            if approved_until is not None and current and not windows_used_up(current, now):
-                honored = {"expires_at": approved_until}
-                ceiling_returns_at = approved_until
         override_ended: str | None = None
         if honored is None and susp is not None:
             existing = _fresh_refusal(router.capacity_rows(), route, now)
@@ -558,6 +561,13 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
                         and existing["source"] == FEED_SOURCE
                         and existing["fresh_until"] >= min(now + MAX_FRESHNESS_SECONDS, susp["until"])):
                     router.clear_ceiling_suspension(route)
+        snapshot_data = load_snapshot(snapshot_dir, source)
+        reason, usable = usable_buckets(
+            snapshot_data, source, now,
+            max_age_seconds=MAX_AGE_SECONDS_BY_ROUTE.get(route, MAX_AGE_SECONDS))
+        over = [b for b in usable if b["used_percent"] >= effective_ceiling]
+        if approved:
+            over += _used_up_but_unread(router, route, usable, now)
         result: dict[str, Any] = {"route": route, "action": "none", "reason": reason,
                                   "ceiling_percent": effective_ceiling,
                                   "usable_windows": len(usable), "over_ceiling": len(over)}
@@ -569,6 +579,8 @@ def feed(router: StageRouter, snapshot_dir: Path, ceiling_percent: float, *,
                 existing = _fresh_refusal(router.capacity_rows(), route, now)
                 if existing is not None and existing["source"] == FEED_SOURCE:
                     record, causes = _matching_record(router, route, existing)
+                    if approved and causes is not None:
+                        causes = [cause for cause in causes if cause["used_percent"] >= effective_ceiling]
                     held = (_number(record["hold_until"], low=0, high=MAX_EPOCH)
                             if record is not None else None)
                     if causes is None:

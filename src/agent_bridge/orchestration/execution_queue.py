@@ -1763,6 +1763,10 @@ class ExecutionQueue:
                 "project_access_changed" if exc.project_refusal else "project_policy_unavailable") from exc
         if project is not None and current != project:
             raise ExecutionAdmissionError("project_access_changed")
+        # Taking back a yes stops the work queued under it, even after a new yes.
+        approval = autoroute.approved_projects(self._resolver_state_root).get(project) if project else None
+        if approval is not None and approval["approved_at"] > request["submitted_at"]:
+            raise ExecutionAdmissionError("project_access_changed")
 
     def _publish_job(self, directory: Path, request: dict, receipt: dict) -> None:
         try:

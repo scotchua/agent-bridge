@@ -742,11 +742,12 @@ Run these as `./bin/agent-bridge-admin <command>`. On Windows use
   the bridge has no rule for. It asks whether the project is your own work or
   has client files. It never changes a rule you already set. `approvals` lists
   these projects, and `approvals --forget FOLDER` takes one back.
-- `approve-limit claude|codex|gemini`: lets one service go past your usage
-  limit until its usage resets. It never applies once the service has no usage
-  left, so it cannot lead to extra charges. With `--snapshot-dir`, the folder
-  the usage check reads, the yes lasts until the weekly reset if a recent
-  reading shows one. The end is always shown before you answer.
+- `approve-limit claude|codex|gemini`: raises your usage limit for one
+  service to 100% until its usage resets. It counts from the next usage check.
+  The service still stops at 100%, so this cannot lead to extra charges. With
+  `--snapshot-dir`, the folder the usage check reads, the yes lasts until the
+  weekly reset if a recent reading shows one. The end is always shown before
+  you answer.
 - `claude-token`: shows or maintains the non-secret Claude token date record
   (`status`, `mark-set`, `clear-date`). See
   [docs/bridge-health.md](docs/bridge-health.md).

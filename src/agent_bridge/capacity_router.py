@@ -340,10 +340,10 @@ class StageRouter:
             db.execute("BEGIN IMMEDIATE")
             old = db.execute("SELECT until, approved_at, approval_ref FROM ceiling_approvals WHERE route=?",
                              (route,)).fetchone()
-            if not _private_database(db) or (old is not None and not _sound_approval(*old)):
+            if not _private_database(db) or (old is not None and not _sound_approval(*old, now)):
                 db.execute("ROLLBACK")
                 raise RoutingError("approval_store_untrusted")
-            if old is not None and old[0] > now and old[1] <= now + 60:
+            if old is not None and old[0] > now:
                 # Two questions can be open at once. The first answer stands.
                 db.execute("ROLLBACK")
                 raise RoutingError("approval_exists")
@@ -1112,11 +1112,11 @@ def _private_database(db: sqlite3.Connection) -> bool:
     return bool(path) and all(map(operator_settings.only_owner_can_change, (path, os.path.dirname(path))))
 
 
-def _sound_approval(until: object, approved_at: object, approval_ref: object) -> bool:
-    """Whether a saved approval is complete and no longer than one may be."""
+def _sound_approval(until: object, approved_at: object, approval_ref: object, now: float) -> bool:
+    """Whether a saved approval is complete, no longer than one may be, and not from the future."""
     return (all(isinstance(value, (int, float)) and math.isfinite(value) for value in (until, approved_at))
             and isinstance(approval_ref, str) and approval_ref != ""
-            and 0 < until - approved_at <= MAX_APPROVAL_SECONDS)
+            and approved_at <= now + 60 and 0 < until - approved_at <= MAX_APPROVAL_SECONDS)
 
 
 def live_ceiling_approvals(db: sqlite3.Connection, now: float) -> dict[str, float]:
@@ -1132,33 +1132,14 @@ def live_ceiling_approvals(db: sqlite3.Connection, now: float) -> dict[str, floa
             return {}
         raise
     live = {str(row[0]): float(row[1]) for row in rows
-            if _sound_approval(row[1], row[2], row[3]) and row[2] <= now + 60 and row[1] > now}
+            if _sound_approval(row[1], row[2], row[3], now) and row[1] > now}
     return live if live and _private_database(db) else {}
-
-
-def windows_used_up(causes: object, now: float) -> bool:
-    """Whether any window that has not reset is completely used.
-
-    Past that point more work could be charged for, which an approval never
-    allows. Causes that cannot be read count as used up.
-    """
-    if isinstance(causes, str):
-        try:
-            causes = json.loads(causes)
-        except ValueError:
-            return True
-    try:
-        return not causes or any(float(cause["used_percent"]) >= 100 and float(cause["resets_at"]) > now
-                                 for cause in causes)
-    except (KeyError, TypeError, ValueError):
-        return True
 
 
 def live_ceiling_suspensions(db: sqlite3.Connection, now: float) -> dict[str, dict]:
     """Return live ``ceiling_suspensions`` rows (``until > now``) keyed by route.
 
-    A route the operator approved also carries ``approved_until``. Tolerates an
-    older read-only database that predates the table.
+    Tolerates an older read-only database that predates the table.
     """
     try:
         rows = db.execute(
@@ -1176,10 +1157,6 @@ def live_ceiling_suspensions(db: sqlite3.Connection, now: float) -> dict[str, di
         else:
             entry = {"route": row[0], "until": row[1], "causes": row[2], "created_at": row[3]}
         result[str(entry["route"])] = entry
-    if result:
-        for route, until in live_ceiling_approvals(db, now).items():
-            if route in result:
-                result[route]["approved_until"] = until
     return result
 
 
@@ -1205,9 +1182,6 @@ def enforced_ceiling_routes(
     enforced: set[str] = set()
     for row in live:
         route = str(row["route"])
-        if (float(row.get("approved_until", 0.0)) > now
-                and not windows_used_up(row.get("causes"), now)):
-            continue
         override = ceiling_override.active_override(
             route,
             now,

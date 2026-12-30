@@ -891,7 +891,7 @@ def cmd_one_yes(args: argparse.Namespace) -> int:
             if _ask_at_terminal("Type yes to approve: ") == "yes":
                 one_yes.approve_limit(root, database, args.service, seen=request["seen"],
                                       snapshot_dir=args.snapshot_dir, approval_ref=f"operator-terminal:{stamp}")
-                print("Approved.")
+                print("Approved. It counts from the next usage check.")
                 return 0
         print("Not approved. Nothing changed.")
         return 1

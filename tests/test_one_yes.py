@@ -122,12 +122,16 @@ class ProjectTests(ProjectCase):
         self.approve()
         path = self.root / autoroute.APPROVED_PROJECTS
         document = json.loads(path.read_text(encoding="utf-8"))
-        for field in ("approved_at", "approval_ref", "identity", "classification"):
+        for field, value in (("approved_at", None), ("approval_ref", None), ("identity", None), ("identity", []),
+                             ("identity", [1]), ("classification", None)):
             broken = json.loads(json.dumps(document))
-            del next(iter(broken["projects"].values()))[field]
+            next(iter(broken["projects"].values()))[field] = value
             path.write_text(json.dumps(broken), encoding="utf-8")
-            with self.subTest(field=field):
+            with self.subTest(field=field, value=value):
                 self.assertEqual(self.access().rule, "none")
+                with self.assertRaises(one_yes.ApprovalError):
+                    self.approve()
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), broken)
 
     def test_it_does_not_reach_a_project_inside_it(self):
         self.approve()
@@ -239,16 +243,21 @@ class LimitTests(unittest.TestCase):
         return one_yes.approve_limit(str(self.root), self.db, service, seen=shown["seen"],
                                      snapshot_dir=str(self.snaps), approval_ref="test", now=self.clock.now)
 
-    def test_a_yes_works_at_once_and_ends_at_the_weekly_reset(self):
-        weekly = codex_bucket(40, scope="secondary", window_minutes=10080, resets_in=WEEK)
-        self.feed(codex_bucket(95), weekly)
-        self.assertTrue(self.stopped())
+    def week(self, used):
+        return codex_bucket(used, scope="secondary", window_minutes=10080, resets_in=WEEK)
+
+    def confirm(self, seen, **options):
+        return one_yes.approve_limit(str(self.root), self.db, "codex", seen=seen, approval_ref="test",
+                                     now=self.clock.now, **options)
+
+    def test_a_yes_counts_from_the_next_usage_check_until_the_weekly_reset(self):
+        self.feed(codex_bucket(95), self.week(40))
         self.assertEqual(self.approve()["until"], NOW + WEEK)
-        self.assertFalse(self.stopped())
-        self.assertEqual(self.feed(codex_bucket(96), weekly)["action"], "warned")
+        self.assertTrue(self.stopped())
+        self.feed(codex_bucket(96), self.week(41), at=NOW + 600)
         self.assertFalse(self.stopped())
         # The next five-hour window needs no second yes. The next week does.
-        self.feed(codex_bucket(97, resets_in=9 * 3600), weekly, at=NOW + 5 * 3600)
+        self.feed(codex_bucket(97, resets_in=9 * 3600), self.week(80), at=NOW + 5 * 3600)
         self.assertFalse(self.stopped())
         self.feed(codex_bucket(95, resets_in=WEEK + 3600), at=NOW + WEEK + 60)
         self.assertTrue(self.stopped())
@@ -257,57 +266,79 @@ class LimitTests(unittest.TestCase):
         self.feed(codex_bucket(95))
         self.feed(claude_bucket(95), source="claude")
         self.approve("codex")
+        self.feed(codex_bucket(95), at=NOW + 600)
+        self.feed(claude_bucket(95), source="claude")
         self.assertFalse(self.stopped("codex"))
         self.assertTrue(self.stopped("claude"))
 
-    def test_a_yes_never_applies_once_everything_is_used(self):
+    def test_nothing_left_stops_it_whatever_was_approved(self):
+        self.feed(codex_bucket(95))
+        self.approve()
+        self.feed(codex_bucket(100), at=NOW + 600)
+        self.assertTrue(self.stopped())
+        self.feed(codex_bucket(100), at=NOW + 1200)
+        self.assertTrue(self.stopped())
+
+    def test_a_yes_on_old_numbers_cannot_start_a_used_up_service(self):
+        # Asked and answered with no newer reading, which then shows 100%.
+        self.feed(codex_bucket(95))
+        shown = one_yes.limit_request(self.db, "codex", now=self.clock.now)
+        self.confirm(shown["seen"])
+        self.assertTrue(self.stopped())
+        self.feed(codex_bucket(95), self.week(100), at=NOW + 600)
+        self.assertTrue(self.stopped())
+
+    def test_a_used_up_week_stays_stopped_until_it_resets_when_readings_leave_it_out(self):
+        self.feed(codex_bucket(95), self.week(95))
+        self.approve()
+        self.feed(codex_bucket(95), self.week(95), at=NOW + 600)
+        self.assertFalse(self.stopped())
+        self.feed(codex_bucket(95), self.week(100), at=NOW + 1200)
+        # Hours of readings without the week, over and under the limit, with a long gap.
+        for hours, used in ((1, 95), (2, 5), (4, 96), (5, 5), (6, 95), (30, 5), (31, 97), (32, 5)):
+            self.feed(codex_bucket(used, resets_in=(hours + 3) * 3600), at=NOW + hours * 3600)
+            with self.subTest(hours=hours):
+                self.assertTrue(self.stopped())
+        self.feed(codex_bucket(5, resets_in=WEEK + 5 * 3600), at=NOW + WEEK + 60)
+        self.assertFalse(self.stopped())
+
+    def test_a_used_up_short_window_that_starts_over_works_again(self):
+        self.feed(codex_bucket(95), self.week(50))
+        self.approve()
+        self.feed(codex_bucket(100), self.week(60), at=NOW + 600)
+        self.assertTrue(self.stopped())
+        self.feed(codex_bucket(95, resets_in=6 * 3600), self.week(61), at=NOW + 3700)
+        self.assertFalse(self.stopped())
+
+    def test_a_window_that_started_over_forgets_the_earlier_100(self):
+        self.feed(codex_bucket(100), self.week(95))
+        self.feed(codex_bucket(95, resets_in=6 * 3600), self.week(95), at=NOW + 3700)
+        self.approve()
+        self.feed(codex_bucket(95, resets_in=6 * 3600), self.week(95), at=NOW + 4300)
+        self.assertFalse(self.stopped())
+
+    def test_it_is_refused_when_nothing_is_left(self):
         self.feed(codex_bucket(100))
         with self.assertRaisesRegex(one_yes.ApprovalError, "cost money"):
             self.request()
-        self.feed(codex_bucket(95), source="codex")
-        self.router = StageRouter(str(self.root / "two.sqlite3"), clock=self.clock)
-        self.db = str(self.root / "two.sqlite3")
+
+    def test_a_newer_reading_at_the_very_end_refuses(self):
         self.feed(codex_bucket(95))
-        self.approve()
-        self.feed(codex_bucket(100))
-        self.assertTrue(self.stopped())
-
-    def test_a_used_up_week_stays_stopped_when_a_later_reading_leaves_it_out(self):
-        def weekly(used):
-            return codex_bucket(used, scope="secondary", window_minutes=10080, resets_in=WEEK)
-        self.feed(codex_bucket(95), weekly(95))
-        self.approve()
-        self.feed(codex_bucket(95), weekly(100), at=NOW + 600)
-        self.assertTrue(self.stopped())
-        self.feed(codex_bucket(96), at=NOW + 1200)
-        self.assertTrue(self.stopped())
-        self.feed(codex_bucket(5, resets_in=6 * 3600), at=NOW + 3700)
-        self.assertTrue(self.stopped())
-        # Hours later, after the first refusal has run out by itself.
-        self.feed(codex_bucket(95, resets_in=6 * 3600), at=NOW + 15100)
-        self.assertTrue(self.stopped())
-
-    def test_the_first_of_two_open_questions_stands(self):
-        self.feed(codex_bucket(95))
-        shown = self.request()
-        self.approve()
-        later = {**shown, "until": shown["until"] + 300, "seen": shown["seen"]}
-        with mock.patch.object(one_yes, "limit_request", return_value=later), \
-                self.assertRaisesRegex(one_yes.ApprovalError, "a moment ago"):
-            one_yes.approve_limit(str(self.root), self.db, "codex", seen=shown["seen"], approval_ref="t",
-                                  now=self.clock.now)
-        self.assertEqual(self.router.ceiling_approved_until("codex", self.clock.now), shown["until"])
-
-    def test_a_window_under_the_limit_can_start_over_while_the_question_waits(self):
-        weekly = codex_bucket(95, scope="secondary", window_minutes=10080, resets_in=WEEK)
-        self.feed(codex_bucket(20), weekly)
-        shown = self.request()
-        self.feed(codex_bucket(1, resets_in=6 * 3600), weekly, at=NOW + 3700)
-        done = one_yes.approve_limit(str(self.root), self.db, "codex", seen=shown["seen"], approval_ref="test",
-                                     snapshot_dir=str(self.snaps), now=self.clock.now)
-        self.assertEqual(done["until"], shown["until"])
+        (self.snaps / "codex.json").write_text(json.dumps(snapshot("codex", [self.week(100)])), encoding="utf-8")
+        with self.assertRaisesRegex(one_yes.ApprovalError, "cost money"):
+            self.request()
 
     def test_a_refusal_by_the_service_itself_is_not_lifted(self):
+        self.feed(codex_bucket(95))
+        self.approve()
+        self.clock.now = NOW + 60
+        self.router.record_refusal(CapacityObservation(
+            route="codex", observed_at=NOW + 60, fresh_until=NOW + 3600, available=False, source="provider:refused"),
+            causes="[]")
+        self.feed(codex_bucket(95), at=NOW + 600)
+        self.assertTrue(self.stopped())
+
+    def test_a_refusal_by_the_service_itself_is_not_offered_for_a_yes(self):
         self.router.record_refusal(CapacityObservation(
             route="codex", observed_at=NOW, fresh_until=NOW + 3600, available=False, source="provider:refused"),
             causes="[]")
@@ -316,29 +347,28 @@ class LimitTests(unittest.TestCase):
         self.feed(codex_bucket(95))
         with self.assertRaises(one_yes.ApprovalError):
             self.request()
-        self.assertTrue(self.stopped())
 
     def test_what_was_shown_must_still_be_true(self):
         self.feed(codex_bucket(95))
-        shown = self.request()
-        service, until, resets = json.loads(shown["seen"])
-        for seen in ("0" * 64, "[]", "null", json.dumps(["claude", until, resets]),
-                     json.dumps([service, until + WEEK, resets]), json.dumps([service, float("nan"), resets]),
-                     json.dumps([service, until, {}]),
-                     json.dumps([service, until, {key: value - 5 * 3600 for key, value in resets.items()}])):
+        service, until = json.loads(self.request()["seen"])
+        for seen in ("0" * 64, "[]", "null", "7", json.dumps(["claude", until]), json.dumps([service, until + WEEK]),
+                     json.dumps([service, until - 3600]), json.dumps([service, float("nan")]),
+                     json.dumps([service, None])):
             with self.subTest(seen=seen), self.assertRaisesRegex(one_yes.ApprovalError, "changed after"):
-                one_yes.approve_limit(str(self.root), self.db, "codex", seen=seen,
-                                      approval_ref="test", now=self.clock.now)
-        self.assertTrue(self.stopped())
+                self.confirm(seen)
+        self.assertIsNone(self.router.ceiling_approved_until("codex", NOW))
 
     def test_a_reset_time_that_moves_a_little_keeps_the_yes_and_the_earlier_end(self):
         self.feed(codex_bucket(95))
         shown = self.request()
         self.feed(codex_bucket(96, resets_in=3665))
-        done = one_yes.approve_limit(str(self.root), self.db, "codex", seen=shown["seen"],
-                                     approval_ref="test", now=self.clock.now)
-        self.assertEqual(done["until"], shown["until"])
-        self.assertFalse(self.stopped())
+        self.assertEqual(self.confirm(shown["seen"])["until"], shown["until"])
+
+    def test_a_short_window_starting_over_leaves_the_same_question(self):
+        self.feed(codex_bucket(20), self.week(95))
+        shown = self.request()
+        self.feed(codex_bucket(1, resets_in=6 * 3600), self.week(95), at=NOW + 3700)
+        self.assertEqual(self.confirm(shown["seen"], snapshot_dir=str(self.snaps))["until"], shown["until"])
 
     def test_nothing_to_approve_below_the_limit_or_twice(self):
         self.feed(codex_bucket(10))
@@ -349,17 +379,26 @@ class LimitTests(unittest.TestCase):
         with self.assertRaisesRegex(one_yes.ApprovalError, "already has your yes"):
             self.request()
 
+    def test_the_first_of_two_open_questions_stands(self):
+        self.feed(codex_bucket(95))
+        shown = self.request()
+        self.approve()
+        with mock.patch.object(one_yes, "limit_request", return_value=dict(shown)), \
+                self.assertRaisesRegex(one_yes.ApprovalError, "a moment ago"):
+            self.confirm(shown["seen"])
+
     def test_a_damaged_approval_is_ignored_and_not_overwritten(self):
         for field, value in (("until", NOW + 400 * 24 * 3600), ("until", "soon"), ("approved_at", "x"),
-                             ("approval_ref", "")):
+                             ("approved_at", NOW + 1800), ("approval_ref", "")):
             with self.subTest(field=field, value=value):
+                self.clock.now = NOW
                 self.db = str(self.root / f"{field}-{value}.sqlite3")
                 self.router = StageRouter(self.db, clock=self.clock)
                 self.feed(codex_bucket(95))
                 self.approve()
-                self.assertFalse(self.stopped())
                 with self.router._db() as db:
                     db.execute(f"UPDATE ceiling_approvals SET {field}=?", (value,))
+                self.feed(codex_bucket(95), at=NOW + 600)
                 self.assertTrue(self.stopped())
                 with self.assertRaises(one_yes.ApprovalError):
                     self.approve()
@@ -375,34 +414,35 @@ class LimitTests(unittest.TestCase):
                 self.approve()
             os.chmod(path, 0o700)
         self.approve()
-        self.assertFalse(self.stopped())
         os.chmod(self.db, 0o666)
+        self.feed(codex_bucket(95), at=NOW + 600)
         self.assertTrue(self.stopped())
 
     @unittest.skipUnless(os.name == "nt", "Windows permissions")
     def test_a_database_file_shared_on_windows_holds_no_approval(self):
         self.feed(codex_bucket(95))
         self.approve()
-        self.assertFalse(self.stopped())
+        self.assertIsNotNone(self.router.ceiling_approved_until("codex", NOW))
         subprocess.run(["icacls", self.db, "/grant", "*S-1-5-32-545:(M)"], check=True, capture_output=True)
-        self.assertTrue(self.stopped())
+        self.assertIsNone(self.router.ceiling_approved_until("codex", NOW))
 
-    def test_a_newer_reading_at_the_very_end_refuses(self):
+    def test_a_log_that_is_linked_or_shared_is_refused_untouched(self):
         self.feed(codex_bucket(95))
-        weekly = codex_bucket(100, scope="secondary", window_minutes=10080, resets_in=WEEK)
-        (self.snaps / "codex.json").write_text(json.dumps(snapshot("codex", [weekly])), encoding="utf-8")
-        with self.assertRaisesRegex(one_yes.ApprovalError, "cost money"):
-            self.request()
-
-    def test_the_short_window_starting_over_is_a_new_question(self):
-        weekly = codex_bucket(95, scope="secondary", window_minutes=10080, resets_in=WEEK)
-        self.feed(codex_bucket(95), weekly)
-        shown = self.request()
-        self.feed(codex_bucket(95, resets_in=6 * 3600), weekly, at=NOW + 3700)
-        self.assertEqual(self.request()["until"], shown["until"])
-        with self.assertRaisesRegex(one_yes.ApprovalError, "changed after"):
-            one_yes.approve_limit(str(self.root), self.db, "codex", seen=shown["seen"], approval_ref="test",
-                                  snapshot_dir=str(self.snaps), now=self.clock.now)
+        folder, other = self.root / "approvals", self.root / "other"
+        folder.mkdir(mode=0o700)
+        other.write_text("mine", encoding="utf-8")
+        log = folder / "log.jsonl"
+        os.link(other, log)
+        with self.assertRaisesRegex(one_yes.ApprovalError, "log of your approvals"):
+            self.approve()
+        self.assertEqual(other.read_text(encoding="utf-8"), "mine")
+        if os.name != "nt":
+            log.unlink()
+            log.write_text("", encoding="utf-8")
+            os.chmod(log, 0o666)
+            with self.assertRaisesRegex(one_yes.ApprovalError, "log of your approvals"):
+                self.approve()
+        self.assertIsNone(self.router.ceiling_approved_until("codex", NOW))
 
     def test_it_is_logged(self):
         self.feed(codex_bucket(95))
