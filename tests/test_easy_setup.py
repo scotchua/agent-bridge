@@ -30,22 +30,23 @@ from agent_bridge.orchestration import server as orchestration_server  # noqa: E
 QUESTION = "Do you also want to use Google's Gemini?"
 
 
-def evidence(candidate):
+def evidence(candidate, profile=setup_cmd.SHORT_CANARY_PROFILE):
     """What a complete passing live check writes."""
     peers = ("claude", "codex", "gemini") if candidate.peer_enabled("gemini") else ("claude", "codex")
     directions = [f"{source}->{target}" for source in peers for target in peers if source != target]
     rows, timeouts = [], []
+    singles, conversations = setup_cmd.CANARY_REPEATS[profile]
     for direction in directions:
         good = {"direction": direction, "status": "complete", "contract_valid": True}
-        rows += [{**good, "kind": "one-turn 1"}]
-        for n in range(1, 2):
+        rows += [{**good, "kind": f"one-turn {index}"} for index in range(1, singles + 1)]
+        for n in range(1, conversations + 1):
             rows += [{**good, "kind": f"3-turn {n} t{turn}", "peer_session_id": f"{direction}{n}",
                       "session_id_as_intended": True} for turn in (1, 2, 3)]
         rows.append({**good, "kind": "schema-pressure", "acceptable": True})
         timeouts.append({"direction": direction, "status": "timed_out", "orphans": 0})
-    counts = setup_cmd.canary_minimums(setup_cmd.SHORT_CANARY_PROFILE, len(directions))
+    counts = setup_cmd.canary_minimums(profile, len(directions))
     versions = {peer: candidate.peer(peer)["allowed_versions"] for peer in peers}
-    return {"verdict": "PASS", "verification_profile": setup_cmd.SHORT_CANARY_PROFILE,
+    return {"verdict": "PASS", "verification_profile": profile,
             "effective_config_sha256": config.effective_config_sha256(candidate.raw),
             "configured_versions": versions, "observed_versions": versions,
             "controls_requested": counts, "controls_executed": counts, "rows": rows, "timeouts": timeouts,
@@ -745,6 +746,19 @@ class SecondRunTests(unittest.TestCase):
             self.assertEqual(easy_setup.load_record(self.pc.home)["folder"], other)
             self.pc.go()
             self.assertFalse([question for question in self.pc.asked if "another folder" in question])
+
+    def test_a_guided_move_keeps_explicit_settings_even_when_they_match_defaults(self):
+        before = self.pc.settings()
+        before["peers"]["claude"]["model"] = config.load().peer("claude")["model"]
+        before["peers"]["codex"]["timeout_seconds"] = 73
+        store.atomic_write_json(self.pc.local, before)
+        record = easy_setup.load_record(self.pc.home)
+        easy_setup.save_record(self.pc.home, {**record, "settings": [easy_setup.settings_now()]})
+        with self.newer_copy():
+            self.assertIn("Done.", self.pc.go())
+            moved = store.read_json(config.local_config_path())
+            self.assertEqual(moved["peers"]["claude"]["model"], before["peers"]["claude"]["model"])
+            self.assertEqual(moved["peers"]["codex"]["timeout_seconds"], 73)
 
     def test_the_apps_are_told_how_to_remove_the_bridge(self):
         shared = Path(onboard._paths(self.pc.home)["shared"])
@@ -1705,6 +1719,257 @@ class GeminiTests(unittest.TestCase):
                          {"enabled": False})
         with mock.patch.object(onboard.os, "name", "nt"), self.assertRaisesRegex(ValueError, "Windows setup yet"):
             onboard.refuse_gemini_on_windows(chosen)
+
+
+class ManualUpgradeTests(unittest.TestCase):
+    def setUp(self):
+        self.pc = Computer(self)
+        self.old = tempfile.TemporaryDirectory()
+        self.addCleanup(self.old.cleanup)
+        self.root = os.path.realpath(self.old.name)
+        Path(self.root, "setup_bridge.py").write_bytes((ROOT / "setup_bridge.py").read_bytes())
+        self.local = Path(self.root, "config", "local.json")
+        self.answers = Path(onboard.default_answers_path(self.pc.home))
+        self.paths = {key: Path(path) for key, path in onboard._paths(self.pc.home).items()}
+        patch = mock.patch.object(config, "local_config_path", side_effect=lambda folder=None: str(
+            self.local if (folder or config.REPO_ROOT) == self.root else self.pc.local))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def install(self, *, settings=None, python=None, **choices):
+        raw = {"version": 1, "directions": "both",
+               "targets": {"codex": True, "claude_code": True, "claude_desktop": True},
+               "privacy": {"mode": "baseline"}, "local_ollama": {"enabled": False}, **choices}
+        self.paths["desktop_json"].parent.mkdir(parents=True)
+        store.atomic_write_json(str(self.answers), raw)
+        if settings:
+            store.atomic_write_json(str(self.local), settings)
+        answers = onboard.load_answers(str(self.answers))
+        candidate = os.path.join(self.pc.home, "manual-candidate.json")
+        results = os.path.join(self.pc.home, "manual-results.json")
+        with mock.patch.object(config, "REPO_ROOT", self.root), mock.patch.object(
+                onboard, "_portable_python", return_value=python or os.path.abspath(sys.executable)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.ExitStack() as stack:
+            extra = {}
+            if answers["automatic_delegation"]["enabled"]:
+                stack.enter_context(mock.patch.object(onboard, "delegation_platform_blocker", return_value=None))
+                stack.enter_context(mock.patch.object(onboard.delegation, "validate_evidence",
+                                                      return_value={"overall": "ready"}))
+                stack.enter_context(mock.patch.object(onboard, "_install_gate", return_value={}))
+                extra["delegation_results"] = results
+            onboard.stage(answers, candidate, self.root, home=self.pc.home)
+            store.atomic_write_json(results, evidence(config.load_effective(candidate),
+                                                      setup_cmd.CANARY_VERIFICATION_PROFILE))
+            onboard.apply(answers, candidate, results, self.root, home=self.pc.home, **extra)
+
+    def registration(self, key="codex_toml", name="claude-peer"):
+        servers = (self.pc.codex_settings()["mcp_servers"] if key == "codex_toml" else
+                   store.read_json(str(self.paths[key]))["mcpServers"])
+        return servers[name]
+
+    def refused(self, message, *replies):
+        before, settings = self.pc.files(), self.local.read_bytes()
+        with self.assertRaisesRegex(easy_setup.Stop, message):
+            self.pc.go(*replies)
+        self.assertEqual(self.pc.files(), before)
+        self.assertEqual(self.local.read_bytes(), settings)
+        self.assertEqual(self.pc.ran, [])
+
+    def test_moves_a_manual_install_and_keeps_its_settings(self):
+        codex_home = os.path.join(self.pc.home, "other-codex")
+        self.install(settings={"no_auto_models": ["test-model"],
+                               "peers": {"codex": {"codex_home": codex_home, "timeout_seconds": 73},
+                                         "claude": {"model": "opus"}}},
+                     client_derived_routes=["peer", "execution"])
+        old = self.local.read_bytes()
+        self.pc.version = "2.0"
+        self.assertIn("Done.", self.pc.go())
+        self.assertEqual(self.pc.asked[0], f"Agent Bridge is already set up on this computer, from {self.root}. "
+                                          "Upgrade it and keep its settings? [Y/n] ")
+        for key, name, caller in (("codex_toml", "claude-peer", "codex"),
+                                  ("claude_json", "codex-peer", "claude"),
+                                  ("desktop_json", "codex-peer", "claude")):
+            self.assertEqual(self.registration(key, name), onboard._command(caller, REPO))
+        self.assertEqual(self.local.read_bytes(), old)
+        local = self.pc.settings()
+        self.assertEqual(local["no_auto_models"], ["test-model"])
+        self.assertEqual(local["peers"]["claude"]["model"], "opus")
+        self.assertEqual(local["peers"]["codex"]["codex_home"], codex_home)
+        self.assertEqual(local["peers"]["codex"]["timeout_seconds"], 73)
+        self.assertEqual(local["peers"]["codex"]["allowed_versions"], ["2.0"])
+        self.assertEqual(operator_settings.client_derived_routes(self.pc.home), {"peer", "execution"})
+        self.assertEqual(onboard.saved_choices(self.pc.home), easy_setup.record_path(self.pc.home))
+
+    def test_same_folder_keeps_the_local_model_and_custom_privacy(self):
+        self.pc.programs.add("gemini")
+        local = {"enabled": True, "model": "test-model", "endpoint": "http://127.0.0.1:11434",
+                 "allow_internal": False}
+        privacy = {"mode": "custom", "peers": {"claude": ["synthetic"], "codex": ["public", "synthetic"]}}
+        self.install(local_ollama=local, privacy=privacy)
+        original = self.registration("claude_json", "local-peer")
+        with mock.patch.object(config, "REPO_ROOT", self.root):
+            self.assertIn("Done.", self.pc.go())
+        kept = easy_setup.load_record(self.pc.home)["answers"]
+        self.assertEqual((kept["local_ollama"], kept["privacy"]), (local, privacy))
+        self.assertEqual(self.registration("claude_json", "local-peer"), original)
+        self.assertEqual(store.read_json(str(self.local))["peers"]["claude"]["allowed_source_classifications"],
+                         ["synthetic"])
+
+    def test_a_gone_folder(self):
+        self.install()
+        self.old.cleanup()
+        self.assertIn("settings file is missing", self.pc.go())
+        self.assertEqual(self.registration(), onboard._command("codex", REPO))
+
+    def test_a_gone_python(self):
+        self.install(python=os.path.join(self.pc.home, "gone", "python"))
+        self.assertIn("Done.", self.pc.go())
+        self.assertEqual(self.pc.kinds(), ["check"])
+        self.assertEqual(self.registration(), onboard._command("codex", REPO))
+
+    def test_no_leaves_everything_as_it_was(self):
+        self.install()
+        self.refused("Nothing was changed", "n")
+        self.assertEqual(len(self.pc.asked), 1)
+
+    def test_delegation_uses_the_existing_upgrade_guide(self):
+        self.install(automatic_delegation={"enabled": True})
+        self.refused("can't move background building yet.*Upgrading from an earlier version")
+        self.assertEqual(self.pc.asked, [])
+
+    def test_entries_must_agree_on_the_folder_and_python(self):
+        self.install()
+        path = self.paths["desktop_json"]
+        before = path.read_text(encoding="utf-8")
+        for key in ("command", "args"):
+            raw = json.loads(before)
+            entry = raw["mcpServers"]["codex-peer"]
+            if key == "command":
+                entry[key] = os.path.join(self.pc.home, "different-python")
+            else:
+                entry[key][0] = os.path.join(self.pc.home, "different-folder", "setup_bridge.py")
+            store.atomic_write_json(str(path), raw)
+            self.refused("codex-peer entry in .*claude_desktop_config.json")
+            self.assertEqual(self.pc.asked, [])
+
+    def test_an_edited_managed_block_is_left_alone(self):
+        self.install()
+        path = self.paths["codex_toml"]
+        before = path.read_text(encoding="utf-8")
+        path.write_text(before.replace('[mcp_servers."claude-peer"]', '# kept\n[mcp_servers."claude-peer"]'),
+                        encoding="utf-8")
+        self.refused("claude-peer entry in .*config.toml")
+        self.assertEqual(self.pc.asked, [])
+        path.write_text("[broken", encoding="utf-8")
+        self.refused("can't read the server list in .*config.toml")
+        self.assertEqual(self.pc.asked, [])
+
+    def test_missing_or_mismatched_answers_are_left_alone(self):
+        self.install()
+        raw = store.read_json(str(self.answers))
+        self.answers.unlink()
+        self.refused("claude-peer entry in .*config.toml.*restore the original answers file")
+        raw["targets"]["claude_desktop"] = False
+        store.atomic_write_json(str(self.answers), raw)
+        self.refused("codex-peer entry in .*claude_desktop_config.json")
+        self.assertEqual(self.pc.asked, [])
+
+    def test_failed_live_check_leaves_earlier_registrations_byte_for_byte(self):
+        self.install()
+        paths = [self.paths[key] for key in ("codex_toml", "claude_json", "desktop_json", "shared", "receipt")]
+        paths.append(self.local)
+        before = [path.read_bytes() for path in paths]
+        self.pc.check_passes = False
+        with self.assertRaisesRegex(easy_setup.Stop, "earlier setup is still on"):
+            self.pc.go()
+        self.assertEqual(before, [path.read_bytes() for path in paths])
+        self.assertFalse(os.path.exists(self.pc.local))
+        self.pc.check_passes = True
+        self.assertIn("Done.", self.pc.go())
+        self.assertFalse(any("Upgrade it" in question for question in self.pc.asked))
+
+    def test_a_window_closed_just_before_apply_keeps_the_source_for_retry(self):
+        self.install(settings={"no_auto_models": ["test-model"]})
+        with mock.patch.object(onboard, "apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.pc.go()
+        self.assertEqual(self.registration()["args"][0], os.path.join(self.root, "setup_bridge.py"))
+        self.assertIn("Done.", self.pc.go())
+        self.assertFalse(any("Upgrade it" in question for question in self.pc.asked))
+        self.assertEqual(self.pc.kinds(), [])
+        self.assertEqual(self.pc.settings()["no_auto_models"], ["test-model"])
+
+    def test_a_no_to_client_data_leaves_no_older_yes_behind(self):
+        self.install(settings={"client_derived_routes": ["peer"]})
+        answer = Path(operator_settings.settings_path(self.pc.home))
+        answer.unlink(missing_ok=True)
+        self.assertIn("Done.", self.pc.go("y", "n", "y", "n", "y"))
+        self.assertEqual(operator_settings.client_derived_routes(self.pc.home), frozenset())
+        self.assertNotIn("client_derived_routes", self.pc.settings())
+
+    def closed_just_before_apply(self, **choices):
+        self.install(**choices)
+        with mock.patch.object(onboard, "apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.pc.go()
+
+    def test_a_window_closed_just_before_apply_can_go_on_in_the_earlier_folder(self):
+        self.closed_just_before_apply(settings={"no_auto_models": ["test-model"]})
+        with mock.patch.object(config, "REPO_ROOT", self.root):
+            shown = self.pc.go()
+        self.assertIn("Done.", shown)
+        self.assertNotIn("no longer needed", shown)
+        self.assertEqual(self.registration()["args"][0], os.path.join(self.root, "setup_bridge.py"))
+        self.assertEqual(store.read_json(str(self.local))["no_auto_models"], ["test-model"])
+
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
+    def test_a_closed_window_then_a_no_to_gemini_never_locks_setup(self):
+        self.pc.programs.add("gemini")
+        self.pc.signed.add("gemini")
+        self.closed_just_before_apply(gemini={"enabled": True})
+        self.pc.gemini_reply, self.pc.check_passes = "n", False
+        with self.assertRaisesRegex(easy_setup.Stop, "earlier setup is still on"):
+            self.pc.go()
+        self.pc.check_passes = True
+        self.assertIn("Done.", self.pc.go())
+        self.assertEqual(self.pc.gemini_servers(), {})
+
+    def test_an_unfinished_answer_the_file_disagrees_with_is_asked_again(self):
+        self.install()
+        self.old.cleanup()
+        self.pc.check_passes = False
+        with self.assertRaises(easy_setup.Stop):
+            self.pc.go()
+        store.atomic_write_json(operator_settings.settings_path(self.pc.home),
+                                {"version": 1, "client_derived_routes": ["peer"]})
+        self.pc.check_passes = True
+        self.assertIn("Done.", self.pc.go())
+        self.assertFalse(any("Keep that choice?" in question for question in self.pc.asked))
+
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
+    def test_keeps_enabled_gemini(self):
+        self.pc.programs.add("gemini")
+        self.pc.signed.add("gemini")
+        self.install(gemini={"enabled": True})
+        self.assertIn("Done.", self.pc.go())
+        self.assertTrue(self.pc.gemini_asked[0].endswith("[Y/n] "))
+        self.assertEqual(self.pc.gemini_servers()["agent-bridge"], onboard._command("gemini", REPO))
+        self.assertTrue(self.pc.settings()["peers"]["gemini"]["enabled"])
+
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
+    def test_a_no_turns_gemini_off_early_and_saves_its_other_preferences(self):
+        self.pc.programs.add("gemini")
+        self.pc.signed.add("gemini")
+        self.install(gemini={"enabled": True}, settings={"peers": {"gemini": {"timeout_seconds": 73}}})
+        self.pc.gemini_reply, self.pc.check_passes = "n", False
+        before = self.pc.gemini_file().read_bytes()
+        with self.assertRaisesRegex(easy_setup.Stop, "earlier setup is still on"):
+            self.pc.go()
+        disabled = {"enabled": False, "timeout_seconds": 73}
+        self.assertEqual(store.read_json(str(self.local))["peers"]["gemini"], disabled)
+        self.assertEqual(self.pc.gemini_file().read_bytes(), before)
+        self.pc.check_passes = True
+        self.assertIn("Done.", self.pc.go())
+        self.assertEqual(self.pc.settings()["peers"]["gemini"], disabled)
+        self.assertEqual(self.pc.gemini_servers(), {})
 
 
 class OtherSetupTests(unittest.TestCase):

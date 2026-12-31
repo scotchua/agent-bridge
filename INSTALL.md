@@ -5,7 +5,7 @@ setting yourself, follow
 [Manual setup with Claude or Codex](docs/SETUP-WITH-AN-AGENT.md). The steps below
 remain the lower-level verification and troubleshooting reference.
 
-The guided installer covers consultation and its optional local worker. It can
+The manual installer covers consultation and its optional local worker. It can
 also, on explicit opt-in, enable "automatic delegation": the durable stage
 router and bounded cross-provider implementation lane described in
 [Orchestration and local-worker MCP](docs/orchestration-mcp.md). This stays off
@@ -201,8 +201,10 @@ overlay and the proposed executable/version pins. After either CLI updates, the
 active pin refuses the new version until it is requalified. Run
 `python3 setup_bridge.py doctor` (see "When Claude, Codex or Ollama updates" in
 the README), or re-run this to stage and verify a new candidate by hand. For an
-installation from an earlier version, `python3 setup_bridge.py upgrade` is the
-guided path.
+installation made with `setup_bridge.py onboard`, easy setup asks before
+upgrading and keeps your existing choices and settings if the earlier folder
+is still available. If automatic delegation is on, follow
+[Upgrading from an earlier version](README.md#upgrading-from-an-earlier-version).
 
 ## 3. Check it works without spending anything
 
@@ -386,23 +388,24 @@ Each `kind.difficulty` row is a pair of tier (`light`, `standard`, `top`)
 and effort (`low`, `medium`, `high`, `xhigh`, `max`). The merged configuration
 must cover all 15 profiles and every provider and tier. Invalid entries
 fail configuration loading. Each list replaces the entire tier's preferences.
-An empty list skips that tier.
+An empty list provides no candidates at that tier.
 
 Use Claude aliases (`haiku`, `sonnet`, `opus`), catalog IDs, or family tokens.
 For example, `gpt-sol` matches versioned IDs such as `gpt-6-sol`,
 and Gemini `pro` and `flash` select compatible effort variants.
 Candidate order wins, then CLI catalog order within a family.
 Optional `profile_candidates` entries replace the provider's tier lists for
-the specified work profile. Each entry maps tiers to ordered lists. The bridge
-skips omitted or empty tiers and still applies the work profile's tier floor.
+the specified work profile. Each entry maps tiers to ordered lists.
 Gemini profile lists use exact lowercase name tokens such as `neon`.
 Providers and profiles without an entry use the regular `candidates` lists.
 The existing `no_auto_models` list in `operator-settings.json` excludes IDs
 from automatic selection. Operator model reservations still apply. When a
-tier has no eligible candidate, the bridge tries lower tiers at the same
-effort and records why. A fallback within a refined tier also records the
-unavailable preferences. If none qualify, it refuses the dispatch with
-`auto_model_unavailable`. Consultation settings above are independent.
+tier has no eligible candidate, including when its list is empty or omitted,
+the bridge tries higher tiers first, then lower tiers down to the work
+profile's floor, at the same effort. It records why. A fallback within a
+refined tier also records the unavailable preferences. If none qualify, it
+refuses the dispatch with `auto_model_unavailable`. Consultation settings
+above are independent.
 
 ## 4d. Web access (research mode)
 

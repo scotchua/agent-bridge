@@ -825,11 +825,12 @@ configuration are retained separately.
 
 ## Upgrading from an earlier version
 
-If you used the easy setup, do the same steps again: the same line on a Mac, a
-new download on Windows. Setup keeps your choices, and asks before a new folder
-takes an older one's place.
+Do the easy setup steps again, however you set it up the first time: the same
+line on a Mac, a new download on Windows. Setup keeps your choices and settings,
+and asks before a new folder takes an older one's place.
 
-Otherwise, from the repository, get the current files with `git pull`, then run
+If you turned on automatic delegation, setup stops and changes nothing. Instead,
+from the repository, get the current files with `git pull`, then run
 `python setup_bridge.py upgrade`. The wizard checks what is already present,
 explains one optional feature at a time, and makes no change until its final
 confirmation.

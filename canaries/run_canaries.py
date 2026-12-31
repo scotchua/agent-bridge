@@ -265,10 +265,18 @@ def timeout_canary(cfg: config.Config, caller: str, *, peer: str | None = None) 
         base = timeout_canary_config(cfg, caller, launcher_path, peer=peer)
         store.atomic_write_json(path, base)
         cfg = config.load(path)
-        started = broker.start(cfg, caller, {
-            "prompt": "This peer is a stub that hangs on purpose.",
-            "source_classification": "synthetic", "label": "canary timeout"},
-            peer=peer)
+        for _ in range(3):
+            # A busy computer can be too slow to start the stub once. It costs nothing to try again,
+            # and stopping here would throw away the questions that were already answered.
+            started = broker.start(cfg, caller, {
+                "prompt": "This peer is a stub that hangs on purpose.",
+                "source_classification": "synthetic", "label": "canary timeout"},
+                peer=peer)
+            if "job_id" in started:
+                break
+        else:
+            return {"direction": f"{caller}->{peer}", "status": "not_started",
+                    "error_category": started.get("error_category"), "orphans": 0, "cleanup_errors": []}
         deadline = now() + 90
         status: dict[str, Any] = {}
         while now() < deadline:

@@ -6,6 +6,7 @@ import contextlib
 from pathlib import Path
 import sys
 import unittest
+import uuid
 from types import SimpleNamespace
 from unittest import mock
 
@@ -15,6 +16,38 @@ from agent_bridge import config, setup_cmd
 spec = importlib.util.spec_from_file_location('security_canaries', ROOT / 'canaries/run_canaries.py')
 canaries = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(canaries)
+
+
+class SlowStartTests(unittest.TestCase):
+    """The free last step on a busy computer, where the stub may not start the first time."""
+
+    refused = {'ok': False, 'error_category': 'peer_spawn_failure'}
+
+    def run_step(self, starts):
+        cfg = config.load_effective(config.DEFAULT_CONFIG_PATH)
+        with contextlib.ExitStack() as stack:
+            for target, name, value in (
+                    (canaries, 'timeout_canary_config', mock.Mock(return_value=cfg.raw)),
+                    (canaries.store, 'atomic_write_json', mock.Mock()),
+                    (canaries.config, 'load', mock.Mock(return_value=cfg)),
+                    (canaries.registry, 'reconcile', mock.Mock(return_value={
+                        'status': 'timed_out', 'error_category': 'peer_timeout'})),
+                    (canaries.store, 'read_json_or_none', mock.Mock(return_value={})),
+                    (canaries.time, 'sleep', mock.Mock())):
+                stack.enter_context(mock.patch.object(target, name, value))
+            start = stack.enter_context(mock.patch.object(canaries.broker, 'start', side_effect=starts))
+            return canaries.timeout_canary(cfg, 'claude'), start.call_count
+
+    def test_tries_again(self):
+        row, calls = self.run_step([self.refused, {'job_id': str(uuid.uuid4())}])
+        self.assertEqual((row['status'], row['orphans'], calls), ('timed_out', 0, 2))
+
+    def test_never_started_is_a_reported_failure_and_not_a_crash(self):
+        row, calls = self.run_step([self.refused] * 3)
+        self.assertEqual((row['status'], row['error_category'], calls), ('not_started', 'peer_spawn_failure', 3))
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(canaries.report([], [row]), 1)
+        self.assertIn('not_started', shown.getvalue())
 
 
 def evidence():

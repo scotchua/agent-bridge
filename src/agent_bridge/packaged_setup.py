@@ -26,7 +26,8 @@ def _has_codex_peer(servers: Any) -> bool:
     return isinstance(servers, dict) and "codex-peer" in servers
 
 
-def find_competing_registration(home: str, cwd: str | None = None) -> str | None:
+def find_competing_registration(home: str, cwd: str | None = None, *,
+                                include_personal: bool = True) -> str | None:
     """Read only the codex-peer key names, never configuration values.
 
     Covers every scope Claude Code can register a server in: user and
@@ -45,7 +46,7 @@ def find_competing_registration(home: str, cwd: str | None = None) -> str | None
             raise ValueError("Claude configuration cannot be read safely to check codex-peer")
         if not isinstance(raw, dict):
             continue
-        if _has_codex_peer(raw.get("mcpServers")):
+        if (include_personal or path == project_file) and _has_codex_peer(raw.get("mcpServers")):
             return path
         projects = raw.get("projects")
         if isinstance(projects, dict) and any(
