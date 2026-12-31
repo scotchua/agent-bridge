@@ -27,7 +27,7 @@ from ..localq.intake import CHORE_WAIVER_REASONS, KNOWN_FLAGS, AutomaticIntake
 from ..localq.spool import (ALLOWED_CLASSIFICATIONS, FEEDBACK_REASONS, MECHANICAL_TASKS, AdmissionError, JobNotFound,
                             LocalQueue, QueueCaps, UNSUPPORTED_KIND_REASON)
 from . import autodecide, autoroute, delegation, gate, localfirst
-from .execution_queue import MAX_BRIEF_BYTES, ExecutionAdmissionError, ExecutionQueue
+from .execution_queue import MAX_BRIEF_BYTES, REVIEW_PROVIDERS, ExecutionAdmissionError, ExecutionQueue
 from ..execution import codex_review, gemini_sessions
 from .. import config, operator_settings, revision
 
@@ -1035,7 +1035,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             },
         })
         review_dispatch_schema = _schema({
-            "provider": {"type": "string", "enum": ["codex", "gemini"]},
+            "provider": {"type": "string", "enum": list(REVIEW_PROVIDERS)},
             "repo": {"type": "string"}, "brief": {"type": "string"},
             "base": {"type": "string"}, "head": {"type": "string"},
             **selection_fields,
@@ -1077,13 +1077,15 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     return {"ok": False, "error": "review_dispatch_refused:classification_not_eligible_for_route",
                             **refusal}
                 repo_policy = access.entry
+                if provider == "claude" and repo_policy.classification == "client_derived":
+                    return {"ok": False, "error": "review_dispatch_refused:claude_review_classification_not_eligible"}
                 base_sha, head_sha = _commit(args["repo"], args["base"]), _commit(args["repo"], args["head"])
                 if base_sha is None or head_sha is None:
                     return {"ok": False, "error": "review_dispatch_refused:range_invalid"}
                 args = {**args, "base": base_sha, "head": head_sha}
                 # Bind the dispatch to resolved commits only after the full
                 # evidence range can be computed.  The harness computes it
-                # again from those immutable SHA values before invoking Codex.
+                # again from those immutable SHA values before invoking the reviewer.
                 try:
                     review_range = codex_review.compute_range(Path(args["repo"]), base_sha, head_sha)
                     if provider == "codex":
@@ -1094,8 +1096,17 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                     return {"ok": False, "error": "review_dispatch_refused:review_too_large", "detail": str(exc)}
                 except (OSError, ValueError, codex_review.TaskError):
                     return {"ok": False, "error": "review_dispatch_refused:range_invalid"}
-                if author is None:
+                if author is None or provider == "claude":
                     signed = _trailer_authors(args["repo"], review_range["merge_base"], head_sha)
+                    if provider == "claude":
+                        # A stage author does not override a commit that identifies
+                        # Claude as a contributor to this range.
+                        if signed is None:
+                            return {"ok": False, "error": "review_dispatch_refused:author_provider_unknown"}
+                        if provider in signed:
+                            return {"ok": False,
+                                    "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
+                if author is None:
                     named = args.get("author_provider")
                     if named is not None and signed is not None:
                         # Naming somebody else never hides what the commits say.
@@ -1161,7 +1172,9 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
 
         tools.update({
             "review_dispatch": {
-                "description": "Queue a read-only Codex or Gemini review of an explicit commit range. The author provider must differ from the reviewer and is taken from the commits, or from author_provider when they do not say. No stage is needed.",
+                "description": "Queue a read-only Claude, Codex, or Gemini review of an explicit commit range. "
+                               "Claude accepts only non-client work. The author provider must differ from the reviewer "
+                               "and is taken from the commits, or from author_provider when they do not say. No stage is needed.",
                 "inputSchema": review_dispatch_schema, "handler": dispatch_review,
             },
             "review_result": {

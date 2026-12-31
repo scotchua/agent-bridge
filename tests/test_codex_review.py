@@ -59,6 +59,21 @@ class CodexReviewTests(unittest.TestCase):
         return codex_review.review_verify(repo=self.repo, base=self.base, head=self.head,
                                           receipt=receipt, dispositions=dispositions, **extra)
 
+    def test_claude_requires_own_cli_and_exact_diff_evidence(self) -> None:
+        receipt = self.receipt()
+        receipt.update(author_provider="codex", reviewer_provider="claude",
+                       evidence_class="exact commit diff, tools disabled")
+        with self.assertRaises(codex_review.TaskError):
+            self.verify(receipt, [])
+        del receipt["codex_cli_version"]
+        receipt["claude_cli_version"] = "fake"
+        self.assertTrue(self.verify(receipt, [])["ok"])
+        for change in (dict(author_provider="claude"), dict(claude_cli_version=""),
+                       dict(evidence_class=codex_review.EVIDENCE_CLASS),
+                       dict(classification="client_derived"), dict(tree="0" * 40)):
+            with self.subTest(change=change), self.assertRaises(codex_review.TaskError):
+                self.verify({**receipt, **change}, [])
+
     def test_json_sha_uses_canonical_json(self) -> None:
         value = {"account": "Orion-17", "amount": 42}
         expected = hashlib.sha256(b'{"account":"Orion-17","amount":42}').hexdigest()
