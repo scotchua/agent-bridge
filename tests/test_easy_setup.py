@@ -97,6 +97,7 @@ class Computer:
             mock.patch.object(setup_cmd, "uses_plan", side_effect=lambda peer, *_: peer not in self.paid),
             mock.patch.object(config, "local_config_path", return_value=self.local),
             mock.patch.object(drift, "_schedule_launchctl"),
+            mock.patch.object(drift, "scheduled_baseline"),
         ):
             patch.start()
             test.addCleanup(patch.stop)
@@ -281,6 +282,8 @@ class BackgroundTests(unittest.TestCase):
     def launchctl(self, args):
         if args[0] == "bootstrap":
             self.events.append("start")
+            # The service looks for this at once, and would alert without it.
+            drift.scheduled_baseline.assert_called_with(self.paths["delegation_config"], home=self.pc.home)
             self.assertTrue(Path(self.pc.local).is_file())
             self.assertTrue(Path(self.paths["delegation_config"]).is_file())
             self.assertTrue(Path(gate.install_paths(self.pc.home)["receipt"]).is_file())
