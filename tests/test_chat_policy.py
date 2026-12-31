@@ -33,15 +33,6 @@ class PolicyTests(StorageTests):
         with patch('agent_bridge.chat.policy.verify_private_directory', side_effect=ValueError('ACL failed')):
             with self.assertRaises(ValueError): room_config(config.load(), RoomPolicy(False))
 
-    def test_nothing_is_authorized_after_the_settings_change(self):
-        changed = []
-        policy = RoomPolicy(config.load(), changed=lambda: bool(changed))
-        for peer in ('claude', 'codex', 'grok', 'hermes'):
-            policy.authorize(peer, 'public')
-        changed.append(1)
-        for peer in ('claude', 'codex', 'grok', 'hermes'):
-            with self.assertRaisesRegex(ValueError, 'settings changed'): policy.authorize(peer, 'public')
-
     def test_global_classification_policy_applies_to_grok(self):
         cfg = config.load()
         cfg.raw = copy.deepcopy(cfg.raw)

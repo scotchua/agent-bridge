@@ -1514,20 +1514,6 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
             launch_agent_action = delegation.deactivate_launch_agent(paths["launch_agent"], apply=False)
         else:
             conflicts.append(f"{paths['launch_agent']}: LaunchAgent file was edited or is unrecognized")
-    def room_icon() -> list[str]:
-        if delegation_only:
-            return []
-        from . import easy_setup
-        try:
-            notes = easy_setup.load_record(home)
-            removed = easy_setup.remove_room_icon(notes.get("room_icon", {}), apply=apply_changes)
-            return [removed] if removed else []
-        except easy_setup.RoomIconConflict:
-            conflicts.append(easy_setup.ROOM_ICON_LEFT)
-        except (OSError, easy_setup.Stop):
-            conflicts.append("The Agent Room icon couldn't be checked or removed.")
-        return []
-
     def nightly_check() -> list[str]:
         from . import drift, easy_setup
         path = drift.schedule_path(home)
@@ -1557,9 +1543,9 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
                     os.unlink(paths["launch_agent"])
                 except OSError:
                     pass
-            extras = room_icon() + nightly_check()
+            extras = nightly_check()
     else:
-        extras = room_icon() + nightly_check()
+        extras = nightly_check()
     if not delegation_only:
         # Read last, so it is what is there now, whatever was removed or reported above.
         for name, value in gemini_servers(home).items():

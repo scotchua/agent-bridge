@@ -2261,8 +2261,8 @@ def install_schedule(config_path: str | None = None, *, home: str | None = None,
     if original == content:
         _schedule_launchctl(path)
         return path
-    if original is not None:
-        _schedule_launchctl(path, remove=True)
+    # One with other settings can still be loaded, even after its file is gone.
+    _schedule_launchctl(path, remove=True)
     if onboard._bytes(path) != original:
         raise ValueError("The nightly check schedule changed while setup was running.")
     try:

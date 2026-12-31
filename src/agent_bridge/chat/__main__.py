@@ -31,45 +31,6 @@ def _local_opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
-def _guided_evidence(cfg: config.Config) -> Path | None:
-    from .. import onboard
-
-    home = Path.home() / '.agent-bridge'
-    try:
-        notes = onboard.read_notes(str(home / 'onboarding' / onboard.GUIDED_NOTES))
-        if (not notes.get('folder') or not onboard._same_directory(notes['folder'], config.REPO_ROOT)
-                or bridge_store.sha256_file(config.local_config_path()) not in notes.get('settings', [])):
-            return None
-    except (OSError, ValueError, TypeError):
-        return None
-    digest = config.effective_config_sha256(cfg.raw)
-    evidence = home / 'canary-results' / f'guided-{digest}.json'
-    return evidence if evidence.is_file() else None
-
-
-def _settings_now() -> tuple:
-    """What setup changes when an answer changes, in this folder or by moving to a newer one."""
-    from .. import onboard, packaged
-
-    def digest(path):
-        try:
-            return bridge_store.sha256_file(path)
-        except FileNotFoundError:
-            return None
-        except OSError:
-            return 'unreadable'
-    try:
-        folder = onboard.read_notes(str(Path.home() / '.agent-bridge' / 'onboarding' / onboard.GUIDED_NOTES)).get('folder')
-    except FileNotFoundError:
-        folder = None
-    except (OSError, ValueError):
-        folder = 'unreadable'
-    paths = [config.local_config_path(), os.environ.get(config.CONFIG_ENV)]
-    if packaged.enabled():
-        paths.append(packaged.config_path())
-    return (folder, *(digest(path) for path in paths if path))
-
-
 def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | None = None, grok_state_dir: Path | None = None):
     bridge_store.set_umask()
     root = Path(root).resolve()
@@ -77,28 +38,19 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
     state = root / 'bridge'
     prepare_private_directory(state)
     candidate = root / 'broker.json'
-    evidence = root / 'canary-results.json'
-    checked_config = changed = None
     if candidate.exists():
         cfg = config.load(str(candidate))
         if Path(cfg.state_root).resolve() != state:
             raise ValueError('Room bridge state must stay inside its dedicated private directory')
     else:
-        opened = _settings_now()
-        changed = lambda: _settings_now() != opened
-        active = config.load()
-        if not evidence.exists() and (guided := _guided_evidence(active)) is not None:
-            # Validate the check against the settings it actually used. The room
-            # uses those same settings with a separate directory for its jobs.
-            checked_config, evidence = active, guided
-        raw = copy.deepcopy(active.raw)
+        raw = copy.deepcopy(config.load().raw)
         raw['state_root'] = str(state)
         cfg = config.Config(raw, str(candidate))
-    policy = RoomPolicy(cfg, allow_client, changed=changed)
+    policy = RoomPolicy(cfg, allow_client)
     cfg = room_config(cfg, policy)
     participants = [p for p in ("claude", "codex") if p in config.PEERS]
     verify_private_directory(root)
-    adapters = {p: BridgeAdapter(cfg, p, evidence, checked_config=checked_config, changed=changed) for p in participants}
+    adapters = {p: BridgeAdapter(cfg, p, root / 'canary-results.json') for p in participants}
     if hermes_executable is not None:
         hermes_executable = Path(hermes_executable).resolve(strict=True)
         if not hermes_executable.is_file():
@@ -212,17 +164,6 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
     return server, room_store, dispatcher, token
 
 
-def _closing_for_new_settings(url: str, token: str) -> bool:
-    """Whether the open room is closing because its settings changed and nothing in it is working."""
-    request = urllib.request.Request(url + '/api/reopen', b'{}', headers={
-        'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', 'Origin': url})
-    try:
-        with _local_opener().open(request, timeout=10) as response:
-            return json.load(response).get('closing') is True
-    except (OSError, ValueError):
-        return False  # A room from before this release, or one that can't tell.
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Local internal agent room')
     parser.add_argument('--open', action='store_true')
@@ -251,12 +192,9 @@ def main(argv=None):
             with _local_opener().open(request, timeout=3) as response:
                 if response.status != 200:
                     raise ValueError('Existing room is not responding')
-            if not (args.open and _closing_for_new_settings(url, runtime['token'])):
-                if args.open:
-                    webbrowser.open(url + '/#token=' + runtime['token'])
-                return 0
-            lock = bridge_store.file_lock(str(root / 'instance.lock'), timeout=90)
-            lock.__enter__()
+            if args.open:
+                webbrowser.open(url + '/#token=' + runtime['token'])
+            return 0
         except Exception:
             raise SystemExit('Another room instance is starting or not responding. Retry shortly.')
     server = dispatcher = None

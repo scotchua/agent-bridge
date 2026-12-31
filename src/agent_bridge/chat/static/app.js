@@ -36,7 +36,6 @@ async function loadRooms() {
 async function refresh() {
   const status=await api('/api/participants'); $('participants').replaceChildren(); $('recipients').replaceChildren();
   participantStates=status.participants;
-  const changed=participantStates.find(p=>p.state==='settings_changed');if(changed)$('error').textContent=changed.detail;
   for(const p of status.participants) {
     const card=node('div',undefined,'participant '+p.state); card.append(node('strong',p.id),node('small',p.state.replaceAll('_',' '))); card.title=p.detail||'';
     if(['claude','codex','hermes','grok'].includes(p.id)) { const reset=node('button','Fresh consultation'); reset.title='Starts a new agent session with saved room history.'; reset.onclick=async()=>{try {await api('/api/rooms/'+roomId+'/reset',{target:p.id});$('error').textContent='Next request starts fresh with the saved room history.';}catch(e){error(e);}};card.append(reset); }

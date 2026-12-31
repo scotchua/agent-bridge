@@ -7,7 +7,6 @@ it stopped.
 """
 from __future__ import annotations
 
-import base64
 import contextlib
 import copy
 import hashlib
@@ -15,11 +14,9 @@ import io
 import json
 import os
 import plistlib
-import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import tomllib
 from pathlib import Path
@@ -39,8 +36,6 @@ NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini"}
 NOT_FOR_SIGN_IN = ("ANTHROPIC_", "CLAUDE", "OPENAI_", "CODEX_", "AWS_", "GOOGLE_", "GEMINI_", "AGY_", "GCLOUD_",
                    "CLOUDSDK_", "AZURE_", "CLOUD_ML_", "VERTEX_")
 RESTARTED = "AGENT_BRIDGE_SETUP_RESTARTED"
-ROOM_QUESTION = ("Do you want Agent Room? It's a page on this computer where you can ask your assistants a "
-                 "question together. This puts an icon on your Desktop.")
 DAILY_QUESTION = ("Check every night that your assistants still work together after they update? "
                   "A changed app gets a few small test questions.")
 
@@ -600,114 +595,6 @@ def building_check(path: str, staged: dict[str, Any], callers: tuple[str, ...],
     return f"The small background test for {names} didn't pass."
 
 
-class RoomIconConflict(ValueError):
-    """The icon was edited or was made by someone else."""
-
-
-ROOM_ICON_LEFT = "The Agent Room icon was left alone because it was changed or setup didn't make it."
-
-
-def room_icon_bytes(path: str, owned: dict[str, Any]) -> bytes | None:
-    try:
-        original = onboard._bytes(path)
-    except (IsADirectoryError, ValueError):
-        raise RoomIconConflict from None
-    # By content alone: iCloud or OneDrive can write the file again, or move the whole Desktop.
-    if original is not None and store.sha256_bytes(original) != owned.get("sha256"):
-        raise RoomIconConflict
-    return original
-
-
-def remove_room_icon(owned: dict[str, Any], *, apply: bool) -> str | None:
-    path = owned.get("path")
-    if path and room_icon_bytes(path, owned) is not None:
-        if apply:
-            os.unlink(path)
-        return path
-    return None
-
-
-def room_icon(home: str, run: Callable[..., Any], notes: dict[str, Any], enabled: bool) -> None:
-    owned = notes.get("room_icon", {})
-    if not enabled:
-        if owned:
-            remove_room_icon(owned, apply=True)
-            notes.pop("room_icon")
-        return
-
-    script = os.path.join(notes["folder"], "start_chat.py")
-    message = "Closing this window may stop Agent Room."
-    if sys.platform == "win32":
-        powershell = r"System32\WindowsPowerShell\v1.0\powershell.exe"
-        result = run([os.path.join(os.environ["SystemRoot"], powershell), "-NoProfile", "-Command",
-                      "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
-                      "[Environment]::GetFolderPath('DesktopDirectory')"],
-                     capture_output=True, encoding="utf-8-sig", check=True)
-        desktop = result.stdout.strip()
-        path = os.path.join(desktop, "Agent Room.cmd")
-        # Windows PowerShell takes any of these as the end of a quoted string.
-        quotes = str.maketrans({char: char * 2 for char in "'\u2018\u2019\u201a\u201b"})
-        python, script = (value.translate(quotes) for value in (notes["python"], script))
-        command = f"& '{python}' -I '{script}' --open; if ($?) {{ exit 0 }} else {{ exit 1 }}"
-        # Encoding keeps cmd's percent expansion and console code page out of the paths.
-        encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
-        content = (f'@echo off\r\necho {message}\r\n"%SystemRoot%\\{powershell}" '
-                   f'-NoProfile -EncodedCommand {encoded}\r\nif errorlevel 1 pause\r\n').encode("ascii")
-    else:
-        desktop = os.path.join(home, "Desktop")
-        path = os.path.join(desktop, "Agent Room.command")
-        command = shlex.join([notes["python"], "-I", script, "--open"])
-        content = f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(message)}\nexec {command}\n".encode("utf-8")
-    if not os.path.isabs(desktop) or not os.path.isdir(desktop):
-        raise FileNotFoundError("Desktop folder")
-    original = room_icon_bytes(path, owned)
-    if content == original:
-        owned["path"] = path
-        return
-    if owned and path != owned.get("path"):
-        remove_room_icon(owned, apply=True)
-    # Stage alongside the icon so the Desktop keeps its own permissions.
-    with tempfile.NamedTemporaryFile(dir=desktop, delete=False) as staged:
-        staged_path = staged.name
-    try:
-        with open(staged_path, "wb") as output:
-            output.write(content)
-        if sys.platform == "darwin":
-            os.chmod(staged_path, 0o700)
-        if room_icon_bytes(path, owned) != original:
-            raise RoomIconConflict
-        if original is not None:
-            os.replace(staged_path, path)
-        elif os.name == "nt":
-            os.rename(staged_path, path)  # Windows rename refuses an existing destination.
-        else:
-            os.link(staged_path, path)
-        notes["room_icon"] = {"path": path, "sha256": store.sha256_bytes(content)}
-    except FileExistsError:
-        raise RoomIconConflict from None
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(staged_path)
-
-
-def offer_room(home: str, ask: Callable[[str], str], run: Callable[..., Any], notes: dict[str, Any]) -> bool:
-    try:
-        enabled = yes(ROOM_QUESTION, ask, notes.get("room_choice", False))
-        notes["room_choice"] = enabled
-        with store.file_lock(os.path.join(home, ".agent-bridge", "onboarding", "install.lock")):
-            try:
-                room_icon(home, run, notes, enabled)
-            finally:
-                save_record(home, notes)
-    except RoomIconConflict:
-        print(ROOM_ICON_LEFT)
-        return False
-    except (Exception, KeyboardInterrupt):
-        print("Setup couldn't make the Agent Room icon.")
-        return False
-    return True
-
-
 def existing_schedule(content: bytes) -> tuple[bool, str | None]:
     """The update choice and settings file of a schedule doctor wrote, including one from a gone folder."""
     data = plistlib.loads(content)
@@ -915,7 +802,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     planned = onboard.settings_bytes(setup_cmd.candidate_overlay(
         config.load_effective(candidate_path), preserve=saved_settings))
     notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
-    for key in ("manual_answers_sha256", "room_choice", "room_icon", "daily_check_offered"):
+    for key in ("manual_answers_sha256", "daily_check_offered"):
         if key in record:
             notes[key] = record[key]
     if client_file(home) != client_saved:
@@ -959,14 +846,13 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         if (started.get("status") not in {"already_active", "activated"}
                 or delegation.launch_agent_status(home).get("status") != "active"):
             raise Stop("The background service couldn't start, so run setup again to retry.")
-    room_finished = sys.platform not in {"darwin", "win32"} or offer_room(home, ask, run, final_notes)
     daily_finished = sys.platform != "darwin" or offer_daily_check(home, ask, final_notes, moved)
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""
     print(f"\nDone. Quit and reopen {apps}, then ask Claude:\n"
           f'  "Ask Codex what it thinks of this plan."\n{also}'
           f"Keep this folder where it is: {config.REPO_ROOT}")
-    if moved and room_finished and daily_finished and os.path.isdir(moved):
+    if moved and daily_finished and os.path.isdir(moved):
         print(f"After that, the earlier folder is no longer needed: {moved}")
     if gemini is False and already_on and installed("gemini"):
         print("If Gemini is open, quit it too. Until then it can still use the bridge.")

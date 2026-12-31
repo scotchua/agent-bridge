@@ -670,8 +670,8 @@ class IsolatedDriftTests(unittest.TestCase):
         with mock.patch.object(drift, "_schedule_launchctl") as launcher, mock.patch.object(drift, "discover_config", return_value=str(self.config)):
             path = drift.install_schedule(home=str(self.home)); data = plistlib.loads(Path(path).read_bytes()); drift.remove_schedule(home=str(self.home))
         self.assertEqual(data["StartCalendarInterval"], {"Hour": 3, "Minute": 30})
-        self.assertIn("--update", data["ProgramArguments"]); self.assertIn("--scheduled", data["ProgramArguments"]); self.assertEqual(launcher.call_count, 2)
-        self.assertEqual(launcher.call_args_list[1].kwargs, {"remove": True})
+        self.assertIn("--update", data["ProgramArguments"]); self.assertIn("--scheduled", data["ProgramArguments"])
+        self.assertEqual([call.kwargs for call in launcher.call_args_list], [{"remove": True}, {}, {"remove": True}])
 
     def test_requalify_only_schedule_never_updates(self) -> None:
         with mock.patch.object(drift, "_schedule_launchctl"), mock.patch.object(drift, "discover_config", return_value=str(self.config)):

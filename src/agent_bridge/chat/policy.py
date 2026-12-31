@@ -4,18 +4,14 @@ from ..config import Config
 from .storage import LABELS
 from .windows_security import verify_private_directory
 
-SETTINGS_CHANGED = ("Your settings changed, so nothing more is sent from here. "
-                    "Copy anything you haven't sent, then open Agent Room again.")
-
 
 class RoomPolicy:
-    def __init__(self, cfg=None, allow_client: bool = False, *, changed=None):
+    def __init__(self, cfg=None, allow_client: bool = False):
         # Keep the old RoomPolicy(False) test/fixture shape while allowing the
         # running room to enforce the bridge's per-peer classification policy.
         if isinstance(cfg, bool) and allow_client is False:
             allow_client, cfg = cfg, None
         self.cfg = cfg
-        self.changed = changed or (lambda: False)
         if allow_client and not self.allow_client:
             raise ValueError('Client-derived material is not enabled')
 
@@ -48,8 +44,6 @@ class RoomPolicy:
         return next((label for label in ('internal', 'synthetic') if label in labels), 'public')
 
     def authorize(self, target: str, classification: str) -> None:
-        if self.changed():
-            raise ValueError(SETTINGS_CHANGED)
         if self.cfg is not None:
             if target not in ('hermes', 'grok'):
                 try:

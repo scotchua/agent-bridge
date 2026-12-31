@@ -3,42 +3,28 @@ from pathlib import Path
 from .. import broker, config, health, setup_cmd, store
 from ..errors import ErrorCategory
 from .desk_rules import TOO_LONG
-from .policy import SETTINGS_CHANGED
 
 
 class BridgeAdapter:
-    def __init__(self, cfg, target: str, evidence: Path, *, checked_config=None, changed=None):
+    def __init__(self, cfg, target: str, evidence: Path):
         if target not in ('claude', 'codex'):
             raise ValueError('Unsupported bridge target')
         self.cfg, self.target, self.evidence = cfg, target, evidence
-        self.checked_config = checked_config
-        self.changed = changed or (lambda: False)
         self.caller = 'codex' if target == 'claude' else 'claude'
         self.timeout = cfg.request_timeout(target) + 15
 
     def status(self) -> dict:
-        changed = {'state': 'settings_changed', 'detail': SETTINGS_CHANGED}
-        if self.changed():
-            return changed
-        needs_check = {'state': 'verification_required', 'detail': 'Bridge setup and full live verification are required before this agent can reply.'}
-        if self.checked_config is not None:
-            needs_check['detail'] = 'Run Set up Agent Bridge again to check this assistant.'
         try:
-            results = store.read_json(str(self.evidence))
-            if self.checked_config is not None:
-                setup_cmd.validate_promotion(self.checked_config, results, accept_short=True)
-            else:
-                setup_cmd.validate_promotion(self.cfg, results)
+            setup_cmd.validate_promotion(self.cfg, store.read_json(str(self.evidence)))
         except (OSError, ValueError, KeyError, TypeError):
-            return needs_check
+            return {'state': 'verification_required', 'detail': 'Bridge setup and full live verification are required before this agent can reply.'}
         try:
             report = health.inspect_peer(self.cfg, self.target)
             if report.get('auth', {}).get('state') != 'signed_in':
                 return {'state': 'login_required', 'detail': 'Sign in to the bridge provider profile.'}
         except Exception:
             return {'state': 'failed', 'detail': 'Provider preflight failed. Check bridge setup.'}
-        # Every send asks this just before it, and the checks above can take a while.
-        return changed if self.changed() else {'state': 'ready'}
+        return {'state': 'ready'}
 
     def _admit(self):
         state = self.status()
