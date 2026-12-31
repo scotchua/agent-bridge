@@ -18,7 +18,8 @@ easy setup leave app updates to you. If an existing schedule installs Codex
 updates, keeping the check keeps that choice. Setup moves the schedule to the
 current folder when you keep it, and removes it when you say no. A manually
 edited schedule is left as it is. If you set `auto_requalify` to `false` in
-`~/.agent-bridge/drift/settings.json`, easy setup leaves that choice in place.
+`~/.agent-bridge/drift/settings.json`, the question starts at no and setup
+leaves that setting alone. A yes still turns on the nightly check.
 
 On macOS, easy setup can also turn on background building. It checks both
 directions and starts the background service after the checks pass. The

@@ -1527,7 +1527,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     elif not current["config_path"]:
         needs.append("No installed orchestration config was found; pass --config or install the gate, then run setup_bridge.py doctor.")
     worker_revision = runtime.get("worker")
-    if isinstance(worker_revision, dict) and worker_revision.get("code_stale"):
+    if not background_off and isinstance(worker_revision, dict) and worker_revision.get("code_stale"):
         needs.append("Execution worker is running stale code; run setup_bridge.py restart-worker after it is idle.")
     stale_clients = runtime.get("stale_clients", [])
     if stale_clients:

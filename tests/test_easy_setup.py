@@ -700,22 +700,51 @@ class OptionalSetupTests(unittest.TestCase):
         pc.go()  # The schedule names that file from now on.
         self.assertIn(b"--config", Path(drift.schedule_path(pc.home)).read_bytes())
         self.assertNotRegex(needs(), asked)
+        old_worker = mock.patch.object(drift, "runtime_revision_status", return_value={"worker": {"code_stale": True}})
+        with old_worker:
+            self.assertNotIn("stale code", needs())
         notes = easy_setup.load_record(pc.home)
         notes["answers"]["automatic_delegation"] = {**notes["answers"].get("automatic_delegation", {}), "enabled": True}
         easy_setup.save_record(pc.home, notes)
         self.assertRegex(needs(), "Claude gate hook is missing")
         self.assertRegex(needs(), "Codex gate hook is missing")
+        with old_worker:
+            self.assertIn("stale code", needs())
         self.assertFalse(os.path.exists(path))
 
-    def test_a_kept_schedule_survives_a_yes_when_settings_turn_the_check_off(self):
+    def test_the_answer_decides_when_settings_turn_automatic_checks_off(self):
         pc = self.mac()
         pc.daily_reply = "y"
         pc.go()
         path = Path(drift.schedule_path(pc.home))
         original = path.read_bytes()
         store.atomic_write_json(str(Path(pc.home, ".agent-bridge", "drift", "settings.json")), {"auto_requalify": False})
-        self.assertIn("Your settings keep the nightly check off.", pc.go())
+        pc.go()
         self.assertEqual(path.read_bytes(), original)
+        pc.daily_reply = ""
+        pc.go()
+        self.assertIn("[y/N]", pc.daily_asked[0])
+        self.assertFalse(path.exists())
+        pc.daily_reply = "y"
+        pc.go()
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_a_kept_schedule_keeps_the_settings_file_it_names(self):
+        pc = self.mac()
+        path = Path(drift.schedule_path(pc.home))
+        path.parent.mkdir(parents=True)
+        own = Path(pc.home, "my-settings.json")
+        own.write_text("{}")
+        old_script = str(Path(pc.home, "gone", "setup_bridge.py"))
+        path.write_bytes(drift.schedule_contents(sys.executable, old_script, str(own), update=False))
+        pc.daily_reply = ""
+        pc.go()
+        program = plistlib.loads(path.read_bytes())["ProgramArguments"]
+        self.assertEqual(program[program.index("--config") + 1], str(own))
+        self.assertNotIn(old_script, program)
+        own.unlink()
+        pc.go()
+        self.assertNotIn(str(own), plistlib.loads(path.read_bytes())["ProgramArguments"])
 
     def test_an_icon_moved_with_the_desktop_is_still_ours(self):
         pc = Computer(self, windows=True)
@@ -781,7 +810,7 @@ class OptionalSetupTests(unittest.TestCase):
                         self.assertFalse(path.exists())
                 self.assertEqual(drift._schedule_launchctl.call_args_list, expected)
 
-    def test_daily_check_leaves_an_edited_schedule_and_honors_opt_out(self):
+    def test_daily_check_leaves_an_edited_schedule_and_defaults_to_no_after_an_opt_out(self):
         pc = self.mac()
         path = Path(drift.schedule_path(pc.home))
         path.parent.mkdir(parents=True)
@@ -795,8 +824,8 @@ class OptionalSetupTests(unittest.TestCase):
         settings = Path(pc.home, ".agent-bridge", "drift", "settings.json")
         store.atomic_write_json(str(settings), {"auto_requalify": False})
         original = settings.read_bytes()
-        pc.daily_reply = "y"
-        self.assertIn("Your settings keep the nightly check off.", pc.go())
+        pc.daily_reply = ""
+        pc.go()
         self.assertIn("[y/N]", pc.daily_asked[0])
         self.assertFalse(path.exists())
         self.assertEqual(settings.read_bytes(), original)

@@ -707,8 +707,8 @@ def offer_room(home: str, ask: Callable[[str], str], run: Callable[..., Any], no
     return True
 
 
-def existing_schedule_update(content: bytes) -> bool:
-    """Recognize a schedule written by doctor, including one from a gone folder."""
+def existing_schedule(content: bytes) -> tuple[bool, str | None]:
+    """The update choice and settings file of a schedule doctor wrote, including one from a gone folder."""
     data = plistlib.loads(content)
     program = data.get("ProgramArguments") if isinstance(data, dict) else None
     if isinstance(program, list) and len(program) in {6, 8} and all(isinstance(arg, str) for arg in program):
@@ -719,7 +719,7 @@ def existing_schedule_update(content: bytes) -> bool:
                 and (settings is None or os.path.isabs(settings))
                 and any(content == drift.schedule_contents(python, script, settings, update=update, legacy=legacy)
                         for legacy in (False, True))):
-            return update
+            return update, settings
     raise ValueError("Unrecognized nightly check schedule")
 
 
@@ -731,17 +731,14 @@ def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any
         enabled = yes(DAILY_QUESTION, ask, not opted_out and (present or not notes.get("daily_check_offered")))
         notes["daily_check_offered"] = True
         save_record(home, notes)
-        if enabled and opted_out:
-            print("Your settings keep the nightly check off.")
-            return True
         try:
             original = onboard._bytes(path)
-            update = existing_schedule_update(original) if original is not None else False
+            update, settings = existing_schedule(original) if original is not None else (False, None)
         except (IsADirectoryError, ValueError, plistlib.InvalidFileException, ExpatError, OverflowError, TypeError):
             print("The nightly check schedule was left alone because it was edited.")
             return False
         if enabled:
-            drift.install_schedule(home=home, update=update)
+            drift.install_schedule(settings if settings and os.path.isfile(settings) else None, home=home, update=update)
         elif original is not None:
             drift.remove_schedule(home=home)
     except (Exception, KeyboardInterrupt):
