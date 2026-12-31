@@ -235,21 +235,24 @@ def write_candidate(path: str, proposed_overlay: dict[str, Any],
 
 
 def _overlay_from_effective(base: dict[str, Any],
-                            effective: dict[str, Any]) -> dict[str, Any]:
+                            effective: dict[str, Any],
+                            preserve: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return the deep-merge overlay that reproduces an effective config."""
     missing = [key for key in base if key not in effective]
     if missing:
         raise ValueError(
             "candidate cannot remove committed config keys: " + ", ".join(missing))
     overlay: dict[str, Any] = {}
+    preserve = preserve or {}
     for key, value in effective.items():
         if key not in base:
             overlay[key] = value
         elif isinstance(value, dict) and isinstance(base[key], dict):
-            child = _overlay_from_effective(base[key], value)
+            previous = preserve.get(key)
+            child = _overlay_from_effective(base[key], value, previous if isinstance(previous, dict) else None)
             if child:
                 overlay[key] = child
-        elif value != base[key]:
+        elif value != base[key] or key in preserve:
             overlay[key] = value
     return overlay
 
@@ -409,10 +412,10 @@ def validate_canary_evidence(results: dict[str, Any], *, peers: tuple[str, ...] 
         raise ValueError("canary counts disagree with the underlying evidence")
 
 
-def candidate_overlay(candidate: config.Config) -> dict[str, Any]:
+def candidate_overlay(candidate: config.Config, *, preserve: dict[str, Any] | None = None) -> dict[str, Any]:
     """The local settings that activating this candidate writes."""
     base = store.read_json(config.DEFAULT_CONFIG_PATH)
-    overlay = _overlay_from_effective(base, candidate.raw)
+    overlay = _overlay_from_effective(base, candidate.raw, preserve)
     if config.merge(base, overlay) != candidate.raw:
         raise ValueError("candidate cannot be represented by a local overlay")
     return overlay

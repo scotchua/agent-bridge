@@ -333,6 +333,10 @@ def saved_choices(home: str) -> str:
     if len(found) == 1:
         return found[0]
     if found:
+        notes = read_notes(guided)
+        if (notes.get("manual_answers_sha256") and os.path.isfile(manual)
+                and notes["manual_answers_sha256"] == store.sha256_file(manual)):
+            return guided
         raise ValueError("Agent Bridge was set up in two ways here. Run this again with --answers and one of these: "
                          + " or ".join(found))
     raise ValueError("Agent Bridge's setup notes were not found, so nothing was changed. If you saved your answers "
@@ -378,19 +382,27 @@ def refuse_unmentioned_gemini(answers: dict[str, Any], active: config.Config) ->
                          '"gemini": {"enabled": true} to keep it, or false to turn it off, then stage again')
 
 
+def gemini_off(settings: dict[str, Any]) -> dict[str, Any]:
+    """Turn off the connection and keep preferences that may be used again later."""
+    managed = {"executable", "allowed_versions", "follow_updates", "allowed_source_classifications"}
+    return {**{key: value for key, value in settings.items() if key not in managed}, "enabled": False}
+
+
 def stage(answers: dict[str, Any], candidate_path: str, root: str = config.REPO_ROOT,
-          *, home: str | None = None, follow_updates: bool = False) -> dict[str, Any]:
+          *, home: str | None = None, follow_updates: bool = False,
+          active: config.Config | None = None) -> dict[str, Any]:
     if answers["privacy"]["mode"] == "custom" and any(
             "synthetic" not in labels for labels in answers["privacy"]["peers"].values()):
         raise ValueError("custom privacy excluding synthetic cannot complete the required full canaries; change the explicit choice before staging")
     refuse_gemini_on_windows(answers)
-    active = config.load()
+    active = active if active is not None else config.load()
     refuse_unmentioned_gemini(answers, active)
     # A new isolated Codex home must exist before its CLI can report login.
     store.secure_mkdir(os.path.expanduser(str(active.peer("codex").get("codex_home", "~/.agent-bridge/codex-home"))))
     if answers.get("gemini") == {"enabled": False}:
-        # Turned off: back to the committed defaults, which have no program.
-        active.raw["peers"]["gemini"] = store.read_json(config.DEFAULT_CONFIG_PATH)["peers"]["gemini"]
+        # Back to the committed program defaults, with guided setup's other preferences intact.
+        defaults = store.read_json(config.DEFAULT_CONFIG_PATH)["peers"]["gemini"]
+        active.raw["peers"]["gemini"] = {**defaults, **(gemini_off(active.peer("gemini")) if follow_updates else {})}
     overlay = privacy_overlay(answers)
     overlay["peers"] = {**overlay.get("peers", {}),
                         **{peer: {**overlay.get("peers", {}).get(peer, {}), **_peer_pin(peer, active)}
@@ -924,7 +936,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
            delegation_results: str | None = None, earlier_sha: str | None = None, *,
            check_only: bool = False, accept_short: bool = False,
            earlier: Earlier | None = None,
-           operator_settings_before: bytes | None | Literal[False] = False) -> None:
+           operator_settings_before: bytes | None | Literal[False] = False,
+           preserve_settings: dict[str, Any] | None = None) -> None:
     """``earlier`` says how the bridge was started before: entries that still say so are ours to update.
 
     ``operator_settings_before`` is what that file held when the person
@@ -1177,7 +1190,7 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
         return
     # From the candidate checked above, never read again: another setup may
     # have replaced the file since.
-    active_bytes = settings_bytes(setup_cmd.candidate_overlay(candidate))
+    active_bytes = settings_bytes(setup_cmd.candidate_overlay(candidate, preserve=preserve_settings))
     if originals[active_path] != active_bytes:
         updates[active_path] = active_bytes
     # The privacy choices go in before anything that can start the bridge, so
@@ -1346,12 +1359,13 @@ def apply(answers: dict[str, Any], candidate_path: str, results_path: str, root:
           home: str | None = None, desktop_path: str | None = None,
           delegation_results: str | None = None, earlier_sha: str | None = None, *,
           accept_short: bool = False, earlier: Earlier | None = None,
-          operator_settings_before: bytes | None | Literal[False] = False) -> None:
+          operator_settings_before: bytes | None | Literal[False] = False,
+          preserve_settings: dict[str, Any] | None = None) -> None:
     lock = os.path.join(home or os.path.expanduser("~"), ".agent-bridge", "onboarding", "install.lock")
     with store.file_lock(lock):
         _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results,
                earlier_sha, accept_short=accept_short, earlier=earlier,
-               operator_settings_before=operator_settings_before)
+               operator_settings_before=operator_settings_before, preserve_settings=preserve_settings)
 
 
 def check_apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,
@@ -1382,6 +1396,8 @@ def _remove_toml_registration(path: str, name: str, command: dict[str, Any],
     if not text or begin not in text or text.count(begin) != 1 or text.count(end) != 1:
         return None
     before, rest = text.split(begin, 1)
+    if end not in rest:
+        return None
     managed, after = rest.split(end, 1)
     # A changed managed block may now be deliberately owned by the user.
     if (begin + managed + end).replace("\r\n", "\n").strip() != _toml_block(name, command).strip():
