@@ -10,6 +10,7 @@ import json
 import os
 import plistlib
 import stat
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1867,13 +1868,19 @@ class IsolatedDriftTests(unittest.TestCase):
                 drift.main(["--scheduled", "--requalify-only", "--quiet", "--config", str(self.config)])
             return notify.call_args_list
 
-        drift._write_baseline(str(self.home), seen(False, "needs_review"))
-        self.assertEqual(nightly(seen(False, "needs_review")), [])
-        self.assertEqual(nightly(seen(True, "recorded")), [])
-        self.assertEqual(len(nightly(seen(False, "needs_review"))), 1)
-        needs = " ".join(drift.store.read_json(drift.paths(str(self.home))["attention"])["needs_you"])
-        self.assertIn("capacity_db is missing", needs)
-        self.assertIn("not trusted", needs)
+        # Someone can turn background work on long after the baseline was made.
+        before = seen(False, "needs_review")
+        before.update(paths={}, hooks={"claude": before["hooks"]["claude"], "codex": {}})
+        for baseline in (seen(False, "needs_review"), before):
+            shutil.rmtree(drift.paths(str(self.home))["root"], ignore_errors=True)
+            with self.subTest(paths=baseline["paths"]):
+                drift._write_baseline(str(self.home), baseline)
+                self.assertEqual(nightly(seen(False, "needs_review")), [])
+                self.assertEqual(nightly(seen(True, "recorded")), [])
+                self.assertEqual(len(nightly(seen(False, "needs_review"))), 1)
+                needs = " ".join(drift.store.read_json(drift.paths(str(self.home))["attention"])["needs_you"])
+                self.assertIn("capacity_db is missing", needs)
+                self.assertIn("not trusted", needs)
 
     def test_scheduled_baseline_uses_only_free_checks(self) -> None:
         current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")

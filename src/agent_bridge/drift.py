@@ -570,7 +570,7 @@ def _now_in_place(current: dict[str, Any], baseline: dict[str, Any] | None) -> d
     trusted = (hook.get("trust") == "recorded" and hook.get("present") and hook.get("launcher_exists")
                and baseline.get("hooks", {}).get("codex", {}).get("trust") != "recorded")
     return {"paths": {name: state for name, state in current["paths"].items() if name in _MADE_WHEN_NEEDED
-                      and state["exists"] and paths_before.get(name) == {**state, "exists": False}},
+                      and state["exists"] and paths_before.get(name) != state},
             "hooks": {"codex": hook} if trusted else {}}
 
 

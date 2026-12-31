@@ -432,6 +432,18 @@ class BackgroundTests(unittest.TestCase):
             self.assertIn("Done.", shown)
             self.assertNotIn("stop", self.events)
 
+    def test_a_service_that_cannot_be_unloaded_keeps_running(self):
+        self.pc.go()
+        self.pc.background_reply = ""
+        real = self.launchctl
+        refused = lambda args: mock.Mock(returncode=5, stderr=b"") if args[0] == "bootout" else real(args)
+        with mock.patch.object(delegation, "_launchctl", side_effect=refused), \
+                mock.patch.object(easy_setup.time, "sleep") as sleep:
+            shown = self.pc.go()
+        self.assertIn("Restart this Mac to finish the update.", shown)
+        self.assertIn("Done.", shown)
+        sleep.assert_not_called()
+
     def test_a_failed_first_check_does_not_stop_setup(self):
         drift.scheduled_baseline.side_effect = TypeError
         self.assertIn("Done.", self.pc.go())

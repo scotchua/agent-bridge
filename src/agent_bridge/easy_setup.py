@@ -358,20 +358,23 @@ def start_background(home: str) -> dict[str, Any]:
     try:
         with store.file_lock(os.path.join(queue, ".execution-restart.lock"), timeout=10):  # No job starts meanwhile.
             idle = restart_worker._running_jobs(queue) == 0
-            if idle:
-                delegation.deactivate_launch_agent(plist, apply=True)
+            stopped = idle and delegation.deactivate_launch_agent(plist, apply=True).get("status") in {
+                "deactivated", "already_inactive"}
     except OSError:
         idle = False
     if not idle:
         print("\nA background job may still be running, so the background service wasn't updated. "
               "Run setup again when that job has finished.")
         return started
-    for _ in range(50):
+    if not stopped:  # It still runs, and a restart of the Mac loads its new file.
+        print("\nThe background service couldn't be updated. Restart this Mac to finish the update.")
+        return started
+    deadline = time.monotonic() + 10
+    while True:
         started = delegation.activate_launch_agent(plist, apply=True)
-        if started.get("status") == "activated":
-            return started
+        if started.get("status") == "activated" or time.monotonic() >= deadline:
+            return started if started.get("status") == "activated" else {"status": "activation_failed"}
         time.sleep(0.2)
-    return {"status": "activation_failed"}
 
 
 def stop_background(home: str, answers: dict[str, Any]) -> None:
