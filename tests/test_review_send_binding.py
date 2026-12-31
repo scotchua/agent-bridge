@@ -90,10 +90,11 @@ class ReviewSendTests(unittest.TestCase):
         if argv[1:3] == ["login", "status"]:
             out = b"Logged in using ChatGPT\n"
         if input_bytes is not None:
-            if "--output-last-message" in argv:
-                Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(FINDINGS))
             out = json.dumps({"event": "result",
                               "result": {"status": "SUCCESS", "structured_output": FINDINGS}}).encode() + b"\n"
+            if "--output-last-message" in argv:
+                Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(FINDINGS))
+                out = b'{"type":"turn.completed","usage":{}}\n'
         return subprocess.CompletedProcess(argv, 0, out, b"")
 
     def invoke(self, provider, base, head, *, classification="client_derived", brief=b"Review the fixture.\n"):
@@ -370,6 +371,19 @@ class ReviewSendTests(unittest.TestCase):
         self.assertEqual(self.invoke("codex", base, head)[0], 0)
         with self.assertRaises(review_approval.ApprovalError):
             review_approval.refused_review(self.root / "queue", "../x")
+        # A run on an earlier model that was full doesn't hide the refused one.
+        for name, status, found in (("review-full", "failed", True), ("review-again", "refused", False)):
+            (folder.parent / name).mkdir()
+            (folder.parent / name / "receipt.json").write_text(
+                json.dumps({**receipt, "status": status}), encoding="utf-8")
+            if found:
+                self.assertEqual(review_approval.refused_review(self.root / "queue", job_id), receipt)
+            else:
+                with self.assertRaises(review_approval.ApprovalError):
+                    review_approval.refused_review(self.root / "queue", job_id)
+        for name in ("review-full", "review-again"):
+            (folder.parent / name / "receipt.json").unlink()
+            (folder.parent / name).rmdir()
         self.assertNotIn("\x1b", review_approval.describe({**receipt, "repo": "\x1b[2J"}))
         self.assertNotIn(VALUES["ssn"], review_approval.describe({**receipt, "repo": VALUES["ssn"]}))
         # A file named like the brief is still shown as a file.

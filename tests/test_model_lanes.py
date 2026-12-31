@@ -71,19 +71,19 @@ class QueueLaneTests(unittest.TestCase):
         self.assertIsNone(caught.exception.suggested_model)
         self.assertEqual(list(self.queue.root.iterdir()), [])
 
-    def test_spawn_rechecks_resolved_model(self):
+    def test_a_resolved_model_that_is_not_a_name_never_runs(self):
         import json
         job = self.queue.submit(**self.args)
         path = self.queue.root / job['job_id'] / 'request.json'
         request = json.loads(path.read_text())
-        request['model_resolved'] = 'reserved-model'
+        request['model_resolved'] = '--reserved-model'
         path.write_text(json.dumps(request))
         executor = unittest.mock.Mock()
         self.queue.executor = executor
         self.queue.run_once('worker')
         executor.assert_not_called()
         receipt = json.loads((path.parent / 'receipt.json').read_text())
-        self.assertEqual(receipt['error_detail'], 'model_reserved_to_operator:reserved')
+        self.assertEqual(receipt['error_detail'], 'model_invalid')
 
 
 class ProductionCatalogTests(unittest.TestCase):

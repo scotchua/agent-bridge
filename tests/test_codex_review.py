@@ -288,6 +288,7 @@ while [ \"$#\" -gt 0 ]; do
   shift
 done
 printf '%s' '{\"verdict\":\"approve\",\"findings\":[]}' > \"$out\"
+echo '{"type":"turn.completed","usage":{}}'
 """, encoding="utf-8")
         fake.chmod(0o700)
         admission = codex_review.codex_promotion.Admission("no_record", fake)
@@ -297,6 +298,60 @@ printf '%s' '{\"verdict\":\"approve\",\"findings\":[]}' > \"$out\"
                 author_provider="claude", codex_bin=fake, task_root=Path(self.temp.name) / "jobs",
                 codex_home=Path(self.temp.name) / "home")
         self.assertEqual(result["status"], "complete")
+
+    def run_with_events(self, events: list[dict], code: int = 0) -> dict:
+        """A full review where Codex prints these events, writes its answer and exits."""
+        brief = Path(self.temp.name) / "brief.md"; brief.write_text("review")
+        printed = Path(self.temp.name) / "events.jsonl"
+        printed.write_text("".join(json.dumps(event) + "\n" for event in events))
+        fake = Path(self.temp.name) / "codex"
+        fake.write_text(f"""#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'codex-cli fake'; exit 0; fi
+if [ "$1" = "login" ]; then echo 'Logged in using ChatGPT'; exit 0; fi
+out=''
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--output-last-message" ]; then shift; out="$1"; fi
+  shift
+done
+printf '%s' '{{"verdict":"approve","findings":[]}}' > "$out"
+cat '{printed}'
+exit {code}
+""", encoding="utf-8")
+        fake.chmod(0o700)
+        admission = codex_review.codex_promotion.Admission("no_record", fake)
+        with mock.patch.object(codex_review.codex_promotion, "admit", return_value=nullcontext(admission)):
+            return codex_review.run_review(
+                brief=brief, repo=self.repo, base=self.base, classification="synthetic",
+                author_provider="claude", codex_bin=fake, task_root=Path(self.temp.name) / "jobs",
+                codex_home=Path(self.temp.name) / "home")
+
+    BUSY = "Selected model is at capacity. Please try a different model."
+    STARTED = [{"type": "thread.started", "thread_id": "01a2c73a-0adf-7293-b840-4aa9bba3157b"},
+               {"type": "turn.started"},
+               {"type": "error", "message": f"Reconnecting... 1/5 ({BUSY})"}]
+
+    def test_a_review_finished_after_reconnecting_is_kept(self) -> None:
+        result = self.run_with_events([*self.STARTED, {"type": "turn.completed", "usage": {}}])
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["validated_findings"]["verdict"], "approve")
+        self.assertEqual(result["response_metadata"]["error_event_count"], 1)
+
+    def test_a_review_that_did_not_finish_is_never_kept(self) -> None:
+        failed = {"type": "turn.failed", "error": {"message": self.BUSY}}
+        done = {"type": "turn.completed", "usage": {}}
+        for events, code in (([*self.STARTED, {"type": "error", "message": self.BUSY}, failed], 1),
+                             ([*self.STARTED, failed], 0), ([*self.STARTED, done, failed], 0),
+                             (self.STARTED, 0), ([*self.STARTED, done], 1)):
+            with self.subTest(events=[event["type"] for event in events], code=code), \
+                    self.assertRaisesRegex(codex_review.TaskError, "Codex review failed: .*at capacity"):
+                self.run_with_events(events, code)
+
+    def test_a_review_whose_last_turn_never_finished_is_never_kept(self) -> None:
+        begun, done = {"type": "turn.started"}, {"type": "turn.completed", "usage": {}}
+        for events in ([], self.STARTED[:2], [begun, done, begun]):
+            with self.subTest(events=[event["type"] for event in events]), \
+                    self.assertRaisesRegex(codex_review.TaskError, "Codex review failed"):
+                self.run_with_events(events)
 
     def test_trailer_author_uses_provider_display_name_and_ignores_humans(self) -> None:
         trailer_base = self.head
@@ -340,6 +395,7 @@ while [ \"$#\" -gt 0 ]; do
   shift
 done
 printf '%s' '{\"verdict\":\"approve\",\"findings\":[]}' > \"$out\"
+echo '{"type":"turn.completed","usage":{}}'
 exit 0
 """, encoding="utf-8")
         fake.chmod(0o700)

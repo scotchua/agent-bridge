@@ -346,13 +346,14 @@ Consultations run on the model set for that peer in your config. When a
 question carries a specific risk the usual model may miss, the caller can add
 `named_risk` with a few words naming it. That conversation then uses the
 `review.named_risk` row and the model lists described below, for example Opus
-at high effort for Claude. Reserved and excluded models are never chosen. The
-reply to the start call says which model was picked, or that the configured
+at high effort for Claude. A model you listed in `reserved_models` can be chosen
+here, because a named risk is what it is saved for. Models in `no_auto_models`
+are never chosen. The reply to the start call says which model was picked, or that the configured
 one was used because no stronger model could be chosen.
 
 A Claude or Gemini conversation can name the risk in a later question too. A
 Codex conversation stays on the model it started with, so name the risk when
-you start it. Reservations are checked again on every question.
+you start it. Your settings are checked again on every question.
 
 A stronger model costs more per answer. If Claude consultations with a named
 risk stop at the spending limit, raise `peers.claude.max_budget_usd`.

@@ -28,7 +28,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Collection, Iterator, Mapping
 
 _LOG = logging.getLogger(__name__)
 _GEMINI_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -88,6 +88,9 @@ _SELECTION_FIELDS = ("model_selection", "work_profile", "tier", "step_down_reaso
 DEFAULT_VERIFY_TIMEOUT_SECONDS = 300
 DEFAULT_CLEANUP_TIMEOUT_SECONDS = 60
 DEFAULT_JOB_OVERHEAD_SECONDS = 300
+#: How each provider says the model itself has no room. A used-up allowance is not this.
+MODEL_FULL = re.compile(r"Selected model is at capacity|UNAVAILABLE \(code 503\)|\b529\b.*overloaded|overloaded.*\b529\b",
+                        re.IGNORECASE)
 #: Written in a request only when given.
 OPTIONAL_IDENTITY = ("resume_session_id", "parent_job_id", "target_branch", "exception_id")
 #: What automatic selection decides. Two requests that both leave the choice to
@@ -216,6 +219,15 @@ def _read_steps(job_dir: Path) -> list[dict[str, Any]] | None:
 
 HARNESS_PROCESS_FILENAME = "harness.process.json"
 ORPHAN_REAP_GRACE_SECONDS = 2.0
+
+
+def _send_began(job_dir: Path, steps: list[dict[str, Any]] | None, attempt: Any) -> bool:
+    """Whether this run reached a provider. An earlier run that ended says nothing about this one."""
+    begun = [step.get("step_id") for step in steps or ()
+             if step.get("step") == STEP_PROVIDER_SPAWNED and step.get("phase") == "begin"]
+    if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0:
+        return bool(begun)  # The run can't be told apart, so assume it did.
+    return _step_id(job_dir.name, STEP_PROVIDER_SPAWNED, attempt) in begun
 
 
 def _record_harness_process(job_dir: Path, pid: int) -> bool:
@@ -1446,12 +1458,10 @@ class ExecutionQueue:
         receipt_path = directory / "receipt.json"
         steps = _read_steps(directory)
         last_step = steps[-1].get("step") if steps else None
-        spawn_began = self._has_process_record(directory) or any(
-            r.get("step") == STEP_PROVIDER_SPAWNED and r.get("phase") == "begin"
-            for r in steps or ())
         resumes = receipt.get("resume_count", 0)
+        spawn_began = self._has_process_record(directory) or _send_began(directory, steps, resumes)
         if (spawn_began or steps is None or not isinstance(resumes, int) or isinstance(resumes, bool)
-                or resumes < 0 or resumes >= MAX_RESUMES):
+                or resumes < 0 or resumes - len(receipt.get("full_models", ())) >= MAX_RESUMES):
             if last_step is not None:
                 receipt["last_step"] = last_step
             if spawn_began:
@@ -1493,42 +1503,80 @@ class ExecutionQueue:
             raise ExecutionAdmissionError(f"{label}_invalid")
         return value
 
-    def _refuse_reserved_model(self, model: Any) -> None:
-        """Refuse a model the operator has reserved, or pass.
-
-        Called twice per job on purpose, at admission and again immediately
-        before the harness is spawned, because the two calls defend against
-        different things. Admission is where a caller gets a useful answer.
-        The spawn is where the reservation actually has to hold: ``run_once``
-        reads ``request.json`` back off disk, and between the two moments the
-        operator may have added a reservation that the queued job predates,
-        or something may have written a job directory directly -- the queue
-        root is JSON files, not an authenticated store. The same reasoning
-        already produced ``brief_changed_after_admission`` one line above the
-        second call; this is that check's twin for the model.
-
-        Hence the shape validation, which ``submit`` has already done by the
-        time it calls this. At spawn the value came from a file, so it is not
-        known to be a string at all, and a reservation that a non-string slips
-        past is not one.
-
-        A matcher that raises refuses. It reads the operator's policy, and
-        every reason that read can fail -- absent mount, wrong state_root,
-        malformed file, a defect in the matcher itself -- is a reason to
-        refuse rather than to admit, which is why the catch is broad and the
-        cause is chained rather than discarded.
-        """
-        if not isinstance(model, str) or not model:
-            raise ExecutionAdmissionError("model_invalid")
-        reserved = self._reservation(model)
-        if reserved is not None:
-            raise ExecutionAdmissionError(f"model_reserved_to_operator:{reserved}")
-
     def _reservation(self, model: str) -> str | None:
+        """Whether automatic choice should save this model. An unreadable policy refuses."""
         try:
             return self._model_reserved(model)
         except Exception as exc:  # noqa: BLE001  any failure is a refusal
             raise ExecutionAdmissionError("reservation_policy_check_failed") from exc
+
+    def _automatic_choice(self, provider: str, profile: Mapping[str, str], effort: str,
+                          selection: Mapping[str, Any], catalog: Any, skip: Collection[str],
+                          reserved_models: tuple[str, ...] = ()) -> tuple[str, str, str | None]:
+        try:
+            excluded, _ = model_resolver.load_resolver_settings(home=self._resolver_home)
+        except (OSError, ValueError) as exc:
+            raise ExecutionAdmissionError("auto_model_unavailable") from exc
+
+        def reserved(slug: str) -> str | None:
+            if profile["difficulty"] == "named_risk":
+                return None  # What a reserved model is saved for.
+            return autoroute.reserved_model_match(slug, reserved_models) or self._reservation(slug)
+
+        key = f"{profile['kind']}.{profile['difficulty']}"
+        choice = model_resolver.auto_model(
+            provider, selection["table"][key][0], effort, selection["candidates"][provider], catalog=catalog,
+            excluded=excluded.union(skip), reserved=reserved,
+            profile_candidates=selection.get("profile_candidates", {}).get(provider, {}).get(key),
+            floor="standard" if profile["kind"] == "design" or profile["difficulty"] == "named_risk" else "light")
+        if choice is None:
+            raise ExecutionAdmissionError("auto_model_unavailable")
+        return choice
+
+    def _move_to_another_model(self, directory: Path, request: dict[str, Any], receipt: dict[str, Any],
+                               outcome: Mapping[str, Any]) -> bool:
+        """Put a job back in line on another model when its own had no room.
+
+        Only when the bridge chose the model. A caller's own choice is never replaced.
+        """
+        moved = receipt.get("full_models", [])
+        if (outcome_is_success(outcome) or not MODEL_FULL.search(str(outcome.get("error_detail") or ""))
+                or request.get("model_selection") != "auto" or request.get("resume_session_id")
+                or len(moved) >= MAX_RESUMES):
+            return False
+        provider, full, runs = request["provider"], [*moved, request["model"]], receipt.get("resume_count", 0)
+        try:
+            remembered = model_rejection_memory.active(self._resolver_state_root, provider, self.clock())
+            catalog = _without_models(self._model_catalog(provider) if self._model_catalog else None,
+                                      remembered.union(full))
+            model, tier, _ = self._automatic_choice(
+                provider, request["work_profile"], request["effort"], bridge_config.load().dispatch_selection,
+                catalog, remembered.union(full))
+        except Exception:  # noqa: BLE001  no other model: the job fails as it would have
+            return False
+        change = {"model": model, "model_resolved": model, "tier": tier,
+                  "step_down_reason": f"{', '.join(full)} had no room"}
+        with self._lock, store.file_lock(self._receipt_lock_path):
+            # Request first: if this stops part way, the job is held, never run twice.
+            _atomic_json(directory / "request.json", {**_read_json(directory / "request.json"), **change})
+            for name in ("harness.stdout", "harness.stderr"):
+                # Kept under another name. The next run must create its own.
+                if (directory / name).exists():
+                    os.replace(directory / name, directory / f"{name}.{runs + 1}")
+            (directory / "claim.lock").unlink()
+            for key in ("worker_id", "started_at", "harness"):
+                receipt.pop(key, None)
+            receipt.update(change, state="queued", full_models=full, resume_count=runs + 1,
+                           resume_reason="model_had_no_room")
+            _atomic_json(directory / "receipt.json", receipt)
+        return True
+
+    def _suggestable(self, model: str | None) -> str | None:
+        """A reserved model is never suggested as an ordinary replacement."""
+        try:
+            return model if model and self._reservation(model) is None else None
+        except ExecutionAdmissionError:
+            return None
 
     @staticmethod
     def _idempotency_index_key(caller: str, key: str) -> str:
@@ -1886,16 +1934,8 @@ class ExecutionQueue:
         if kind == "review":
             head = self._clean_text(head, "head")
         model = self._clean_text(model, "model")
-        # Models the operator keeps for themselves, refused where the job is
-        # created rather than only where it is requested. The MCP handler
-        # checks this too and is the better place to be told about it -- it
-        # can name the reservation in an error the agent reads -- but it is
-        # one caller of this method, and a rule that holds only at one caller
-        # is a convention. Checked again at spawn: see run_once.
         if model.startswith("-"):
             raise ExecutionAdmissionError("model_invalid")
-        if model != "auto":
-            self._refuse_reserved_model(model)
         effort = self._clean_text(effort, "effort")
         profile = _work_profile(kind, work_profile)
         profile_key = f"{profile['kind']}.{profile['difficulty']}"
@@ -1942,25 +1982,10 @@ class ExecutionQueue:
             requested = model
             step_down_reason = None
             if model == "auto":
-                try:
-                    excluded, _ = model_resolver.load_resolver_settings(home=self._resolver_home)
-                except (OSError, ValueError) as exc:
-                    raise ExecutionAdmissionError("auto_model_unavailable") from exc
-
-                def reserved(slug: str) -> str | None:
-                    return autoroute.reserved_model_match(slug, reserved_models) or self._reservation(slug)
-
-                choice = model_resolver.auto_model(
-                    provider, tier, effort, selection["candidates"][provider], catalog=filtered,
-                    excluded=excluded.union(remembered), reserved=reserved,
-                    profile_candidates=selection.get("profile_candidates", {}).get(provider, {}).get(profile_key),
-                    floor="standard" if profile["kind"] == "design" or profile["difficulty"] == "named_risk" else "light")
-                if choice is None:
-                    raise ExecutionAdmissionError("auto_model_unavailable")
-                model, tier, step_down_reason = choice
+                model, tier, step_down_reason = self._automatic_choice(
+                    provider, profile, effort, selection, filtered, remembered, reserved_models)
                 if provider == "gemini" and effort == "default":
                     effort = model_resolver.dispatch_effort(provider, model, effort)
-                self._refuse_reserved_model(model)
             else:
                 tier = None
             listed = isinstance(rows, list) and any(isinstance(row, dict) and row.get("slug") == model for row in rows)
@@ -1968,12 +1993,7 @@ class ExecutionQueue:
                 provider, model, effort, catalog=filtered, home=self._resolver_home,
                 state_root=self._resolver_state_root)
             if outcome.action != "requested" or (model in remembered and (catalog is None or listed)):
-                suggestion = outcome.model if outcome.action != "requested" else None
-                if suggestion:
-                    try:
-                        self._refuse_reserved_model(suggestion)
-                    except ExecutionAdmissionError:
-                        suggestion = None
+                suggestion = self._suggestable(outcome.model if outcome.action != "requested" else None)
                 raise ExecutionAdmissionError("model_unavailable", suggested_model=suggestion)
         # A job may come with a stage from the ledger, or with none at all.
         if any(value is not None for value in (item_id, stage, owner_id, stage_revision, stage_assignment)):
@@ -2661,13 +2681,9 @@ class ExecutionQueue:
             if not suggestion and provider == "claude":
                 match = re.match(r"^claude-(opus|sonnet|haiku)-.+$", model)
                 suggestion = match.group(1) if match else None
+            suggestion = self._suggestable(suggestion)
             if suggestion:
-                try:
-                    self._refuse_reserved_model(suggestion)
-                except ExecutionAdmissionError:
-                    pass
-                else:
-                    answer["suggested_model"] = suggestion
+                answer["suggested_model"] = suggestion
         return answer
 
     def _jobs(self) -> Iterator[tuple[Path, dict[str, Any]]]:
@@ -2928,14 +2944,10 @@ class ExecutionQueue:
                 reasons = job_source.verify_job_source(selected, manifest)
                 if reasons:
                     raise ExecutionAdmissionError(f"job_source_integrity:{reasons[0]}")
-            # The authoritative one. Admission checked the caller's argument;
-            # this checks the value that is about to become ``--model`` on the
-            # harness command line, read back from a file that a queued job
-            # predating the reservation, or anything able to write the queue
-            # root, could have supplied. A cross-provider review found this
-            # gap: the worker was handed the matcher and never called it.
-            self._refuse_reserved_model(request.get("model"))
-            self._refuse_reserved_model(request.get("model_resolved", request.get("model")))
+            # Read back from a file, so not known to be a model name at all.
+            for model in (request.get("model"), request.get("model_resolved", request.get("model"))):
+                if not isinstance(model, str) or not model or model.startswith("-"):
+                    raise ExecutionAdmissionError("model_invalid")
             if request.get("stage_assignment") is None:
                 # Before the conversation check, which can put the job back in line.
                 self._require_live_stage_binding(request, launch=self._has_no_stage(request))
@@ -2989,6 +3001,8 @@ class ExecutionQueue:
             if "rulebook" in outcome:
                 outcome = dict(outcome)
                 receipt["rulebook"] = outcome.pop("rulebook")
+            if self._move_to_another_model(selected, request, receipt, outcome):
+                return self.status(selected.name)
             receipt.update(
                 state="complete" if outcome_is_success(outcome) else "failed",
                 harness=outcome, finished_at=self.clock())
@@ -3023,9 +3037,8 @@ class ExecutionQueue:
                 # The same unreadable policy file, met by an earlier check.
                 reason = "project_policy_unavailable"
             if (not claim.launch_started and isinstance(exc, ExecutionAdmissionError)
-                    and reason in WAIT_AT_LAUNCH and not any(
-                        step.get("step") == STEP_PROVIDER_SPAWNED and step.get("phase") == "begin"
-                        for step in _read_steps(selected) or ())):
+                    and reason in WAIT_AT_LAUNCH
+                    and not _send_began(selected, _read_steps(selected), attempt)):
                 with self._lock, store.file_lock(self._receipt_lock_path):
                     (selected / "claim.lock").unlink()
                     receipt.pop("worker_id", None)

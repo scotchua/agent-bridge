@@ -1,6 +1,7 @@
 """Subscription selection with offline catalogs and a durable execution queue."""
 import json
 import os
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from test_execution_dispatcher import FakeExecutor
 from test_gemini_execution import _git, _init_repo
 from agent_bridge import config, drift, model_resolver, operator_settings
 from agent_bridge.execution import codex_review
-from agent_bridge.orchestration import autoroute, mcp
+from agent_bridge.orchestration import autoroute, execution_queue, mcp
 from agent_bridge.orchestration.execution_queue import ExecutionQueue, reserve_nothing
 import building_host  # noqa: E402
 
@@ -153,6 +154,40 @@ class SelectionTests(unittest.TestCase):
                         profile_candidates=selection["profile_candidates"]["codex"].get(key))
                     self.assertEqual(held[0], "gpt-6.2-sol" if "astra" in expected else expected)
 
+    def test_a_reserved_model_is_used_only_when_the_usual_one_is_not_available(self):
+        selection = config.build_effective().dispatch_selection
+        levels = ["low", "medium", "high"]
+        def pick(provider, key, *slugs, excluded=()):
+            tier, effort = selection["table"][key]
+            models = None if provider == "claude" else catalog(**{slug: levels for slug in slugs})
+            choice = model_resolver.auto_model(
+                provider, tier, effort, selection["candidates"][provider], catalog=models, excluded=excluded,
+                reserved=lambda slug: "saved" if "astra" in slug or slug == "opus" else None,
+                profile_candidates=selection["profile_candidates"].get(provider, {}).get(key),
+                floor="standard" if key.startswith("design") else "light")
+            return choice and choice[:2]
+        everything = ("gpt-7-astra", "gpt-7-sol", "gpt-7-luna")
+        for key, slugs, expected in (
+                ("review.hard", everything, ("gpt-7-sol", "standard")),
+                ("review.hard", ("gpt-7-astra", "gpt-7-luna"), ("gpt-7-astra", "top")),
+                ("review.hard", ("gpt-7-luna",), ("gpt-7-luna", "light")),
+                ("lookup.routine", everything, ("gpt-7-luna", "light")),
+                ("lookup.routine", ("gpt-7-astra", "gpt-7-sol"), ("gpt-7-sol", "standard")),
+                ("visual.hard", ("gpt-7-astra", "gpt-7-luna"), ("gpt-7-astra", "top")),
+                ("design.hard", everything, ("gpt-7-sol", "standard")),
+                ("design.hard", ("gpt-7-astra", "gpt-7-luna"), ("gpt-7-astra", "top"))):
+            with self.subTest(key=key, slugs=slugs):
+                self.assertEqual(pick("codex", key, *slugs), expected)
+        self.assertEqual(pick("claude", "review.hard"), ("sonnet", "standard"))
+        self.assertEqual(pick("claude", "review.hard", excluded={"sonnet"}), ("opus", "top"))
+        self.assertIsNone(pick("codex", "review.hard", "gpt-7-astra", excluded={"gpt-7-astra"}))
+
+    def test_gemini_goes_up_a_tier_when_its_row_names_no_stronger_one(self):
+        models = catalog(**{"gemini-4-neon-medium": ["medium"]})
+        (model, tier, reason), _ = self.select_profile("gemini", models, "review", "routine")
+        self.assertEqual((model, tier), ("gemini-4-neon-medium", "top"))
+        self.assertIn("no eligible model in standard", reason)
+
     def test_codex_visual_work_can_fall_back_to_the_light_tier(self):
         models = catalog(**{"gpt-6-luna": ["low", "medium", "high"]})
         for difficulty in ("routine", "hard"):
@@ -177,10 +212,10 @@ class SelectionTests(unittest.TestCase):
                                                      selection=loaded),
                                  (("gemini-4-neon-medium", "standard", None), "medium"))
 
-    def select(self, provider, models, *, tier="standard", effort="medium", reserved=(), excluded=()):
+    def select(self, provider, models, *, tier="standard", effort="medium", reserved=(), excluded=(), floor="light"):
         choices = config.build_effective().dispatch_selection["candidates"][provider]
         return model_resolver.auto_model(
-            provider, tier, effort, choices, catalog=models, excluded=excluded,
+            provider, tier, effort, choices, catalog=models, excluded=excluded, floor=floor,
             reserved=lambda slug: autoroute.reserved_model_match(slug, reserved))
 
     def test_claude_alias_and_reservation(self):
@@ -188,6 +223,18 @@ class SelectionTests(unittest.TestCase):
         choice = self.select("claude", None, tier="top", reserved=("opus",), excluded=("SONNET",))
         self.assertEqual(choice[:2], ("haiku", "light"))
         self.assertIn("top, standard", choice[2])
+
+    def test_a_reserved_model_is_the_last_choice_in_any_tier_down_to_the_floor(self):
+        light = catalog(**{"gpt-7-luna": ["medium"]})
+        self.assertEqual(self.select("codex", light, reserved=("luna",))[:2], ("gpt-7-luna", "light"))
+        both = catalog(**{"gpt-7-luna": ["medium"], "gpt-7-sol": ["medium"]})
+        self.assertEqual(self.select("codex", both, reserved=("sol",))[:2], ("gpt-7-luna", "light"))
+        self.assertIsNone(self.select("codex", light, reserved=("luna",), floor="standard"))
+
+    def test_a_row_below_the_floor_starts_at_the_floor(self):
+        self.assertEqual(self.select("claude", None, tier="light", floor="standard")[:2], ("sonnet", "standard"))
+        self.assertEqual(self.select("claude", None, tier="light", floor="standard", excluded=("sonnet",))[:2],
+                         ("opus", "top"))
 
     def test_codex_requires_catalog_and_effort(self):
         for models in (None, {}, catalog(), catalog(**{"gpt-5": ["low"]})):
@@ -323,8 +370,8 @@ class DispatchTests(unittest.TestCase):
         for kind, difficulty, effort, missing, family, tier in (
                 ("lookup", "hard", "low", ("helium",), "hydrogen", "light"),
                 ("production", "routine", "medium", ("helium",), "hydrogen", "standard"),
-                ("review", "hard", "high", ("neon",), "helium", "light"),
-                ("visual", "hard", "medium", ("neon", "helium"), "hydrogen", "light"),
+                ("review", "hard", "high", ("neon",), "carbon", "top"),
+                ("visual", "hard", "medium", ("neon",), "carbon", "top"),
                 ("design", "routine", "high", ("carbon",), "neon", "standard"),
                 ("lookup", "named_risk", "high", ("carbon",), "neon", "standard")):
             with self.subTest(kind=kind, difficulty=difficulty):
@@ -461,8 +508,136 @@ class DispatchTests(unittest.TestCase):
                          ("caller_pinned", "manual", "low"))
         self.assertEqual(self.dispatch(model="manual")["effort"], "medium")
         self.assertEqual(self.dispatch(effort="high")["model"], "gpt-5")
-        self.assertIn("model_reserved_to_operator", self.dispatch(model="held", effort="high")["error"])
         self.assertIn("model_unavailable", self.dispatch(model="absent", effort="low")["error"])
+
+    def test_a_reserved_model_is_saved_for_a_named_risk_a_full_model_or_a_request(self):
+        policy = json.loads(self.policy.read_text())
+        self.policy.write_text(json.dumps({**policy, "reserved_models": ["astra"]}))
+        levels = ["low", "medium", "high"]
+        self.models = catalog(**{"gpt-7-astra": levels, "gpt-7-sol": levels})
+        review = self.tools["review_dispatch"]["handler"]
+        for name, send in (("execution", lambda **more: self.dispatch(**more)),
+                           ("review", lambda **more: review({**self.args, "head": "HEAD", **more}))):
+            kind = {"execution": "production", "review": "review"}[name]
+            hard, risk = ({"kind": kind, "difficulty": level} for level in ("hard", "named_risk"))
+            with self.subTest(name):
+                self.assertEqual(send(work_profile=hard)["model"], "gpt-7-sol")
+                self.assertEqual(send(work_profile=risk)["model"], "gpt-7-astra")
+                named = send(model="gpt-7-astra", effort="high")
+                self.assertEqual((named["model"], named["model_selection"]), ("gpt-7-astra", "caller_pinned"))
+                with patch("agent_bridge.model_rejection_memory.active", return_value={"gpt-7-sol"}):
+                    self.assertEqual(send(work_profile=hard, effort="medium")["model"], "gpt-7-astra")
+
+    FULL = "Codex review failed: Selected model is at capacity. Please try a different model."
+
+    def run_with(self, *details):
+        """Run the waiting job; each detail is one run's failure, None is a success."""
+        answers = iter(details)
+
+        def executor(request, _folder):
+            self.ran.append((request["model"], request["effort"]))
+            detail = next(answers)
+            if detail is None:
+                return FakeExecutor()(request, _folder)
+            return {"returncode": 1, "harness_ok": False, "harness_status": "failed",
+                    "harness_verdict": "read_failure", "error": "TaskError", "error_detail": detail}
+        self.ran, self.queue.executor = [], executor
+        for _ in details:
+            self.queue.run_once("worker")
+
+    def test_a_job_moves_to_another_model_when_its_own_is_full(self):
+        levels = ["low", "medium", "high"]
+        self.models = catalog(**{"gpt-7-astra": levels, "gpt-7-sol": levels, "gpt-7-luna": levels})
+        self.queue._model_reserved = lambda slug: "astra" if "astra" in slug else None
+        for name, send in (("execution", self.dispatch),
+                           ("review", lambda **more: self.tools["review_dispatch"]["handler"](
+                               {**self.args, "head": "HEAD", "stage": "review", **more}))):
+            with self.subTest(name):
+                job = send(idempotency_key=name)["job_id"]
+                self.run_with(self.FULL, None)
+                self.assertEqual(self.ran, [("gpt-7-sol", "medium"), ("gpt-7-astra", "medium")])
+                done = self.queue.status(job)
+                self.assertEqual((done["state"], done["model"], done["tier"], done["step_down_reason"]),
+                                 ("complete", "gpt-7-astra", "top", "gpt-7-sol had no room"))
+                self.assertFalse(self.queue.result(job).get("error"))
+                # Asking again for the same work still finds the finished job.
+                self.assertEqual(send(idempotency_key=name)["job_id"], job)
+
+    @unittest.skipIf(os.name != "posix", "POSIX subprocess harness")
+    def test_a_moved_job_runs_as_a_real_program_and_keeps_both_outputs(self):
+        levels = ["low", "medium", "high"]
+        self.models = catalog(**{"gpt-7-astra": levels, "gpt-7-sol": levels})
+        harness = self.queue.root.parent / "harness.py"
+        harness.write_text(
+            "import json, sys\n"
+            "if 'gpt-7-sol' in sys.argv:\n"
+            f"    print(json.dumps({{'ok': False, 'status': 'failed', 'error': 'TaskError', 'error_detail': {self.FULL!r}}}))\n"
+            "    sys.exit(1)\n"
+            "print(json.dumps({'ok': True, 'status': 'complete'}))\n", encoding="utf-8")
+        self.queue.executor = execution_queue.SubprocessHarnessExecutor(execution_queue.Harnesses(
+            codex=harness, claude=harness, python=Path(sys.executable)))
+        job = self.dispatch()["job_id"]
+        self.assertEqual(self.queue.run_once("worker")["state"], "queued")
+        self.assertEqual(self.queue.run_once("worker")["state"], "complete")
+        folder = self.queue.root / job
+        self.assertIn("at capacity", (folder / "harness.stdout.1").read_text(encoding="utf-8"))
+        self.assertNotIn("at capacity", (folder / "harness.stdout").read_text(encoding="utf-8"))
+
+    def test_a_moved_job_stopped_before_it_was_sent_goes_back_in_line(self):
+        levels = ["low", "medium", "high"]
+        self.models = catalog(**{f"gpt-7-{name}": levels for name in ("astra", "sol", "luna")})
+        job = self.dispatch()["job_id"]
+        spawned = execution_queue.STEP_PROVIDER_SPAWNED
+
+        def full(_request, folder):
+            execution_queue._append_step(folder, spawned, "begin", 1.0, execution_queue._attempt_of(folder))
+            return {"returncode": 1, "harness_ok": False, "harness_status": "failed",
+                    "harness_verdict": "read_failure", "error": "TaskError", "error_detail": self.FULL}
+        self.queue.executor = full
+        for _ in range(execution_queue.MAX_RESUMES):
+            self.queue.run_once("worker")
+            self.assertEqual(self.queue.status(job)["state"], "queued")
+        # Moves do not use up the restarts a job gets when its worker stops.
+        for _ in range(execution_queue.MAX_RESUMES):
+            self.queue.claim_next("worker")
+            self.queue._recover_interrupted()
+            self.assertEqual(self.queue.status(job)["state"], "queued")
+        # Once this run has been sent, it is held as before.
+        claim = self.queue.claim_next("worker")
+        execution_queue._append_step(claim.directory, spawned, "begin", 1.0,
+                                     execution_queue._attempt_of(claim.directory))
+        self.queue._recover_interrupted()
+        self.assertEqual(self.queue.status(job)["state"], "blocked")
+
+    def test_a_job_stops_after_two_moves_and_keeps_the_reason(self):
+        levels = ["low", "medium", "high"]
+        self.models = catalog(**{f"gpt-7-{name}": levels for name in ("astra", "sol", "luna")} | {"gpt-7": levels})
+        job = self.dispatch()["job_id"]
+        self.run_with(self.FULL, self.FULL, self.FULL)
+        self.assertEqual(len({model for model, _ in self.ran}), 3)
+        self.assertEqual(self.queue.status(job)["state"], "failed")
+        self.assertIn("at capacity", self.queue.result(job)["harness"]["error_detail"])
+        self.assertIsNone(self.queue.run_once("worker"))
+
+    def test_only_a_full_model_the_bridge_chose_is_replaced(self):
+        levels = ["low", "medium", "high"]
+        self.models = catalog(**{"gpt-7-astra": levels, "gpt-7-sol": levels})
+        for index, (more, detail) in enumerate((
+                ({"model": "gpt-7-sol", "effort": "high"}, self.FULL),
+                ({}, "Codex review failed: some other problem"),
+                ({}, "Quota pool exhausted. Contact your administrator to enable overages."))):
+            with self.subTest(detail=detail, more=more):
+                job = self.dispatch(idempotency_key=f"kept-{index}", **more)["job_id"]
+                self.run_with(detail)
+                self.assertEqual(self.ran[0][0], "gpt-7-sol")
+                self.assertEqual(self.queue.status(job)["state"], "failed")
+
+    def test_every_provider_words_for_a_full_model_are_known(self):
+        for text in ("Codex exited with status 1: Selected model is at capacity. Please try a different model.",
+                     "UNAVAILABLE (code 503): The service is currently unavailable.",
+                     'Claude exited with status 1: API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}',
+                     "API Error: Repeated 529 Overloaded errors"):
+            self.assertRegex(text, execution_queue.MODEL_FULL)
 
     def test_auto_cannot_switch_to_paid_or_ignore_remembered_rejections(self):
         with patch("agent_bridge.model_rejection_memory.active", return_value={"gpt-5"}):

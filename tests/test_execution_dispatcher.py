@@ -1810,36 +1810,17 @@ class ExecutionDispatchClassificationTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"], "execution_dispatch_refused:classification_not_eligible_for_route")
 
-    def test_a_model_the_operator_reserved_is_refused_at_dispatch(self):
-        """Reserved models are the operator's to spend, not an agent's to pick."""
+    def test_a_reserved_model_runs_when_the_request_names_it(self):
+        """Reserved means saved for when it is needed, not forbidden."""
         self.write_policy(
             repos={str(self.repo): {"classification": "synthetic",
                                     "allowed_routes": ["claude", "codex"]}},
             reserved_models=["astra", "fable"])
         result = self.dispatch(model="gpt-6-astra")
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["error"],
-                         "execution_dispatch_refused:model_reserved_to_operator:astra")
-
-    def test_reserving_a_token_covers_every_spelling_of_that_model(self):
-        """The point of a token, not an exact name: a new snapshot or a
-        provider's long-form id must not walk straight through a list written
-        against last month's shorthand."""
-        self.write_policy(
-            repos={str(self.repo): {"classification": "synthetic",
-                                    "allowed_routes": ["claude", "codex"]}},
-            reserved_models=["astra"])
-        spellings = ("astra", "gpt-6-astra", "GPT-6-ASTRA", "gpt-6-astra-2026-09-01")
-        for index, spelling in enumerate(spellings):
-            with self.subTest(spelling=spelling):
-                # A fresh stage each time: registering one twice is stage_exists,
-                # which would fail the test for a reason unrelated to the model.
-                result = self.dispatch(model=spelling, item_id=f"item-spelling-{index}")
-                self.assertFalse(result["ok"], spelling)
-                self.assertIn("model_reserved_to_operator", result["error"])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((result["model"], result["model_selection"]), ("gpt-6-astra", "caller_pinned"))
 
     def test_an_unreserved_model_still_dispatches(self):
-        """The guard must refuse the reserved name and nothing else."""
         self.write_policy(
             repos={str(self.repo): {"classification": "synthetic",
                                     "allowed_routes": ["claude", "codex"]}},

@@ -376,7 +376,7 @@ holds work and says why (for example, no eligible replacement or no
 requalification consent). When a provider rejects a model as not found, the
 bridge remembers the rejection for 24 hours and refuses execution and review
 jobs as `model_unavailable`, with a `suggested_model` when an eligible
-successor exists. It never picks a reserved model automatically and has no paid
+successor exists. It never suggests a reserved model and has no paid
 fallback.
 
 **Local inference does not make the surrounding conversation private.** Text

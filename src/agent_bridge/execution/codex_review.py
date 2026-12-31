@@ -418,7 +418,10 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
                                              "error_event_count": len(errors)}
             receipt["model_observed"] = _observed(events, "model")
             receipt["reasoning_effort_observed"] = _observed(events, "reasoning_effort")
-            if result.returncode or errors:
+            # Codex reports a dropped connection as an error, reconnects and finishes.
+            # Only a last turn that did not complete loses the review.
+            turns = [event["type"] for event in events if str(event.get("type")).startswith("turn.")]
+            if result.returncode or turns[-1:] != ["turn.completed"]:
                 rejection = codex_task.model_rejection.codex(
                     result.stdout, result.stderr, result.returncode,
                     argv[argv.index("-m") + 1] if "-m" in argv else None)
@@ -430,7 +433,7 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
                     receipt["model_observed"] = "unverified"
                     receipt["reasoning_effort_observed"] = "unverified"
                     raise codex_task.ModelUnavailable(codex_task.MODEL_UNAVAILABLE_DETAIL, rejection)
-                raise TaskError(codex_task._with_error_detail("Codex review failed", errors))
+                raise TaskError(codex_task._with_error_detail("Codex review failed", errors[-1:]))
             output_bytes = output.read_bytes() if output.is_file() else b""
             if not output_bytes.strip():
                 raise TaskError("review output is missing, malformed or ambiguous")
