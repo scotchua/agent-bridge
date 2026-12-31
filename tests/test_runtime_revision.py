@@ -46,6 +46,15 @@ class RevisionTests(unittest.TestCase):
     def test_unknown_head_fails_closed_as_stale(self):
         self.assertEqual(revision.report(None), {"code_revision": "unavailable", "code_stale": True})
 
+    def test_a_downloaded_folder_without_git_history_is_not_stale(self):
+        with tempfile.TemporaryDirectory() as root:
+            marker = os.path.join(root, "worker.json")
+            revision.record(marker, revision.capture(root))
+            self.assertEqual(revision.read_record(marker, checkout=root),
+                             {"code_revision": "unavailable", "code_stale": False})
+            revision.record(marker, "a" * 40)
+            self.assertTrue(revision.read_record(marker, checkout=root)["code_stale"])
+
     def test_doctor_excludes_dead_and_expired_sessions_but_keeps_markers(self):
         with tempfile.TemporaryDirectory() as root:
             for pid in (101, 102, 103, 104):

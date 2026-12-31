@@ -690,6 +690,35 @@ class IsolatedDriftTests(unittest.TestCase):
         self.assertEqual(code, 0); updater.assert_not_called()
         self.assertEqual(doc.call_args.args, (str(self.config),))
 
+    def test_the_nightly_check_alerts_only_for_what_needs_the_person(self) -> None:
+        current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current["hooks"]["codex"]["trust"] = "needs_review"
+        old_sessions = {"worker": None, "stale_clients": ["consultation (Codex): 0 live, 2 stale sessions"]}
+        for broken in (False, True):
+            current["paths"] = {"state_root": {"path": str(self.home / "gone"), "exists": not broken}}
+            with self.subTest(broken=broken), \
+                 mock.patch.object(drift, "_home", return_value=str(self.home)), \
+                 mock.patch.object(drift, "_read_baseline", return_value=current), \
+                 mock.patch.object(drift, "inventory", return_value=current), \
+                 mock.patch.object(drift, "runtime_revision_status", return_value=old_sessions), \
+                 mock.patch.object(drift, "_help_has_flags", return_value={"ok": True}), \
+                 mock.patch.object(drift, "_claude_help_has_flags", return_value={"ok": True}), \
+                 mock.patch.object(drift, "_model_check", return_value={"ok": True}), \
+                 mock.patch.object(drift, "_codex_version_monitor", return_value=({}, [])), \
+                 mock.patch.object(drift, "_bridge", return_value=self.bridge(self.home / "codex")), \
+                 mock.patch.object(drift, "_desktop_notify") as notify:
+                needs = drift.doctor(str(self.config))["needs_you"]
+                drift.main(["--scheduled", "--requalify-only", "--quiet", "--config", str(self.config)])
+            # Asked by hand, the check still shows both.
+            self.assertTrue(any("not trusted" in line for line in needs), needs)
+            self.assertTrue(any("Restart those sessions" in line for line in needs), needs)
+            self.assertEqual(notify.call_count, int(broken))
+            if broken:
+                notify.assert_called_with("Ask Claude or Codex to check Agent Bridge.", "Agent Bridge needs attention")
+                saved = drift.store.read_json(drift.paths(str(self.home))["attention"])["needs_you"]
+                self.assertEqual(len(saved), 1, saved)
+                self.assertIn("state_root", saved[0])
+
     def test_requalify_only_refuses_to_combine_with_update(self) -> None:
         with mock.patch.object(drift, "update") as updater, mock.patch.object(drift, "doctor") as doc, \
              self.assertRaises(SystemExit) as stop:
@@ -1802,6 +1831,21 @@ class IsolatedDriftTests(unittest.TestCase):
                 self.assertFalse(report["ok"])
                 self.assertEqual(len(report["attention"]), 1)
                 self.assertIn(message, report["attention"][0])
+
+    def test_a_new_setup_without_a_local_model_has_nothing_missing(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        gone = lambda name: {"path": str(self.home / name), "exists": False}
+        current["paths"] = {"capacity_db": gone("capacity.sqlite3"), "local_queue_root": gone("local-queue"),
+                            "worker_state": gone("local-worker-state"),
+                            "worker_executable": gone("no-local-worker-configured")}
+        baseline["paths"] = dict(current["paths"])
+        report = self.quick_with_baseline(current, baseline, config=str(self.config))
+        self.assertEqual((report["ok"], report["changed"], report["attention"]), (True, [], []))
+        current["paths"]["worker_executable"] = gone("local_worker.py")
+        report = self.quick_with_baseline(current, baseline, config=str(self.config))
+        self.assertIn("worker_executable", report["changed"])
+        self.assertEqual(len(report["attention"]), 1)
 
     def test_scheduled_baseline_uses_only_free_checks(self) -> None:
         current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")

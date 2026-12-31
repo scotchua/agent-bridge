@@ -548,6 +548,18 @@ def _absolute_paths(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
             for name, value in raw.items() if isinstance(value, str) and os.path.isabs(os.path.expanduser(value))}
 
 
+#: The bridge makes these the first time it needs them, so a new setup doesn't have them yet.
+_MADE_WHEN_NEEDED = {"capacity_db", "local_queue_root", "worker_state"}
+
+
+def _missing_paths(current: dict[str, Any]) -> list[str]:
+    """Configured paths a person has to repair. Having no local model is not one of them."""
+    from .orchestration.delegation import NO_WORKER_SENTINEL
+    return [name for name, state in current["paths"].items()
+            if not state["exists"] and name not in _MADE_WHEN_NEEDED
+            and not (name == "worker_executable" and os.path.basename(state["path"]) == NO_WORKER_SENTINEL)]
+
+
 def _codex_default_model(home: str) -> str | None:
     try:
         import tomllib
@@ -1515,6 +1527,8 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     record_failed = python_runtime.record(home=home) is None
     current = inventory(config_path, home=home, bridge=bridge, runner=runner); baseline = _read_baseline(home)
     runtime = runtime_revision_status(config_path, home=home)
+    #: Setup already asked for these, or they pass by themselves. They are shown, but raise no alert.
+    no_alert: list[str] = []
     needs: list[str] = []; checked: dict[str, Any] = {}; passed: set[str] = set(); changed = changes(current, baseline)
     if record_failed:
         needs.append("launcher_python_record_failed")
@@ -1531,15 +1545,16 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
         needs.append("Execution worker is running stale code; run setup_bridge.py restart-worker after it is idle.")
     stale_clients = runtime.get("stale_clients", [])
     if stale_clients:
-        needs.append("Stale client-owned MCP servers: " + ", ".join(stale_clients)
-                     + ". Restart those sessions or run /reload-plugins.")
-    for name, state in current["paths"].items():
-        if not state["exists"]: needs.append(f"Configured path {name} is missing; repair the orchestration config and run setup_bridge.py doctor.")
+        no_alert.append("Stale client-owned MCP servers: " + ", ".join(stale_clients)
+                        + ". Restart those sessions or run /reload-plugins.")
+    for name in _missing_paths(current):
+        needs.append(f"Configured path {name} is missing; repair the orchestration config and run setup_bridge.py doctor.")
     if not background_off and (not hooks["claude"]["present"] or not hooks["claude"]["launcher_exists"]): needs.append("Claude gate hook is missing or its launcher is absent; reinstall the gate hook, then run setup_bridge.py doctor.")
     if background_off:
         pass
     elif not hooks["codex"]["present"] or not hooks["codex"]["launcher_exists"]: needs.append("Codex gate hook is missing or its launcher is absent; reinstall the gate hook, then run setup_bridge.py doctor.")
-    elif hooks["codex"].get("trust") != "recorded": needs.append("Codex gate hook is not trusted; open Codex /hooks and trust it, then run setup_bridge.py doctor.")
+    elif hooks["codex"].get("trust") != "recorded": no_alert.append("Codex gate hook is not trusted; open Codex /hooks and trust it, then run setup_bridge.py doctor.")
+    needs.extend(no_alert)
     selected_live = None if live_components is None else set(live_components)
     to_check = ({"claude", "codex"} if baseline is None or force_checks else set(changed) & {"claude", "codex"})
     if selected_live is not None:
@@ -1639,7 +1654,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     from .rulebook import attach as rulebook_attach
     settings = getattr(bridge, "rulebook", {})
     _, rulebook = rulebook_attach.build(settings if isinstance(settings, dict) else {})
-    return {"ok": not needs, "inventory": current, "consumers": current.get("consumers", []), "changed": changed, "moved": _moved(current, baseline), "requalified": sorted(passed), "needs_you": needs, "checks": checked,
+    return {"ok": not needs, "inventory": current, "consumers": current.get("consumers", []), "changed": changed, "moved": _moved(current, baseline), "requalified": sorted(passed), "needs_you": needs, "no_alert": no_alert, "checks": checked,
             "rulebook": {key: rulebook[key] for key in ("rulebook_status", "manifest_version", "scan_result")},
             "launcher_python": launcher_python, "runtime_revisions": runtime,
             "changed_during_checks": sorted(changed_during_checks)}
@@ -1764,10 +1779,9 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
     if not resolved:
         names.append("orchestration_config")
         attention.append("No installed orchestration config was found; install the gate, then run setup_bridge.py doctor.")
-    for name, state in current["paths"].items():
-        if not state["exists"]:
-            names.append(name)
-            attention.append(f"Configured path {name} is missing; repair the orchestration config and run setup_bridge.py doctor.")
+    for name in _missing_paths(current):
+        names.append(name)
+        attention.append(f"Configured path {name} is missing; repair the orchestration config and run setup_bridge.py doctor.")
     for name in current["executables"]:
         if name in names and not current["executables"][name].get("path"):
             attention.append(f"{name.capitalize()} is no longer installed where the bridge found it; reinstall it, then run setup_bridge.py doctor.")
@@ -2614,7 +2628,7 @@ def report_attention(home: str | None, report: dict[str, Any]) -> None:
         # already deciding.  The queue-hold decision does not depend on this
         # optional notification state.
         return
-    _desktop_notify("Run setup_bridge.py doctor", "agent-bridge needs attention")
+    _desktop_notify("Ask Claude or Codex to check Agent Bridge.", "Agent Bridge needs attention")
 
 
 def append_attention(home: str | None, item: str) -> None:
@@ -2645,11 +2659,13 @@ def append_attention(home: str | None, item: str) -> None:
             alerts[report["signature"]] = now
             store.atomic_write_json(locations["alerts"], alerts)
     if notify:
-        _desktop_notify("Run setup_bridge.py doctor", "agent-bridge needs attention")
+        _desktop_notify("Ask Claude or Codex to check Agent Bridge.", "Agent Bridge needs attention")
 
 
 def _notify_attention(home: str, report: dict[str, Any]) -> None:
-    report_attention(home, report)
+    quiet = report.get("no_alert", [])
+    needs = [line for line in report.get("needs_you", []) if line not in quiet]
+    report_attention(home, {**report, "needs_you": needs, "ok": not needs} if quiet else report)
 
 
 def _notify_updated(version: str) -> None:

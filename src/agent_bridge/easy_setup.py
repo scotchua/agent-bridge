@@ -850,6 +850,8 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         hook = (background or {}).get("gate") or {}
         if not hook.get("installed") or hook.get("policy_error"):
             raise Stop("Setup couldn't finish installing the background building hook. Run setup again to retry.")
+        with contextlib.suppress(OSError, ValueError):  # Without it, the service's first look raises an alert.
+            drift.scheduled_baseline(onboard._paths(home)["delegation_config"], home=home)
         started = delegation.activate_launch_agent(delegation.launch_agent_path(home), apply=True)
         if (started.get("status") not in {"already_active", "activated"}
                 or delegation.launch_agent_status(home).get("status") != "active"):

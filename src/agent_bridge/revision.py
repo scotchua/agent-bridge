@@ -75,6 +75,8 @@ def capture(checkout: str | None = None) -> str | None:
 def report(loaded: str | None, *, checkout: str | None = None) -> dict[str, Any]:
     """Report only an immutable revision and a conservative stale verdict."""
     current = current_code_revision(checkout)
+    if loaded in (None, "unavailable") and current is None:  # A downloaded folder has no Git history to compare.
+        return {"code_revision": "unavailable", "code_stale": False}
     if loaded is None or current is None:
         return {"code_revision": loaded or "unavailable", "code_stale": True}
     return {"code_revision": loaded, "code_stale": loaded != current}
