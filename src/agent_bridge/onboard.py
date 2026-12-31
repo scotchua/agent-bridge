@@ -1531,18 +1531,19 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
     def nightly_check() -> list[str]:
         from . import drift, easy_setup
         path = drift.schedule_path(home)
+        if delegation_only or sys.platform != "darwin":
+            return []
         try:
-            original = None if delegation_only else _bytes(path)
-            if original is None:
-                return []
-            easy_setup.existing_schedule(original)
+            original = _bytes(path)
+            if original is not None:
+                easy_setup.existing_schedule(original)
         except Exception:  # Anything that doesn't read as a schedule is someone's own.
             conflicts.append(f"{path}: the nightly check was edited or is unrecognized")
             return []
         try:
-            if apply_changes:
+            if apply_changes:  # It can still be loaded after its file is gone.
                 drift.remove_schedule(home=home)
-            return [path]
+            return [path] if original is not None else []
         except (OSError, ValueError):
             conflicts.append(f"{path}: the nightly check couldn't be turned off")
             return []

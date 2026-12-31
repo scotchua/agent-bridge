@@ -829,7 +829,7 @@ class OptionalSetupTests(unittest.TestCase):
         self.assertIn("[y/N]", pc.daily_asked[0])
         self.assertFalse(path.exists())
         self.assertEqual(settings.read_bytes(), original)
-        drift._schedule_launchctl.assert_not_called()
+        drift._schedule_launchctl.assert_called_once_with(str(path), remove=True)
 
     def test_optional_failures_leave_setup_done(self):
         pc = self.mac()
@@ -874,6 +874,20 @@ class OptionalSetupTests(unittest.TestCase):
         shown = self.move_with_a_schedule_naming(os.path.join(config.REPO_ROOT, "README.md"))
         self.assertIn("Keep the earlier folder too.", shown)
         self.assertNotIn("the earlier folder is no longer needed", shown)
+
+    def test_a_loaded_nightly_check_without_its_file_is_turned_off(self):
+        pc = self.mac()
+        pc.go()
+        answers = easy_setup.load_record(pc.home)["answers"]
+        path = drift.schedule_path(pc.home)
+        turned_off = [mock.call(path, remove=True)]
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(drift._schedule_launchctl.call_args_list, turned_off)
+        drift._schedule_launchctl.reset_mock()
+        onboard.uninstall(answers, config.REPO_ROOT, home=pc.home)
+        drift._schedule_launchctl.assert_not_called()
+        self.assertNotIn(path, onboard.uninstall(answers, config.REPO_ROOT, home=pc.home, apply_changes=True)["would_change"])
+        self.assertEqual(drift._schedule_launchctl.call_args_list, turned_off)
 
     def test_uninstall_turns_off_the_nightly_check_and_leaves_an_edited_one(self):
         pc = self.mac()

@@ -752,7 +752,7 @@ def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any
             if settings and moved and is_inside(settings, moved):
                 print(f"Keep the earlier folder too. The nightly check uses a settings file in it: {settings}")
                 return False
-        elif original is not None:
+        else:  # It can still be loaded after its file is gone.
             drift.remove_schedule(home=home)
     except (Exception, KeyboardInterrupt):
         print("Setup couldn't change the nightly check.")
