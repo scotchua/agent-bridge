@@ -5,6 +5,21 @@ setting yourself, follow
 [Manual setup with Claude or Codex](docs/SETUP-WITH-AN-AGENT.md). The steps below
 remain the lower-level verification and troubleshooting reference.
 
+On macOS and Windows, easy setup offers an **Agent Room** Desktop icon. Open
+it to ask Claude and Codex a question together in your browser. The room uses
+the live check that passed during setup. Closing the window that started the
+room may stop it. To remove the icon, run setup again and say no. Uninstall
+also removes an icon that setup made and that still matches what it wrote.
+A room with its own broker settings continues to use its own verification.
+
+On macOS, easy setup offers a nightly check at 3:30 local time. It can ask a
+few test questions after Claude or Codex changes. New schedules created by
+easy setup leave app updates to you. If an existing schedule installs Codex
+updates, keeping the check keeps that choice. Setup moves the schedule to the
+current folder when you keep it, and removes it when you say no. A manually
+edited schedule is left as it is. If you set `auto_requalify` to `false` in
+`~/.agent-bridge/drift/settings.json`, easy setup leaves that choice in place.
+
 On macOS, easy setup can also turn on background building. It checks both
 directions and starts the background service after the checks pass. The
 bridge uses one private Claude sign-in for questions and background jobs,

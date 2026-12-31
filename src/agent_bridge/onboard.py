@@ -1514,6 +1514,20 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
             launch_agent_action = delegation.deactivate_launch_agent(paths["launch_agent"], apply=False)
         else:
             conflicts.append(f"{paths['launch_agent']}: LaunchAgent file was edited or is unrecognized")
+    def room_icon() -> list[str]:
+        if delegation_only:
+            return []
+        from . import easy_setup
+        try:
+            notes = easy_setup.load_record(home)
+            removed = easy_setup.remove_room_icon(notes.get("room_icon", {}), apply=apply_changes)
+            return [removed] if removed else []
+        except easy_setup.RoomIconConflict:
+            conflicts.append(easy_setup.ROOM_ICON_LEFT)
+        except (OSError, easy_setup.Stop):
+            conflicts.append("The Agent Room icon couldn't be checked or removed.")
+        return []
+
     if apply_changes:
         lock = os.path.join(home, ".agent-bridge", "onboarding", "install.lock")
         with store.file_lock(lock):
@@ -1523,6 +1537,9 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
                     os.unlink(paths["launch_agent"])
                 except OSError:
                     pass
+            icons = room_icon()
+    else:
+        icons = room_icon()
     if not delegation_only:
         # Read last, so it is what is there now, whatever was removed or reported above.
         for name, value in gemini_servers(home).items():
@@ -1531,7 +1548,7 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
             if not leaving and not reported and (looks_like_a_bridge(value) or _paths_in(value, root)):
                 conflicts.append(f"{paths['gemini_json']}: {name} mentions Agent Bridge or its folder; "
                                  "remove it if it starts Agent Bridge")
-    return {"would_change": sorted(updates) + ([paths["launch_agent"]] if remove_launch_agent else []),
+    return {"would_change": sorted(updates) + ([paths["launch_agent"]] if remove_launch_agent else []) + icons,
             "applied": apply_changes,
             "preserved_conflicts": conflicts,
             "launch_agent_deactivation": launch_agent_action,

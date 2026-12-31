@@ -400,7 +400,7 @@ def launch_agent_status(home: str) -> dict[str, Any]:
     return {"status": "active" if probe.returncode == 0 else "inactive", "target": target}
 
 
-def activate_launch_agent(plist_path: str, *, apply: bool = False) -> dict[str, Any]:
+def activate_launch_agent(plist_path: str, *, apply: bool = False, label: str = LAUNCH_AGENT_LABEL) -> dict[str, Any]:
     """Guide, or (with --apply) load, the per-user LaunchAgent. Never as root.
 
     Idempotent: an already-active agent is reported as such and never
@@ -416,7 +416,7 @@ def activate_launch_agent(plist_path: str, *, apply: bool = False) -> dict[str, 
         return {"status": "plist_missing", "plist_path": plist_path}
     uid = os.getuid()
     domain = f"gui/{uid}"
-    target = f"{domain}/{LAUNCH_AGENT_LABEL}"
+    target = f"{domain}/{label}"
     command = ["launchctl", "bootstrap", domain, plist_path]
     try:
         probe = _launchctl(["print", target])
@@ -437,7 +437,7 @@ def activate_launch_agent(plist_path: str, *, apply: bool = False) -> dict[str, 
     return {"status": "activated", "target": target}
 
 
-def deactivate_launch_agent(plist_path: str, *, apply: bool = False) -> dict[str, Any]:
+def deactivate_launch_agent(plist_path: str, *, apply: bool = False, label: str = LAUNCH_AGENT_LABEL) -> dict[str, Any]:
     """Symmetric removal, used by the existing uninstall path. Never as root."""
     if sys.platform != "darwin":
         return {"status": "unsupported_platform"}
@@ -445,7 +445,7 @@ def deactivate_launch_agent(plist_path: str, *, apply: bool = False) -> dict[str
         return {"status": "refused_root"}
     uid = os.getuid()
     domain = f"gui/{uid}"
-    target = f"{domain}/{LAUNCH_AGENT_LABEL}"
+    target = f"{domain}/{label}"
     try:
         probe = _launchctl(["print", target])
     except (OSError, subprocess.SubprocessError) as exc:

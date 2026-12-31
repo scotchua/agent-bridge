@@ -180,11 +180,19 @@ class DriftMutationTests(unittest.TestCase):
 
     def test_schedule_launchctl_returns_activation_result(self) -> None:
         from agent_bridge.orchestration import delegation
-        result = {"status": "invented-active"}
+        path = str(self.home / "invented.plist")
+        for result in ({"status": "activated"}, {"status": "already_active"}):
+            with self.subTest(result=result), mock.patch.object(drift.sys, "platform", "darwin"), \
+                 mock.patch.object(delegation, "activate_launch_agent", return_value=result) as activate:
+                self.assertIs(drift._schedule_launchctl(path), result)
+                activate.assert_called_once_with(path, apply=True, label=drift.SCHEDULE_LABEL)
+
+    def test_schedule_launchctl_refuses_a_service_that_did_not_start(self) -> None:
+        from agent_bridge.orchestration import delegation
         with mock.patch.object(drift.sys, "platform", "darwin"), \
-             mock.patch.object(delegation, "activate_launch_agent", return_value=result) as activate:
-            self.assertIs(drift._schedule_launchctl(str(self.home / "invented.plist")), result)
-        activate.assert_called_once()
+             mock.patch.object(delegation, "activate_launch_agent", return_value={"status": "invented-failure"}), \
+             self.assertRaisesRegex(OSError, "invented-failure"):
+            drift._schedule_launchctl(str(self.home / "invented.plist"))
 
     def test_remove_schedule_reports_removed_file(self) -> None:
         schedule = self.home / "invented.plist"

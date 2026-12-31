@@ -5,10 +5,13 @@ check and the final step are the real ones, in a throwaway home.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
 import os
+import plistlib
+import shlex
 import stat
 import subprocess
 import sys
@@ -23,9 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge.errors import BrokerError, ErrorCategory  # noqa: E402
-from agent_bridge import (broker, config, easy_setup, health, mcp_server, onboard, operator_settings, packaged,  # noqa: E402
+from agent_bridge import (broker, config, drift, easy_setup, health, mcp_server, onboard, operator_settings, packaged,  # noqa: E402
                           preflight, python_runtime, restart_worker, send_binding, setup_cmd, store)
 from agent_bridge.backends import claude_backend, gemini_backend  # noqa: E402
+from agent_bridge.chat import __main__ as chat  # noqa: E402
 from agent_bridge.execution import claude_config, claude_task, codex_task, verify_policy  # noqa: E402
 from agent_bridge.orchestration import delegation, delegation_verify, execution_worker, gate  # noqa: E402
 from agent_bridge.orchestration import server as orchestration_server  # noqa: E402
@@ -33,6 +37,7 @@ from agent_bridge.orchestration import server as orchestration_server  # noqa: E
 QUESTION = "Do you also want to use Google's Gemini?"
 BACKGROUND_QUESTION = "Do you also want Claude and Codex to do work for each other in the background?"
 USES_PLAN = setup_cmd.uses_plan
+SCHEDULE_LAUNCHCTL = drift._schedule_launchctl
 
 
 def evidence(candidate, profile=setup_cmd.SHORT_CANARY_PROFILE):
@@ -75,7 +80,13 @@ class Computer:
         # The Gemini question is answered and recorded apart, so other replies keep their order.
         self.gemini_reply, self.gemini_asked = "", []
         self.background_reply, self.background_asked = "", []
+        self.room_reply, self.room_asked = "", []
+        self.daily_reply, self.daily_asked = "n", []
+        self.desktop = Path(self.home, "OneDrive - Example", "Desktop") if windows else Path(self.home, "Desktop")
+        self.desktop.mkdir(parents=True)
+        self.desktop_queries = []
         env = {"HOME": self.home, "USERPROFILE": self.home, "APPDATA": os.path.join(self.home, "roaming"),
+               "SystemRoot": os.environ.get("SystemRoot") or os.path.join(folder.name, "Windows"),
                "OPENAI_API_KEY": "made-up", "ANTHROPIC_API_KEY": "made-up",
                **{name: "made-up" for name in gemini_backend.BANNED_GEMINI_ENV_KEYS}}
         for patch in (
@@ -93,6 +104,7 @@ class Computer:
                               side_effect=lambda path, cfg: "gemini" in self.signed),
             mock.patch.object(setup_cmd, "uses_plan", side_effect=lambda peer, *_: peer not in self.paid),
             mock.patch.object(config, "local_config_path", return_value=self.local),
+            mock.patch.object(drift, "_schedule_launchctl"),
         ):
             patch.start()
             test.addCleanup(patch.stop)
@@ -100,6 +112,9 @@ class Computer:
             os.environ.pop(name, None)
 
     def run(self, command, **kwargs):
+        if "GetFolderPath('DesktopDirectory')" in command[-1]:
+            self.desktop_queries.append(command)
+            return mock.Mock(stdout=str(self.desktop) + "\n")
         self.ran.append((command, kwargs))
         if "install" in command and self.installs:
             self.programs.add("claude" if "Anthropic.ClaudeCode" in command else "codex")
@@ -122,6 +137,8 @@ class Computer:
 
         self.gemini_asked.clear()
         self.background_asked.clear()
+        self.room_asked.clear()
+        self.daily_asked.clear()
 
         def ask(question):
             if question.startswith(QUESTION):
@@ -130,6 +147,12 @@ class Computer:
             if question.startswith(BACKGROUND_QUESTION):
                 self.background_asked.append(question)
                 return self.background_reply
+            if question.startswith("Do you want Agent Room?"):
+                self.room_asked.append(question)
+                return self.room_reply
+            if question.startswith("Check every night"):
+                self.daily_asked.append(question)
+                return self.daily_reply
             self.asked.append(question)
             return waiting.pop(0) if waiting else ""
 
@@ -522,6 +545,310 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(remaining["agent-bridge-orchestration"], entry)
         self.assertIn("codex-peer", remaining)
         self.assertNotIn("agent-bridge-orchestration", self.pc.codex_settings()["mcp_servers"])
+
+
+class OptionalSetupTests(unittest.TestCase):
+    def mac(self):
+        pc = Computer(self)
+        easy_setup.sys.platform = "darwin"
+        return pc
+
+    def test_room_defaults_and_change_of_mind(self):
+        pc = self.mac()
+        icon = pc.desktop / "Agent Room.command"
+        pc.go()
+        self.assertFalse(icon.exists())
+        self.assertEqual(len(pc.room_asked), 1)
+        self.assertIn("[y/N]", pc.room_asked[0])
+        pc.room_reply = "y"
+        pc.go()
+        self.assertTrue(icon.exists())
+        pc.room_reply = ""
+        pc.go()
+        self.assertIn("[Y/n]", pc.room_asked[0])
+        self.assertTrue(icon.exists())
+        pc.room_reply = "n"
+        pc.go()
+        self.assertFalse(icon.exists())
+        pc.go()
+        self.assertIn("[y/N]", pc.room_asked[0])
+
+    def test_room_opener_moves_and_quotes_paths_then_uninstalls(self):
+        pc = self.mac()
+        pc.room_reply = "y"
+        with mock.patch.object(onboard, "_portable_python", return_value=str(Path(pc.home, "gone Python"))):
+            pc.go()
+        icon = pc.desktop / "Agent Room.command"
+        original = icon.read_bytes()
+        with newer_copy(pc) as folder:
+            root = Path(folder, "a room's \"new\" folder" if os.name != "nt" else "a room's new folder")
+            root.mkdir()
+            python = str(root / "this person's Python")
+            with mock.patch.object(config, "REPO_ROOT", str(root)), mock.patch.object(onboard, "_portable_python", return_value=python):
+                pc.go()
+                new = icon.read_text()
+                self.assertNotEqual(icon.read_bytes(), original)
+                self.assertEqual(shlex.split(new.splitlines()[-1]),
+                                 ["exec", python, "-I", str(root / "start_chat.py"), "--open"])
+                self.assertIn("Closing this window may stop Agent Room.", new)
+                if os.name != "nt":
+                    self.assertTrue(icon.stat().st_mode & stat.S_IXUSR)
+                answers = easy_setup.load_record(pc.home)["answers"]
+                preview = onboard.uninstall(answers, str(root), home=pc.home)
+                self.assertIn(str(icon), preview["would_change"])
+                self.assertTrue(icon.exists())
+                onboard.uninstall(answers, str(root), home=pc.home, apply_changes=True)
+                self.assertFalse(icon.exists())
+
+    def test_unowned_and_edited_room_icons_are_left_alone(self):
+        pc = self.mac()
+        icon = pc.desktop / "Agent Room.command"
+        pc.room_reply = "y"
+        icon.write_text("someone else's icon")
+        self.assertIn(easy_setup.ROOM_ICON_LEFT, pc.go())
+        self.assertEqual(icon.read_text(), "someone else's icon")
+        icon.unlink()
+        pc.go()
+        icon.write_text("someone's edits")
+        self.assertIn(easy_setup.ROOM_ICON_LEFT, pc.go())
+        pc.room_reply = "n"
+        self.assertIn(easy_setup.ROOM_ICON_LEFT, pc.go())
+        report = onboard.uninstall(easy_setup.load_record(pc.home)["answers"], config.REPO_ROOT,
+                                   home=pc.home, apply_changes=True)
+        self.assertIn(easy_setup.ROOM_ICON_LEFT, report["preserved_conflicts"])
+        self.assertEqual(icon.read_text(), "someone's edits")
+
+    def test_an_icon_written_again_by_a_synced_desktop_is_still_ours(self):
+        pc = self.mac()
+        pc.room_reply = "y"
+        pc.go()
+        icon = pc.desktop / "Agent Room.command"
+        replacement = pc.desktop / "replacement.command"
+        replacement.write_bytes(icon.read_bytes())
+        replacement.chmod(icon.stat().st_mode)
+        replacement.replace(icon)
+        pc.room_reply = "n"
+        self.assertNotIn(easy_setup.ROOM_ICON_LEFT, pc.go())
+        self.assertFalse(icon.exists())
+
+    def test_windows_opener_goes_to_the_redirected_desktop(self):
+        pc = Computer(self, windows=True)
+        pc.room_reply = "y"
+        root = str(Path(pc.home, "a user's 100% bridge"))
+        python = str(Path(pc.home, "a user's Python", "python.exe"))
+        with mock.patch.object(config, "REPO_ROOT", root), mock.patch.object(onboard, "_portable_python", return_value=python):
+            pc.go()
+        icon = pc.desktop / "Agent Room.cmd"
+        content = icon.read_text()
+        encoded = content.split("-EncodedCommand ")[1].splitlines()[0]
+        script = str(Path(root, "start_chat.py")).replace("'", "''")
+        escaped_python = python.replace("'", "''")
+        self.assertEqual(base64.b64decode(encoded).decode("utf-16-le"),
+                         f"& '{escaped_python}' -I '{script}' --open; if ($?) {{ exit 0 }} else {{ exit 1 }}")
+        self.assertIn("Closing this window may stop Agent Room.", content)
+        self.assertTrue(pc.desktop_queries)
+        self.assertFalse(Path(pc.home, "Desktop").exists())
+        self.assertEqual(pc.daily_asked, [])
+        drift._schedule_launchctl.assert_not_called()
+
+    def test_linux_skips_both_offers(self):
+        pc = Computer(self)
+        pc.go()
+        self.assertEqual((pc.room_asked, pc.daily_asked), ([], []))
+        self.assertEqual(list(pc.desktop.iterdir()), [])
+        drift._schedule_launchctl.assert_not_called()
+
+    def test_daily_check_defaults_on_then_uses_the_current_choice(self):
+        pc = self.mac()
+        pc.daily_reply = ""
+        pc.go()
+        path = Path(drift.schedule_path(pc.home))
+        data = plistlib.loads(path.read_bytes())
+        self.assertIn("[Y/n]", pc.daily_asked[0])
+        self.assertEqual(data["StartCalendarInterval"], {"Hour": 3, "Minute": 30})
+        self.assertIn("--requalify-only", data["ProgramArguments"])
+        pc.daily_reply = "n"
+        pc.go()
+        self.assertIn("[Y/n]", pc.daily_asked[0])
+        self.assertFalse(path.exists())
+        pc.daily_reply = ""
+        pc.go()
+        self.assertIn("[y/N]", pc.daily_asked[0])
+        self.assertFalse(path.exists())
+
+    def test_the_nightly_check_never_asks_for_background_work_that_is_off(self):
+        pc = self.mac()
+        pc.daily_reply = "y"
+        pc.go()
+        asked = "orchestration|gate hook|Configured path"
+
+        def needs():
+            with mock.patch.object(drift, "_run", return_value=subprocess.CompletedProcess([], 1, b"", b"")), \
+                    mock.patch.object(drift, "_model_check", return_value={"ok": True}), \
+                    mock.patch.object(drift, "run_cli_check", return_value={"ok": True}):
+                return " ".join(drift.doctor(home=pc.home)["needs_you"])
+
+        self.assertNotRegex(needs(), asked)
+        # An earlier yes leaves its settings file behind.
+        path = gate.install_paths(pc.home)["claude_settings"]
+        config_path = Path(pc.home, ".agent-bridge", "orchestration", "orchestration.json")
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps({"state_root": str(Path(pc.home, "gone"))}))
+        self.assertNotRegex(needs(), asked)
+        notes = easy_setup.load_record(pc.home)
+        notes["answers"]["automatic_delegation"] = {**notes["answers"].get("automatic_delegation", {}), "enabled": True}
+        easy_setup.save_record(pc.home, notes)
+        self.assertRegex(needs(), "Claude gate hook is missing")
+        self.assertRegex(needs(), "Codex gate hook is missing")
+        self.assertFalse(os.path.exists(path))
+
+    def test_a_kept_schedule_survives_a_yes_when_settings_turn_the_check_off(self):
+        pc = self.mac()
+        pc.daily_reply = "y"
+        pc.go()
+        path = Path(drift.schedule_path(pc.home))
+        original = path.read_bytes()
+        store.atomic_write_json(str(Path(pc.home, ".agent-bridge", "drift", "settings.json")), {"auto_requalify": False})
+        self.assertIn("Your settings keep the nightly check off.", pc.go())
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_an_icon_moved_with_the_desktop_is_still_ours(self):
+        pc = Computer(self, windows=True)
+        pc.room_reply = "y"
+        pc.go()
+        moved = pc.desktop.with_name("OneDrive Desktop")
+        pc.desktop.rename(moved)
+        pc.desktop = moved
+        self.assertNotIn(easy_setup.ROOM_ICON_LEFT, pc.go())
+        self.assertEqual(easy_setup.load_record(pc.home)["room_icon"]["path"], str(moved / "Agent Room.cmd"))
+        with newer_copy(pc):
+            self.assertNotIn(easy_setup.ROOM_ICON_LEFT, pc.go())
+        pc.room_reply = "n"
+        pc.go()
+        self.assertEqual(list(moved.iterdir()), [])
+
+    def test_windows_opener_escapes_every_powershell_quote(self):
+        pc = Computer(self, windows=True)
+        pc.room_reply = "y"
+        with mock.patch.object(onboard, "_portable_python", return_value="C:\\a'\u2018\u2019\u201a\u201bb\\python.exe"):
+            pc.go()
+        encoded = (pc.desktop / "Agent Room.cmd").read_text().split("-EncodedCommand ")[1].splitlines()[0]
+        self.assertIn("a''\u2018\u2018\u2019\u2019\u201a\u201a\u201b\u201bb", base64.b64decode(encoded).decode("utf-16-le"))
+
+    def test_daily_check_uses_its_own_launchctl_service(self):
+        pc = self.mac()
+        target = f"gui/1000/{drift.SCHEDULE_LABEL}"
+        launchctl = mock.Mock(side_effect=[SimpleNamespace(returncode=code) for code in (1, 0, 0, 0)])
+        commands = SimpleNamespace(**{**vars(os), "getuid": lambda: 1000})
+        with mock.patch.object(drift, "_schedule_launchctl", SCHEDULE_LAUNCHCTL), \
+                mock.patch.object(drift, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)), \
+                mock.patch.object(delegation, "sys", mock.Mock(wraps=sys, platform="darwin")), \
+                mock.patch.object(delegation, "os", commands), mock.patch.object(delegation, "_launchctl", launchctl):
+            pc.daily_reply = "y"
+            pc.go()
+            pc.daily_reply = "n"
+            pc.go()
+        self.assertEqual(launchctl.call_args_list, [mock.call(["print", target]),
+                         mock.call(["bootstrap", target.rsplit("/", 1)[0], drift.schedule_path(pc.home)]),
+                         mock.call(["print", target]), mock.call(["bootout", target])])
+
+    def test_daily_check_moves_old_schedule_and_keeps_its_update_choice(self):
+        for update, reply in ((False, "y"), (True, "y"), (True, "n")):
+            with self.subTest(update=update, reply=reply):
+                pc = self.mac()
+                pc.go()
+                path = Path(drift.schedule_path(pc.home))
+                old_script = os.path.join(config.REPO_ROOT, "setup_bridge.py")
+                old_python = str(Path(pc.home, "gone Python"))
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(drift.schedule_contents(old_python, old_script, None, update=update, legacy=True))
+                drift._schedule_launchctl.reset_mock()
+                pc.daily_reply = reply
+                with newer_copy(pc) as root:
+                    pc.go()
+                    expected = [mock.call(str(path), remove=True)]
+                    if reply == "y":
+                        expected.append(mock.call(str(path)))
+                        args = plistlib.loads(path.read_bytes())["ProgramArguments"]
+                        self.assertEqual(args[:2], [onboard._portable_python(), os.path.join(root, "setup_bridge.py")])
+                        self.assertEqual(args[3], "--update" if update else "--requalify-only")
+                    else:
+                        self.assertFalse(path.exists())
+                self.assertEqual(drift._schedule_launchctl.call_args_list, expected)
+
+    def test_daily_check_leaves_an_edited_schedule_and_honors_opt_out(self):
+        pc = self.mac()
+        path = Path(drift.schedule_path(pc.home))
+        path.parent.mkdir(parents=True)
+        edited = drift.schedule_contents(sys.executable, os.path.join(config.REPO_ROOT, "setup_bridge.py"),
+                                        None, update=False).replace(b"--requalify-only", b"--update")
+        path.write_bytes(edited)
+        for pc.daily_reply in ("y", "n"):
+            self.assertIn("schedule was left alone", pc.go())
+            self.assertEqual(path.read_bytes(), edited)
+        path.unlink()
+        settings = Path(pc.home, ".agent-bridge", "drift", "settings.json")
+        store.atomic_write_json(str(settings), {"auto_requalify": False})
+        original = settings.read_bytes()
+        pc.daily_reply = "y"
+        self.assertIn("Your settings keep the nightly check off.", pc.go())
+        self.assertIn("[y/N]", pc.daily_asked[0])
+        self.assertFalse(path.exists())
+        self.assertEqual(settings.read_bytes(), original)
+        drift._schedule_launchctl.assert_not_called()
+
+    def test_optional_failures_leave_setup_done(self):
+        pc = self.mac()
+        pc.room_reply, pc.daily_reply = "y", "y"
+        pc.desktop.rmdir()
+        drift._schedule_launchctl.side_effect = OSError("made-up launch failure")
+        shown = pc.go()
+        self.assertIn("couldn't make the Agent Room icon", shown)
+        self.assertIn("couldn't change the nightly check", shown)
+        self.assertIn("Done.", shown)
+        self.assertEqual(pc.code, 0)
+        self.assertFalse(Path(drift.schedule_path(pc.home)).exists())
+        self.assertIn("claude-peer", pc.codex_settings()["mcp_servers"])
+
+    def test_failed_schedule_move_restores_old_file(self):
+        pc = self.mac()
+        pc.daily_reply = "y"
+        pc.go()
+        path = Path(drift.schedule_path(pc.home))
+        original = path.read_bytes()
+        drift._schedule_launchctl.side_effect = [None, OSError("made-up launch failure"), None]
+        with newer_copy(pc):
+            shown = pc.go()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertIn("Setup couldn't change the nightly check.", shown)
+        self.assertIn("Done.", shown)
+        self.assertNotIn("the earlier folder is no longer needed", shown)
+
+    def test_room_uses_setup_check_without_another_model_call(self):
+        pc = self.mac()
+        pc.room_reply = "y"
+        pc.go()
+        self.assertEqual(pc.kinds(), ["check"])
+        root = Path(pc.home, ".agent-bridge", "chat")
+        health_report = {"auth": {"state": "signed_in"}, "observed_version": pc.version}
+        with mock.patch("http.server.HTTPServer.server_bind"), mock.patch("socketserver.TCPServer.server_activate"), \
+                mock.patch.object(health, "inspect_peer", return_value=health_report), \
+                mock.patch.object(broker, "start", return_value={"job_id": "fake-job"}) as start:
+            server, _, dispatcher, _ = chat.build_app(root)
+            self.addCleanup(server.server_close)
+            self.assertEqual(set(dispatcher.adapters), {"claude", "codex"})
+            for target, adapter in dispatcher.adapters.items():
+                self.assertEqual(adapter.status(), {"state": "ready"})
+                self.assertEqual(Path(adapter.cfg.state_root), root.resolve() / "bridge")
+                adapter.start("What is six times seven?", "synthetic")
+                self.assertNotEqual(start.call_args.args[1], target)
+            self.assertEqual(start.call_count, 2)
+            health_report["observed_version"] = "2.0"  # The bridge goes on after an update, so the room does too.
+            self.assertEqual(adapter.status()["state"], "ready")
+            results = store.read_json(str(adapter.evidence))
+            results["timeouts"].pop()
+            store.atomic_write_json(str(adapter.evidence), results)
+            self.assertEqual(adapter.status()["state"], "verification_required")
 
 
 class FirstRunTests(unittest.TestCase):

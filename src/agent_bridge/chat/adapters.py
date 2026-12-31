@@ -6,18 +6,26 @@ from .desk_rules import TOO_LONG
 
 
 class BridgeAdapter:
-    def __init__(self, cfg, target: str, evidence: Path):
+    def __init__(self, cfg, target: str, evidence: Path, *, checked_config=None):
         if target not in ('claude', 'codex'):
             raise ValueError('Unsupported bridge target')
         self.cfg, self.target, self.evidence = cfg, target, evidence
+        self.checked_config = checked_config
         self.caller = 'codex' if target == 'claude' else 'claude'
         self.timeout = cfg.request_timeout(target) + 15
 
     def status(self) -> dict:
+        needs_check = {'state': 'verification_required', 'detail': 'Bridge setup and full live verification are required before this agent can reply.'}
+        if self.checked_config is not None:
+            needs_check['detail'] = 'Run Set up Agent Bridge again to check this assistant.'
         try:
-            setup_cmd.validate_promotion(self.cfg, store.read_json(str(self.evidence)))
+            results = store.read_json(str(self.evidence))
+            if self.checked_config is not None:
+                setup_cmd.validate_promotion(self.checked_config, results, accept_short=True)
+            else:
+                setup_cmd.validate_promotion(self.cfg, results)
         except (OSError, ValueError, KeyError, TypeError):
-            return {'state': 'verification_required', 'detail': 'Bridge setup and full live verification are required before this agent can reply.'}
+            return needs_check
         try:
             report = health.inspect_peer(self.cfg, self.target)
             if report.get('auth', {}).get('state') != 'signed_in':

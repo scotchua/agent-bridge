@@ -81,6 +81,18 @@ what is missing and where to get it, and asks before a short live check that
 uses your subscriptions. Then quit and reopen your apps and say, for example,
 "Ask Codex what it thinks of this plan."
 
+On a Mac or Windows, say yes to Agent Room to put an icon on your Desktop.
+Double-click **Agent Room** to ask Claude and Codex a question together. It
+uses the check setup just ran. Double-click again to reopen the same room in
+your browser. Closing the window that started it may stop it. To remove the
+icon, run setup again and say no.
+
+On a Mac, setup also offers a check at 3:30 each night. If Claude or Codex has
+changed, the check can ask a few small test questions using your plans. A new
+nightly check from easy setup leaves app updates to you. If you already chose
+to have it install Codex updates, that choice carries over when you keep the
+nightly check. Run setup again and say no to turn the check off.
+
 On a Mac, setup also asks whether Claude and Codex should do work for each
 other in the background. If you say yes, setup checks both directions with
 small made-up jobs and starts the background service. If the Mac doesn't have
@@ -356,12 +368,15 @@ day by default. `~/.agent-bridge/drift/settings.json` can set
 final attempt gives one attention item with the next step, `setup_bridge.py doctor`.
 The doctor output lists automatic-requalification attempts and today's budget.
 
-You can also install one per-user LaunchAgent with
+Easy setup on a Mac offers the nightly recheck. For a manual installation, you
+can install one per-user LaunchAgent with
 `python3 setup_bridge.py doctor --install-schedule` (macOS only; elsewhere it
-writes the plist but nothing loads it). Remove it with `--remove-schedule`.
+writes the plist but nothing loads it). Add `--requalify-only` for the same
+check easy setup offers. Remove it with `--remove-schedule`.
 Installing that schedule is consent for automatic requalification only when
 `auto_requalify` is absent; `auto_requalify: false` overrides it and `true`
-enables it. It checks at login and each night at 03:30 local time. The nightly run waits
+enables it. It checks at login and each night at 03:30 local time. When Codex
+updates are enabled, the nightly run waits
 72 hours after a Codex release before considering it (change this with
 `--quarantine-hours` or `~/.agent-bridge/drift/settings.json`), installs that
 exact version in a private staging prefix, and runs the free flag and model
