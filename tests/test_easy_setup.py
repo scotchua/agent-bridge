@@ -858,6 +858,29 @@ class OptionalSetupTests(unittest.TestCase):
         self.assertIn("Done.", shown)
         self.assertNotIn("the earlier folder is no longer needed", shown)
 
+    def move_with_a_schedule_naming(self, settings):
+        pc = self.mac()
+        pc.daily_reply = "y"
+        pc.go()
+        path = Path(drift.schedule_path(pc.home))
+        path.write_bytes(drift.schedule_contents(sys.executable, os.path.join(config.REPO_ROOT, "setup_bridge.py"),
+                                                settings, update=False))
+        with newer_copy(pc):
+            shown = pc.go()
+        self.assertIn(settings.encode(), path.read_bytes())
+        return shown
+
+    def test_the_earlier_folder_stays_while_the_nightly_check_uses_a_file_in_it(self):
+        shown = self.move_with_a_schedule_naming(os.path.join(config.REPO_ROOT, "README.md"))
+        self.assertIn("Keep the earlier folder too.", shown)
+        self.assertNotIn("the earlier folder is no longer needed", shown)
+
+    def test_the_earlier_folder_can_go_when_the_nightly_check_uses_a_file_elsewhere(self):
+        with tempfile.NamedTemporaryFile(suffix=".json") as own:
+            shown = self.move_with_a_schedule_naming(own.name)
+        self.assertNotIn("Keep the earlier folder too.", shown)
+        self.assertIn("the earlier folder is no longer needed", shown)
+
     def test_room_uses_setup_check_without_another_model_call(self):
         pc = self.mac()
         pc.room_reply = "y"

@@ -723,7 +723,8 @@ def existing_schedule(content: bytes) -> tuple[bool, str | None]:
     raise ValueError("Unrecognized nightly check schedule")
 
 
-def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any]) -> bool:
+def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any], moved: str | None = None) -> bool:
+    """Whether the nightly check matches the answer and needs nothing from ``moved``, the earlier folder."""
     try:
         path = drift.schedule_path(home)
         present = os.path.lexists(path)
@@ -738,7 +739,11 @@ def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any
             print("The nightly check schedule was left alone because it was edited.")
             return False
         if enabled:
-            drift.install_schedule(settings if settings and os.path.isfile(settings) else None, home=home, update=update)
+            settings = settings if settings and os.path.isfile(settings) else None
+            drift.install_schedule(settings, home=home, update=update)
+            if settings and moved and os.path.realpath(settings).startswith(os.path.join(os.path.realpath(moved), "")):
+                print(f"Keep the earlier folder too. The nightly check uses a settings file in it: {settings}")
+                return False
         elif original is not None:
             drift.remove_schedule(home=home)
     except (Exception, KeyboardInterrupt):
@@ -947,7 +952,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
                 or delegation.launch_agent_status(home).get("status") != "active"):
             raise Stop("The background service couldn't start, so run setup again to retry.")
     room_finished = sys.platform not in {"darwin", "win32"} or offer_room(home, ask, run, final_notes)
-    daily_finished = sys.platform != "darwin" or offer_daily_check(home, ask, final_notes)
+    daily_finished = sys.platform != "darwin" or offer_daily_check(home, ask, final_notes, moved)
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""
     print(f"\nDone. Quit and reopen {apps}, then ask Claude:\n"
