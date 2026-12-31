@@ -215,6 +215,7 @@ class BackgroundTests(unittest.TestCase):
             mock.patch.object(delegation, "os", SimpleNamespace(**{**vars(os), "getuid": lambda: 1000})),
             mock.patch.object(delegation, "_launchctl", side_effect=self.launchctl),
             mock.patch.object(delegation_verify, "run", side_effect=self.verify),
+            mock.patch.object(easy_setup.restart_worker, "restart", return_value="restart_worker_restarted"),
             mock.patch.object(verify_policy, "macos_developer_dir", side_effect=lambda: self.tools),
             mock.patch.object(codex_task, "DEFAULT_CODEX_HOME", self.codex_home),
             mock.patch.object(setup_cmd, "uses_plan", USES_PLAN),
@@ -409,6 +410,18 @@ class BackgroundTests(unittest.TestCase):
             self.pc.go()
         self.assertIn("test for Claude didn't pass", self.pc.asked[-1])
         self.assert_not_installed()
+
+    def test_setup_again_restarts_the_service_so_an_update_takes_effect(self):
+        self.pc.go()
+        restart = easy_setup.restart_worker.restart
+        restart.assert_not_called()  # It has only just started.
+        self.pc.background_reply = ""
+        self.assertNotIn("earlier version until", self.pc.go())
+        restart.assert_called_once_with(self.paths["delegation_config"], home=self.pc.home, wait=0)
+        restart.return_value = "restart_worker_refused:queue_status_unavailable"
+        shown = self.pc.go()
+        self.assertIn("Background jobs use the earlier version until you restart this Mac.", shown)
+        self.assertIn("Done.", shown)
 
     def test_loading_requires_a_read_back(self):
         self.load_works = False
