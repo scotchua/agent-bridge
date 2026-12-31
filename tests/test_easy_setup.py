@@ -299,7 +299,8 @@ class BackgroundTests(unittest.TestCase):
 
     def test_a_mac_without_developer_tools_is_told_before_any_sign_in(self):
         self.tools = None
-        with self.assertRaisesRegex(easy_setup.Stop, "Click Install in Apple's window"):
+        with mock.patch.object(easy_setup.time, "sleep"), \
+                self.assertRaisesRegex(easy_setup.Stop, "Click Install in Apple's window"):
             self.pc.go("y")
         self.assertEqual([command[0] for command, _ in self.pc.ran], ["/usr/bin/xcode-select", "/usr/bin/open"])
         self.assertEqual(self.pc.signed, set())

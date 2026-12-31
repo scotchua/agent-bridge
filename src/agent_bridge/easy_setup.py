@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 from typing import Any, Callable, Iterator
 
@@ -309,8 +310,10 @@ def developer_tools(ask: Callable[[str], str], run: Callable[..., Any]) -> bool:
         print("Background work stays off. The rest of setup goes on.")
         return False
     run(["/usr/bin/xcode-select", "--install"], check=False)
-    # An earlier request can leave its window open behind the others. This brings it to the front.
-    run(["/usr/bin/open", "/System/Library/CoreServices/Install Command Line Developer Tools.app"], check=False)
+    # Its window can open behind the others. Once it is there, this brings it to the front.
+    time.sleep(2)
+    run(["/usr/bin/open", "/System/Library/CoreServices/Install Command Line Developer Tools.app"],
+        check=False, stderr=subprocess.DEVNULL)
     raise Stop("Click Install in Apple's window. It can take a while. When it says the software was installed, "
                "run this again.")
 
