@@ -348,6 +348,32 @@ def background_claude(active: config.Config, home: str, building: bool, was_buil
         spec.pop("extra_env", None)
 
 
+def start_background(home: str) -> dict[str, Any]:
+    """Start the service, or load it again: a running one keeps the version and the Python it started with."""
+    plist = delegation.launch_agent_path(home)
+    started = delegation.activate_launch_agent(plist, apply=True)
+    if started.get("status") != "already_active":
+        return started
+    queue = delegation.paths_for(home, config.REPO_ROOT)["execution_queue_root"]
+    try:
+        with store.file_lock(os.path.join(queue, ".execution-restart.lock"), timeout=10):  # No job starts meanwhile.
+            idle = restart_worker._running_jobs(queue) == 0
+            if idle:
+                delegation.deactivate_launch_agent(plist, apply=True)
+    except OSError:
+        idle = False
+    if not idle:
+        print("\nA background job may still be running, so the background service wasn't updated. "
+              "Run setup again when that job has finished.")
+        return started
+    for _ in range(50):
+        started = delegation.activate_launch_agent(plist, apply=True)
+        if started.get("status") == "activated":
+            return started
+        time.sleep(0.2)
+    return {"status": "activation_failed"}
+
+
 def stop_background(home: str, answers: dict[str, Any]) -> None:
     root = config.REPO_ROOT
     paths = onboard._paths(home, root=root)
@@ -850,17 +876,12 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         hook = (background or {}).get("gate") or {}
         if not hook.get("installed") or hook.get("policy_error"):
             raise Stop("Setup couldn't finish installing the background building hook. Run setup again to retry.")
-        with contextlib.suppress(OSError, ValueError):  # Without it, the service's first look raises an alert.
+        with contextlib.suppress(Exception):  # Without it, the service's first look raises an alert.
             drift.scheduled_baseline(onboard._paths(home)["delegation_config"], home=home)
-        started = delegation.activate_launch_agent(delegation.launch_agent_path(home), apply=True)
+        started = start_background(home)
         if (started.get("status") not in {"already_active", "activated"}
                 or delegation.launch_agent_status(home).get("status") != "active"):
             raise Stop("The background service couldn't start, so run setup again to retry.")
-        # One that was already running still has the earlier version loaded. Its jobs finish first.
-        if (started["status"] == "already_active"
-                and restart_worker.restart(onboard._paths(home)["delegation_config"], home=home, wait=0).startswith(
-                    ("restart_worker_refused", "restart_worker_not_installed"))):
-            print("Background jobs use the earlier version until you restart this Mac.")
     daily_finished = sys.platform != "darwin" or offer_daily_check(home, ask, final_notes, moved)
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""

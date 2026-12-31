@@ -1847,6 +1847,34 @@ class IsolatedDriftTests(unittest.TestCase):
         self.assertIn("worker_executable", report["changed"])
         self.assertEqual(len(report["attention"]), 1)
 
+    def test_losing_what_a_new_setup_gained_later_is_noticed(self) -> None:
+        def seen(exists: bool, trust: str) -> dict:
+            found = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+            found["paths"] = {"capacity_db": {"path": str(self.home / "capacity.sqlite3"), "exists": exists}}
+            found["hooks"]["codex"]["trust"] = trust
+            return found
+
+        def nightly(current: dict) -> list:
+            with mock.patch.object(drift, "_home", return_value=str(self.home)), \
+                 mock.patch.object(drift, "inventory", return_value=current), \
+                 mock.patch.object(drift, "_quality_attention", return_value=[]), \
+                 mock.patch.object(drift, "_help_has_flags", return_value={"ok": True}), \
+                 mock.patch.object(drift, "_claude_help_has_flags", return_value={"ok": True}), \
+                 mock.patch.object(drift, "runtime_revision_status", return_value={"worker": None}), \
+                 mock.patch.object(drift, "_codex_version_monitor", return_value=({}, [])), \
+                 mock.patch.object(drift, "_bridge", return_value=self.bridge(self.home / "codex")), \
+                 mock.patch.object(drift, "_desktop_notify") as notify:
+                drift.main(["--scheduled", "--requalify-only", "--quiet", "--config", str(self.config)])
+            return notify.call_args_list
+
+        drift._write_baseline(str(self.home), seen(False, "needs_review"))
+        self.assertEqual(nightly(seen(False, "needs_review")), [])
+        self.assertEqual(nightly(seen(True, "recorded")), [])
+        self.assertEqual(len(nightly(seen(False, "needs_review"))), 1)
+        needs = " ".join(drift.store.read_json(drift.paths(str(self.home))["attention"])["needs_you"])
+        self.assertIn("capacity_db is missing", needs)
+        self.assertIn("not trusted", needs)
+
     def test_scheduled_baseline_uses_only_free_checks(self) -> None:
         current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
         calls: list[list[str]] = []
