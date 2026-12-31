@@ -118,6 +118,10 @@ class PeerRounds:
         with self.store.db() as db:
             db.execute('DELETE FROM peer_rounds WHERE room=?', (room,))
 
+    def working(self) -> bool:
+        with self.store.db() as db:
+            return db.execute("SELECT 1 FROM peer_rounds WHERE status IN ('approved','running') LIMIT 1").fetchone() is not None
+
     def _active(self, rid):
         with self.store.db() as db:
             return not self.closed.is_set() and db.execute("SELECT 1 FROM peer_rounds WHERE id=? AND status='running'", (rid,)).fetchone() is not None

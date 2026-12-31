@@ -4,6 +4,7 @@ import os
 import sys
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -148,13 +149,74 @@ class LaunchTests(StorageTests):
                 self.assertEqual(send('after'), 400)
                 with checked(), patch('agent_bridge.chat.adapters.broker.start') as start:
                     self.assertTrue(dispatcher.run_once())  # The turn that was already waiting.
-                    self.assertEqual(adapter.status(), {'state': 'close_and_reopen', 'detail': SETTINGS_CHANGED})
+                    self.assertEqual(adapter.status(), {'state': 'settings_changed', 'detail': SETTINGS_CHANGED})
                     start.assert_not_called()
                 self.assertEqual([(job['status'], job['error']) for job in store.snapshot(room)['jobs']],
                                  [('failed', SETTINGS_CHANGED)])
                 local.write_bytes(before)
                 if name in ('same folder', 'file gone'):  # Nothing is different any more.
                     self.assertEqual(send('put back'), 200)
+
+    def test_a_change_during_the_last_checks_stops_the_send(self):
+        local, _, _, checked, adapter, *_ = self.open_room('during the checks')
+
+        def slow_check(*_):
+            local.write_text('{"allowed_source_classifications": ["public"]}')
+            return {'auth': {'state': 'signed_in'}}
+        with checked(), patch('agent_bridge.chat.adapters.health.inspect_peer', side_effect=slow_check), \
+                patch('agent_bridge.chat.adapters.broker.start') as start:
+            with self.assertRaisesRegex(ValueError, 'Your settings changed'):
+                adapter.start('made-up', 'internal')
+        start.assert_not_called()
+
+    def test_opening_the_room_again_uses_the_new_settings_once_nothing_is_working(self):
+        from agent_bridge.chat import __main__ as launch
+        home = Path(self.temp.name, 'again')
+        home.mkdir()
+        local, state, opened = home / 'local.json', home / 'room', []
+        local.write_text('{}')
+        for patcher in (patch.object(config, 'local_config_path', return_value=str(local)),
+                        patch.dict(os.environ, {'HOME': str(home), 'USERPROFILE': str(home)}),
+                        patch.object(launch.webbrowser, 'open', side_effect=opened.append)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        def double_click(rooms):
+            """Runs the icon's command until it ends, or its room is open."""
+            thread = threading.Thread(target=launch.main, args=(['--open', '--state-dir', str(state)],), daemon=True)
+            thread.start()
+            deadline = time.monotonic() + 30
+            while len(opened) < rooms and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(opened), rooms)
+            return thread
+        first = double_click(1)
+        double_click(2).join(10)
+        self.assertEqual(opened[1], opened[0])
+        local.write_text('{"allowed_source_classifications": ["public"]}')
+        store = launch.RoomStore(state / 'chat.sqlite', participants=('claude', 'codex'))
+        room = store.rooms()[0]['id']
+        with patch.object(launch.RoomStore, 'working', return_value=True):
+            double_click(3).join(10)
+        self.assertEqual(opened[2], opened[0])  # A reply is still coming, so it stays.
+        self.assertTrue(first.is_alive())
+        second = double_click(4)
+        first.join(10)
+        self.assertFalse(first.is_alive())
+        self.assertNotEqual(opened[3], opened[0])
+        self.assertEqual(launch.RoomStore(state / 'chat.sqlite', participants=('claude', 'codex')).rooms()[0]['id'], room)
+        local.unlink()
+        runtime = json.loads((state / 'runtime.json').read_text())
+        self.assertTrue(launch._closing_for_new_settings(f"http://127.0.0.1:{runtime['port']}", runtime['token']))
+        second.join(10)
+        self.assertFalse(second.is_alive())
+        self.assertFalse((state / 'runtime.json').exists())
+
+    def test_a_room_that_cannot_say_stays_open(self):
+        from agent_bridge.chat import __main__ as launch
+        with patch.object(launch, '_local_opener') as opener:
+            opener.return_value.open.side_effect = urllib.error.URLError('gone')
+            self.assertFalse(launch._closing_for_new_settings('http://127.0.0.1:1', 'made-up'))
 
     def test_entrypoint_help_works_from_other_directory(self):
         script = Path(__file__).resolve().parents[1] / 'start_chat.py'

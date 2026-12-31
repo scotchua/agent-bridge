@@ -4,7 +4,8 @@ from ..config import Config
 from .storage import LABELS
 from .windows_security import verify_private_directory
 
-SETTINGS_CHANGED = "Settings changed. Close Agent Room's window, then open it again."
+SETTINGS_CHANGED = ("Your settings changed, so nothing more is sent from here. "
+                    "Copy anything you haven't sent, then open Agent Room again.")
 
 
 class RoomPolicy:

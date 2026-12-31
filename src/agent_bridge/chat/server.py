@@ -42,6 +42,11 @@ def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rou
                 cache['at'] = time.monotonic()
             return cache['value']
 
+    def working():
+        if store.working() or (rounds is not None and rounds.working()) or (desk is not None and desk.runner.working()):
+            return True
+        return session_coordinator is not None and bool(session_coordinator.lifecycle.active_wakes())
+
     class Handler(BaseHTTPRequestHandler):
         timeout = 10
 
@@ -143,6 +148,11 @@ def create_server(store, dispatcher, token: str, port: int = 0, policy=None, rou
                     result = rounds.approve(parts[2], reject=not body['approve'])
                 elif path == '/api/participants' and self.command == 'GET':
                     result = {'participants': participants(), 'allow_client': policy.allow_client}
+                elif path == '/api/reopen' and self.command == 'POST':
+                    # The launcher asks this, so opening the room again starts it on the new settings.
+                    result = {'closing': policy.changed() and not working()}
+                    if result['closing']:
+                        threading.Timer(0.3, self.server.shutdown).start()
                 elif path == '/api/rooms':
                     result = store.rooms() if self.command == 'GET' else store.create_room(body['title'])
                 elif len(parts) >= 3 and parts[:2] == ['api', 'rooms']:

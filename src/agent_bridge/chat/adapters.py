@@ -17,8 +17,9 @@ class BridgeAdapter:
         self.timeout = cfg.request_timeout(target) + 15
 
     def status(self) -> dict:
-        if self.changed():  # Every send asks first, so turns still waiting stop too.
-            return {'state': 'close_and_reopen', 'detail': SETTINGS_CHANGED}
+        changed = {'state': 'settings_changed', 'detail': SETTINGS_CHANGED}
+        if self.changed():
+            return changed
         needs_check = {'state': 'verification_required', 'detail': 'Bridge setup and full live verification are required before this agent can reply.'}
         if self.checked_config is not None:
             needs_check['detail'] = 'Run Set up Agent Bridge again to check this assistant.'
@@ -36,7 +37,8 @@ class BridgeAdapter:
                 return {'state': 'login_required', 'detail': 'Sign in to the bridge provider profile.'}
         except Exception:
             return {'state': 'failed', 'detail': 'Provider preflight failed. Check bridge setup.'}
-        return {'state': 'ready'}
+        # Every send asks this just before it, and the checks above can take a while.
+        return changed if self.changed() else {'state': 'ready'}
 
     def _admit(self):
         state = self.status()

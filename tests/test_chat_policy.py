@@ -40,7 +40,7 @@ class PolicyTests(StorageTests):
             policy.authorize(peer, 'public')
         changed.append(1)
         for peer in ('claude', 'codex', 'grok', 'hermes'):
-            with self.assertRaisesRegex(ValueError, 'Settings changed'): policy.authorize(peer, 'public')
+            with self.assertRaisesRegex(ValueError, 'settings changed'): policy.authorize(peer, 'public')
 
     def test_global_classification_policy_applies_to_grok(self):
         cfg = config.load()

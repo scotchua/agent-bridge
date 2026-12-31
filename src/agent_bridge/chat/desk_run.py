@@ -147,6 +147,10 @@ class DeskRunner:
             thread.join(timeout)
         return self.store.run(run_id)
 
+    def working(self):
+        with self.store.db() as db:
+            return db.execute("SELECT 1 FROM runs WHERE status='running' LIMIT 1").fetchone() is not None
+
     def close(self):
         """Stop polling. Persisted jobs can be recovered at the next startup."""
         self._closed.set()

@@ -145,6 +145,10 @@ class RoomStore:
             labels = [r[0] for r in db.execute('SELECT classification FROM messages WHERE room=? AND seq<=?', (job['room'], job['through_seq']))]
             return rows, dict(session) if session else None, labels
 
+    def working(self) -> bool:
+        with self.db() as db:
+            return db.execute("SELECT 1 FROM jobs WHERE status IN ('queued','running') LIMIT 1").fetchone() is not None
+
     def is_running(self, job_id: str) -> bool:
         with self.db() as db:
             row = db.execute('SELECT status FROM jobs WHERE id=?', (job_id,)).fetchone()

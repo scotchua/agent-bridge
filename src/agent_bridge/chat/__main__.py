@@ -212,6 +212,17 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
     return server, room_store, dispatcher, token
 
 
+def _closing_for_new_settings(url: str, token: str) -> bool:
+    """Whether the open room is closing because its settings changed and nothing in it is working."""
+    request = urllib.request.Request(url + '/api/reopen', b'{}', headers={
+        'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', 'Origin': url})
+    try:
+        with _local_opener().open(request, timeout=10) as response:
+            return json.load(response).get('closing') is True
+    except (OSError, ValueError):
+        return False  # A room from before this release, or one that can't tell.
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Local internal agent room')
     parser.add_argument('--open', action='store_true')
@@ -240,9 +251,12 @@ def main(argv=None):
             with _local_opener().open(request, timeout=3) as response:
                 if response.status != 200:
                     raise ValueError('Existing room is not responding')
-            if args.open:
-                webbrowser.open(url + '/#token=' + runtime['token'])
-            return 0
+            if not (args.open and _closing_for_new_settings(url, runtime['token'])):
+                if args.open:
+                    webbrowser.open(url + '/#token=' + runtime['token'])
+                return 0
+            lock = bridge_store.file_lock(str(root / 'instance.lock'), timeout=90)
+            lock.__enter__()
         except Exception:
             raise SystemExit('Another room instance is starting or not responding. Retry shortly.')
     server = dispatcher = None
