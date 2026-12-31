@@ -207,7 +207,8 @@ class BackgroundTests(unittest.TestCase):
         self.assertFalse({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"} & set(env))
         if peer == "claude":
             if self.token:
-                return {"state": "signed_in", "apiProvider": "firstParty", "credential_source": "setup_token"}
+                return {"state": "signed_in", "apiProvider": "firstParty", "authMethod": "oauth_token",
+                        "credential_source": "setup_token"}
             home = env.get("CLAUDE_CONFIG_DIR")
             self.assertIn(home, (None, self.claude_home))
             signed = self.claude_login if home else peer in self.pc.signed
@@ -310,10 +311,11 @@ class BackgroundTests(unittest.TestCase):
         cfg = delegation_verify.load_orchestration_config(self.paths["delegation_config"])
         with mock.patch.object(execution_worker, "_provider_executable", return_value="/programs/claude"):
             self.assertTrue(execution_worker._claude_ready(cfg))
-        result = mock.Mock(returncode=0, stdout=b'{"loggedIn":true,"apiProvider":"firstParty"}')
+        result = mock.Mock(returncode=0, stdout=json.dumps({
+            "loggedIn": True, "authMethod": "oauth_token", "apiProvider": "firstParty"}).encode())
         with mock.patch.object(claude_task, "_run", return_value=result):
             self.assertEqual(claude_task._auth(Path("/programs/claude"),
-                                               {"CLAUDE_CODE_OAUTH_TOKEN": "stand-in"})["auth_method"], "claude.ai")
+                                               {"CLAUDE_CODE_OAUTH_TOKEN": "stand-in"})["auth_method"], "oauth_token")
             with self.assertRaises(claude_task.TaskError):
                 claude_task._auth(Path("/programs/claude"), {})
 
@@ -2354,13 +2356,14 @@ class OtherSetupTests(unittest.TestCase):
 class PlanTests(unittest.TestCase):
     def test_only_a_reported_plan_counts(self):
         known = {"state": "signed_in", "apiProvider": "firstParty"}
-        token = {**known, "credential_source": "setup_token"}
+        token = {**known, "authMethod": "oauth_token", "credential_source": "setup_token"}
         for peer, status, plan in (
                 ("claude", {**known, "authMethod": "claude.ai", "subscriptionType": "pro"}, True),
                 ("claude", token, True), ("claude", {}, False),
                 ("claude", {**known, "authMethod": "claude.ai"}, False),
                 ("claude", {**known, "authMethod": "api_key"}, False),
                 ("claude", {**token, "authMethod": "api_key"}, False),
+                ("claude", {**token, "credential_source": "login"}, False),
                 ("claude", {**token, "apiProvider": "bedrock"}, False),
                 ("claude", {**token, "state": "unknown"}, False),
                 ("claude", {"state": "signed_in", "credential_source": "setup_token"}, False),

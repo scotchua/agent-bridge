@@ -425,7 +425,8 @@ def subscription_auth(status: dict, *, setup_token: bool) -> bool:
     subscription = status.get("subscriptionType")
     if method == "claude.ai" and isinstance(subscription, str) and subscription in ALLOWED_SUBSCRIPTIONS:
         return provider in (None, "firstParty")
-    return setup_token and provider == "firstParty" and method in (None, "claude.ai") and subscription is None
+    # Claude reports the one-year plan token as "oauth_token", with no plan name.
+    return setup_token and provider == "firstParty" and method in ("claude.ai", "oauth_token") and subscription is None
 
 def _auth(claude:Path,env):
     r=_run([str(claude),"--safe-mode","--setting-sources","","auth","status","--json"],cwd=claude.parent,env=env,timeout=30)
@@ -433,7 +434,7 @@ def _auth(claude:Path,env):
     v=_json(r.stdout,"Claude auth status")
     if v.get("loggedIn") is not True or not subscription_auth(v, setup_token=bool(env.get("CLAUDE_CODE_OAUTH_TOKEN"))):
         raise TaskError("Claude is not authenticated through a supported claude.ai subscription")
-    return {"auth_method":"claude.ai","subscription_type":v.get("subscriptionType")}
+    return {"auth_method":v["authMethod"],"subscription_type":v.get("subscriptionType")}
 
 def _command(claude:Path,model:str,effort:str):
     return [str(claude),"-p","--output-format","json","--no-session-persistence","--safe-mode",

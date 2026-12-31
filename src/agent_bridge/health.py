@@ -71,7 +71,7 @@ def auth_status(peer: str, executable: str, env: dict[str, str]) -> dict[str, An
             report["state"] = "not_signed_in"
         # Never forward account IDs, email addresses, or unknown values.
         for key, allowed in {
-            "authMethod": ("claude.ai", "api_key", "api-key", "none"),
+            "authMethod": ("claude.ai", "oauth_token", "api_key", "api-key", "none"),
             "apiProvider": ("firstParty", "bedrock", "vertex", "foundry"),
             "subscriptionType": CLAUDE_SUBSCRIPTION_TYPES,
         }.items():
