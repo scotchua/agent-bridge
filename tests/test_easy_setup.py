@@ -172,6 +172,21 @@ def newer_copy(pc):
             yield other
 
 
+class BackgroundOffTheMacTests(unittest.TestCase):
+    def test_background_work_is_never_asked_about(self):
+        for system in ("linux", "win32"):
+            with self.subTest(system=system):
+                pc = Computer(self)
+                easy_setup.sys.platform = system
+                pc.background_reply = "y"
+                pc.go()
+                self.assertEqual(pc.background_asked, [])
+                paths = onboard._paths(pc.home)
+                for key in ("delegation_config", "launch_agent"):
+                    self.assertFalse(os.path.lexists(paths[key]))
+
+
+@unittest.skipIf(os.name == "nt", "background work is only on the Mac")
 class BackgroundTests(unittest.TestCase):
     def setUp(self):
         self.pc = pc = Computer(self, signed=())
@@ -352,14 +367,6 @@ class BackgroundTests(unittest.TestCase):
         self.assertIn("[y/N]", self.pc.background_asked[0])
         self.assertEqual(self.consultation_homes, [None])
         self.assert_not_installed()
-
-    def test_no_question_off_the_mac(self):
-        for system in ("linux", "win32"):
-            with self.subTest(system=system):
-                easy_setup.sys.platform = system
-                self.pc.go()
-                self.assertEqual(self.pc.background_asked, [])
-                self.assert_not_installed()
 
     def test_failed_questions_do_not_send_jobs_or_install(self):
         self.pc.check_passes = False
