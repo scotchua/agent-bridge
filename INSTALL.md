@@ -5,6 +5,11 @@ setting yourself, follow
 [Manual setup with Claude or Codex](docs/SETUP-WITH-AN-AGENT.md). The steps below
 remain the lower-level verification and troubleshooting reference.
 
+On macOS, easy setup can also turn on background building. It checks both
+directions and starts the background service after the checks pass. The
+bridge uses one private Claude sign-in for questions and background jobs,
+and both use the same Codex sign-in. The one-year Claude token also works.
+
 The manual installer covers consultation and its optional local worker. It can
 also, on explicit opt-in, enable "automatic delegation": the durable stage
 router and bounded cross-provider implementation lane described in
@@ -203,7 +208,7 @@ active pin refuses the new version until it is requalified. Run
 the README), or re-run this to stage and verify a new candidate by hand. For an
 installation made with `setup_bridge.py onboard`, easy setup asks before
 upgrading and keeps your existing choices and settings if the earlier folder
-is still available. If automatic delegation is on, follow
+is still available. If a manual installation has automatic delegation on, follow
 [Upgrading from an earlier version](README.md#upgrading-from-an-earlier-version).
 
 ## 3. Check it works without spending anything
@@ -589,10 +594,8 @@ Apply refuses to enable automatic delegation without valid, matching evidence,
 and refuses outright if nothing required was actually proven. Otherwise the
 completion report says exactly `"Automatic delegation: enabled"`,
 `"...: partial"`, or `"...: blocked"`, matching what the evidence showed. A
-`"partial"` result commonly means the local-model lane was not configured, or
-one direction's live provider CLI is not signed in or not authorized on this
-machine (see the honest limitations in the README about the two harnesses'
-different confinement).
+`"partial"` result means some required test jobs passed. Easy setup requires
+every required job to pass before starting the service.
 
 **On macOS**, apply stages a private, owner-only LaunchAgent template for the
 execution worker but does not silently load it. Load it into the login GUI

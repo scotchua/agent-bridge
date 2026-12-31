@@ -124,6 +124,11 @@ DEFAULT_CODEX_HOME=Path.home()/".agent-bridge"/"codex-home"
 _GIT_BIN:Path|None=None
 MAX_JOB_SOURCE_MANIFEST_BYTES=1024*1024
 
+def configured_codex_home(value: str | None, *, home: Path | None = None) -> Path:
+    if value is None or value == "~/.agent-bridge/codex-home":
+        return DEFAULT_CODEX_HOME if home is None else home / ".agent-bridge" / "codex-home"
+    return Path(value).expanduser().absolute()
+
 def _pinned_source(job_source_root:Path|None,base:str):
     """Read the fixed manifest without consulting the operator checkout."""
     if job_source_root is None: return None,None,None

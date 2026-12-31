@@ -5316,7 +5316,9 @@ def codex_hooks_flag_update(path: str, *, remove: bool = False) -> bytes | None:
         if begin not in text:
             return None
         before, rest = text.split(begin, 1)
-        _, after = rest.split(end, 1)
+        managed, after = rest.split(end, 1)
+        if managed != newline + "hooks = true" + newline:
+            return None
         updated = before.rstrip() + newline + after.lstrip("\r\n")
         if not after.strip():
             updated = before.rstrip() + newline

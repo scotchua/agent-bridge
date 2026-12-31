@@ -81,6 +81,14 @@ what is missing and where to get it, and asks before a short live check that
 uses your subscriptions. Then quit and reopen your apps and say, for example,
 "Ask Codex what it thinks of this plan."
 
+On a Mac, setup also asks whether Claude and Codex should do work for each
+other in the background. If you say yes, setup checks both directions with
+small made-up jobs and starts the background service. Open Codex once and
+accept the Agent Bridge hook when it asks. Each project needs your permission
+the first time an assistant asks to hand off work there. Background jobs
+return changes for review. Run setup again and answer no to turn background
+work off.
+
 Keep the `agent-bridge-main` folder: the bridge runs from it. A chat on a
 website can't install this, because it can't reach your computer.
 
@@ -829,8 +837,11 @@ Do the easy setup steps again, however you set it up the first time: the same
 line on a Mac, a new download on Windows. Setup keeps your choices and settings,
 and asks before a new folder takes an older one's place.
 
-If you turned on automatic delegation, setup stops and changes nothing. Instead,
-from the repository, get the current files with `git pull`, then run
+If you turned on background building in easy setup, rerun setup from the same
+folder to keep it on. Moving that installation to a different folder, or
+switching a manual installation with automatic delegation to easy setup,
+requires the manual upgrade path. From the repository, get the current files
+with `git pull`, then run
 `python setup_bridge.py upgrade`. The wizard checks what is already present,
 explains one optional feature at a time, and makes no change until its final
 confirmation.

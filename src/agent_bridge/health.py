@@ -12,8 +12,8 @@ from typing import Any
 
 from . import claude_token, preflight, runner, store
 from .config import Config, effective_config_sha256
-from .execution import claude_task
-from .errors import BrokerError
+from .execution import claude_config, claude_task
+from .errors import BrokerError, ErrorCategory
 
 
 # This is the execution lane's contract, not a separate health-policy copy.
@@ -27,6 +27,9 @@ def peer_env(cfg: Config, peer: str) -> dict[str, str]:
         extra["CODEX_HOME"] = os.path.expanduser(cfg.peer(peer)["codex_home"])
     env = runner.scrubbed_env(extra)
     if peer == "claude":
+        directory = env.get("CLAUDE_CONFIG_DIR")
+        if directory == claude_config.canonical_config_path() and not claude_config.is_ready(directory):
+            raise BrokerError(ErrorCategory.PEER_AUTH_FAILURE)
         env.update(claude_token.child_auth_env())
     return env
 
@@ -68,11 +71,11 @@ def auth_status(peer: str, executable: str, env: dict[str, str]) -> dict[str, An
             report["state"] = "not_signed_in"
         # Never forward account IDs, email addresses, or unknown values.
         for key, allowed in {
-            "authMethod": ("claude.ai", "api_key", "none"),
+            "authMethod": ("claude.ai", "api_key", "api-key", "none"),
             "apiProvider": ("firstParty", "bedrock", "vertex", "foundry"),
             "subscriptionType": CLAUDE_SUBSCRIPTION_TYPES,
         }.items():
-            if value.get(key) in allowed:
+            if isinstance(value.get(key), str) and value[key] in allowed:
                 report[key] = value[key]
     elif peer == "gemini":
         text = (result.stdout + result.stderr).decode("utf-8", "replace").lower()
@@ -95,7 +98,6 @@ def auth_status(peer: str, executable: str, env: dict[str, str]) -> dict[str, An
 
 def inspect_peer(cfg: Config, peer: str) -> dict[str, Any]:
     spec = cfg.peer(peer)
-    env = peer_env(cfg, peer)
     path_cli = preflight.discover_executable(peer)
     executable = preflight.resolve_executable(cfg, peer)
     report: dict[str, Any] = {
@@ -105,11 +107,14 @@ def inspect_peer(cfg: Config, peer: str) -> dict[str, Any]:
         "path_differs": bool(path_cli and executable and
                              os.path.realpath(path_cli) != os.path.realpath(executable)),
         "allowed_versions": spec.get("allowed_versions") or [],
-        "context": runner.credential_context(env),
+        "context": {},
         "auth": {"state": "not_checked", "network_verified": False},
     }
     validated: dict[str, Any] | None = None
+    env = {}
     try:
+        env = peer_env(cfg, peer)
+        report["context"] = runner.credential_context(env)
         # check_peer verifies the resolved executable and its version policy.
         validated = preflight.check_peer(cfg, peer)
         if peer == "codex":
@@ -163,7 +168,8 @@ def inspect_peer(cfg: Config, peer: str) -> dict[str, Any]:
             "if signed out."
         )
     else:
-        report["auth_file_present"] = os.path.isfile(os.path.join(env["CODEX_HOME"], "auth.json"))
+        report["auth_file_present"] = bool(env.get("CODEX_HOME")) and os.path.isfile(
+            os.path.join(env["CODEX_HOME"], "auth.json"))
         report["recovery"] = (
             "Use the isolated CODEX_HOME shown above when checking or authorizing login. "
             "The desktop/default-home login is separate. File presence alone does not "

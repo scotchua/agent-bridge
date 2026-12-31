@@ -89,16 +89,17 @@ def _claude_ready(cfg: object) -> bool:
         # A probe exception is unknown readiness, never permission to claim.
         return False
     return (report.get("state") == "signed_in"
-            and report.get("authMethod") == "claude.ai"
-            and report.get("subscriptionType") in claude_task.ALLOWED_SUBSCRIPTIONS)
+            and claude_task.subscription_auth(report, setup_token=report.get("credential_source") == "setup_token"))
 
 
 def _codex_ready() -> bool:
     """Read the isolated Codex lane's ChatGPT login status without changing it."""
 
-    # The same isolated home the harness defaults to, so the probe can never
-    # check a different login from the one the job will use.
-    home = codex_task.DEFAULT_CODEX_HOME
+    # The same configured home is passed to the harness at dispatch.
+    try:
+        home = codex_task.configured_codex_home(bridge_config.load().peer("codex").get("codex_home"))
+    except (OSError, ValueError, TypeError):
+        return False
     if not home.is_dir():
         return False
     executable = _provider_executable("codex")
@@ -365,6 +366,7 @@ def select_executor(cfg, *, os_name: str | None = None):
         codex=cfg.codex_task_executable, claude=cfg.claude_task_executable,
         python=cfg.python_executable,
         claude_config_dir=cfg.claude_config_dir,
+        codex_home=codex_task.configured_codex_home(bridge_config.load().peer("codex").get("codex_home")),
         codex_review=exec_dir / "codex_review.py",
         aider=exec_dir / "aider_task.py",
         aider_config=getattr(cfg, "aider_config", None),

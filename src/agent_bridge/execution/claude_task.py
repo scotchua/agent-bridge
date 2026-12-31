@@ -419,13 +419,21 @@ def _verify_argv(commands:list[list[str]]):
     try: return verify_policy.check_verify_argv(commands)
     except verify_policy.VerifyPolicyError as exc: raise TaskError(str(exc)) from None
 
+def subscription_auth(status: dict, *, setup_token: bool) -> bool:
+    method = status.get("authMethod")
+    provider = status.get("apiProvider")
+    subscription = status.get("subscriptionType")
+    if method == "claude.ai" and isinstance(subscription, str) and subscription in ALLOWED_SUBSCRIPTIONS:
+        return provider in (None, "firstParty")
+    return setup_token and provider == "firstParty" and method in (None, "claude.ai") and subscription is None
+
 def _auth(claude:Path,env):
     r=_run([str(claude),"--safe-mode","--setting-sources","","auth","status","--json"],cwd=claude.parent,env=env,timeout=30)
     if r.returncode: raise TaskError("Claude subscription auth preflight failed")
     v=_json(r.stdout,"Claude auth status")
-    if v.get("loggedIn") is not True or v.get("authMethod")!="claude.ai" or v.get("subscriptionType") not in ALLOWED_SUBSCRIPTIONS:
+    if v.get("loggedIn") is not True or not subscription_auth(v, setup_token=bool(env.get("CLAUDE_CODE_OAUTH_TOKEN"))):
         raise TaskError("Claude is not authenticated through a supported claude.ai subscription")
-    return {"auth_method":"claude.ai","subscription_type":v["subscriptionType"]}
+    return {"auth_method":"claude.ai","subscription_type":v.get("subscriptionType")}
 
 def _command(claude:Path,model:str,effort:str):
     return [str(claude),"-p","--output-format","json","--no-session-persistence","--safe-mode",

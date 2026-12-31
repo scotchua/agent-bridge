@@ -25,7 +25,7 @@ import os
 import uuid
 from typing import Any
 
-from .. import claude_token, preflight, runner, token_usage
+from .. import health, preflight, runner, token_usage
 from .. import model_rejection
 from ..config import Config, DEFAULT_PEER_TIMEOUT_SECONDS
 from ..errors import ErrorCategory
@@ -122,9 +122,8 @@ def run_consultation(
 ) -> PeerOutcome:
     spec = cfg.peer(PEER)
     argv = build_argv(cfg, schema, session_id, resume, research=research, caller=caller)
-    env = runner.scrubbed_env(cfg.peer_extra_env(PEER))
+    env = health.peer_env(cfg, PEER)
     env.setdefault("AGENT_BRIDGE_DEPTH", "1")
-    env.update(claude_token.child_auth_env())
     env = runner.env_with_script_runtime(argv[0], env)
     preflight.assert_peer_mcp_disabled(PEER, argv, env)
     result = runner.run(
