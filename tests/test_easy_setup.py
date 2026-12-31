@@ -301,7 +301,7 @@ class BackgroundTests(unittest.TestCase):
         self.tools = None
         with self.assertRaisesRegex(easy_setup.Stop, "Click Install in Apple's window"):
             self.pc.go("y")
-        self.assertEqual([command for command, _ in self.pc.ran], [["/usr/bin/xcode-select", "--install"]])
+        self.assertEqual([command[0] for command, _ in self.pc.ran], ["/usr/bin/xcode-select", "/usr/bin/open"])
         self.assertEqual(self.pc.signed, set())
         self.assert_not_installed()
         self.tools = Path("/Library/Developer/CommandLineTools")

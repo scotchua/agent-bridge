@@ -309,6 +309,8 @@ def developer_tools(ask: Callable[[str], str], run: Callable[..., Any]) -> bool:
         print("Background work stays off. The rest of setup goes on.")
         return False
     run(["/usr/bin/xcode-select", "--install"], check=False)
+    # An earlier request can leave its window open behind the others. This brings it to the front.
+    run(["/usr/bin/open", "/System/Library/CoreServices/Install Command Line Developer Tools.app"], check=False)
     raise Stop("Click Install in Apple's window. It can take a while. When it says the software was installed, "
                "run this again.")
 
