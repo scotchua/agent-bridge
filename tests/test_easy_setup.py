@@ -215,7 +215,6 @@ class BackgroundTests(unittest.TestCase):
             mock.patch.object(delegation, "os", SimpleNamespace(**{**vars(os), "getuid": lambda: 1000})),
             mock.patch.object(delegation, "_launchctl", side_effect=self.launchctl),
             mock.patch.object(delegation_verify, "run", side_effect=self.verify),
-            mock.patch.object(easy_setup.restart_worker, "restart", return_value="restart_worker_restarted"),
             mock.patch.object(verify_policy, "macos_developer_dir", side_effect=lambda: self.tools),
             mock.patch.object(codex_task, "DEFAULT_CODEX_HOME", self.codex_home),
             mock.patch.object(setup_cmd, "uses_plan", USES_PLAN),
@@ -285,6 +284,7 @@ class BackgroundTests(unittest.TestCase):
             self.events.append("start")
             # The service looks for this at once, and would alert without it.
             drift.scheduled_baseline.assert_called_with(self.paths["delegation_config"], home=self.pc.home)
+            self.loaded = Path(self.paths["launch_agent"]).read_bytes()
             self.assertTrue(Path(self.pc.local).is_file())
             self.assertTrue(Path(self.paths["delegation_config"]).is_file())
             self.assertTrue(Path(gate.install_paths(self.pc.home)["receipt"]).is_file())
@@ -411,17 +411,31 @@ class BackgroundTests(unittest.TestCase):
         self.assertIn("test for Claude didn't pass", self.pc.asked[-1])
         self.assert_not_installed()
 
-    def test_setup_again_restarts_the_service_so_an_update_takes_effect(self):
+    def test_setup_again_loads_the_service_again_so_an_update_takes_effect(self):
         self.pc.go()
-        restart = easy_setup.restart_worker.restart
-        restart.assert_not_called()  # It has only just started.
+        self.assertNotIn("stop", self.events)
         self.pc.background_reply = ""
-        self.assertNotIn("earlier version until", self.pc.go())
-        restart.assert_called_once_with(self.paths["delegation_config"], home=self.pc.home, wait=0)
-        restart.return_value = "restart_worker_refused:queue_status_unavailable"
-        shown = self.pc.go()
-        self.assertIn("Background jobs use the earlier version until you restart this Mac.", shown)
+        self.events.clear()
+        before = self.loaded
+        with mock.patch.dict(os.environ, {"USER": "renamed"}):  # Any change to the service's own settings.
+            shown = self.pc.go()
+        self.assertNotEqual(self.loaded, before)
         self.assertIn("Done.", shown)
+        self.assertEqual([event for event in self.events if event in {"stop", "start"}], ["stop", "start"])
+        self.assertEqual(self.loaded, Path(self.paths["launch_agent"]).read_bytes())
+        self.assertTrue(self.active)
+        for running in (1, None):
+            self.events.clear()
+            with mock.patch.object(easy_setup.restart_worker, "_running_jobs", return_value=running):
+                shown = self.pc.go()
+            self.assertIn("Run setup again when that job has finished.", shown)
+            self.assertIn("Done.", shown)
+            self.assertNotIn("stop", self.events)
+
+    def test_a_failed_first_check_does_not_stop_setup(self):
+        drift.scheduled_baseline.side_effect = TypeError
+        self.assertIn("Done.", self.pc.go())
+        self.assertTrue(self.active)
 
     def test_loading_requires_a_read_back(self):
         self.load_works = False
@@ -434,13 +448,13 @@ class BackgroundTests(unittest.TestCase):
         self.assertIn("Done.", self.pc.go())
         self.assertEqual(self.events, ["questions", "jobs", "start", "start"])
 
-    def test_repeat_keeps_a_running_service_and_reuses_the_pass(self):
+    def test_repeat_reuses_the_pass(self):
         self.pc.go()
         self.pc.background_reply = ""
         self.assertIn("The live check already passed", self.pc.go())
         self.assertIn("[Y/n]", self.pc.background_asked[0])
         self.assertEqual(self.pc.ran, [])
-        self.assertEqual(self.events, ["questions", "jobs", "start"])
+        self.assertEqual(self.events, ["questions", "jobs", "start", "stop", "start"])
         self.assertTrue(self.active)
 
     def test_building_uses_an_existing_custom_codex_sign_in(self):
