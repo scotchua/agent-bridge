@@ -875,6 +875,43 @@ class OptionalSetupTests(unittest.TestCase):
         self.assertIn("Keep the earlier folder too.", shown)
         self.assertNotIn("the earlier folder is no longer needed", shown)
 
+    def test_uninstall_turns_off_the_nightly_check_and_leaves_an_edited_one(self):
+        pc = self.mac()
+        pc.daily_reply = "y"
+        pc.go()
+        path = Path(drift.schedule_path(pc.home))
+        ours = path.read_bytes()
+        answers = easy_setup.load_record(pc.home)["answers"]
+
+        def remove(**kwargs):
+            return onboard.uninstall(answers, config.REPO_ROOT, home=pc.home, **kwargs)
+        drift._schedule_launchctl.reset_mock()
+        self.assertIn(str(path), remove()["would_change"])
+        self.assertNotIn(str(path), remove(delegation_only=True)["would_change"])
+        path.write_bytes(ours.replace(b"--requalify-only", b"--update"))
+        self.assertIn(f"{path}: the nightly check was edited or is unrecognized",
+                      remove(apply_changes=True)["preserved_conflicts"])
+        self.assertTrue(path.exists())
+        drift._schedule_launchctl.assert_not_called()
+        path.write_bytes(ours)
+        self.assertIn(str(path), remove(apply_changes=True)["would_change"])
+        self.assertFalse(path.exists())
+        drift._schedule_launchctl.assert_called_once_with(str(path), remove=True)
+
+    def test_the_earlier_folder_stays_for_a_settings_file_the_new_schedule_finds(self):
+        found = os.path.join(config.REPO_ROOT, "README.md")
+        with mock.patch.object(drift, "_config_candidates", return_value=[found]):
+            pc = self.mac()
+            pc.daily_reply = "y"
+            pc.go()
+            path = Path(drift.schedule_path(pc.home))
+            path.write_bytes(drift.schedule_contents(sys.executable, os.path.join(config.REPO_ROOT, "setup_bridge.py"),
+                                                    None, update=False))
+            with newer_copy(pc):
+                shown = pc.go()
+        self.assertIn("Keep the earlier folder too.", shown)
+        self.assertNotIn("the earlier folder is no longer needed", shown)
+
     def test_a_file_is_inside_a_folder_by_any_spelling_or_link(self):
         with tempfile.TemporaryDirectory() as root:
             old, elsewhere = Path(root, "Old"), Path(root, "elsewhere.json")

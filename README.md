@@ -85,7 +85,8 @@ On a Mac or Windows, say yes to Agent Room to put an icon on your Desktop.
 Double-click **Agent Room** to ask Claude and Codex a question together. It
 uses the check setup just ran. Double-click again to reopen the same room in
 your browser. Closing the window that started it may stop it. To remove the
-icon, run setup again and say no.
+icon, run setup again and say no. If you change your settings while the room is
+open, it stops sending until you close its window and open it again.
 
 On a Mac, setup also offers a check at 3:30 each night. If Claude or Codex has
 changed, the check can ask a few small test questions using your plans. A new

@@ -33,25 +33,14 @@ class PolicyTests(StorageTests):
         with patch('agent_bridge.chat.policy.verify_private_directory', side_effect=ValueError('ACL failed')):
             with self.assertRaises(ValueError): room_config(config.load(), RoomPolicy(False))
 
-    def test_a_later_no_counts_in_a_room_that_is_already_open(self):
-        def settings(**changes):
-            cfg = config.load()
-            return config.Config({**copy.deepcopy(cfg.raw), 'allowed_source_classifications': ['public', 'synthetic', 'internal'],
-                                  'refused_source_classifications': [], **changes}, cfg.path)
-        now = [settings()]
-        policy = RoomPolicy(settings(), current=lambda: now[0])
-        for peer in ('claude', 'codex', 'grok'):
-            policy.authorize(peer, 'internal')
-        for no in ({'allowed_source_classifications': ['public', 'synthetic']}, {'refused_source_classifications': ['Internal']}):
-            now[0] = settings(**no)
-            for peer in ('claude', 'codex', 'grok'):
-                with self.assertRaises(ValueError): policy.authorize(peer, 'internal')
-                policy.authorize(peer, 'public')
-        with patch.object(policy, 'current', side_effect=ValueError('unreadable')):
-            with self.assertRaises(ValueError): policy.authorize('claude', 'public')
-        # A yes given later never widens an open room.
-        narrow = RoomPolicy(settings(allowed_source_classifications=['public']), current=settings)
-        with self.assertRaises(ValueError): narrow.authorize('claude', 'internal')
+    def test_nothing_is_authorized_after_the_settings_change(self):
+        changed = []
+        policy = RoomPolicy(config.load(), changed=lambda: bool(changed))
+        for peer in ('claude', 'codex', 'grok', 'hermes'):
+            policy.authorize(peer, 'public')
+        changed.append(1)
+        for peer in ('claude', 'codex', 'grok', 'hermes'):
+            with self.assertRaisesRegex(ValueError, 'Settings changed'): policy.authorize(peer, 'public')
 
     def test_global_classification_policy_applies_to_grok(self):
         cfg = config.load()

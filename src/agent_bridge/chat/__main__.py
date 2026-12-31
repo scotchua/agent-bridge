@@ -47,6 +47,29 @@ def _guided_evidence(cfg: config.Config) -> Path | None:
     return evidence if evidence.is_file() else None
 
 
+def _settings_now() -> tuple:
+    """What setup changes when an answer changes, in this folder or by moving to a newer one."""
+    from .. import onboard, packaged
+
+    def digest(path):
+        try:
+            return bridge_store.sha256_file(path)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return 'unreadable'
+    try:
+        folder = onboard.read_notes(str(Path.home() / '.agent-bridge' / 'onboarding' / onboard.GUIDED_NOTES)).get('folder')
+    except FileNotFoundError:
+        folder = None
+    except (OSError, ValueError):
+        folder = 'unreadable'
+    paths = [config.local_config_path(), os.environ.get(config.CONFIG_ENV)]
+    if packaged.enabled():
+        paths.append(packaged.config_path())
+    return (folder, *(digest(path) for path in paths if path))
+
+
 def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | None = None, grok_state_dir: Path | None = None):
     bridge_store.set_umask()
     root = Path(root).resolve()
@@ -55,12 +78,14 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
     prepare_private_directory(state)
     candidate = root / 'broker.json'
     evidence = root / 'canary-results.json'
-    checked_config = None
+    checked_config = changed = None
     if candidate.exists():
         cfg = config.load(str(candidate))
         if Path(cfg.state_root).resolve() != state:
             raise ValueError('Room bridge state must stay inside its dedicated private directory')
     else:
+        opened = _settings_now()
+        changed = lambda: _settings_now() != opened
         active = config.load()
         if not evidence.exists() and (guided := _guided_evidence(active)) is not None:
             # Validate the check against the settings it actually used. The room
@@ -69,11 +94,11 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
         raw = copy.deepcopy(active.raw)
         raw['state_root'] = str(state)
         cfg = config.Config(raw, str(candidate))
-    policy = RoomPolicy(cfg, allow_client, current=None if candidate.exists() else config.load)
+    policy = RoomPolicy(cfg, allow_client, changed=changed)
     cfg = room_config(cfg, policy)
     participants = [p for p in ("claude", "codex") if p in config.PEERS]
     verify_private_directory(root)
-    adapters = {p: BridgeAdapter(cfg, p, evidence, checked_config=checked_config) for p in participants}
+    adapters = {p: BridgeAdapter(cfg, p, evidence, checked_config=checked_config, changed=changed) for p in participants}
     if hermes_executable is not None:
         hermes_executable = Path(hermes_executable).resolve(strict=True)
         if not hermes_executable.is_file():

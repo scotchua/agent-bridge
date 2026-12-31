@@ -747,8 +747,8 @@ def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any
             print("The nightly check schedule was left alone because it was edited.")
             return False
         if enabled:
-            settings = settings if settings and os.path.isfile(settings) else None
-            drift.install_schedule(settings, home=home, update=update)
+            drift.install_schedule(settings if settings and os.path.isfile(settings) else None, home=home, update=update)
+            settings = existing_schedule(onboard._bytes(path))[1]
             if settings and moved and is_inside(settings, moved):
                 print(f"Keep the earlier folder too. The nightly check uses a settings file in it: {settings}")
                 return False

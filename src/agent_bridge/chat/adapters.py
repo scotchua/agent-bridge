@@ -3,18 +3,22 @@ from pathlib import Path
 from .. import broker, config, health, setup_cmd, store
 from ..errors import ErrorCategory
 from .desk_rules import TOO_LONG
+from .policy import SETTINGS_CHANGED
 
 
 class BridgeAdapter:
-    def __init__(self, cfg, target: str, evidence: Path, *, checked_config=None):
+    def __init__(self, cfg, target: str, evidence: Path, *, checked_config=None, changed=None):
         if target not in ('claude', 'codex'):
             raise ValueError('Unsupported bridge target')
         self.cfg, self.target, self.evidence = cfg, target, evidence
         self.checked_config = checked_config
+        self.changed = changed or (lambda: False)
         self.caller = 'codex' if target == 'claude' else 'claude'
         self.timeout = cfg.request_timeout(target) + 15
 
     def status(self) -> dict:
+        if self.changed():  # Every send asks first, so turns still waiting stop too.
+            return {'state': 'close_and_reopen', 'detail': SETTINGS_CHANGED}
         needs_check = {'state': 'verification_required', 'detail': 'Bridge setup and full live verification are required before this agent can reply.'}
         if self.checked_config is not None:
             needs_check['detail'] = 'Run Set up Agent Bridge again to check this assistant.'

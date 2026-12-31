@@ -1,5 +1,6 @@
-import copy
+import contextlib
 import json
+import os
 import sys
 import subprocess
 import threading
@@ -7,8 +8,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from test_chat_storage import StorageTests
-from agent_bridge import config
+from agent_bridge import config, onboard
 from agent_bridge.chat.__main__ import _local_opener, build_app
+from agent_bridge.chat.policy import SETTINGS_CHANGED
 from unittest.mock import patch
 
 
@@ -84,37 +86,75 @@ class LaunchTests(StorageTests):
         # /private/var/..., even though both names identify the same folder.
         self.assertEqual(restarted[1].path.parent, root.resolve())
 
-    def test_an_open_room_stops_sending_internal_work_after_a_no(self):
-        def settings(*labels):
-            return config.Config({**copy.deepcopy(base.raw), 'allowed_source_classifications': list(labels),
-                                  'refused_source_classifications': []}, base.path)
-        base = config.load()
-        now = [settings('public', 'synthetic', 'internal')]
-        with patch.object(config, 'load', side_effect=lambda *_: now[0]):
-            server, store, dispatcher, token = build_app(Path(self.temp.name) / 'open-room')
-            self.addCleanup(server.server_close)
-            serving = threading.Thread(target=server.serve_forever, daemon=True)
-            serving.start()
-            self.addCleanup(serving.join, 5)
-            self.addCleanup(server.shutdown)
-            room, url = store.rooms()[0]['id'], f'http://127.0.0.1:{server.server_address[1]}'
+    def open_room(self, name):
+        """A real room on made-up settings, with a way to send it an internal message."""
+        home = Path(self.temp.name, name)
+        local = home / 'local.json'
+        notes = home / '.agent-bridge' / 'onboarding' / onboard.GUIDED_NOTES
+        notes.parent.mkdir(parents=True)
+        local.write_text('{}')
 
-            def send(request_id):
-                body = {'request_id': request_id, 'text': 'made-up', 'recipients': ['claude'], 'classification': 'internal'}
-                request = urllib.request.Request(f'{url}/api/rooms/{room}/messages', json.dumps(body).encode(), method='POST', headers={
-                    'Authorization': f'Bearer {token}', 'Content-Type': 'application/json', 'Origin': url})
+        def setup_ran_from(folder):
+            record = {'folder': folder}
+            notes.write_text(json.dumps({**record, 'checksum': onboard.notes_checksum(record)}))
+        setup_ran_from('old')
+        for patcher in (patch.object(config, 'local_config_path', return_value=str(local)),
+                        patch.dict(os.environ, {'HOME': str(home), 'USERPROFILE': str(home)})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        server, store, dispatcher, token = build_app(home / 'room')
+        self.addCleanup(server.server_close)
+        (home / 'room' / 'canary-results.json').write_text('{}')
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        self.addCleanup(serving.join, 5)
+        self.addCleanup(server.shutdown)
+        room, url = store.rooms()[0]['id'], f'http://127.0.0.1:{server.server_address[1]}'
+        adapter = dispatcher.adapters['claude']
+
+        def send(request_id):
+            body = {'request_id': request_id, 'text': 'made-up', 'recipients': ['claude'], 'classification': 'internal'}
+            request = urllib.request.Request(f'{url}/api/rooms/{room}/messages', json.dumps(body).encode(), method='POST', headers={
+                'Authorization': f'Bearer {token}', 'Content-Type': 'application/json', 'Origin': url})
+            with checked():
                 try:
                     with _local_opener().open(request, timeout=10) as response:
                         return response.status
                 except urllib.error.HTTPError as error:
                     with error:
                         return error.code
-            with patch.object(dispatcher.adapters['claude'], 'status', return_value={'state': 'ready'}), \
-                    patch.object(store, 'submit', return_value={}) as submit:
-                self.assertEqual(send('before'), 200)
-                now[0] = settings('public', 'synthetic')
+
+        @contextlib.contextmanager
+        def checked():
+            with patch('agent_bridge.chat.adapters.setup_cmd.validate_promotion'), \
+                    patch('agent_bridge.chat.adapters.health.inspect_peer', return_value={'auth': {'state': 'signed_in'}}):
+                yield
+        return local, setup_ran_from, send, checked, adapter, dispatcher, store, room
+
+    def test_an_open_room_stops_sending_when_settings_change(self):
+        for name in ('same folder', 'newer folder', 'file gone', 'notes damaged'):
+            with self.subTest(name):
+                local, setup_ran_from, send, checked, adapter, dispatcher, store, room = self.open_room(name)
+                self.assertEqual(send('waiting'), 200)
+                before = local.read_bytes()
+                if name == 'same folder':
+                    local.write_text('{"allowed_source_classifications": ["public"]}')
+                elif name == 'newer folder':
+                    setup_ran_from('new')
+                elif name == 'file gone':
+                    local.unlink()
+                else:
+                    (local.parent / '.agent-bridge' / 'onboarding' / onboard.GUIDED_NOTES).write_text('{')
                 self.assertEqual(send('after'), 400)
-                submit.assert_called_once()
+                with checked(), patch('agent_bridge.chat.adapters.broker.start') as start:
+                    self.assertTrue(dispatcher.run_once())  # The turn that was already waiting.
+                    self.assertEqual(adapter.status(), {'state': 'close_and_reopen', 'detail': SETTINGS_CHANGED})
+                    start.assert_not_called()
+                self.assertEqual([(job['status'], job['error']) for job in store.snapshot(room)['jobs']],
+                                 [('failed', SETTINGS_CHANGED)])
+                local.write_bytes(before)
+                if name in ('same folder', 'file gone'):  # Nothing is different any more.
+                    self.assertEqual(send('put back'), 200)
 
     def test_entrypoint_help_works_from_other_directory(self):
         script = Path(__file__).resolve().parents[1] / 'start_chat.py'
