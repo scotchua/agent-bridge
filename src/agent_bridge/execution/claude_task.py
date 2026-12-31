@@ -420,13 +420,15 @@ def _verify_argv(commands:list[list[str]]):
     except verify_policy.VerifyPolicyError as exc: raise TaskError(str(exc)) from None
 
 def subscription_auth(status: dict, *, setup_token: bool) -> bool:
+    if status.get("unrecognized"):
+        return False
     method = status.get("authMethod")
     provider = status.get("apiProvider")
     subscription = status.get("subscriptionType")
     if method == "claude.ai" and isinstance(subscription, str) and subscription in ALLOWED_SUBSCRIPTIONS:
         return provider in (None, "firstParty")
     # Claude reports the one-year plan token as "oauth_token", with no plan name.
-    return setup_token and provider == "firstParty" and method in ("claude.ai", "oauth_token") and subscription is None
+    return setup_token and provider == "firstParty" and method == "oauth_token" and subscription is None
 
 def _auth(claude:Path,env):
     r=_run([str(claude),"--safe-mode","--setting-sources","","auth","status","--json"],cwd=claude.parent,env=env,timeout=30)

@@ -70,7 +70,8 @@ class AuthTests(unittest.TestCase):
         for change, env, accepted in (
                 ({}, {"CLAUDE_CODE_OAUTH_TOKEN": "made-up"}, True), ({}, {}, False),
                 ({"apiProvider": "bedrock"}, {"CLAUDE_CODE_OAUTH_TOKEN": "made-up"}, False),
-                ({"authMethod": "api_key"}, {"CLAUDE_CODE_OAUTH_TOKEN": "made-up"}, False)):
+                ({"authMethod": "api_key"}, {"CLAUDE_CODE_OAUTH_TOKEN": "made-up"}, False),
+                ({"authMethod": "claude.ai"}, {"CLAUDE_CODE_OAUTH_TOKEN": "made-up"}, False)):
             result = SimpleNamespace(returncode=0, stdout=json.dumps({**payload, **change}).encode())
             with self.subTest(change=change, env=bool(env)), \
                     mock.patch.object(claude_task, "_run", return_value=result):

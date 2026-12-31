@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge.errors import BrokerError, ErrorCategory  # noqa: E402
 from agent_bridge import (broker, config, easy_setup, health, mcp_server, onboard, operator_settings, packaged,  # noqa: E402
-                          preflight, python_runtime, send_binding, setup_cmd, store)
+                          preflight, python_runtime, restart_worker, send_binding, setup_cmd, store)
 from agent_bridge.backends import claude_backend, gemini_backend  # noqa: E402
 from agent_bridge.execution import claude_config, claude_task, codex_task, verify_policy  # noqa: E402
 from agent_bridge.orchestration import delegation, delegation_verify, execution_worker, gate  # noqa: E402
@@ -479,6 +479,24 @@ class BackgroundTests(unittest.TestCase):
         self.pc.background_reply = ""
         self.assertIn("Done.", self.pc.go())
         self.assertIsNone(health.peer_env(config.load(self.pc.local), "claude").get("CLAUDE_CONFIG_DIR"))
+
+    def test_no_waits_for_a_running_job(self):
+        self.pc.go()
+        before = self.pc.files()
+        self.pc.background_reply = "n"
+        for running, words in ((1, "still running"), (None, "couldn't tell")):
+            with mock.patch.object(restart_worker, "_running_jobs", return_value=running), \
+                    self.assertRaisesRegex(easy_setup.Stop, words):
+                self.pc.go()
+            self.assertTrue(self.active)
+            self.assertNotIn("stop", self.events)
+        after = self.pc.files()
+        changed = {name for name in before | after if before.get(name) != after.get(name)}
+        self.assertEqual({os.path.basename(name) for name in changed},
+                         {"guided-setup.json", "guided-setup.json.copy"})  # Only the answer.
+        self.pc.background_reply = ""
+        self.assertIn("Done.", self.pc.go())
+        self.assertFalse(self.active)
 
     def test_turning_off_preserves_entries_that_were_edited(self):
         self.pc.signed.add("claude")

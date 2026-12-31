@@ -92,15 +92,20 @@ def _claude_ready(cfg: object) -> bool:
             and claude_task.subscription_auth(report, setup_token=report.get("credential_source") == "setup_token"))
 
 
+def _codex_home() -> Path | None:
+    """The configured Codex sign-in folder, or None when the settings can't be read."""
+    try:
+        return codex_task.configured_codex_home(bridge_config.load().peer("codex").get("codex_home"))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def _codex_ready() -> bool:
     """Read the isolated Codex lane's ChatGPT login status without changing it."""
 
     # The same configured home is passed to the harness at dispatch.
-    try:
-        home = codex_task.configured_codex_home(bridge_config.load().peer("codex").get("codex_home"))
-    except (OSError, ValueError, TypeError):
-        return False
-    if not home.is_dir():
+    home = _codex_home()
+    if home is None or not home.is_dir():
         return False
     executable = _provider_executable("codex")
     if executable is None:
@@ -366,7 +371,7 @@ def select_executor(cfg, *, os_name: str | None = None):
         codex=cfg.codex_task_executable, claude=cfg.claude_task_executable,
         python=cfg.python_executable,
         claude_config_dir=cfg.claude_config_dir,
-        codex_home=codex_task.configured_codex_home(bridge_config.load().peer("codex").get("codex_home")),
+        codex_home=_codex_home(),
         codex_review=exec_dir / "codex_review.py",
         aider=exec_dir / "aider_task.py",
         aider_config=getattr(cfg, "aider_config", None),

@@ -20,8 +20,8 @@ import time
 import tomllib
 from typing import Any, Callable, Iterator
 
-from . import (config, onboard, operator_settings, packaged, packaged_setup, preflight, python_runtime, runner,
-               setup_cmd, store)
+from . import (config, onboard, operator_settings, packaged, packaged_setup, preflight, python_runtime,
+               restart_worker, runner, setup_cmd, store)
 from .errors import BrokerError
 from .execution import claude_config, verify_policy
 from .onboard import together
@@ -354,6 +354,14 @@ def stop_background(home: str, answers: dict[str, Any]) -> None:
                     and installed_config is not None
                     and receipt.get("config_sha256") == store.sha256_bytes(installed_config))
     if report["launch_agent_deactivation"] is not None or owns_service:
+        if delegation.launch_agent_status(home)["status"] == "active":
+            running = restart_worker._running_jobs(delegation.paths_for(home, root)["execution_queue_root"])
+            if running is None:
+                raise Stop("Setup couldn't tell whether a background job is running, so background work is still on. "
+                           "Ask Claude or Codex to check Agent Bridge.")
+            if running:
+                raise Stop("A background job is still running, so background work is still on. "
+                           "Run setup again when that job has finished.")
         status = delegation.deactivate_launch_agent(paths["launch_agent"], apply=True)["status"]
         if (status not in {"already_inactive", "deactivated"}
                 or delegation.launch_agent_status(home)["status"] != "inactive"):

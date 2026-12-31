@@ -77,6 +77,8 @@ def auth_status(peer: str, executable: str, env: dict[str, str]) -> dict[str, An
         }.items():
             if isinstance(value.get(key), str) and value[key] in allowed:
                 report[key] = value[key]
+            elif value.get(key) is not None:
+                report["unrecognized"] = True  # So a missing value never stands for one nobody knows.
     elif peer == "gemini":
         text = (result.stdout + result.stderr).decode("utf-8", "replace").lower()
         if "not authenticated" in text or "not logged in" in text or "not signed in" in text:
