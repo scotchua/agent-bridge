@@ -632,8 +632,18 @@ class OptionalSetupTests(unittest.TestCase):
         program = plistlib.loads(path.read_bytes())["ProgramArguments"]
         self.assertEqual(program[program.index("--config") + 1], str(own))
         self.assertNotIn(old_script, program)
+        before = path.read_bytes()
         own.unlink()
-        pc.go()
+        drift._schedule_launchctl.reset_mock()
+        with newer_copy(pc):
+            shown = pc.go()
+        self.assertIn(f"its settings file can't be found: {own}", shown)
+        self.assertIn("Done.", shown)
+        self.assertNotIn("the earlier folder is no longer needed", shown)
+        self.assertEqual(path.read_bytes(), before)
+        drift._schedule_launchctl.assert_not_called()
+        for pc.daily_reply in ("n", "y"):  # What the message says to do.
+            pc.go()
         self.assertNotIn(str(own), plistlib.loads(path.read_bytes())["ProgramArguments"])
 
     def test_daily_check_uses_its_own_launchctl_service(self):
