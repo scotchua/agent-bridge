@@ -26,7 +26,7 @@ from agent_bridge.errors import BrokerError, ErrorCategory  # noqa: E402
 from agent_bridge import (broker, config, easy_setup, health, mcp_server, onboard, operator_settings, packaged,  # noqa: E402
                           preflight, python_runtime, send_binding, setup_cmd, store)
 from agent_bridge.backends import claude_backend, gemini_backend  # noqa: E402
-from agent_bridge.execution import claude_config, claude_task, codex_task  # noqa: E402
+from agent_bridge.execution import claude_config, claude_task, codex_task, verify_policy  # noqa: E402
 from agent_bridge.orchestration import delegation, delegation_verify, execution_worker, gate  # noqa: E402
 from agent_bridge.orchestration import server as orchestration_server  # noqa: E402
 
@@ -179,6 +179,7 @@ class BackgroundTests(unittest.TestCase):
         self.codex_home = Path(pc.home, ".agent-bridge", "codex-home")
         self.claude_login = self.token = self.active = False
         self.load_works = True
+        self.tools = Path("/Library/Developer/CommandLineTools")
         self.failed_directions = set()
         self.events, self.consultation_homes = [], []
         self.paths = onboard._paths(pc.home)
@@ -190,6 +191,7 @@ class BackgroundTests(unittest.TestCase):
             mock.patch.object(delegation, "os", SimpleNamespace(**{**vars(os), "getuid": lambda: 1000})),
             mock.patch.object(delegation, "_launchctl", side_effect=self.launchctl),
             mock.patch.object(delegation_verify, "run", side_effect=self.verify),
+            mock.patch.object(verify_policy, "macos_developer_dir", side_effect=lambda: self.tools),
             mock.patch.object(codex_task, "DEFAULT_CODEX_HOME", self.codex_home),
             mock.patch.object(setup_cmd, "uses_plan", USES_PLAN),
             mock.patch.object(setup_cmd, "claude_signed_in",
@@ -294,6 +296,30 @@ class BackgroundTests(unittest.TestCase):
                 claude_backend.run_consultation(cfg, prompt="test", schema={}, session_id="test",
                                                 resume=False, workspace=self.pc.home)
         self.assertEqual(child.call_args.kwargs["env"]["CLAUDE_CONFIG_DIR"], self.claude_home)
+
+    def test_a_mac_without_developer_tools_is_told_before_any_sign_in(self):
+        self.tools = None
+        with self.assertRaisesRegex(easy_setup.Stop, "Click Install in Apple's window"):
+            self.pc.go("y")
+        self.assertEqual([command for command, _ in self.pc.ran], [["/usr/bin/xcode-select", "--install"]])
+        self.assertEqual(self.pc.signed, set())
+        self.assert_not_installed()
+        self.tools = Path("/Library/Developer/CommandLineTools")
+        self.pc.background_reply = ""  # The earlier yes is remembered.
+        self.pc.go()
+        self.assertTrue(self.active)
+
+    def test_no_to_developer_tools_finishes_without_background_work(self):
+        self.tools = None
+        shown = self.pc.go("n")
+        self.assertIn("Background work stays off.", shown)
+        self.assertEqual(self.pc.kinds(), ["login", "login", "check"])
+        self.assertEqual(self.events, ["questions"])
+        self.assertIn("Done.", shown)
+        self.assert_not_installed()
+        self.pc.background_reply = ""  # And isn't asked about the tools again.
+        self.pc.go()
+        self.assertFalse(any("developer tools" in question for question in self.pc.asked))
 
     def test_the_ordinary_claude_sign_in_does_not_count_for_building(self):
         self.pc.signed.add("claude")

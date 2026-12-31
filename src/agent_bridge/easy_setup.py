@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator
 from . import (config, onboard, operator_settings, packaged, packaged_setup, preflight, python_runtime, runner,
                setup_cmd, store)
 from .errors import BrokerError
-from .execution import claude_config
+from .execution import claude_config, verify_policy
 from .onboard import together
 from .orchestration import delegation, delegation_verify, gate
 
@@ -298,6 +298,19 @@ def wants_background(record: dict[str, Any], ask: Callable[[str], str]) -> bool:
     return yes(f"Do you also want {work} in the background? "
                "Background jobs make changes in a separate copy of a project you allow "
                "and return those changes for review.", ask, record.get("background_choice", last))
+
+
+def developer_tools(ask: Callable[[str], str], run: Callable[..., Any]) -> bool:
+    """Background jobs use Git, and a new Mac has only a stand-in that opens Apple's installer."""
+    if verify_policy.macos_developer_dir():
+        return True
+    if not yes("Background work needs Apple's free developer tools, which this Mac doesn't have yet. "
+               "Open Apple's installer now?", ask):
+        print("Background work stays off. The rest of setup goes on.")
+        return False
+    run(["/usr/bin/xcode-select", "--install"], check=False)
+    raise Stop("Click Install in Apple's window. It can take a while. When it says the software was installed, "
+               "run this again.")
 
 
 def background_claude(active: config.Config, home: str, building: bool, was_building: bool) -> None:
@@ -644,6 +657,10 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     if sys.platform == "darwin":
         record = {**record, "background_choice": building}
         save_record(home, record)
+        if building and not developer_tools(ask, run):
+            building = False
+            record = {**record, "background_choice": False}
+            save_record(home, record)
         if was_building and not building:
             stop_background(home, record["answers"])
     earlier_active = copy.deepcopy(active) if building else active

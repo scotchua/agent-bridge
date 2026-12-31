@@ -83,8 +83,9 @@ uses your subscriptions. Then quit and reopen your apps and say, for example,
 
 On a Mac, setup also asks whether Claude and Codex should do work for each
 other in the background. If you say yes, setup checks both directions with
-small made-up jobs and starts the background service. Open Codex once and
-accept the Agent Bridge hook when it asks. Each project needs your permission
+small made-up jobs and starts the background service. If the Mac doesn't have
+Apple's free developer tools yet, setup opens Apple's installer first. Open
+Codex once and accept the Agent Bridge hook when it asks. Each project needs your permission
 the first time an assistant asks to hand off work there. Background jobs
 return changes for review. Run setup again and answer no to turn background
 work off.
