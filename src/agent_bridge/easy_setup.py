@@ -856,6 +856,11 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         if (started.get("status") not in {"already_active", "activated"}
                 or delegation.launch_agent_status(home).get("status") != "active"):
             raise Stop("The background service couldn't start, so run setup again to retry.")
+        # One that was already running still has the earlier version loaded. Its jobs finish first.
+        if (started["status"] == "already_active"
+                and restart_worker.restart(onboard._paths(home)["delegation_config"], home=home, wait=0).startswith(
+                    ("restart_worker_refused", "restart_worker_not_installed"))):
+            print("Background jobs use the earlier version until you restart this Mac.")
     daily_finished = sys.platform != "darwin" or offer_daily_check(home, ask, final_notes, moved)
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""
