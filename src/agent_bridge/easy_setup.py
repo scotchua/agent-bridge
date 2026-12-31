@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from pathlib import Path
 from typing import Any, Callable, Iterator
 from xml.parsers.expat import ExpatError
 
@@ -723,6 +724,13 @@ def existing_schedule(content: bytes) -> tuple[bool, str | None]:
     raise ValueError("Unrecognized nightly check schedule")
 
 
+def is_inside(path: str, folder: str) -> bool:
+    """Whether reaching ``path`` needs ``folder``, by any spelling and before or after links."""
+    return os.path.isdir(folder) and any(
+        os.path.isdir(parent) and os.path.samefile(parent, folder)
+        for start in (os.path.abspath(path), os.path.realpath(path)) for parent in Path(start).parents)
+
+
 def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any], moved: str | None = None) -> bool:
     """Whether the nightly check matches the answer and needs nothing from ``moved``, the earlier folder."""
     try:
@@ -741,7 +749,7 @@ def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any
         if enabled:
             settings = settings if settings and os.path.isfile(settings) else None
             drift.install_schedule(settings, home=home, update=update)
-            if settings and moved and os.path.realpath(settings).startswith(os.path.join(os.path.realpath(moved), "")):
+            if settings and moved and is_inside(settings, moved):
                 print(f"Keep the earlier folder too. The nightly check uses a settings file in it: {settings}")
                 return False
         elif original is not None:

@@ -6,12 +6,14 @@ from .windows_security import verify_private_directory
 
 
 class RoomPolicy:
-    def __init__(self, cfg=None, allow_client: bool = False):
+    def __init__(self, cfg=None, allow_client: bool = False, *, current=None):
         # Keep the old RoomPolicy(False) test/fixture shape while allowing the
         # running room to enforce the bridge's per-peer classification policy.
         if isinstance(cfg, bool) and allow_client is False:
             allow_client, cfg = cfg, None
         self.cfg = cfg
+        # Reads the bridge's settings as they are now, for a room that uses them.
+        self.current = current
         if allow_client and not self.allow_client:
             raise ValueError('Client-derived material is not enabled')
 
@@ -30,9 +32,22 @@ class RoomPolicy:
     def _allowed(self, target: str) -> tuple[str, ...]:
         if self.cfg is None:
             return LABELS
+        allowed = self._labels(self.cfg, target)
+        if self.current is not None:
+            # A no in setup counts in a room that is already open.
+            try:
+                now = self.current()
+                refused = {label.lower() for label in now.refused_classifications}
+                allowed = tuple(label for label in allowed if label in self._labels(now, target) and label not in refused)
+            except (OSError, ValueError, KeyError, TypeError):
+                return ()
+        return allowed
+
+    @staticmethod
+    def _labels(cfg, target: str) -> tuple[str, ...]:
         if target in ('hermes', 'grok'):
-            return self.cfg.allowed_classifications
-        return tuple(self.cfg.peer_allowed_classifications(target))
+            return cfg.allowed_classifications
+        return tuple(cfg.peer_allowed_classifications(target))
 
     def effective_classification(self, labels: list[str]) -> str:
         if any(label not in LABELS for label in labels):

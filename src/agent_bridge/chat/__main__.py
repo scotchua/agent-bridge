@@ -69,7 +69,7 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
         raw = copy.deepcopy(active.raw)
         raw['state_root'] = str(state)
         cfg = config.Config(raw, str(candidate))
-    policy = RoomPolicy(cfg, allow_client)
+    policy = RoomPolicy(cfg, allow_client, current=None if candidate.exists() else config.load)
     cfg = room_config(cfg, policy)
     participants = [p for p in ("claude", "codex") if p in config.PEERS]
     verify_private_directory(root)

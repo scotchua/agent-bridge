@@ -875,6 +875,22 @@ class OptionalSetupTests(unittest.TestCase):
         self.assertIn("Keep the earlier folder too.", shown)
         self.assertNotIn("the earlier folder is no longer needed", shown)
 
+    def test_a_file_is_inside_a_folder_by_any_spelling_or_link(self):
+        with tempfile.TemporaryDirectory() as root:
+            old, elsewhere = Path(root, "Old"), Path(root, "elsewhere.json")
+            old.mkdir()
+            elsewhere.write_text("{}")
+            (old / "settings.json").write_text("{}")
+            (old / "link.json").symlink_to(elsewhere)
+            Path(root, "alias").symlink_to(old)
+            paths = [old / "settings.json", old / "link.json", Path(root, "alias", "settings.json")]
+            if Path(root, "OLD").exists():
+                paths.append(Path(root, "OLD", "settings.json"))
+            for path in paths:
+                self.assertTrue(easy_setup.is_inside(str(path), str(old)), path)
+            self.assertFalse(easy_setup.is_inside(str(elsewhere), str(old)))
+            self.assertFalse(easy_setup.is_inside(str(elsewhere), str(Path(root, "gone"))))
+
     def test_the_earlier_folder_can_go_when_the_nightly_check_uses_a_file_elsewhere(self):
         with tempfile.NamedTemporaryFile(suffix=".json") as own:
             shown = self.move_with_a_schedule_naming(own.name)

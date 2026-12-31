@@ -1,7 +1,13 @@
+import copy
+import json
 import sys
 import subprocess
+import threading
+import urllib.error
+import urllib.request
 from pathlib import Path
 from test_chat_storage import StorageTests
+from agent_bridge import config
 from agent_bridge.chat.__main__ import _local_opener, build_app
 from unittest.mock import patch
 
@@ -77,6 +83,38 @@ class LaunchTests(StorageTests):
         # temporary directory can be spelled /var/... while resolve() returns
         # /private/var/..., even though both names identify the same folder.
         self.assertEqual(restarted[1].path.parent, root.resolve())
+
+    def test_an_open_room_stops_sending_internal_work_after_a_no(self):
+        def settings(*labels):
+            return config.Config({**copy.deepcopy(base.raw), 'allowed_source_classifications': list(labels),
+                                  'refused_source_classifications': []}, base.path)
+        base = config.load()
+        now = [settings('public', 'synthetic', 'internal')]
+        with patch.object(config, 'load', side_effect=lambda *_: now[0]):
+            server, store, dispatcher, token = build_app(Path(self.temp.name) / 'open-room')
+            self.addCleanup(server.server_close)
+            serving = threading.Thread(target=server.serve_forever, daemon=True)
+            serving.start()
+            self.addCleanup(serving.join, 5)
+            self.addCleanup(server.shutdown)
+            room, url = store.rooms()[0]['id'], f'http://127.0.0.1:{server.server_address[1]}'
+
+            def send(request_id):
+                body = {'request_id': request_id, 'text': 'made-up', 'recipients': ['claude'], 'classification': 'internal'}
+                request = urllib.request.Request(f'{url}/api/rooms/{room}/messages', json.dumps(body).encode(), method='POST', headers={
+                    'Authorization': f'Bearer {token}', 'Content-Type': 'application/json', 'Origin': url})
+                try:
+                    with _local_opener().open(request, timeout=10) as response:
+                        return response.status
+                except urllib.error.HTTPError as error:
+                    with error:
+                        return error.code
+            with patch.object(dispatcher.adapters['claude'], 'status', return_value={'state': 'ready'}), \
+                    patch.object(store, 'submit', return_value={}) as submit:
+                self.assertEqual(send('before'), 200)
+                now[0] = settings('public', 'synthetic')
+                self.assertEqual(send('after'), 400)
+                submit.assert_called_once()
 
     def test_entrypoint_help_works_from_other_directory(self):
         script = Path(__file__).resolve().parents[1] / 'start_chat.py'
