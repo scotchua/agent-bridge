@@ -60,7 +60,7 @@ _SAFE_EXECUTION_CODES = frozenset({
     "base_moved_during_admission",
     "brief_changed_after_admission", "brief_has_identifiers", "brief_invalid", "brief_not_utf8",
     "brief_size_invalid", "classification_not_eligible",
-    "claude_config_dir_unavailable", "claude_verification_required",
+    "claude_config_dir_unavailable", "claude_review_classification_not_eligible", "claude_verification_required",
     "cancelled_by_sender", "cleanup_timeout_invalid", "client_derived_dispatch_not_admitted",
     "exception_id_invalid", "execution_cancel_already_started_or_finished",
     "execution_cancel_not_your_job", "execution_configuration_missing", "execution_deadline_invalid",
