@@ -536,6 +536,9 @@ class OptionalSetupTests(unittest.TestCase):
     def mac(self):
         pc = Computer(self)
         easy_setup.sys.platform = "darwin"
+        patch = mock.patch.object(onboard, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable))
+        patch.start()
+        self.addCleanup(patch.stop)
         return pc
 
     def test_only_a_mac_gets_the_offer(self):
@@ -636,7 +639,7 @@ class OptionalSetupTests(unittest.TestCase):
     def test_daily_check_uses_its_own_launchctl_service(self):
         pc = self.mac()
         target = f"gui/1000/{drift.SCHEDULE_LABEL}"
-        launchctl = mock.Mock(side_effect=[SimpleNamespace(returncode=code) for code in (0, 0, 1, 0, 0, 0)])
+        launchctl = mock.Mock(side_effect=[SimpleNamespace(returncode=code, stdout=b"") for code in (0, 0, 1, 0, 0, 0)])
         commands = SimpleNamespace(**{**vars(os), "getuid": lambda: 1000})
         with mock.patch.object(drift, "_schedule_launchctl", SCHEDULE_LAUNCHCTL), \
                 mock.patch.object(drift, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)), \
@@ -651,6 +654,34 @@ class OptionalSetupTests(unittest.TestCase):
                          mock.call(["print", target]),
                          mock.call(["bootstrap", target.rsplit("/", 1)[0], drift.schedule_path(pc.home)]),
                          mock.call(["print", target]), mock.call(["bootout", target])])
+
+    def test_a_nightly_check_that_is_updating_codex_is_left_to_finish(self):
+        pc = self.mac()
+        path = Path(drift.schedule_path(pc.home))
+        path.parent.mkdir(parents=True)
+        printed = b"x = {\n\tstate = running\n\n\targuments = {\n\t\tdoctor\n\t\t%s\n\t}\n\tpid = 123\n}\n"
+        commands = SimpleNamespace(**{**vars(os), "getuid": lambda: 1000})
+        loaded = mock.Mock(return_value=SimpleNamespace(returncode=0, stdout=printed % b"--update"))
+        busy = str(drift.ScheduleBusy())
+        with mock.patch.object(drift, "_schedule_launchctl", SCHEDULE_LAUNCHCTL), \
+                mock.patch.object(drift, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)), \
+                mock.patch.object(delegation, "sys", mock.Mock(wraps=sys, platform="darwin")), \
+                mock.patch.object(delegation, "os", commands), mock.patch.object(delegation, "_launchctl", loaded):
+            old = drift.schedule_contents(sys.executable, str(Path(pc.home, "old", "setup_bridge.py")), None, update=True)
+            path.write_bytes(old)
+            for pc.daily_reply in ("y", "n"):
+                shown = pc.go()
+                self.assertIn(busy, shown)
+                self.assertIn("Done.", shown)
+            answers = easy_setup.load_record(pc.home)["answers"]
+            report = onboard.uninstall(answers, config.REPO_ROOT, home=pc.home, apply_changes=True)
+            self.assertIn(busy, report["preserved_conflicts"])
+            self.assertEqual(path.read_bytes(), old)
+            self.assertNotIn("bootout", [call.args[0][0] for call in loaded.call_args_list])
+            loaded.return_value.stdout = printed % b"--requalify-only"  # Nothing is being installed, so it can stop.
+            drift.remove_schedule(home=pc.home)
+            self.assertFalse(path.exists())
+            self.assertEqual(loaded.call_args.args[0][0], "bootout")
 
     def test_daily_check_moves_old_schedule_and_keeps_its_update_choice(self):
         for update, reply in ((False, "y"), (True, "y"), (True, "n")):

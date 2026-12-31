@@ -2208,6 +2208,13 @@ def scheduled_baseline(config_path: str | None = None, *, home: str | None = Non
 SCHEDULE_LABEL = "com.agent-bridge.drift-doctor"
 
 
+class ScheduleBusy(OSError):
+    """Stopping now could leave Codex half installed."""
+
+    def __init__(self) -> None:
+        super().__init__("The nightly check is busy and may be updating Codex, so it was left on. Try again in a few minutes.")
+
+
 def schedule_path(home: str | None = None) -> str:
     return os.path.join(_home(home), "Library", "LaunchAgents", SCHEDULE_LABEL + ".plist")
 
@@ -2215,8 +2222,12 @@ def schedule_path(home: str | None = None) -> str:
 def _schedule_launchctl(path: str, *, remove: bool = False) -> dict[str, Any]:
     from .orchestration import delegation
     if sys.platform != "darwin": return {"status": "unsupported_platform"}
-    action = delegation.deactivate_launch_agent if remove else delegation.activate_launch_agent
-    result = action(path, apply=True, label=SCHEDULE_LABEL)
+    if remove:
+        result = delegation.deactivate_launch_agent(path, apply=True, label=SCHEDULE_LABEL, finish=b"--update")
+        if result["status"] == "running":
+            raise ScheduleBusy
+    else:
+        result = delegation.activate_launch_agent(path, apply=True, label=SCHEDULE_LABEL)
     expected = {"deactivated", "already_inactive"} if remove else {"activated", "already_active"}
     if result["status"] not in expected:
         raise OSError(f"Nightly check service: {result['status']}")

@@ -1530,6 +1530,9 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
             if apply_changes:  # It can still be loaded after its file is gone.
                 drift.remove_schedule(home=home)
             return [path] if original is not None else []
+        except drift.ScheduleBusy as busy:
+            conflicts.append(str(busy))
+            return []
         except (OSError, ValueError):
             conflicts.append(f"{path}: the nightly check couldn't be turned off")
             return []

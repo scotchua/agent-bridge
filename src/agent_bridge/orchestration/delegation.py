@@ -19,6 +19,7 @@ refuses to claim one.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from typing import Any
@@ -437,8 +438,12 @@ def activate_launch_agent(plist_path: str, *, apply: bool = False, label: str = 
     return {"status": "activated", "target": target}
 
 
-def deactivate_launch_agent(plist_path: str, *, apply: bool = False, label: str = LAUNCH_AGENT_LABEL) -> dict[str, Any]:
-    """Symmetric removal, used by the existing uninstall path. Never as root."""
+def deactivate_launch_agent(plist_path: str, *, apply: bool = False, label: str = LAUNCH_AGENT_LABEL,
+                            finish: bytes | None = None) -> dict[str, Any]:
+    """Symmetric removal, used by the existing uninstall path. Never as root.
+
+    A run going on now that has the argument ``finish`` is left to finish.
+    """
     if sys.platform != "darwin":
         return {"status": "unsupported_platform"}
     if os.getuid() == 0:
@@ -452,6 +457,8 @@ def deactivate_launch_agent(plist_path: str, *, apply: bool = False, label: str 
         return {"status": "deactivation_failed", "error": type(exc).__name__}
     if probe.returncode != 0:
         return {"status": "already_inactive"}
+    if finish and re.search(rb"^\tpid = ", probe.stdout, re.M) and finish in probe.stdout.split():
+        return {"status": "running"}
     command = ["launchctl", "bootout", target]
     if not apply:
         return {"status": "staged", "command": command}

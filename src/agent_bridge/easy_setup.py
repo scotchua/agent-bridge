@@ -641,6 +641,9 @@ def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any
                 return False
         else:  # It can still be loaded after its file is gone.
             drift.remove_schedule(home=home)
+    except drift.ScheduleBusy as busy:
+        print(busy)
+        return False
     except (Exception, KeyboardInterrupt):
         print("Setup couldn't change the nightly check.")
         return False
