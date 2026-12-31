@@ -362,7 +362,7 @@ def choices(home: str, record: dict[str, Any], gemini: bool | None,
     routes = sorted(operator_settings.client_derived_routes(home, legacy=legacy))
     clients = bool(saved) and "peer" in routes
     # An answer from an unfinished run that the file doesn't agree with is asked again, never offered.
-    outdated = saved and not record.get("settings") and ("peer" in saved["client_derived_routes"]) != clients
+    outdated = saved and not any(record.get("settings") or ()) and ("peer" in saved["client_derived_routes"]) != clients
     names = together([peer.title() for peer in onboard.chosen_peers(third)])
     # Adding Gemini shows work to one more company, so the whole question is asked again.
     one_more = saved and gemini and "gemini" not in onboard.chosen_peers(saved)
@@ -499,13 +499,15 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         use_this_folder(record, ask)
     before = settings_now()
     moved = other_folder(record)
-    if record.get("earlier_settings") and before != record["settings"][-1]:
-        # Setup wrote its notes, then closed before the new settings were saved.
-        moved = record["earlier_folder"]
-        if settings_now(moved) not in {None, record["earlier_settings"]}:
+    if record.get("earlier_settings") and settings_now(moved) != record["settings"][-1]:
+        # Setup wrote its notes, then closed before the new settings were saved. Go back to the earlier
+        # folder's notes: from here on it is an ordinary move, or no move when this is that folder.
+        if settings_now(record["earlier_folder"]) not in {None, record["earlier_settings"]}:
             raise Stop("The earlier Agent Bridge settings changed while setup was running. "
                        "Ask Claude or Codex to check Agent Bridge.")
-        record = {**record, "folder": moved, "settings": [record["earlier_settings"]]}
+        record = {**{key: value for key, value in record.items() if key not in {"earlier_folder", "earlier_settings"}},
+                  "folder": record["earlier_folder"], "settings": [record["earlier_settings"]]}
+        moved = other_folder(record)
     source_before = settings_now(moved)
     already_on = bool(record.get("settings")) and source_before is not None
     if record.get("manual_upgrade") and not already_on:
@@ -531,6 +533,9 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     client_saved = client_file(home)
     answers = choices(home, record, gemini, ask, active)
     client_saved = client_data_answer(home, answers, client_saved)
+    # That answer is in its own file now. An older copy kept in these settings could count again later.
+    active.raw["client_derived_routes"] = []
+    (saved_settings or {}).pop("client_derived_routes", None)
     if not already_on:
         record = {**record, "answers": answers}
         save_record(home, record)

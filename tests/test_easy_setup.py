@@ -1898,6 +1898,52 @@ class ManualUpgradeTests(unittest.TestCase):
         self.assertEqual(self.pc.kinds(), [])
         self.assertEqual(self.pc.settings()["no_auto_models"], ["test-model"])
 
+    def test_a_no_to_client_data_leaves_no_older_yes_behind(self):
+        self.install(settings={"client_derived_routes": ["peer"]})
+        answer = Path(operator_settings.settings_path(self.pc.home))
+        answer.unlink(missing_ok=True)
+        self.assertIn("Done.", self.pc.go("y", "n", "y", "n", "y"))
+        self.assertEqual(operator_settings.client_derived_routes(self.pc.home), frozenset())
+        self.assertNotIn("client_derived_routes", self.pc.settings())
+
+    def closed_just_before_apply(self, **choices):
+        self.install(**choices)
+        with mock.patch.object(onboard, "apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.pc.go()
+
+    def test_a_window_closed_just_before_apply_can_go_on_in_the_earlier_folder(self):
+        self.closed_just_before_apply(settings={"no_auto_models": ["test-model"]})
+        with mock.patch.object(config, "REPO_ROOT", self.root):
+            shown = self.pc.go()
+        self.assertIn("Done.", shown)
+        self.assertNotIn("no longer needed", shown)
+        self.assertEqual(self.registration()["args"][0], os.path.join(self.root, "setup_bridge.py"))
+        self.assertEqual(store.read_json(str(self.local))["no_auto_models"], ["test-model"])
+
+    @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
+    def test_a_closed_window_then_a_no_to_gemini_never_locks_setup(self):
+        self.pc.programs.add("gemini")
+        self.pc.signed.add("gemini")
+        self.closed_just_before_apply(gemini={"enabled": True})
+        self.pc.gemini_reply, self.pc.check_passes = "n", False
+        with self.assertRaisesRegex(easy_setup.Stop, "earlier setup is still on"):
+            self.pc.go()
+        self.pc.check_passes = True
+        self.assertIn("Done.", self.pc.go())
+        self.assertEqual(self.pc.gemini_servers(), {})
+
+    def test_an_unfinished_answer_the_file_disagrees_with_is_asked_again(self):
+        self.install()
+        self.old.cleanup()
+        self.pc.check_passes = False
+        with self.assertRaises(easy_setup.Stop):
+            self.pc.go()
+        store.atomic_write_json(operator_settings.settings_path(self.pc.home),
+                                {"version": 1, "client_derived_routes": ["peer"]})
+        self.pc.check_passes = True
+        self.assertIn("Done.", self.pc.go())
+        self.assertFalse(any("Keep that choice?" in question for question in self.pc.asked))
+
     @unittest.skipIf(os.name == "nt", "Gemini isn't offered there")
     def test_keeps_enabled_gemini(self):
         self.pc.programs.add("gemini")
