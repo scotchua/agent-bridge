@@ -686,7 +686,9 @@ class OptionalSetupTests(unittest.TestCase):
             with mock.patch.object(drift, "_run", return_value=subprocess.CompletedProcess([], 1, b"", b"")), \
                     mock.patch.object(drift, "_model_check", return_value={"ok": True}), \
                     mock.patch.object(drift, "run_cli_check", return_value={"ok": True}):
-                return " ".join(drift.doctor(home=pc.home)["needs_you"])
+                program = plistlib.loads(Path(drift.schedule_path(pc.home)).read_bytes())["ProgramArguments"]
+                named = program[program.index("--config") + 1] if "--config" in program else None
+                return " ".join(drift.doctor(named, home=pc.home)["needs_you"])
 
         self.assertNotRegex(needs(), asked)
         # An earlier yes leaves its settings file behind.
@@ -694,6 +696,9 @@ class OptionalSetupTests(unittest.TestCase):
         config_path = Path(pc.home, ".agent-bridge", "orchestration", "orchestration.json")
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(json.dumps({"state_root": str(Path(pc.home, "gone"))}))
+        self.assertNotRegex(needs(), asked)
+        pc.go()  # The schedule names that file from now on.
+        self.assertIn(b"--config", Path(drift.schedule_path(pc.home)).read_bytes())
         self.assertNotRegex(needs(), asked)
         notes = easy_setup.load_record(pc.home)
         notes["answers"]["automatic_delegation"] = {**notes["answers"].get("automatic_delegation", {}), "enabled": True}

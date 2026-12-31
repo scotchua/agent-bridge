@@ -1519,8 +1519,9 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     if record_failed:
         needs.append("launcher_python_record_failed")
     hooks = current["hooks"]
-    background_off = (config_path is None and not any(hooks[name]["present"] for name in ("claude", "codex"))
-                      and _background_off(home))
+    # The nightly schedule names the usual settings file, so naming that one is not a choice of its own.
+    background_off = (current["config_path"] in (None, discover_config(home=home))
+                      and not any(hooks[name]["present"] for name in ("claude", "codex")) and _background_off(home))
     if background_off:  # An earlier yes can leave its settings behind.
         current.update(config_path=None, paths={})
     elif not current["config_path"]:
