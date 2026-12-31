@@ -776,6 +776,16 @@ class NoStageTests(unittest.TestCase):
         self.assertEqual(request["verify_argv"], [])
         self.assertEqual((request["model"], request["effort"]), ("sonnet", "medium"))
 
+    def test_claude_accepts_named_author_only_when_commit_history_is_readable(self):
+        self.base = head_commit(self.repo)
+        (self.repo / "change.txt").write_text("No attribution", encoding="utf-8")
+        commit_all(self.repo, "Synthetic change")
+        self.assertEqual(mcp._trailer_authors(str(self.repo), self.base, head_commit(self.repo)), set())
+        with mock.patch.object(mcp, "_trailer_authors", return_value=None):
+            self.assertEqual(self.claude_review(author_provider="codex")["error"],
+                             "review_dispatch_refused:author_provider_unknown")
+        self.assertTrue(self.claude_review(author_provider="codex")["ok"])
+
     def test_claude_is_refused_as_author_even_with_another_stage_author(self):
         same = {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
         self.assertEqual(self.claude_review(author_provider="codex"), same)

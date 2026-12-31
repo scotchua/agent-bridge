@@ -125,7 +125,7 @@ def _read_result(raw: bytes, session: str) -> tuple[dict[str, Any], dict[str, An
             or (isinstance(subagents, dict) and subagents.get("spawned"))):
         raise TaskError("Claude review reported a tool attempt")
     if (envelope.get("stop_reason") not in (None, "end_turn", "stop_sequence")
-            or envelope.get("terminal_reason") not in (None, "success", "end_turn")):
+            or envelope.get("terminal_reason") not in (None, "success", "end_turn", "completed")):
         raise TaskError("Claude review output did not finish normally")
     structured = envelope.get("structured_output")
     plain = envelope.get("result")

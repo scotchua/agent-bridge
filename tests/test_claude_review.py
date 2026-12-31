@@ -65,7 +65,11 @@ if mode == "empty":
 envelope = {"type": "result", "subtype": "success", "is_error": mode == "error",
             "session_id": flag("--session-id"),
             "modelUsage": {"claude-sonnet-test": {"inputTokens": 500, "outputTokens": 16}},
-            "num_turns": 1}
+            "num_turns": 1, "terminal_reason": "completed", "stop_reason": "end_turn"}
+if mode == "terminal_failure":
+    envelope["terminal_reason"] = "api_error"
+if mode == "stopped_for_tool":
+    envelope["stop_reason"] = "tool_use"
 if mode != "missing":
     envelope["structured_output"] = result
 if mode == "wrong_session":
@@ -253,7 +257,8 @@ class ClaudeReviewTests(unittest.TestCase):
 
     def test_error_ambiguous_or_missing_provider_output_has_no_approval(self) -> None:
         for mode in ("empty", "missing", "invalid", "ambiguous", "duplicate_key",
-                     "competing_payloads", "wrong_session", "error", "nonzero", "tool_attempt"):
+                     "competing_payloads", "wrong_session", "error", "nonzero", "tool_attempt",
+                     "terminal_failure", "stopped_for_tool"):
             with self.subTest(mode=mode):
                 rc, result = self.review(mode)
                 self.assertEqual(rc, 1, result)
