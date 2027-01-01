@@ -441,11 +441,19 @@ def approval_card(on: bool, run: Callable[..., Any], folders: list[str] | None =
     ``folders`` are the bridge folders setup added a card from. False means one may still be there.
     """
     name, ours = "agent-bridge-approvals", False
+    cards = {os.path.realpath(os.path.join(folder, "approval-card")) for folder in folders or []}
 
     def claude(*args: str) -> str:
         return run([program, *args], check=True, timeout=120, stdin=subprocess.DEVNULL, text=True,
                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                    env=runner.env_with_script_runtime(program, env)).stdout
+
+    def whose() -> bool | None:
+        """True when the list with the card's name is setup's own, False for someone else's, None for no such list."""
+        for one in json.loads(claude("plugin", "marketplace", "list", "--json")):
+            if one.get("name") == name:
+                return one.get("source") == "directory" and os.path.realpath(str(one.get("path"))) in cards
+        return None
 
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith(NOT_FOR_SIGN_IN)}
     try:
@@ -454,14 +462,14 @@ def approval_card(on: bool, run: Callable[..., Any], folders: list[str] | None =
             version = re.match(r"(\d+)\.(\d+)\.(\d+)", claude("--version"))
             if not version or tuple(map(int, version.groups())) < CARD_NEEDS_CLAUDE:
                 raise ValueError("this Claude can't run the card")
+            # Adding a name twice would take it from whoever has it now.
+            if whose() is False:
+                raise ValueError("another list has this name")
             claude("plugin", "marketplace", "add", os.path.join(config.REPO_ROOT, "approval-card"))
             claude("plugin", "install", f"{name}@{name}")
             return True
         # Someone else's list may have the same name. Remove only the one setup added.
-        cards = {os.path.realpath(os.path.join(folder, "approval-card")) for folder in folders or []}
-        ours = any(one.get("name") == name and one.get("source") == "directory"
-                   and os.path.realpath(str(one.get("path"))) in cards
-                   for one in json.loads(claude("plugin", "marketplace", "list", "--json")))
+        ours = whose() is True
         if ours:
             claude("plugin", "marketplace", "remove", name)  # This removes the card too.
         return True
@@ -948,7 +956,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         # Noted first and until it is gone, so a later run can still remove it.
         final_notes["approval_card"] = sorted({*final_notes.get("approval_card", []), config.REPO_ROOT})
         save_record(home, final_notes)
-        approval_card(True, run)
+        approval_card(True, run, final_notes["approval_card"])
     elif final_notes.get("approval_card") and approval_card(False, run, final_notes["approval_card"]):
         del final_notes["approval_card"]
         save_record(home, final_notes)

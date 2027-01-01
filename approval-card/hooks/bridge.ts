@@ -47,6 +47,8 @@ def approve_review(job, seen):
 
 # A folder's own name can hold an ID number. The card then can't show it, and says what to do instead.
 def show_project(folder):
+    if not os.path.isdir(folder):
+        reply(error="That is not a folder on this computer.")
     shown = one_yes.project_request(root, folder)
     reply(**{**shown, "project": send_binding.safe_review_path(shown["project"])})
 

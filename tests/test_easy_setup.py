@@ -338,7 +338,7 @@ class BackgroundTests(unittest.TestCase):
         self.pc.background_reply = "y"
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/elsewhere"}):
             self.pc.go()
-        self.assertEqual(self.card, [["marketplace", "add", card], ["install", f"{name}@{name}"]])
+        self.assertEqual(self.card, [look, ["marketplace", "add", card], ["install", f"{name}@{name}"]])
         self.pc.background_reply = "n"
         for error, steps in ((subprocess.TimeoutExpired("claude", 1), [look]), (None, [look, ["marketplace", "remove", name]]),
                              (None, [])):  # A removal that failed is tried again, and only until it works.
@@ -362,6 +362,7 @@ class BackgroundTests(unittest.TestCase):
                        [{"name": name, "source": "directory", "path": "/team/approval-card"}],
                        [{"name": "other", "source": "directory", "path": "/x/approval-card"}], []):
             with self.subTest(listed=listed):
+                self.card_list = []
                 self.pc.background_reply = "y"
                 self.pc.go()
                 self.card.clear()
@@ -369,6 +370,14 @@ class BackgroundTests(unittest.TestCase):
                 self.pc.background_reply = "n"
                 self.assertIn("Done.", self.pc.go())
                 self.assertEqual(self.card, [look])
+
+    def test_a_name_someone_else_already_uses_is_not_taken(self):
+        for listed in ({"source": "github", "repo": "team/tools"}, {"source": "directory", "path": "/team/approval-card"}):
+            with self.subTest(listed=listed):
+                self.card.clear()
+                self.card_list = [{"name": "agent-bridge-approvals", **listed}]
+                self.assertIn("Claude couldn't add the card", self.pc.go())
+                self.assertEqual(self.card, [["marketplace", "list", "--json"]])
 
     def test_only_the_card_setup_added_is_removed_and_a_failure_is_told(self):
         name = "agent-bridge-approvals"

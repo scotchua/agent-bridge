@@ -67,7 +67,7 @@ export function limitCard(shown: LimitShown): Drawn {
     text: [
       `${name} has used ${Math.floor(shown.used_percent)}% and stopped at your limit.`,
       `Yes raises that limit to 100% until its usage resets on ${shown.when}.`,
-      'It usually starts within about 10 minutes. At 100% it stops, and it never buys extra usage.',
+      'It usually starts within about 10 minutes, and it stops at 100%. Agent Bridge never buys extra usage. If you turned on paid extra usage with the service, a little could be used before it stops.',
     ].join('\n'),
     options: [no, limitAnswer],
   }

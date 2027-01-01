@@ -63,7 +63,12 @@ async function logNew($: EngineInterface): Promise<void> {
   // Unusual characters are written as codes, so two names never look the same.
   const fresh = found.yeses.map((name: unknown) =>
     String(name).replace(/[^A-Za-z0-9._/ -]/gu, one => `%${one.codePointAt(0)!.toString(16)};`))
-  while (fresh.length) $.ui.log(`You said yes to: ${fresh.splice(0, 5).join(', ')}. Not you? Tell Claude.`)
+  while (fresh.length) {
+    // A terminal cuts a long line short, and a name that was cut off would never show again.
+    const line = fresh.splice(0, 1)
+    while (line.length < 5 && fresh.length && [...line, fresh[0]].join(', ').length < 1_500) line.push(...fresh.splice(0, 1))
+    $.ui.log(`You said yes to: ${line.join(', ')}. Not you? Tell Claude.`)
+  }
   if (before !== found.mark) await $.store.set('reported', found.mark)
   // Go on only once the mark is saved, or the same part would show forever.
   if (found.more === true && await $.store.get('reported') === found.mark) again = true

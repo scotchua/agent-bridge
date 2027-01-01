@@ -189,6 +189,16 @@ test('each saved yes is named once, in parts, with odd characters spelled out', 
   expect(f.lines.map(text => text.split('. Not')[0])).toEqual(['You said yes to: demo, a, b, c, d', 'You said yes to: /%430;', 'You said yes to: last'])
 })
 
+test('long names are split over lines, so none is cut off', async ($, on) => {
+  const f = fixture($, on)
+  const names = ['a', 'b', 'c', 'd', 'e'].map(one => `/${one.repeat(399)}`)
+  f.replies.push({ yeses: names, mark: '5:a', more: false })
+  await f.start()
+  expect(f.lines).toHaveLength(2)
+  expect(f.lines.every(line => line.length < 2_000)).toBe(true)
+  for (const name of names) expect(f.lines.join('\n')).toContain(name)
+})
+
 test('a phone that joins later, and a cleared chat, are shown the new yeses', async ($, on) => {
   const f = fixture($, on, false)
   await f.start()

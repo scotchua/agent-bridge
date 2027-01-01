@@ -74,6 +74,9 @@ class ApprovalCardTests(unittest.TestCase):
         shown = self.card("show-project", str(self.repo))
         self.assertEqual(shown["project"], str(self.repo))
         self.assertEqual(self.access().rule, "none")
+        (self.repo / "notes.txt").write_text("x", encoding="utf-8")
+        for other in (self.repo / "notes.txt", self.repo / "missing"):
+            self.assertIn("not a folder", self.card("show-project", str(other))["error"])
         self.assertIn("error", self.card("approve-project", str(self.repo), "0" * 64, "own"))
         self.assertIn("error", self.card("approve-project", str(self.repo), shown["seen"], ""))
         self.assertEqual(self.access().rule, "none")
