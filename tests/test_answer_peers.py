@@ -18,7 +18,7 @@ from agent_bridge.orchestration.execution_queue import ExecutionAdmissionError, 
 from agent_bridge.peer_mcp import PeerServer
 
 
-LOCAL_CHOICE = {"allow": True, "provider": "custom:local", "address": "http://127.0.0.1:11434/v1"}
+LOCAL_CHOICE = {"allow": True, "provider": "custom:local", "address": "127.0.0.1:11434"}
 
 
 class AnswerPeerTests(unittest.TestCase):
@@ -153,52 +153,45 @@ class AnswerPeerTests(unittest.TestCase):
         self.assertEqual(refused["error_category"], "hermes_service_changed")
         self.assertIn("review your client work choice", refused["error_hint"])
         self.assertEqual(len(self.calls("hermes")), 1)
-        self.fake("hermes", fallback=True)
-        self.assertEqual(self.ask("hermes", classification="client-derived")["error_category"],
-                         "hermes_fallback_unverified")
-        self.assertEqual(len(self.calls("hermes")), 1)
 
     def test_hermes_service_comes_from_its_saved_address_not_its_name(self):
-        name = "Local (127.0.0.1:11434)"
         provider = "custom:local-(127.0.0.1:11434)"
-        model = {"default": "fake-model", "provider": provider, "base_url": "http://127.0.0.1:11434/v1"}
-        away = [{"name": name, "base_url": "https://models.example.com/v1", "api_key": "fixture-key"}]
+        here = "http://127.0.0.1:11434/v1"
+        model = {"default": "fake-model", "provider": provider, "base_url": here}
+        away = [{"name": "Local (127.0.0.1:11434)", "base_url": "https://models.example.com/private-route-key/v1",
+                 "api_key": "fixture-key"}]
         self.fake("hermes", config={"model": model, "custom_providers": away})
         answer = self.ask("hermes")
-        self.assertTrue(answer["ok"], answer)
         self.assertEqual(answer["peer_service"], provider + " (models.example.com)")
-        self.assertNotIn("fixture-key", json.dumps(answer))
-        self.choice(hermes={"allow": True, "provider": provider, "address": model["base_url"]})
+        kept = json.dumps(answer) + "".join(path.read_text(errors="replace")
+                                            for path in Path(self.sandbox.cfg.state_root).rglob("*.json*"))
+        self.assertIn("models.example.com", kept)
+        self.assertNotIn("private-route-key", kept)
+        self.assertNotIn("fixture-key", kept)
+        self.choice(hermes={"allow": True, "provider": provider, "address": "127.0.0.1:11434"})
         self.assertEqual(self.ask("hermes", classification="client-derived")["error_category"],
                          "hermes_service_changed")
-        self.fake("hermes", config={"model": {"default": "fake/model", "provider": "openrouter"}})
-        self.assertEqual(self.ask("hermes")["peer_service"], "openrouter")
-        for saved in ({"default": "fake-model"}, {"default": "fake-model", "provider": "auto"},
-                      {"default": "fake-model", "provider": "custom"}, None):
+
+    def test_hermes_service_words_never_promise_a_local_model_by_mistake(self):
+        here = "http://127.0.0.1:11434/v1"
+        for saved, others, shown in (
+            ({"provider": "openrouter"}, {}, "openrouter"),
+            # A saved service with a built-in name doesn't win in Hermes.
+            ({"provider": "openrouter"}, {"custom_providers": [{"name": "openrouter", "base_url": here}]}, "openrouter"),
+            ({"provider": "custom", "base_url": here}, {}, "custom (127.0.0.1)"),
+            ({"provider": "custom:mine"}, {"providers": {"mine": {"api": here}}}, "a model on this computer"),
+            ({"provider": "auto"}, {}, "pick a service by itself"),
+            ({}, {}, "pick a service by itself"),
+        ):
+            with self.subTest(saved=saved):
+                self.fake("hermes", config={"model": {"default": "fake/model", **saved}, **others})
+                answer = self.ask("hermes")
+                self.assertTrue(answer["ok"], answer)
+                self.assertEqual(answer["peer_service"], shown)
+        for saved in (None, {"provider": "openrouter"}, {"default": "fake-model", "provider": "custom:gone"}):
             with self.subTest(saved=saved):
                 self.fake("hermes", config={"model": saved})
                 self.assertEqual(self.ask("hermes")["error_category"], "hermes_service_unknown")
-
-    def test_client_work_is_refused_when_hermes_shows_it_to_a_second_service(self):
-        self.choice(hermes=LOCAL_CHOICE)
-        local = {"provider": "custom:local", "base_url": "http://127.0.0.1:11434/v1"}
-        for task, helper in (
-            ("title_generation", {"enabled": True, "provider": "auto"}),
-            ("title_generation", None),
-            ("title_generation", {**local, "fallback_chain": [{"provider": "openrouter"}]}),
-            ("compression", {"provider": "openrouter"}),
-            ("compression", {**local, "base_url": "https://models.example.com/v1"}),
-        ):
-            with self.subTest(task=task, helper=helper):
-                self.fake("hermes", config={"auxiliary." + task: helper})
-                refused = self.ask("hermes", classification="client-derived")
-                self.assertEqual(refused["error_category"], "hermes_helper_service")
-                self.assertFalse(self.calls("hermes"))
-                self.assertEqual(refused["error_hint"].count("."), 1)
-        self.fake("hermes", config={"auxiliary.title_generation": {"enabled": False, "provider": "auto"}})
-        self.assertTrue(self.ask("hermes", classification="client-derived")["ok"])
-        self.fake("hermes", config={"auxiliary.title_generation": {"provider": "auto"}})
-        self.assertTrue(self.ask("hermes")["ok"])
 
     def test_source_size_and_live_client_permission_checks(self):
         for peer in config.ANSWER_ONLY_PEERS:

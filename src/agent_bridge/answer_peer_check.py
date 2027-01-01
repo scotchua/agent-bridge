@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import tempfile
 import time
-from contextlib import contextmanager
 
 from . import broker, preflight
 from .backends import answer_only, grok_backend, hermes_backend
@@ -16,21 +15,13 @@ SETTINGS_SECONDS = 45
 ANSWER_SECONDS = 300
 
 
-@contextmanager
-def hermes_settings(cfg, executable):
-    """Read or change individual settings without showing the CLI's output."""
+def hermes_route(cfg, executable):
+    """What Hermes is set to, read without showing its settings."""
     deadline = time.monotonic() + SETTINGS_SECONDS
     with tempfile.TemporaryDirectory(prefix="bridge-hermes-") as workspace:
-        def command(*args):
-            return answer_only.run(cfg, "hermes", [executable, *args], workspace=workspace,
-                                   attempt_dir=workspace, deadline=deadline, probe=True)
-
-        yield command
-
-
-def hermes_route(cfg, executable):
-    with hermes_settings(cfg, executable) as command:
-        return hermes_backend._route(command)
+        return hermes_backend._route(lambda *args: answer_only.run(
+            cfg, "hermes", [executable, *args], workspace=workspace, attempt_dir=workspace,
+            deadline=deadline, probe=True))
 
 
 def ask(peer, cfg, *, expected_service=None, expected_version=None):

@@ -80,8 +80,8 @@ uses your subscriptions. Then quit and reopen your apps and say, for example,
 "Ask Codex what it thinks of this plan."
 
 On a Mac or Windows PC, setup also offers a check at 3:30 each night. If Claude, Codex, or an
-enabled Gemini has changed, the check can ask small made-up questions using
-your existing sign-ins. It also tells you when you need to sign in again. Your
+enabled Gemini, Hermes or Grok has changed, the check can ask small made-up
+questions using your existing sign-ins. It also tells you when you need to sign in again. Your
 apps handle their own updates. Run setup again and say no to turn the check off.
 
 On a Mac, setup also asks whether Claude and Codex should do work for each
@@ -758,8 +758,9 @@ a newly cleared continuation to recover.
   tool under `--permission-mode auto`, so no file changed. Treat Claude
   execution-lane output as unverified until a real job writes a patch.
 - **Hermes and Grok are third-party providers.** What you send them is
-  processed under their own terms. Hermes passes each question to the service
-  you chose in Hermes, and the bridge names that service with every answer.
+  processed under their own terms. Hermes decides which service gets each
+  question. The bridge shows the one Hermes is set to, but Hermes can also
+  switch to a backup or use another model to name a chat.
   Labels are policy metadata, not content scanning. Grok has only been tested
   with a stand-in so far, so treat it as being tested. The automatic tests
   never make a live call to either one.
@@ -921,5 +922,5 @@ already on your computer. Once it is on, tell Claude or Codex “Ask Hermes what
 it thinks of this plan” or “Ask Grok what it thinks of this plan.” To turn
 either one off, open setup again and answer no.
 
-Hermes uses the service you chose in Hermes. Grok is being tested and uses
+Hermes passes questions to the services you set up in Hermes. Grok is being tested and uses
 your own plan. We don't know what Grok does when your plan runs out.

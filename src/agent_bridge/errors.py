@@ -50,8 +50,6 @@ class ErrorCategory(str, enum.Enum):
     PEER_PLAN_USED_UP = "peer_plan_used_up"
     PEER_BLANK_ANSWER = "peer_blank_answer"
     PEER_CLI_UNSUPPORTED = "peer_cli_unsupported"
-    HERMES_FALLBACK_UNVERIFIED = "hermes_fallback_unverified"
-    HERMES_HELPER_SERVICE = "hermes_helper_service"
     PEER_TEMPORARILY_LIMITED = "peer_temporarily_limited"
     PEER_TURNED_OFF = "peer_turned_off"
 
@@ -118,8 +116,6 @@ DETERMINISTIC: frozenset[ErrorCategory] = frozenset({
     ErrorCategory.PEER_PLAN_USED_UP,
     ErrorCategory.PEER_BLANK_ANSWER,
     ErrorCategory.PEER_CLI_UNSUPPORTED,
-    ErrorCategory.HERMES_FALLBACK_UNVERIFIED,
-    ErrorCategory.HERMES_HELPER_SERVICE,
     ErrorCategory.PEER_TEMPORARILY_LIMITED,
     ErrorCategory.PEER_TURNED_OFF,
     ErrorCategory.PEER_STRUCTURED_OUTPUT_EXHAUSTED,
@@ -236,8 +232,6 @@ _HINTS: dict[ErrorCategory, str] = {
     ErrorCategory.PEER_PLAN_USED_UP: "The service says its allowance is used up, so check the plan in your account.",
     ErrorCategory.PEER_BLANK_ANSWER: "The service sent a blank answer, so try a shorter question.",
     ErrorCategory.PEER_CLI_UNSUPPORTED: "The tool did not follow the expected command or reply format, so check its installed version.",
-    ErrorCategory.HERMES_FALLBACK_UNVERIFIED: "Hermes may send this question to a backup service, so check that its fallback list is empty.",
-    ErrorCategory.HERMES_HELPER_SERVICE: "Hermes may show this question to a second service that names or shortens chats, so set its title and compression models to the service you allowed.",
     ErrorCategory.GROK_API_KEY_CONFIGURED: "Grok's settings may use an API key, so check the sign-in settings in Grok.",
     ErrorCategory.PEER_TEMPORARILY_LIMITED: "The service is limiting requests right now, so try again later.",
     ErrorCategory.PEER_TURNED_OFF: (

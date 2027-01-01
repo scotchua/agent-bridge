@@ -11,7 +11,6 @@ from ..errors import BrokerError, ErrorCategory
 from . import answer_only
 
 PEER = "hermes"
-ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
 PROVIDER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:()-]{0,127}")
 MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+-]{0,255}")
 
@@ -25,7 +24,8 @@ def _setting(ask, key):
     """
     found = ask("config", "get", "--json", key)
     text = found.raw_stdout.decode("utf-8", "replace").strip()
-    if found.category is ErrorCategory.PEER_NONZERO_EXIT and text.startswith("Config key not set"):
+    if (found.category is not ErrorCategory.OK
+            and b"Config key not set" in found.raw_stdout + b"\n" + found.raw_stderr):
         return None
     if found.category is not ErrorCategory.OK:
         raise BrokerError(found.category)
@@ -58,31 +58,34 @@ def _custom_address(ask, provider):
 
 
 def _route(ask):
+    """The service Hermes is set to: its name and host, its model, and words for a person.
+
+    Hermes can still use a backup or pick a service itself, so this says what
+    Hermes is set to, never who answered.
+    """
     saved = _setting(ask, "model")
-    saved = saved if isinstance(saved, dict) else {}
-    provider, model = _text(saved.get("provider")).lower(), _text(saved.get("default"))
-    address = _text(saved.get("base_url"))
-    if provider:
-        address = _custom_address(ask, provider) or address
-    if (not PROVIDER.fullmatch(provider) or provider in {"auto", "unknown", "none"}
-            or not MODEL.fullmatch(model) or (provider.startswith("custom") and not address)):
+    saved = {"default": saved} if isinstance(saved, str) else saved if isinstance(saved, dict) else {}
+    provider, model = _text(saved.get("provider")).lower() or "auto", _text(saved.get("default"))
+    if not PROVIDER.fullmatch(provider) or not MODEL.fullmatch(model):
         raise BrokerError(ErrorCategory.HERMES_SERVICE_UNKNOWN)
-    display = provider
-    if address:
-        try:
-            endpoint = urlsplit(address)
-            host = endpoint.hostname
-            if (not host or endpoint.username or endpoint.password or endpoint.query
-                    or endpoint.fragment or not re.fullmatch(r"[a-zA-Z0-9_.:-]+", host)
-                    or endpoint.scheme not in ("http", "https")):
-                raise ValueError
-        except ValueError:
-            raise BrokerError(ErrorCategory.HERMES_SERVICE_UNKNOWN) from None
-        address = address.rstrip("/")
-        display = ("a model on this computer"
-                   if provider.startswith("custom") and host in {"127.0.0.1", "localhost", "::1"}
-                   else f"{provider} ({host})")
-    return {"provider": provider, "address": address or None}, model, display
+    if provider == "auto":
+        return {"provider": provider, "address": None}, model, "pick a service by itself"
+    address = (_custom_address(ask, provider) if provider.startswith("custom:") else "") or _text(saved.get("base_url"))
+    if not address:
+        if provider.startswith("custom"):
+            raise BrokerError(ErrorCategory.HERMES_SERVICE_UNKNOWN)
+        return {"provider": provider, "address": None}, model, provider
+    try:
+        endpoint = urlsplit(address)
+        host, port = endpoint.hostname, endpoint.port
+        if not host or not re.fullmatch(r"[a-zA-Z0-9_.:-]+", host) or endpoint.scheme not in ("http", "https"):
+            raise ValueError
+    except ValueError:
+        raise BrokerError(ErrorCategory.HERMES_SERVICE_UNKNOWN) from None
+    # Only the host is kept: the rest of an address can hold a key.
+    local = provider.startswith("custom:") and host in {"127.0.0.1", "localhost", "::1"}
+    return ({"provider": provider, "address": f"{host}:{port}" if port else host}, model,
+            "a model on this computer" if local else f"{provider} ({host})")
 
 
 def _require_service_choice(service):
@@ -90,23 +93,6 @@ def _require_service_choice(service):
     if (choice.get("provider") != service["provider"] or "address" not in choice
             or choice["address"] != service["address"]):
         raise BrokerError(ErrorCategory.HERMES_SERVICE_CHANGED)
-
-
-def _require_same_helpers(ask, service):
-    """Refuse when Hermes would show the question to a second service.
-
-    Hermes sends each opening question to one more model to name the chat, and
-    a long chat to another to shorten it. Each can be a different service.
-    """
-    for task in ("title_generation", "compression"):
-        helper = _setting(ask, "auxiliary." + task)
-        helper = helper if isinstance(helper, dict) else {}
-        if task == "title_generation" and helper.get("enabled") is False:
-            continue
-        address = _text(helper.get("base_url")).rstrip("/") or service["address"]
-        if (_text(helper.get("provider")).lower() != service["provider"]
-                or address != service["address"] or helper.get("fallback_chain")):
-            raise BrokerError(ErrorCategory.HERMES_HELPER_SERVICE)
 
 
 def check_service(cfg, *, executable, session_id, workspace, attempt_dir, deadline,
@@ -120,14 +106,6 @@ def check_service(cfg, *, executable, session_id, workspace, attempt_dir, deadli
     service, model, display = _route(ask)
     if client_content:
         _require_service_choice(service)
-        _require_same_helpers(ask, service)
-        fallback = ask("fallback", "list")
-        if fallback.category in (ErrorCategory.PEER_TIMEOUT, ErrorCategory.PEER_CLI_UNSUPPORTED):
-            raise BrokerError(fallback.category)
-        lines = ANSI_COLOR.sub("", fallback.raw_stdout.decode("utf-8", "replace")).splitlines()
-        if (fallback.category is not ErrorCategory.OK
-                or not any(line.strip() == "No fallback providers configured." for line in lines)):
-            raise BrokerError(ErrorCategory.HERMES_FALLBACK_UNVERIFIED)
     if session_id and service != previous_service:
         raise BrokerError(ErrorCategory.HERMES_SESSION_SERVICE_CHANGED)
     return service, model, display
@@ -141,8 +119,6 @@ def run_consultation(cfg, *, executable, prompt, session_id, workspace, attempt_
             "--ignore-rules", "-t", "clarify", "--max-turns", "1", "--run-budget", str(budget)]
     if client_content:
         _require_service_choice(service)
-        # Pin the service and model checked above.
-        argv += ["--provider", service["provider"], "--model", model]
     if session_id is not None:
         argv += answer_only.resume_args(session_id) + ["--no-restore-cwd"]
     outcome = answer_only.run(cfg, PEER, argv, workspace=workspace, attempt_dir=attempt_dir,

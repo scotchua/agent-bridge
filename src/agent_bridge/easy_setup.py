@@ -25,7 +25,7 @@ from xml.parsers.expat import ExpatError
 
 from . import (answer_peer_check, config, drift, onboard, operator_settings, packaged, packaged_setup, preflight, python_runtime,
                qualification, restart_worker, runner, setup_cmd, store)
-from .backends import grok_backend, hermes_backend
+from .backends import grok_backend
 from .capacity_router import StageRouter
 from .errors import BrokerError, ErrorCategory
 from .execution import claude_config, verify_policy
@@ -320,36 +320,12 @@ def answer_peer_offers(active: config.Config, last: dict[str, bool], ask: Callab
     return paths, route, last
 
 
-def allow_hermes_client(cfg: config.Config, executable: str, route, home: str, ask: Callable[[str], str]):
+def allow_hermes_client(route, home: str, ask: Callable[[str], str]):
     service, _, display = route
     choice = {"allow": True, **service}
-    if not yes(f"May Hermes send client questions to {display}?", ask,
-               operator_settings.peer_client_choice("hermes", home) == choice):
-        return None
-    try:
-        with answer_peer_check.hermes_settings(cfg, executable) as command:
-            current, model, _ = hermes_backend._route(command)
-            if current != service:
-                raise BrokerError(ErrorCategory.HERMES_SERVICE_CHANGED)
-            try:
-                hermes_backend._require_same_helpers(command, service)
-            except BrokerError as exc:
-                if exc.category is not ErrorCategory.HERMES_HELPER_SERVICE:
-                    raise
-                if not yes("Setup can point the models Hermes uses to name and shorten chats at the same service. "
-                           "Make that change?", ask, False):
-                    return None
-                for task in ("title_generation", "compression"):
-                    for field, value in (("model", model), ("base_url", service["address"] or ""),
-                                         ("provider", service["provider"])):
-                        result = command("config", "set", f"auxiliary.{task}.{field}", value)
-                        if result.category is not ErrorCategory.OK:
-                            raise BrokerError(result.category)
-                hermes_backend._require_same_helpers(command, service)
-    except (BrokerError, OSError, ValueError):
-        print("Client questions for Hermes are off because setup could not confirm its settings, so check them in Hermes.")
-        return None
-    return choice
+    return choice if yes(f"Hermes decides which service each question goes to. It is set to {display}, and it can "
+                         "also use others you set up in Hermes. May it get client questions?", ask,
+                         operator_settings.peer_client_choice("hermes", home) == choice) else None
 
 
 def finish_answer_peers(candidate: config.Config, specs: dict[str, Any], paths: dict[str, str | None],
@@ -384,7 +360,7 @@ def finish_answer_peers(candidate: config.Config, specs: dict[str, Any], paths: 
             spec["enabled"] = False
         elif clients:
             if peer == "hermes":
-                choice = allow_hermes_client(cfg, path, route, home, ask)
+                choice = allow_hermes_client(route, home, ask)
                 if choice:
                     choices[peer] = choice
             elif yes("May Grok send client questions to xAI?", ask,

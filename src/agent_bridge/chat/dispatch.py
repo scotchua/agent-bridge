@@ -7,7 +7,7 @@ from ..registry import TERMINAL_STATUSES
 
 def reply_text(content, *, service=None):
     if isinstance(content, str):
-        return f"Hermes uses {service}.\n\n{content}" if service else content
+        return f"Hermes is set to {service}.\n\n{content}" if service else content
     if not isinstance(content, dict) or content.get('contract_version') != '2':
         return json.dumps(content, ensure_ascii=False, indent=2)
     parts = [content['summary']]

@@ -15,10 +15,9 @@ from agent_bridge import config, drift, easy_setup, onboard, operator_settings
 
 HERMES = "Hermes is set to"
 GROK = "Grok is being tested"
-HERMES_CLIENT = "May Hermes send client questions"
+HERMES_CLIENT = "Hermes decides which service"
 GROK_CLIENT = "May Grok send client questions"
-HELPERS = "Setup can point the models"
-LOCAL = {"provider": "custom:local", "address": "http://127.0.0.1:11434/v1"}
+LOCAL = {"provider": "custom:local", "address": "127.0.0.1:11434"}
 REMOTE = {"provider": "openrouter", "default": "fixture/model"}
 SCHEDULED_BASELINE = drift.scheduled_baseline
 
@@ -36,7 +35,7 @@ class AnswerPeerSetupTests(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {**env, "XAI_API_KEY": "fake-key-from-environment"})
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.pc.answer_replies.update({key: "" for key in (HERMES, GROK, HERMES_CLIENT, GROK_CLIENT, HELPERS)})
+        self.pc.answer_replies.update({key: "" for key in (HERMES, GROK, HERMES_CLIENT, GROK_CLIENT)})
 
     def install(self, *peers):
         for peer in peers:
@@ -149,25 +148,16 @@ class AnswerPeerSetupTests(unittest.TestCase):
         self.assertEqual(self.choices(), {})
         self.assertEqual(len(self.pc.answer_asked), 2)
 
-    def test_hermes_changes_only_six_fields_after_separate_permission(self):
+    def test_hermes_client_choice_names_the_service_and_changes_nothing_in_hermes(self):
         self.install("hermes")
-        foreign = {"provider": "another", "model": "old", "enabled": True, "api_key": "fixture-secret"}
-        initial = {"model": REMOTE, "auxiliary.title_generation": foreign, "auxiliary.compression": foreign,
-                   "auxiliary.vision": foreign}
-        self.fake("hermes", config=initial)
-        self.pc.answer_replies.update({HERMES: "y", HERMES_CLIENT: "y", HELPERS: "n"})
-        initial_bytes = (self.profiles["hermes"] / "fake-settings.json").read_bytes()
+        self.fake("hermes", config={"model": {**REMOTE, "api_key": "fixture-secret"}})
+        self.pc.answer_replies.update({HERMES: "y", HERMES_CLIENT: "y"})
+        before = (self.profiles["hermes"] / "fake-settings.json").read_bytes()
         shown = self.pc.go("y", "y")
         self.assertNotIn("fixture-secret", shown + repr(self.pc.answer_asked))
-        self.assertIn("Hermes is set to openrouter", self.pc.answer_asked[0])
-        self.assertEqual(self.choices(), {})
-        self.assertEqual((self.profiles["hermes"] / "fake-settings.json").read_bytes(), initial_bytes)
-        self.pc.answer_replies[HELPERS] = "y"
-        self.pc.go()
-        saved = json.loads((self.profiles["hermes"] / "fake-settings.json").read_bytes())["config"]
-        expected = {**foreign, "provider": "openrouter", "base_url": "", "model": "fixture/model"}
-        self.assertEqual(saved, {**initial, "auxiliary.title_generation": expected, "auxiliary.compression": expected})
+        self.assertTrue(all("set to openrouter" in question for question in self.pc.answer_asked))
         self.assertEqual(self.choices(), {"hermes": {"allow": True, "provider": "openrouter", "address": None}})
+        self.assertEqual((self.profiles["hermes"] / "fake-settings.json").read_bytes(), before)
 
     def test_nightly_checks_version_and_service_and_obeys_daily_budget(self):
         self.install("hermes", "grok")

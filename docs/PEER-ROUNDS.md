@@ -82,24 +82,21 @@ from the earlier Room integrations are still readable.
 
 For manual configuration, set `peers.hermes.enabled` or `peers.grok.enabled`
 to `true` in the broker settings. Set `executable` to an installed CLI path
-if it is outside PATH. Hermes reports its configured service with its
-answer. Grok uses the installed Grok Build CLI with its saved sign-in.
+if it is outside PATH. The bridge shows the service Hermes is set to with
+each answer. Grok uses the installed Grok Build CLI with its saved sign-in.
 A peer with `usage_hold` set to `true` in its broker settings pauses new questions.
 
 Client work needs both the `peer` route and a choice in
 `operator-settings.json` under `peer_client_choices`. The Grok value is
 `true`. The Hermes value is an object with `"allow": true`, a `provider`
-and an `address`. Copy both from `hermes config get model`, for example
-`"provider": "custom:my-computer"` and `"address": "http://127.0.0.1:11434/v1"`.
-If you saved the service under `providers` or `custom_providers` in Hermes, use
-the address saved there. Use `null` when Hermes has no address for it. Review
-this choice whenever the service or its address changes.
+and an `address`, as easy setup writes them, for example
+`"provider": "custom:my-computer"` and `"address": "127.0.0.1:11434"`. The
+address is only the host and port, or `null` when Hermes has none saved. When
+Hermes is set to something else, client questions pause until you choose again.
 
-Hermes also sends the opening question to a model that names the chat, and a
-long chat to one that shortens it. For client work, set both
-`auxiliary.title_generation` and `auxiliary.compression` in Hermes to the same
-provider, or the bridge refuses the question. Turning chat titles off also
-works.
+Hermes decides which service gets a question. It can switch to a backup, and it
+can use another model to name or shorten a chat. The bridge can't control that,
+so check those settings in Hermes before you allow client work.
 
 If the room uses a custom state directory, pass the same directory with
 --state-dir. Do not expose the stdio service publicly.
