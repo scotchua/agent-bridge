@@ -11,9 +11,26 @@ install the macOS LaunchAgent, and gate all of it on the synthetic verification
 described here. On Windows and Linux it refuses the opt-in. See
 [INSTALL.md](../INSTALL.md#automatic-delegation-optional-opt-in).
 
-The rest of this document is the manual/reference path and still applies
-verbatim if you prefer to wire it up by hand, or need to troubleshoot what the
-guided path generated.
+## Direct Ollama worker
+
+The `local-peer` server handles short inline text through `local_worker_process`.
+Start it with `python3 setup_bridge.py serve-local --model <installed model name>`.
+Client work requires `--allow-client-data`. Internal text uses its own flag,
+`--allow-internal`, and accepts `internal` or `internal_nonclient`.
+
+Turn Cloud off in Ollama’s settings and restart Ollama, or start a server
+without the app with `OLLAMA_NO_CLOUD=1`. The direct worker checks the local
+model and Ollama’s Cloud setting before sending client text, including before a
+retry. It returns a client draft only if the reply names the configured model.
+For all labels, the worker refuses risk flags for confidential material, exact
+sensitive identifiers, external side effects, licensed review, and professional
+judgment.
+
+The worker writes no files or logs. The text and draft stay visible to the AI
+chat that sent them. Local processing saves work in the cloud while that chat
+can still see the text.
+
+## Orchestration server
 
 The standalone `agent-bridge-orchestration` server gives either caller the
 same durable work controls:

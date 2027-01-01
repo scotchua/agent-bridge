@@ -302,11 +302,18 @@ Research mode lets a peer search and read the public web for one turn.
 
 If you already have a model installed in Ollama, setup can connect it using its
 exact model name and an explicit local endpoint. It asks separately whether the
-worker may receive non-client internal text.
+worker may receive private material, including your clients’ information. A yes
+enables both internal and client-derived text. Client work is off by default.
 
 The worker accepts bounded inline text tasks. It does not read files, run shell
 commands, download models or provide a cloud fallback. Other local runtimes
 need a separately tested adapter.
+
+For client work, turn Cloud off in Ollama’s settings and restart Ollama. On a
+server without the app, start Ollama with `OLLAMA_NO_CLOUD=1`. The worker checks
+the setting before sending client text and checks the model named in the reply.
+The text and draft stay visible to the AI chat that sent them. Running the model
+locally saves work in the cloud while that chat can still see the text.
 
 It works with models Ollama stores as GGUF or safetensors. A request can ask the
 model to reason first with `thinking` set to `low`, `medium` or `high`, which is
@@ -316,8 +323,8 @@ have. Without it, the worker asks the model not to reason.
 Guided setup registers this worker as `local-peer`. To start it by hand, run
 `python3 setup_bridge.py serve-local --model <installed model name>`. It also
 takes `--endpoint` (default `http://127.0.0.1:11434`, loopback only) and
-`--allow-internal`, which lets it receive non-client internal text. It serves
-MCP over stdio, so a terminal run is for checking that it starts.
+separate opt-ins `--allow-internal` and `--allow-client-data`. It serves MCP over
+stdio, so a terminal run is for checking that it starts.
 
 ## When Claude, Codex or Ollama updates
 
