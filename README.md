@@ -205,7 +205,7 @@ portable guided commands, see [SETUP-WITH-AN-AGENT.md](docs/SETUP-WITH-AN-AGENT.
 | Protected-files gate | Stops the editing tools of Claude Code, the Codex CLI and Gemini from changing the bridge's own records and the hook settings. Commands are not checked. An optional stricter mode, `"gate_mode": "routing"`, also refuses an edit until a receipt names the route that owns the work. |
 | Agent Room (optional) | A local, loopback-only room where you approve one selected question to several assistants and read their replies together. |
 | [Review Desk](docs/REVIEW-DESK.md) (optional) | Ask your team for a draft, collect work in workspaces like Newsletter and Client work, and see which local sessions need you. |
-| Optional third-party providers | Hermes (installed CLI, default profile) and Grok (a local queue a Grok Bot works through two approved commands). Off unless you opt in at launch; never pre-selected in a room. |
+| Optional third-party providers | Hermes and Grok, through their installed command-line tools. They only answer questions. Off until you turn them on in the bridge settings, and never pre-selected in a room. Grok is still being tested. |
 | Output router (optional) | Large read-only command output (logs, test runs, `git log`/`diff`) summarized by your local model before it reaches the cloud assistant; the full output stays on disk. Off by default. |
 | Session messaging (optional) | One Claude Code session on this computer can message another that is closed. The message wakes it in a contained run that can read only the folders you allow and can only reply. Works on Mac, Windows 11 and Linux, in the terminal and the desktop app (Linux: terminal). Codex sessions cannot be woken yet. Off until you set it up ([setup and limits](docs/session-messaging-setup.md)). |
 | Exchange records | Prompts, replies, job status and available model/version/effort provenance. |
@@ -758,17 +758,11 @@ a newly cleared continuation to recover.
   tool under `--permission-mode auto`, so no file changed. Treat Claude
   execution-lane output as unverified until a real job writes a patch.
 - **Hermes and Grok are third-party providers.** What you send them is
-  processed under their own terms: Hermes through its default profile and
-  login, Grok through the Grok Bot app and your xAI account. Labels are policy
-  metadata, not content scanning. The Grok queue relies on the person running
-  the Bot approving each of its two commands; this repository cannot see or
-  limit the Bot's other capabilities. Grok is added to the participant list
-  only if its Bot checked in within the 90 seconds before Agent Room was
-  launched (a later check-in needs a relaunch), and it takes no part in peer
-  rounds. Both have only offline tests here; no live provider call is made in
-  CI. A bundled harness proves the lane can be constructed and its
-  offline contract tested; it is not a substitute for the live synthetic
-  verification this machine's signed-in CLIs still have to pass.
+  processed under their own terms. Hermes passes each question to the service
+  you chose in Hermes, and the bridge names that service with every answer.
+  Labels are policy metadata, not content scanning. Grok has only been tested
+  with a stand-in so far, so treat it as being tested. The automatic tests
+  never make a live call to either one.
 - **The read gate's two clients are not equally strong, and it does not
   compel everything.** Claude's `Read` tool is matched by name;
   deterministic. Codex has no such tool, so its reads are recognised from

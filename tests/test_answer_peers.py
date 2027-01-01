@@ -11,10 +11,14 @@ from unittest.mock import patch
 from harness import FAKES, Sandbox
 
 from agent_bridge import broker, config, mcp_server, operator_settings, store
+from agent_bridge.backends.answer_only import NO_TOOLS_NOTE
 from agent_bridge.chat.__main__ import build_app
 from agent_bridge.chat.storage import RoomStore
 from agent_bridge.orchestration.execution_queue import ExecutionAdmissionError, ExecutionQueue
 from agent_bridge.peer_mcp import PeerServer
+
+
+LOCAL_CHOICE = {"allow": True, "provider": "custom:local", "address": "http://127.0.0.1:11434/v1"}
 
 
 class AnswerPeerTests(unittest.TestCase):
@@ -123,8 +127,8 @@ class AnswerPeerTests(unittest.TestCase):
                 self.assertTrue(self.tool(peer, "read", job_id=continued["job_id"])["ok"])
                 self.assertTrue(self.tool(peer, "close", conversation_id=first["conversation_id"])["ok"])
                 self.assertEqual(self.calls(peer), [
-                    {"question": "Answer this question.", "resumed": False},
-                    {"question": "Follow up.", "resumed": True},
+                    {"question": NO_TOOLS_NOTE + "Answer this question.", "resumed": False},
+                    {"question": NO_TOOLS_NOTE + "Follow up.", "resumed": True},
                 ])
         self.assertEqual([record["label"] for record in self.sandbox.ledger() if "job_id" in record],
                          ["question", None, "question", None])
@@ -135,13 +139,14 @@ class AnswerPeerTests(unittest.TestCase):
             self.assertEqual(self.ask(peer, classification="client-derived")["error_category"],
                              "peer_client_choice_required")
             self.assertFalse(self.calls(peer))
-        self.choice(grok=True, hermes={"allow": True, "provider": "custom:local", "address": "127.0.0.1:11434"})
+        self.choice(grok=True, hermes=LOCAL_CHOICE)
         for peer in config.ANSWER_ONLY_PEERS:
             refused = self.ask(peer, "Check this 123-45-6789.", classification="client-derived")
             self.assertEqual(refused["error_category"], "source_classification_refused")
             self.assertFalse(self.calls(peer))
             self.assertTrue(self.ask(peer, classification="client-derived")["ok"])
-        self.fake("hermes", provider="custom:local-(localhost:11435)")
+        self.fake("hermes", config={"model": {"default": "fake-model", "provider": "custom:local",
+                                              "base_url": "http://localhost:11435/v1"}})
         refused = self.ask("hermes", classification="client-derived")
         self.assertEqual(refused["error_category"], "hermes_service_changed")
         self.assertIn("review your client work choice", refused["error_hint"])
@@ -150,6 +155,48 @@ class AnswerPeerTests(unittest.TestCase):
         self.assertEqual(self.ask("hermes", classification="client-derived")["error_category"],
                          "hermes_fallback_unverified")
         self.assertEqual(len(self.calls("hermes")), 1)
+
+    def test_hermes_service_comes_from_its_saved_address_not_its_name(self):
+        name = "Local (127.0.0.1:11434)"
+        provider = "custom:local-(127.0.0.1:11434)"
+        model = {"default": "fake-model", "provider": provider, "base_url": "http://127.0.0.1:11434/v1"}
+        away = [{"name": name, "base_url": "https://models.example.com/v1", "api_key": "fixture-key"}]
+        self.fake("hermes", config={"model": model, "custom_providers": away})
+        answer = self.ask("hermes")
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual(answer["peer_service"], provider + " (models.example.com)")
+        self.assertNotIn("fixture-key", json.dumps(answer))
+        self.choice(hermes={"allow": True, "provider": provider, "address": model["base_url"]})
+        self.assertEqual(self.ask("hermes", classification="client-derived")["error_category"],
+                         "hermes_service_changed")
+        self.fake("hermes", config={"model": {"default": "fake/model", "provider": "openrouter"}})
+        self.assertEqual(self.ask("hermes")["peer_service"], "openrouter")
+        for saved in ({"default": "fake-model"}, {"default": "fake-model", "provider": "auto"},
+                      {"default": "fake-model", "provider": "custom"}, None):
+            with self.subTest(saved=saved):
+                self.fake("hermes", config={"model": saved})
+                self.assertEqual(self.ask("hermes")["error_category"], "hermes_service_unknown")
+
+    def test_client_work_is_refused_when_hermes_shows_it_to_a_second_service(self):
+        self.choice(hermes=LOCAL_CHOICE)
+        local = {"provider": "custom:local", "base_url": "http://127.0.0.1:11434/v1"}
+        for task, helper in (
+            ("title_generation", {"enabled": True, "provider": "auto"}),
+            ("title_generation", None),
+            ("title_generation", {**local, "fallback_chain": [{"provider": "openrouter"}]}),
+            ("compression", {"provider": "openrouter"}),
+            ("compression", {**local, "base_url": "https://models.example.com/v1"}),
+        ):
+            with self.subTest(task=task, helper=helper):
+                self.fake("hermes", config={"auxiliary." + task: helper})
+                refused = self.ask("hermes", classification="client-derived")
+                self.assertEqual(refused["error_category"], "hermes_helper_service")
+                self.assertFalse(self.calls("hermes"))
+                self.assertEqual(refused["error_hint"].count("."), 1)
+        self.fake("hermes", config={"auxiliary.title_generation": {"enabled": False, "provider": "auto"}})
+        self.assertTrue(self.ask("hermes", classification="client-derived")["ok"])
+        self.fake("hermes", config={"auxiliary.title_generation": {"provider": "auto"}})
+        self.assertTrue(self.ask("hermes")["ok"])
 
     def test_source_size_and_live_client_permission_checks(self):
         for peer in config.ANSWER_ONLY_PEERS:

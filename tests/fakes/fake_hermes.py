@@ -12,9 +12,15 @@ options = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() 
 args = sys.argv[1:]
 if args == ["--version"]:
     print("Hermes Agent v0.21.0")
-elif args == ["status"]:
-    print("  Model: fake-model")
-    print("  Provider:", options.get("provider", "custom:local-(127.0.0.1:11434)"))
+elif args[:3] == ["config", "get", "--json"] and len(args) == 4:
+    local = {"provider": "custom:local", "base_url": "http://127.0.0.1:11434/v1"}
+    saved = {"model": {"default": "fake-model", **local}, "providers": {},
+             "auxiliary.title_generation": {"enabled": True, **local},
+             "auxiliary.compression": local, **options.get("config", {})}
+    if saved.get(args[3]) is None:
+        print("Config key not set:", args[3])
+        sys.exit(1)
+    print(json.dumps(saved[args[3]]))
 elif args == ["fallback", "list"]:
     print("Fallback chain" if options.get("fallback") else " No fallback providers configured.")
 elif args[:12] == ["chat", "--query-file", "-", "-Q", "--source", "tool", "--ignore-rules",

@@ -8,6 +8,9 @@ from .. import operator_settings, runner
 from ..errors import BrokerError, ErrorCategory
 from .base import PeerOutcome, looks_like_auth_failure
 
+# Without this, a model used to having tools answers with a pretend tool call.
+NO_TOOLS_NOTE = ("You have no tools in this chat, so nothing you try to run will work. "
+                 "Answer directly in plain text.\n\n")
 SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
 
 
@@ -42,7 +45,7 @@ def failure_category(result):
 
     text = (result.stdout + b"\n" + result.stderr).decode("utf-8", "replace").lower()
     if any(marker in text for marker in ("unrecognized argument", "unexpected argument",
-                                         "unknown option", "unknown flag", "unknown argument")):
+                                         "unknown option", "unknown flag", "unknown argument", "invalid choice")):
         return ErrorCategory.PEER_CLI_UNSUPPORTED
     if (looks_like_auth_failure(text)
             or re.search(r"\b401\b|sign in|not signed in|grok login|authentication required|authentication failed|no api key", text)):
@@ -69,7 +72,7 @@ def run(cfg, peer, argv, *, workspace, attempt_dir, deadline, stdin_data="", pro
         stdin_data=stdin_data, deadline=deadline,
         timeout=min(20, cfg.request_timeout(peer)) if probe else cfg.request_timeout(peer),
         grace=0.1 if probe else float(cfg.peer(peer).get("grace_seconds", 5)),
-        stdout_cap=10000 if probe else cfg.limit("peer_stdout_max_bytes"),
+        stdout_cap=200000 if probe else cfg.limit("peer_stdout_max_bytes"),
         stderr_cap=10000 if probe else cfg.limit("peer_stderr_capture_max_bytes"),
         pgid_file=os.path.join(attempt_dir, "peer.pgid"),
     )

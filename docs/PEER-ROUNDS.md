@@ -89,11 +89,17 @@ A peer with `usage_hold` set to `true` in its broker settings pauses new questio
 Client work needs both the `peer` route and a choice in
 `operator-settings.json` under `peer_client_choices`. The Grok value is
 `true`. The Hermes value is an object with `"allow": true`, a `provider`
-and an `address` taken from `hermes status`. For example, the provider
-line `custom:local-(127.0.0.1:11434)` uses `"provider": "custom:local"`
-and `"address": "127.0.0.1:11434"`. Use `null` for a named provider when
-Hermes displays no address. Review this choice whenever the service or its
-address changes.
+and an `address`. Copy both from `hermes config get model`, for example
+`"provider": "custom:my-computer"` and `"address": "http://127.0.0.1:11434/v1"`.
+If you saved the service under `providers` or `custom_providers` in Hermes, use
+the address saved there. Use `null` when Hermes has no address for it. Review
+this choice whenever the service or its address changes.
+
+Hermes also sends the opening question to a model that names the chat, and a
+long chat to one that shortens it. For client work, set both
+`auxiliary.title_generation` and `auxiliary.compression` in Hermes to the same
+provider, or the bridge refuses the question. Turning chat titles off also
+works.
 
 If the room uses a custom state directory, pass the same directory with
 --state-dir. Do not expose the stdio service publicly.

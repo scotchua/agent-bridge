@@ -29,6 +29,7 @@ from typing import Any
 from . import broker, envelope, preflight, provenance, receipts, registry, runner, schema_validate, send_binding, store
 from .rulebook import attach as rulebook_attach
 from .backends import claude_backend, codex_backend, gemini_backend, grok_backend, hermes_backend
+from .backends.answer_only import NO_TOOLS_NOTE
 from .backends.base import PeerOutcome, argv_shape
 from .config import ANSWER_ONLY_PEERS, Config, load as load_config
 from .errors import CORRECTIVE, DETERMINISTIC, TRANSIENT, ErrorCategory, BrokerError
@@ -328,7 +329,7 @@ def execute(job_dir: str) -> int:
                         ("start_model" not in conversation or conversation["start_model"] != effective_codex_model)):
                     raise BrokerError(ErrorCategory.MODEL_RETIRED_START_NEW)
 
-        prompt_text = request["prompt"] if answer_only else (
+        prompt_text = NO_TOOLS_NOTE + request["prompt"] if answer_only else (
             envelope.build_continuation(request["prompt"], cfg.contract_version)
             if resume
             else envelope.build_initial(request["prompt"], schema, cfg.contract_version)
