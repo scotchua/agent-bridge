@@ -209,7 +209,7 @@ class BackgroundTests(unittest.TestCase):
         self.failed_directions = set()
         self.events, self.consultation_homes = [], []
         self.card, self.card_error = [], None
-        self.card_list = [{"name": "agent-bridge-approvals", "source": "directory", "path": "/earlier/approval-card"}]
+        self.card_list = [{"name": "agent-bridge-approvals", "source": "directory", "path": os.path.join(config.REPO_ROOT, "approval-card")}]
         self.paths = onboard._paths(pc.home)
         pc.background_reply = "y"
         easy_setup.sys.platform = "darwin"
@@ -344,7 +344,7 @@ class BackgroundTests(unittest.TestCase):
     def test_someone_elses_list_with_the_same_name_is_kept(self):
         name, look = "agent-bridge-approvals", ["marketplace", "list", "--json"]
         for listed in ([{"name": name, "source": "github", "repo": "team/tools"}],
-                       [{"name": name, "source": "directory", "path": "/team/tools"}],
+                       [{"name": name, "source": "directory", "path": "/team/approval-card"}],
                        [{"name": "other", "source": "directory", "path": "/x/approval-card"}], [], {"a": 1}, None):
             with self.subTest(listed=listed):
                 self.pc.background_reply = "y"
@@ -354,6 +354,15 @@ class BackgroundTests(unittest.TestCase):
                 self.pc.background_reply = "n"
                 self.assertIn("Done.", self.pc.go())
                 self.assertEqual(self.card, [look])
+
+    def test_the_card_from_the_earlier_folder_is_removed(self):
+        name = "agent-bridge-approvals"
+        self.card_list = [{"name": name, "source": "directory", "path": "/earlier/approval-card"}]
+        for moved, steps in ((None, 1), ("/other", 1), ("/earlier", 3)):
+            with self.subTest(moved=moved), mock.patch.object(easy_setup, "installed", return_value=["/bin/claude"]):
+                self.card.clear()
+                easy_setup.approval_card(False, self.run_program, moved)
+                self.assertEqual(len(self.card), steps)
 
     def test_setup_finishes_without_the_approval_card(self):
         for error in (subprocess.CalledProcessError(1, "claude"), subprocess.TimeoutExpired("claude", 1), OSError()):

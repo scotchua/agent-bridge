@@ -432,7 +432,7 @@ def stop_background(home: str, answers: dict[str, Any]) -> None:
         print("Setup kept background building settings that had been changed.")
 
 
-def approval_card(on: bool, run: Callable[..., Any]) -> None:
+def approval_card(on: bool, run: Callable[..., Any], moved: str | None = None) -> None:
     """Add or remove the yes or no card in the person's own Claude app. Setup never depends on it."""
     name = "agent-bridge-approvals"
     folder = os.path.join(config.REPO_ROOT, "approval-card")
@@ -447,10 +447,11 @@ def approval_card(on: bool, run: Callable[..., Any]) -> None:
     try:
         program = installed("claude")[0]
         if not on:
-            # Someone else's list may have the same name. Remove only the one that came from a bridge folder.
+            # Someone else's list may have the same name. Remove only the one from this folder or the earlier one.
+            ours = {os.path.realpath(os.path.join(one, "approval-card")) for one in (config.REPO_ROOT, moved) if one}
             listed = json.loads(claude("marketplace", "list", "--json").stdout)
             if not any(one.get("name") == name and one.get("source") == "directory"
-                       and os.path.basename(str(one.get("path")).rstrip("/")) == "approval-card" for one in listed):
+                       and os.path.realpath(str(one.get("path"))) in ours for one in listed):
                 return
         for step in steps:
             claude(*step)
@@ -933,7 +934,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
             raise Stop("The background service couldn't start, so run setup again to retry.")
         approval_card(True, run)
     elif was_building:
-        approval_card(False, run)
+        approval_card(False, run, earlier.folder)
     daily_finished = sys.platform != "darwin" or offer_daily_check(home, ask, final_notes, moved)
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""
