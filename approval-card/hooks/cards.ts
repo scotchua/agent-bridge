@@ -16,14 +16,14 @@ export type LimitShown = { service: string; used_percent: number; when: string; 
 
 // Only names that every screen shows as they are.
 const plainPart = /^[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*$/
-const plainFolder = /^\/[A-Za-z0-9._/-]+(?: [A-Za-z0-9._/-]+)*$/
+const plain = (path: string) => path.split('/').every(part => plainPart.test(part))
 // The app does not show a question of more than about 2,000 characters.
 const questionLimit = 1_900
 const kinds: Record<string, string> = { account: 'account number', ssn: 'Social Security number', ein: 'EIN', phone: 'phone number', email: 'email address' }
 
 export function reviewCard(shown: ReviewShown): Drawn {
   if (!Array.isArray(shown.places) || !/^[0-9a-f]{8}$/.test(shown.ref)) return undefined
-  if (![shown.project, ...shown.places.filter(place => place.file).map(place => place.where)].every(name => name.split('/').every(part => plainPart.test(part)))) return undefined
+  if (![shown.project, ...shown.places.filter(place => place.file).map(place => place.where)].every(plain)) return undefined
   // Backticks keep the app from reading __ in a name as bold.
   const label = (place: Place) => place.file ? `\`${place.where}\`${place.old ? ' (old version)' : ''}` : place.where
   const rows = new Map<string, Map<number, string[]>>()
@@ -47,7 +47,7 @@ export function reviewCard(shown: ReviewShown): Drawn {
 }
 
 export function projectCard(shown: ProjectShown): Drawn {
-  if (!plainFolder.test(shown.project) || shown.project.length > 400) return undefined
+  if (!shown.project.startsWith('/') || !plain(shown.project.slice(1)) || shown.project.length > 400) return undefined
   return {
     text: [
       'May Claude, Codex and Gemini work on this project?',
