@@ -69,15 +69,12 @@ reads it, cancelled or stale jobs after 24 hours, and deleting a room cancels
 its queued job. Hermes and Grok may keep their own copies of what they received
 under their providers' terms; nothing here deletes those.
 
-The optional output router keeps each routed command's full output under the
-orchestration state root (`routing/inline-output/`, owner-only) for 30 days,
-and records content-free metadata (bytes, repository, outcome) in
-`routing/inline-output-routing.jsonl`.
+Earlier installations may still have command captures in
+`routing/inline-output/` and metadata in `routing/inline-output-routing.jsonl`.
 
 The orchestration state root (`local-queue/`, `execution-queue/`, `routing/`)
 can hold local-worker inputs and drafts, execution briefs and receipts, and
-routing receipts. `agent-bridge-admin cleanup` does not remove these. Only
-`routing/inline-output/` is pruned automatically.
+routing receipts. `agent-bridge-admin cleanup` does not remove these.
 
 ## Uninstall and provider records
 

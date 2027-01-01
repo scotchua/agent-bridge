@@ -493,13 +493,12 @@ class CommandTargetsAndTaskOwnership(AutoCase):
         with mock.patch.object(lr.os, 'name', 'nt'):
             self.assertIsNone(lr.canonical_argv('echo x'))
 
-    def quote_layer(self, command, write=None, read=None):
+    def quote_layer(self, command, write=None):
         # Isolate only the final dynamic-shell check. Separate end-to-end
         # tests below exercise actual target ownership and routing decisions.
         with mock.patch.object(gate, 'classify', return_value=('shell', [])), \
              mock.patch.object(gate, '_judge_write', return_value=write or gate.Decision('allow', 'test', 'test')), \
-             mock.patch.object(gate, '_shell_commands', return_value=None), \
-             mock.patch.object(gate, 'judge_read', return_value=read or gate.Decision('allow', 'read-test', 'test')):
+             mock.patch.object(gate, '_shell_commands', return_value=None):
             return gate.judge('codex', 'Bash', {'command': command}, str(self.repo), state_root=str(self.state))
 
     @unittest.skipUnless(os.name == "posix", "canonical quote recognition is POSIX-only; Windows keeps the base heuristic")
@@ -535,7 +534,7 @@ class CommandTargetsAndTaskOwnership(AutoCase):
                 self.assertFalse(result.allowed)
 
     @unittest.skipUnless(os.name == "posix", "canonical quote recognition is POSIX-only; Windows keeps the base heuristic")
-    def test_list_form_and_read_denial_survive_quote_proof(self):
+    def test_list_form_retains_dynamic_shell_checks(self):
         import shlex
         command = shlex.join([sys.executable, '-c', "pattern = '12$'\nPath('/tmp/x').write_text('x')"])
         normalized = gate._command_text({'command': ['bash', '-lc', command]})
@@ -543,10 +542,6 @@ class CommandTargetsAndTaskOwnership(AutoCase):
         self.assertEqual(self.quote_layer(normalized).code, 'shell_targets_unresolved')
         direct = gate._command_text({'command': shlex.split(command)})
         self.assertTrue(self.quote_layer(direct).allowed)
-        with mock.patch.object(gate, '_shell_whole_file_read', return_value=True):
-            result = self.quote_layer(command, read=gate.Decision('deny', 'read-denied', 'test'))
-        self.assertEqual(result.code, 'read-denied')
-        self.assertFalse(result.allowed)
 
     def test_literal_dollars_do_not_override_actual_task_or_protected_targets(self):
         # The recognized receipt workflow still applies target and ownership
@@ -1809,20 +1804,6 @@ class AFailedDecisionSaysLittleAndDeniesAnyway(AutoCase):
         self.assertEqual(decision.extra["attempts"], 1)
         self.assertEqual(decider.call_count, 1)
 
-    def test_read_policy_failures_also_record_attempts_and_elapsed_time(self):
-        Path(autoroute.policy_path(str(self.state))).write_text("{invalid", encoding="utf-8")
-        decision = gate.judge_read(
-            "claude", [str(self.repo / "app.py")], str(self.repo), state_root=str(self.state),
-            local_queue_root="", worker_executable="", protected=())
-        self.assertEqual(decision.code, "gate_auto_decision_failed")
-        gate.record_event(str(self.state), "claude", "Read", decision)
-        event = json.loads((self.state / "routing" / gate.EVENT_LEDGER).read_text())
-        self.assertEqual(event["failure_code"], "PolicyError")
-        self.assertEqual(event["attempts"], 1)
-        self.assertEqual(event["repo_count"], 1)
-        self.assertIs(type(event["elapsed_ms"]), int)
-        self.assertNotIn("{invalid", json.dumps(event))
-
     def test_reconciliation_is_never_retried(self):
         decider = mock.Mock(side_effect=autodecide.StageReconciliationRequired("item", "implementation"))
         decision = self.judge_with(decider)
@@ -2451,7 +2432,7 @@ class LinkedWorktreesInheritLocalRoutingOnly(unittest.TestCase):
 
 
 class LocalLoadCanBeRescuedByMeasuredIdle(unittest.TestCase):
-    """Mirrors ``localfirst.readiness()``'s rescue: load-average-per-core
+    """Mirrors queue admission’s CPU-idle check: load-average-per-core
     conflates waiting-on-I/O with genuine CPU contention, so a directly
     measured idle fraction can still let mechanical local work through."""
 

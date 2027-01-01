@@ -667,10 +667,8 @@ Install by hand with:
 ```
 
 Without `--apply` this is a dry run. `--clients claude,codex` is the default.
-Add `--include-post` to also register the optional PostToolUse entry that
-measures inline command output for the output router. It applies to Claude
-Code only and is off by default. A later install without the flag leaves an
-entry you already registered as it is. `--remove` uninstalls the hook.
+Reinstalling or using `--remove` also clears any legacy Agent Bridge
+`PostToolUse` entry.
 
 Codex shows "New hook - review required" the next time it starts. Accept the
 hook in its `/hooks` view. Until then it does not run for Codex.

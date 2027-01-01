@@ -6,7 +6,7 @@ A hook that runs before an assistant uses a tool. It has two modes, set by
 | `gate_mode` | What it refuses |
 |---|---|
 | `protected_files` (the default) | An edit to one of the protected files below, and an assistant running the operator's own `approve-` commands. |
-| `routing` | Edits and commands that change a protected file, and also work routed to another client, commands it cannot work out, and whole-file reads owed a local digest. The rest of this document describes this mode. |
+| `routing` | Edits and commands that change a protected file, and also work routed to another client, commands it cannot work out. The rest of this document describes this mode. |
 
 To go back to the older behavior, set `"gate_mode": "routing"`. The next tool
 call uses it, with no restart and no reinstall.
@@ -210,7 +210,7 @@ Every decision on a gated call is logged to
 `<state_root>/routing/gate-events.jsonl`: each deny, each allow by receipt,
 each allow outside a repository, and an internal failure once the state root
 is known. Calls the gate classifies as reads or as non-editing tools are not
-logged (except a read that survives the read gate's fast path, see Read gate), so a shell write the heuristic misses leaves no trace here; the log
+logged, so a shell write the heuristic misses leaves no trace here; the log
 shows what the gate judged, not what it did not see.
 
 `git worktree list` (including its flags) and `git worktree prune -n` or
@@ -720,133 +720,12 @@ An unreadable stage router is **not** treated as overtaken. That stays a deny
   context.** That produces no tool call, so no local mechanism intercepts it.
   This is a limit of the hook surface. An instruction file does not fix it
   and we do not describe one as if it did.
-* **It cannot digest output from arbitrary commands.** The inline output
-  router below covers an allowlist of command classes; other command output
-  follows the host's usual path into context.
-* **On Codex the read gate is a text heuristic**, exactly the same strength
-  limit the write heuristic already has, and for the same reason: shell
-  commands are read as text, not executed and observed. `gate report`'s
-  `read_gate` field says so per client rather than leaving a reader to
-  assume both are equally strong.
-
 ### Turning it off
 
 `--no-automatic-routing` on the hook command restores the earlier posture: a
 repository with no receipt is refused outright and an assistant must claim a
 route explicitly. Stricter, and more friction. The audit reports which
 posture each installed client is running under.
-
-## Inline command output
-
-With the operator's `local_first.inline_output_router` enabled, the gate
-rewrites eligible `Bash` calls for both Claude and Codex before execution.
-The original call must already be allowed, and its repository policy must
-permit `local`, set `mechanical_ok`, and name a local-eligible classification.
-An unreadable policy never authorizes a rewrite. The wrapper passes the real
-caller to both the checkpoint and local intake; classification, admission,
-and client-data health checks remain authoritative. There is no API fallback.
-
-Eligible classes include the existing test, lint, build, git history/diff,
-and recursive search commands, plus `git status` (including untracked files),
-read-only `find`, `ls -R`, and `cat`/`head`/`tail` of one existing regular
-file. Recursive `grep` (including `-rn`/`-nr`) and `rg` accept line
-numbering (`-n`/`--line-number`); `-m`/`--max-count` searches remain
-excluded, including short-option clusters with an attached count.
-`sed -n 'Ap' FILE` and `sed -n 'A,Bp' FILE` accept exactly one decimal
-numeric print script, directly or with one `-e`, and one existing regular
-file. Other scripts and options, including in-place edits, are excluded.
-`nl` accepts one existing regular file with options limited to `-b a`,
-`-ba`, `-n ln|rn|rz`, `-w N`, `-v N`, `-i N` (decimal numbers), and
-`-s SEP` (a literal separator without shell metacharacters or expansion).
-Shell composition, pipes, redirection, heredocs, `tee`, watch/follow
-modes, and destructive or file-writing `find` actions are excluded. Single
-file readers also exclude globs and stdin. Output below 4 KiB remains raw;
-larger output can return a local digest or a visible waiver with original
-bytes. The original command's exit status is preserved.
-
-Each successful digest names its job and asks the reading assistant to call
-`work_feedback` with `used`, `reworked`, or `discarded` after relying on or
-rejecting it. Feedback is never inferred or recorded automatically. The
-content-free `routing/inline-output-routing.jsonl` ledger includes caller
-and timestamp. `local-status --days N` groups routed and waived counts by
-caller and waiver reason for the same local-calendar window as queue work.
-Missing callers are shown as `unknown`; undated historical records are
-reported separately and excluded from window counts.
-
-Codex's [documented PreToolUse contract](https://learn.chatgpt.com/docs/hooks)
-uses `permissionDecision: "allow"` and `updatedInput.command`. The installed
-`codex-cli 0.160.1` binary was inspected for this change: it contains the
-rewrite parser and the diagnostic `hook returned updatedInput without string
-field` for `command`. This is static compatibility evidence; offline tests
-exercise the emitted wire shape and wrapper, without a live inference turn.
-
-## Read gate
-
-The same hook also judges reads, not just writes: before a cloud model reads
-a large mechanical artifact (a log, captured test output) whole, the
-operator's own local model gets first look, in a repository the operator has
-both opted into (`local_first.enabled`) and marked `mechanical_ok`. This is
-separate from automatic routing -- it never decides who *implements*
-anything -- and it is off by default, the same posture every local-first
-setting in this project takes.
-
-**What is judged.** For Claude Code, the `Read` tool: matched by name, so
-every call is judged, deterministically. For Codex, whose reads are shell
-commands, a text heuristic recognises whole-file readers (`cat`, `type`,
-`Get-Content` without `-TotalCount`/`-Tail`, `more`, `less`, `bat`); `head`,
-`tail`, `sed -n`, `grep` and `rg` are exact or bounded reads and stay
-ungated on purpose, the same "exact tools first" the instruction file asks
-for. The heuristic is Codex-only: Claude's own shell tool is not also
-judged by it, since Claude already has a deterministic surface. `gate
-report`'s `read_gate` field states each client's strength as
-`"deterministic"` or `"heuristic"` rather than leaving a reader to assume.
-
-**The fast path**, taken on almost every read, with nothing logged: outside
-any repository; `local_first.enabled` not true; the repository not marked
-`mechanical_ok` or classified outside the local-eligible set; the path
-matching none of the repository's `mechanical_globs` (or the operator's
-project-wide default); smaller than `read_gate_min_bytes`, or not a regular
-file; or under the gate's own protected paths (a digest can never be
-submitted for those, so compelling one would be a deny nothing could ever
-answer). Only a read that survives every one of these is judged further and
-logged.
-
-**Judged further**, in order: the local lane's own readiness (calibrated,
-the executor's heartbeat fresh, load acceptable, within the latency budget)
--- not ready waives the read rather than blocking it, with the reason
-recorded; a digest receipt already covering this exact file (by realpath,
-size and mtime) whose job completed lets the read through
-(`local_digest_present`); one whose job is still queued or running denies
-(`local_digest_pending`) naming the job id and `work_result`; one that ended
-failed, unknown, cancelled or expired waives; a receipt for a since-changed
-file inside the grace window waives (`recent_digest_changed_file`) so a log
-that grows every minute is not re-digested every minute; anything else
-writes a digest intent and denies (`local_digest_required`), naming the one
-call owed:
-
-```text
-delegation-first gate: /abs/repo/logs/test.log is a mechanical artifact
-(38,412 bytes, matches **/*.log) in a repository the operator marked
-mechanical_ok, and the local lane is ready (calibrated 24,000 bytes in 11.2 s
-against a 30 s budget). Call work_digest_file with path='/abs/repo/logs/test.log',
-task_type one of log_triage|summarize|extract|checklist, then work_result on
-the returned job_id; this read is allowed once the digest completes. Exact
-tools (grep, rg, tail -n) are allowed now. [local_digest_required]
-```
-
-A digest receipt is shared by both clients: once either has digested a
-file, both may read it. An unreadable or malformed routing policy denies a
-gated-shape read the same way it already denies an edit
-(`gate_auto_decision_failed`); a read outside every repository is allowed
-regardless, since the policy has nothing to say about it.
-
-The audit's `local_first` section accounts for every judged read:
-`compelled` (all of them) partitions into `digested`, `pending`, `waived`,
-`declined` (an intent that expired unmet) and `outstanding` (one still
-open), and the two sides are asserted equal. It also reports current
-readiness, bytes reaching cloud context (an upper bound) against bytes
-digested locally (exact, from the receipts), and the same per-client
-`read_gate` strength `gate report` shows.
 
 ## The audit
 
@@ -938,9 +817,8 @@ That prints the plan. Add `--apply` to write it. The installer:
 Then, once, start Codex and accept the new hook in `/hooks`. Until then
 Codex shows "New hook - review required" and the gate does not run there.
 `--clients claude` or `--clients codex` installs one side only.
-`--include-post` also installs the Claude-only `PostToolUse` (`Bash`) entry
-used for inline-output measurement. `--remove`
-with `--apply` takes out only our entries and the managed block.
+Reinstalling removes any legacy Agent Bridge `PostToolUse` entry.
+`--remove` with `--apply` takes out only our entries and the managed block.
 
 ## Report
 
@@ -951,9 +829,7 @@ with `--apply` takes out only our entries and the managed block.
 prints, as JSON: which clients have the hook entry, Codex trust state
 (`recorded`, `needs_review`, `not_installed`), every receipt with `valid` or
 `expired`, the most recent gate events with their decision codes, the count
-of denials in that window, `read_gate` (`{"claude": "deterministic", "codex":
-"heuristic"}`, a static fact about the mechanism, not conditioned on whether
-it is installed here), and the not-covered list above. The report is a
+of denials in that window, and the coverage limits above. The report is a
 record of what the gate saw; it does not observe the surfaces it cannot hook.
 
 ## Hook wire

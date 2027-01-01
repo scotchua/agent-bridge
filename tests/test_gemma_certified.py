@@ -33,14 +33,13 @@ def tearDownModule():
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_bridge.localq import backend_select, gemma_child, worker_child
-from agent_bridge.capacity_router import StageRouter
 from agent_bridge.localq.intake import AutomaticIntake, IntakePolicy
 from agent_bridge.localq.service import Service
 from agent_bridge.localq.spool import (FakeBackend, LocalQueue, QueueCaps,
                                        ResourceSnapshot, SubprocessBackend,
                                        UNSUPPORTED_KIND_REASON, AdmissionError)
 from agent_bridge.orchestration.config import OrchestrationConfigError, load
-from agent_bridge.orchestration import audit, autoroute, delegation_verify, gate, localfirst, mcp
+from agent_bridge.orchestration import gate
 
 
 FAKES = Path(__file__).resolve().parent / "fakes"
@@ -195,42 +194,6 @@ class ConfigAndSelectionTests(unittest.TestCase):
         self.assertEqual(Service.for_config(leveled, root=str(self.root / "leveled"),
                                             sampler=Sampler()).queue.thinking, "low")
 
-    @unittest.skipUnless(os.name == "posix", "certified Gemma backend requires POSIX process groups")
-    def test_live_digest_uses_certified_gemma_call_shape(self):
-        doc = config_doc(self.root, self.fx)
-        cfg = load(self.write(doc))
-        repo = self.root / "repo"
-        (repo / ".git").mkdir(parents=True)
-        target = repo / "synthetic.log"
-        target.write_text("Synthetic log entry.\n" * 500, encoding="utf-8")
-        policy_path = Path(autoroute.policy_path(str(self.root / "state")))
-        policy_path.parent.mkdir(parents=True, exist_ok=True)
-        policy_path.write_text(json.dumps({
-            "version": 1, "declared_available": ["local"],
-            "local_first": {"enabled": True},
-            "repos": {str(repo): {"classification": "internal_nonclient",
-                                  "allowed_routes": ["claude", "codex", "local"],
-                                  "mechanical_ok": True, "mechanical_globs": ["**/*.log"]}},
-        }), encoding="utf-8")
-        service = Service.for_config(cfg, root=str(self.root / "queue"), sampler=Sampler())
-        intake = AutomaticIntake(service.queue, policy=IntakePolicy(min_input_chars=1,
-                                                                      min_nonblank_lines=1))
-        tools = mcp.build_tools("codex", StageRouter(str(self.root / "router.sqlite3")),
-                                service.queue, intake, state_root=str(self.root / "state"))
-        digest = tools["work_digest_file"]
-        self.assertEqual(digest["inputSchema"]["properties"]["task_type"]["enum"],
-                         ["summarize"])
-        refused = digest["handler"]({"path": str(target), "task_type": "log_triage"})
-        self.assertEqual(refused["error"], "digest_task_refused:unsupported_kind")
-        self.assertEqual(service.queue.state_report()["counts"], {})
-        submitted = digest["handler"]({"path": str(target), "task_type": "summarize"})
-        self.assertTrue(submitted["ok"], submitted)
-        self.assertTrue(submitted["job_id"])
-        service.once()
-        result = tools["work_result"]["handler"]({"job_id": submitted["job_id"]})
-        self.assertEqual(result["status"], "complete", result)
-        self.assertEqual(result["result"]["provider"], "gemma_certified")
-
     def test_explicit_pilot_opt_in_selects_only_named_tasks(self):
         for tasks in (["extract"], ["log_triage"], ["extract", "classify", "log_triage"]):
             with self.subTest(tasks=tasks):
@@ -238,7 +201,6 @@ class ConfigAndSelectionTests(unittest.TestCase):
                 doc["gemma_pilot_tasks"] = tasks
                 path = self.write(doc)
                 cfg = load(path)
-                self.assertEqual(gate.gemma_pilot_tasks_from_config(str(path)), frozenset(tasks))
                 if os.name == "posix":
                     _, _, allowed = backend_select.build_backend_and_caps(cfg, str(self.root / "queue"))
                     self.assertEqual(allowed, frozenset({"summarize", *tasks}))
@@ -252,7 +214,6 @@ class ConfigAndSelectionTests(unittest.TestCase):
                 doc["gemma_pilot_tasks"] = value
                 with self.assertRaisesRegex(OrchestrationConfigError, "gemma_pilot_tasks_invalid"):
                     load(self.write(doc))
-                self.assertEqual(gate.gemma_pilot_tasks_from_config(str(self.write(doc))), frozenset())
                 if os.name == "posix":
                     cfg = SimpleNamespace(**config_doc(self.root, self.fx), gemma_pilot_tasks=value)
                     with self.assertRaisesRegex(backend_select.BackendSelectionError,
@@ -264,7 +225,7 @@ class ConfigAndSelectionTests(unittest.TestCase):
             load(self.write(doc))
 
     @unittest.skipUnless(os.name == "posix", "certified Gemma backend requires POSIX process groups")
-    def test_log_triage_opt_in_controls_queue_intake_and_digest_surface(self):
+    def test_log_triage_opt_in_controls_queue_intake(self):
         source = "[L1] Synthetic warning\n[L2] Synthetic debug\n"
         for enabled in (False, True):
             doc = config_doc(self.root, self.fx)
@@ -272,10 +233,6 @@ class ConfigAndSelectionTests(unittest.TestCase):
             service = Service.for_config(load(self.write(doc)),
                                          root=str(self.root / f"queue-{enabled}"), sampler=Sampler())
             intake = AutomaticIntake(service.queue, policy=IntakePolicy(min_input_chars=1))
-            tools = mcp.build_tools("codex", StageRouter(str(self.root / "router.sqlite3")),
-                                    service.queue, intake, state_root=str(self.root / "state"))
-            advertised = tools["work_digest_file"]["inputSchema"]["properties"]["task_type"]["enum"]
-            self.assertEqual("log_triage" in advertised, enabled)
             if not enabled:
                 with self.assertRaisesRegex(AdmissionError, "^unsupported_kind$"):
                     service.queue.submit(task_type="log_triage", input=source, params={},
@@ -320,79 +277,6 @@ class ConfigAndSelectionTests(unittest.TestCase):
                 self.assertEqual(result["status"], "complete", result)
                 self.assertEqual(result["result"]["output"]["task"], "log_triage")
 
-            repo = self.root / "repo"
-            (repo / ".git").mkdir(parents=True)
-            target = repo / "synthetic.log"
-            target.write_text(source, encoding="utf-8")
-            policy_path = Path(autoroute.policy_path(str(self.root / "state")))
-            policy_path.parent.mkdir(parents=True, exist_ok=True)
-            policy_path.write_text(json.dumps({"version": 1, "local_first": {"enabled": True},
-                "repos": {str(repo): {"classification": "internal_nonclient",
-                                      "allowed_routes": ["local"], "mechanical_ok": True,
-                                      "mechanical_globs": ["**/*.log"]}}}), encoding="utf-8")
-            routed = tools["work_digest_file"]["handler"]({"path": str(target), "task_type": "log_triage"})
-            self.assertTrue(routed["ok"], routed)
-            self.assertTrue(routed["job_id"], routed)
-            service.once()
-            result = tools["work_result"]["handler"]({"job_id": routed["job_id"]})
-            self.assertEqual(result["status"], "complete", result)
-            self.assertEqual(result["result"]["output"]["task"], "log_triage")
-
-    def test_gate_offers_log_triage_only_when_enabled_and_nonclient(self):
-        state, repo = self.root / "state", self.root / "repo"
-        (repo / ".git").mkdir(parents=True)
-        policy_path = Path(autoroute.policy_path(str(state)))
-        policy_path.parent.mkdir(parents=True)
-        ready = SimpleNamespace(ready=True, code="ready", reason="ready", considered={})
-        for classification in ("internal_nonclient", "client_derived"):
-            policy_path.write_text(json.dumps({"version": 1, "local_first": {"enabled": True},
-                "repos": {str(repo): {"classification": classification, "allowed_routes": ["local"],
-                                      "mechanical_ok": True, "mechanical_globs": ["**/*.log"]}}}))
-            for enabled in (False, True):
-                for client in ("claude", "codex"):
-                    with self.subTest(classification=classification, enabled=enabled, client=client):
-                        target = repo / f"{classification}-{enabled}-{client}.log"
-                        target.write_text("[synthetic] Warning\n" * 500, encoding="utf-8")
-                        payload = ({"file_path": str(target)} if client == "claude"
-                                   else {"command": f"cat {target}"})
-                        with mock.patch.object(gate.localfirst, "readiness", return_value=ready):
-                            decision = gate.judge(
-                                client, "Read" if client == "claude" else "Bash", payload, str(repo),
-                                state_root=str(state), local_queue_root=str(self.root / "queue"),
-                                worker_executable="fixture",
-                                allowed_pilot_tasks=frozenset({"log_triage"}) if enabled else frozenset())
-                        self.assertEqual(decision.code, "local_digest_required")
-                        self.assertEqual("summarize|log_triage" in decision.reason,
-                                         enabled and classification == "internal_nonclient")
-                        if enabled and classification == "internal_nonclient":
-                            self.assertIn("1-6 ASCII letters then 1-4 digits, e.g. [L1]", decision.reason)
-
-    def test_audit_selects_gemma_delegate_for_readiness(self):
-        doc = config_doc(self.root, self.fx)
-        config_path = self.write(doc)
-        state = self.root / "state"
-        policy_path = Path(autoroute.policy_path(str(state)))
-        policy_path.parent.mkdir(parents=True, exist_ok=True)
-        policy_path.write_text(json.dumps({"version": 1, "declared_available": ["local"],
-                                           "local_first": {"enabled": True}, "repos": {}}),
-                               encoding="utf-8")
-        ready = SimpleNamespace(ready=True, code="ready", reason="ready", considered={})
-        with mock.patch.object(audit.localfirst, "readiness", return_value=ready) as check:
-            audit.report(str(state), config_path=str(config_path))
-        self.assertEqual(check.call_args.kwargs["worker_executable"],
-                         str(self.fx["delegate"]))
-
-    def test_gate_readiness_uses_the_backend_calibration_target(self):
-        private = config_doc(self.root, self.fx, "private_worker")
-        private_path = self.write(private)
-        self.assertEqual(gate.gate_paths_from_config(str(private_path))[3],
-                         private["worker_executable"])
-
-        gemma = config_doc(self.root, self.fx)
-        gemma_path = self.write(gemma)
-        self.assertEqual(gate.gate_paths_from_config(str(gemma_path))[3],
-                         gemma["gemma_delegate_executable"])
-
     @unittest.skipUnless(os.name == "posix", "certified Gemma backend requires POSIX process groups")
     def test_checkpoint_and_route_measure_the_same_unicode_payload(self):
         cfg = load(self.write(config_doc(self.root, self.fx)))
@@ -414,25 +298,6 @@ class ConfigAndSelectionTests(unittest.TestCase):
                     caller="codex", purpose="work",
                     checkpoint_id=checkpoint["checkpoint_id"])
                 self.assertEqual(routed["decision"], "local")
-
-    @unittest.skipUnless(os.name == "posix", "certified Gemma backend requires POSIX process groups")
-    def test_gemma_calibration_uses_only_certified_params_and_runs_every_sample(self):
-        config_path = self.write(config_doc(self.root, self.fx))
-        result = delegation_verify.calibrate(str(config_path), sampler=Sampler())
-        self.assertTrue(result["ok"], result)
-        record = localfirst.load_calibration_record(str(self.root / "state"))
-        self.assertEqual(record["backend_id"], "gemma_certified")
-        expected = len(localfirst.CALIBRATION_SIZES) * localfirst.CALIBRATION_RUNS_PER_SIZE
-        self.assertEqual(int((self.fx["install"] / "calls.txt").read_text()), expected)
-        samples = [delegation_verify._synthetic_calibration_input(8000, index)
-                   for index in range(localfirst.CALIBRATION_RUNS_PER_SIZE)]
-        self.assertEqual({len(sample.encode("utf-8")) for sample in samples}, {8000})
-        self.assertEqual(len(set(samples)), localfirst.CALIBRATION_RUNS_PER_SIZE)
-        self.assertTrue(all(sample.count(". ") == 15 and sample.endswith(".")
-                            for sample in samples))
-        self.assertTrue(all(max(len(sentence) + 1 for sentence in sample.split(". "))
-                            < len(sample) // 10 for sample in samples))
-
 
 class GemmaInvokeTests(unittest.TestCase):
     def setUp(self):

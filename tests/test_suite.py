@@ -605,7 +605,7 @@ def test_local_first_declaration() -> None:
         sb.cleanup()
 
     # Configured: real routing_receipts rows to check declarations against,
-    # built the same way orchestration's work_digest_file builds one. A
+    # built the same way orchestration's work_route_local builds one. A
     # real clock, not a fixed one: the broker checks a receipt's freshness
     # against wall-clock time, so a fixture receipt has to be mintable
     # fresh (and, for the staleness check below, mintable in the past).

@@ -8,7 +8,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 
@@ -100,48 +99,12 @@ class QueueMutationCases(unittest.TestCase):
                              {"complete": 2, "unreadable": 1})
 
 
-class LocalFirstMutationCases(unittest.TestCase):
-    def test_missing_readiness_inputs_report_unknown(self):
-        result = audit._local_first_report("/invented/state", events=[], audit_entries=[],
-                                           local_root=None, worker_executable=None,
-                                           policy=None, now=500)
-        self.assertEqual(result["readiness_now"]["code"], "unknown")
-
-    def test_compelled_reads_are_counted_by_repository(self):
-        result = audit._local_first_report("/invented/state", events=[
-            {"code": "local_digest_present", "client": "claude",
-             "repos": ["/invented/aster", "/invented/birch"]}],
-            audit_entries=[], local_root=None, worker_executable=None,
-            policy=None, now=500)
-        self.assertEqual(result["compelled"]["by_repo"],
-                         {"/invented/aster": 1, "/invented/birch": 1})
-
-
 class ReportMutationCases(unittest.TestCase):
     def test_default_window_is_24_hours(self):
         with tempfile.TemporaryDirectory() as temporary:
             document = audit.report(str(Path(temporary) / "state"), home=temporary,
                                     clock=lambda: 500_000)
             self.assertEqual(document["window_hours"], 24.0)
-
-    def test_gemma_backend_uses_its_delegate_executable_for_readiness(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            config = root / "orchestration.json"
-            config.write_text(json.dumps({"local_backend": "gemma_certified",
-                "local_queue_root": str(root / "localq"),
-                "gemma_delegate_executable": "/invented/gemma-worker",
-                "worker_executable": "/invented/default-worker"}), encoding="utf-8")
-            ready = SimpleNamespace(ready=True, code="ready", reason="offline",
-                                    considered={})
-            with mock.patch.object(audit.autoroute, "load_policy", return_value=object()), \
-                    mock.patch.object(audit.localfirst, "readiness", return_value=ready) as readiness:
-                document = audit.report(str(root / "state"), home=temporary,
-                                        config_path=str(config), clock=lambda: 500_000)
-            self.assertEqual(document["local_first"]["readiness_now"]["code"], "ready")
-            self.assertEqual(readiness.call_args.kwargs["worker_executable"],
-                             "/invented/gemma-worker")
-
 
 class RenderMutationCases(unittest.TestCase):
     def document(self):

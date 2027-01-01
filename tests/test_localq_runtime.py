@@ -16,7 +16,6 @@ from agent_bridge.localq.runtime import (MIN_MEMORY_FREE_PERCENT, MacSampler,
                                          system_runner,
                                          foundation_thermal_state, thermal_level_name)
 from agent_bridge.localq.service import IDLE_REFRESH_SECONDS, Service
-from agent_bridge.orchestration.autoroute import LocalFirstConfig
 from agent_bridge.localq.spool import ResourceSnapshot
 from agent_bridge.localq import worker_child
 
@@ -260,9 +259,6 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(samples, [])
             second.once()
             self.assertEqual(len(samples), 1)
-
-    def test_idle_refresh_stays_well_inside_the_liveness_limit(self):
-        self.assertLess(IDLE_REFRESH_SECONDS, LocalFirstConfig().executor_liveness_seconds / 2)
 
     def test_services_that_disagree_do_not_sample_on_every_pass(self):
         with tempfile.TemporaryDirectory() as temporary:

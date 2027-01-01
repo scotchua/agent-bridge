@@ -209,7 +209,6 @@ portable guided commands, see [SETUP-WITH-AN-AGENT.md](docs/SETUP-WITH-AN-AGENT.
 | Agent Room (optional) | A local, loopback-only room where you approve one selected question to several assistants and read their replies together. |
 | [Review Desk](docs/REVIEW-DESK.md) (optional) | Ask your team for a draft, collect work in workspaces like Newsletter and Client work, and see which local sessions need you. |
 | Optional third-party providers | Hermes (installed CLI, default profile) and Grok (a local queue a Grok Bot works through two approved commands). Off unless you opt in at launch; never pre-selected in a room. |
-| Output router (optional) | Large read-only command output (logs, test runs, `git log`/`diff`) summarized by your local model before it reaches the cloud assistant; the full output stays on disk. Off by default. |
 | Session messaging (optional) | One Claude Code session on this computer can message another that is closed. The message wakes it in a contained run that can read only the folders you allow and can only reply. Works on Mac, Windows 11 and Linux, in the terminal and the desktop app (Linux: terminal). Codex sessions cannot be woken yet. Off until you set it up ([setup and limits](docs/session-messaging-setup.md)). |
 | Exchange records | Prompts, replies, job status and available model/version/effort provenance. |
 | Guided installation and removal | Staged settings, verification, backups, conflict checks and an uninstall preview. |
@@ -417,24 +416,8 @@ more than consultation. It can:
   lets an assistant declare a route available;
 - queue a bounded implementation job for the other provider's subscription
   CLI;
-- **compel a local digest of a large log or other mechanical artifact before
-  a cloud model reads it whole**, in a repository the operator opts in and
-  marks `mechanical_ok` -- off by default, and never for text an assistant
-  never captured to a file; and
 - **make the routing decision automatically, and refuse implementation
-  without one**; and
-- **route large read-only command output to the local model before it
-  enters the assistant's context** (the output router). It is off by default
-  and switched on by `local_first.inline_output_router` in the operator's
-  routing policy, for Claude Code only; it also applies only in a repository
-  whose policy marks `mechanical_ok`, allows the `local` route and carries a
-  local-eligible classification. The command still runs exactly as
-  asked; its full output is kept on disk and the assistant receives a local
-  digest with the path to the full text. Any refusal, timeout or failure falls
-  back to the original output with a one-line note saying why. A digest adds
-  local-model latency (about 25 seconds in its first measured run) and, on
-  the certified Gemma backend, is short; the assistant may still need to open
-  the full output.
+  without one**.
 
 Cross-provider implementation runs in disposable Git worktrees and returns an
 unapplied patch. On POSIX, an admitted queue job creates those worktrees from
@@ -477,10 +460,7 @@ carries `summarize` by default (an operator can enable the `extract` and
 receipt-validator source files. By default it accepts the model digest from the
 validated receipt. Set `gemma_model_digest` to require one exact digest.
 Unsupported work refuses before queueing and never substitutes Qwen,
-Apple, or a cloud provider. Calibration and the live executor heartbeat are
-also bound to the selected backend, so an old private-worker process cannot
-satisfy Gemma readiness after a configuration change; restart the connected
-apps after changing the backend. The pinned delegate enforces certification
+Apple, or a cloud provider. Restart the connected apps after changing the backend. The pinned delegate enforces certification
 for the exact task, model and digest. The queue records Ollama updates and
 unpinned model changes without holding work. See
 [Orchestration and local-worker MCP](docs/orchestration-mcp.md#certified-gemma-local-backend).
@@ -780,15 +760,6 @@ a newly cleared continuation to recover.
   CI. A bundled harness proves the lane can be constructed and its
   offline contract tested; it is not a substitute for the live synthetic
   verification this machine's signed-in CLIs still have to pass.
-- **The read gate's two clients are not equally strong, and it does not
-  compel everything.** Claude's `Read` tool is matched by name;
-  deterministic. Codex has no such tool, so its reads are recognised from
-  shell command text; a heuristic, the same strength its write gate already
-  is. Neither sees mechanical text an assistant never captures to a file,
-  which is the largest mechanical stream there is, or a shell reader the
-  heuristic does not recognise. `gate report`'s `read_gate` field states
-  each client's strength rather than leaving it implied.
-
 ## Checking it yourself
 
 `python3 setup_bridge.py local-status` reads the configured local queue and

@@ -92,7 +92,7 @@ _LOCAL_FIRST_DESCRIPTION = (
     "configured and this prompt is at or above its byte threshold; omit it "
     "otherwise, and the bridge tells you if that guess was wrong. Exactly "
     "one of: {'digest_receipt_id': '...'}, naming a receipt from a prior "
-    "work_digest_file or work_route_local call that actually routed this "
+    "work_route_local call that actually routed this "
     "text locally, or {'bypass': 'needs_judgment' | 'not_mechanical' | "
     "'local_unavailable'}. This is accountability, not enforcement: a "
     "bypass reason is recorded and counted, never checked for honesty."

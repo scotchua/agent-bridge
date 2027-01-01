@@ -32,7 +32,6 @@ it never carries client_derived or unclassified work and is never auto-selected.
 from __future__ import annotations
 
 import json
-import math
 import os
 import stat
 import subprocess
@@ -44,13 +43,8 @@ from typing import Any, Mapping
 from .. import operator_settings
 from ..localq.spool import QueueCaps
 
-#: Mirrors ``localfirst.MIN_LOCAL_IDLE_RATIO``/``QueueCaps.min_cpu_idle_ratio``:
-#: a directly measured CPU idle fraction at or above this rescues the load
-#: check below, for the same reason it rescues queue admission and
-#: ``readiness()`` (load-average-per-core conflates waiting-on-I/O with
-#: genuine CPU contention). Re-derived here rather than imported from
-#: ``localfirst`` because that module already imports this one -- importing
-#: back would cycle -- so both read the same ``QueueCaps`` default instead.
+#: A direct CPU-idle reading can admit work while the load average is high.
+#: Use the same threshold as queue admission.
 MIN_LOCAL_IDLE_RATIO = QueueCaps().min_cpu_idle_ratio
 
 #: One paid route exists: aider, explicit implementation only, never client data.
@@ -76,7 +70,7 @@ AIDER_CLASSIFICATIONS = frozenset({"synthetic", "public", "internal_nonclient"})
 CLIENT_DERIVED_ROUTES = frozenset({"peer", "execution"})
 #: What the local worker accepts, matching ``localq.spool`` exactly. Wider
 #: than the peers' set: the local model runs on this machine, so client-derived
-#: text sent to it never leaves the host, and a local digest keeps it out of a
+#: text sent to it never leaves the host, and local processing keeps it out of a
 #: provider's context rather than adding to it (operator, 2026-09-24).
 LOCAL_CLASSIFICATIONS = frozenset({"synthetic", "public", "internal_nonclient", "client_derived"})
 
@@ -115,12 +109,7 @@ class RepoPolicy:
     allowed_routes: tuple[str, ...] = ()
     #: Whether mechanical text work in this repository may go to a local model.
     mechanical_ok: bool = False
-    #: Glob patterns, matched against a POSIX-style path relative to this
-    #: repository's root, naming the mechanical artifacts (logs, captured test
-    #: output) a local digest may be compelled for before a cloud read. Empty
-    #: means the gate falls back to ``LocalFirstConfig.default_globs``; it is
-    #: not a second way to say "everything", so a narrow default stays narrow
-    #: unless the operator names their own patterns here.
+    #: Legacy patterns still restrict overlapping repository entries.
     mechanical_globs: tuple[str, ...] = ()
     extract_globs: tuple[str, ...] = ()
     classify_globs: tuple[str, ...] = ()
@@ -134,12 +123,8 @@ class RepoPolicy:
                 raise PolicyError(f"unknown route {route!r}")
 
 
-#: Every key ``LocalFirstConfig`` recognises in the operator's document.
-#: Held as a frozenset so ``parse_policy`` can fail closed on an unknown one
-#: the same way it already does for the top level and for a repo entry.
-LOCAL_FIRST_KEYS = frozenset({
-    "enabled", "latency_budget_seconds", "read_gate_min_bytes",
-    "digest_max_output_chars", "calibration_max_age_days",
+_RETIRED_LOCAL_FIRST_KEYS = frozenset({
+    "latency_budget_seconds", "read_gate_min_bytes", "calibration_max_age_days",
     "digest_grace_seconds", "executor_liveness_seconds", "default_globs",
     "inline_output_router",
 })
@@ -147,82 +132,17 @@ LOCAL_FIRST_KEYS = frozenset({
 
 @dataclass(frozen=True)
 class LocalFirstConfig:
-    """The operator's local-first read-gate settings. See
-    ``docs/LOCAL-FIRST-DESIGN.md``. Every default here is documented in that
-    file's policy table, traced to an existing constant elsewhere in this
-    project rather than invented for this feature.
-    """
+    """Operator controls used by certified extraction and classification."""
 
-    #: Off by default. Installing this feature must not start compelling
-    #: digests in a repository nobody has opted in, the same reasoning that
-    #: keeps a fresh routing policy's ``repos`` empty.
     enabled: bool = False
-    #: Matched against a calibrated median for the smallest calibrated size at
-    #: or above the window being read. The direct local worker's own
-    #: per-request timeout (``local_worker.LocalWorkerServer.timeout_seconds``).
-    latency_budget_seconds: float = 30.0
-    #: A file at or above this size is a candidate for the read gate. Equal to
-    #: ``local_worker.MAX_OUTPUT_CHARS``: a file no larger than the largest
-    #: possible draft cannot be shortened by digesting it.
-    read_gate_min_bytes: int = 8_000
-    #: Half of ``read_gate_min_bytes``, so a digest is always materially
-    #: smaller than the smallest file that would have been gated.
     digest_max_output_chars: int = 4_000
-    #: How long a calibration record is trusted before ``readiness`` reports
-    #: ``calibration_stale``. This project's existing retention default for
-    #: "old" (``DATA-RETENTION.md``'s 30-day cleanup window).
-    calibration_max_age_days: float = 30.0
-    #: How long a digest stays current when its file changes underneath it,
-    #: and how long a digest intent stays open before it is reported
-    #: ``declined`` rather than ``outstanding``. Equal to
-    #: ``autodecide.CLIENT_PRESENCE_SECONDS``, this codebase's existing
-    #: definition of "recent".
-    digest_grace_seconds: float = 900.0
-    #: How stale the local queue's own heartbeat file may be before
-    #: ``readiness`` reports ``executor_not_running``. Twelve times the
-    #: orchestration server's default 5-second service interval.
-    executor_liveness_seconds: float = 60.0
-    #: Used only when a repository entry names no ``mechanical_globs`` of its
-    #: own. Narrow by design: a repository opts a file shape in, not "every
-    #: large file".
-    default_globs: tuple[str, ...] = ("**/*.log", "**/logs/**")
-    #: Explicit operator opt-in for pre-context command-output routing.  This
-    #: is separate from the read gate: it changes a Bash invocation before it
-    #: runs, and must never become active merely because a repository permits
-    #: local mechanical work.
-    inline_output_router: bool = False
 
     def __post_init__(self) -> None:
-        for name, value in (
-            ("latency_budget_seconds", self.latency_budget_seconds),
-            ("calibration_max_age_days", self.calibration_max_age_days),
-            ("digest_grace_seconds", self.digest_grace_seconds),
-            ("executor_liveness_seconds", self.executor_liveness_seconds),
-        ):
-            # math.isfinite rather than only `value <= 0`: Python's json
-            # module parses the bare tokens Infinity/-Infinity/NaN by
-            # default, and `float("inf") <= 0` is False, so an operator's
-            # (or a corrupted) policy naming Infinity here would otherwise
-            # parse successfully and permanently disable the readiness
-            # check that field exists to bound. Found by an adversarial
-            # review.
-            if (isinstance(value, bool) or not isinstance(value, (int, float))
-                    or not math.isfinite(value) or value <= 0):
-                raise PolicyError(f"{name} must be a finite number above 0")
-        for name, value in (
-            ("read_gate_min_bytes", self.read_gate_min_bytes),
-            ("digest_max_output_chars", self.digest_max_output_chars),
-        ):
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise PolicyError(f"{name} must be a positive integer")
         if not isinstance(self.enabled, bool):
             raise PolicyError("local_first.enabled must be true or false")
-        if not isinstance(self.inline_output_router, bool):
-            raise PolicyError("local_first.inline_output_router must be true or false")
-        if (not isinstance(self.default_globs, tuple)
-                or not self.default_globs
-                or any(not isinstance(glob, str) or not glob for glob in self.default_globs)):
-            raise PolicyError("local_first.default_globs must be a non-empty list of non-empty strings")
+        limit = self.digest_max_output_chars
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise PolicyError("digest_max_output_chars must be a positive integer")
 
 
 def _parse_local_first(document: object) -> LocalFirstConfig:
@@ -235,17 +155,11 @@ def _parse_local_first(document: object) -> LocalFirstConfig:
     """
     if not isinstance(document, dict):
         raise PolicyError("local_first must be an object")
-    unknown = set(document) - LOCAL_FIRST_KEYS
+    unknown = set(document) - _RETIRED_LOCAL_FIRST_KEYS - {"enabled", "digest_max_output_chars"}
     if unknown:
         raise PolicyError("local_first has unknown keys: " + ", ".join(sorted(unknown)))
-    globs = document.get("default_globs", list(LocalFirstConfig.default_globs))
-    if not isinstance(globs, list) or any(not isinstance(glob, str) for glob in globs):
-        raise PolicyError("local_first.default_globs must be a list of strings")
-    kwargs: dict[str, Any] = {"default_globs": tuple(dict.fromkeys(globs))}
-    for key in LOCAL_FIRST_KEYS - {"default_globs"}:
-        if key in document:
-            kwargs[key] = document[key]
-    return LocalFirstConfig(**kwargs)
+    return LocalFirstConfig(enabled=document.get("enabled", False),
+                            digest_max_output_chars=document.get("digest_max_output_chars", 4_000))
 
 
 #: Setup does not put the bridge's commands on PATH, so say where they are.
@@ -336,9 +250,7 @@ class Policy:
     #: waiting for an observation to age out. An empty list means the only
     #: capacity evidence is a peer that has itself run the hook recently.
     declared_routes: tuple[str, ...] = ()
-    #: The local-first read-gate settings. Disabled by default, so an
-    #: existing policy file with no ``local_first`` block keeps behaving
-    #: exactly as it does today.
+    #: Certified file intake is opt-in.
     local_first: LocalFirstConfig = field(default_factory=LocalFirstConfig)
     #: Model name fragments to save for when they are needed. Automatic choice
     #: uses such a model for a named risk, or when the usual model is not

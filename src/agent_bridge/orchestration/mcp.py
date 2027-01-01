@@ -17,12 +17,11 @@ import json
 import os
 import re
 import subprocess
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
 from ..capacity_router import RoutingError, StageRouter
-from ..localq import gemma_child, quality
+from ..localq import quality
 from ..localq.intake import CHORE_WAIVER_REASONS, KNOWN_FLAGS, AutomaticIntake
 from ..localq.spool import (ALLOWED_CLASSIFICATIONS, FEEDBACK_REASONS, MECHANICAL_TASKS, AdmissionError, JobNotFound,
                             LocalQueue, QueueCaps, UNSUPPORTED_KIND_REASON)
@@ -138,11 +137,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
     schemas. A Claude-mode client cannot submit a receipt claiming Codex made
     the request, or vice versa.
 
-    ``protected``, when given, is the same tuple ``gate.protected_paths``
-    computes for the delegation-first hook: the gate's own state, the stage
-    router's database, the local queue's database and heartbeat, and the
-    hook installation files. ``work_digest_file`` refuses a target under any
-    of them by the same reasoning the hook already refuses a write there.
+    ``protected`` carries the hook’s protected paths for certified file intake.
     """
     if caller not in {"claude", "codex", "gemini"}:
         raise ValueError("caller_invalid")
@@ -213,7 +208,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
         # schema that accepted it let a caller label real work "test" and
         # skip the checkpoint requirement). The handler always routes as
         # purpose="work" and mints its own checkpoint; there is no caller
-        # provenance field either, for the same reason work_digest_file's
+        # provenance field either, for the same reason certified file intake’s
         # own docstring already gives for classification: the server-bound
         # caller is the only truth this tool ever forwards.
         "risk_flags": {"type": "array", "items": {"type": "string"}, "uniqueItems": True,
@@ -232,8 +227,8 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
     # classification, a UTF-8 byte count and a nonblank-line count, risk
     # flags, and an optional idempotency key. No "input", no "purpose", no
     # "caller", and nothing shaped like a content hash -- a caller who
-    # already holds the content (work_route_local, work_digest_file) mints
-    # its checkpoint internally instead of round-tripping a digest through
+    # already holds the content (work_route_local, certified file intake) mints
+    # its checkpoint internally instead of round-tripping input through
     # this tool.
     checkpoint_schema = _schema({
         "task_id": {"type": "string", "minLength": 1, "maxLength": 256},
@@ -342,178 +337,10 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             merged["checkpoint_id"] = checkpoint["checkpoint_id"]
         return call(intake.route, merged)
 
-    digest_task_types = [kind for kind in localfirst.DIGEST_TASK_TYPES
-                         if kind in queue.allowed_task_types
-                         and not (queue.backend_id == "gemma_certified" and kind == "extract")]
-    digest = _schema({
-        "path": {"type": "string", "description": "Absolute path to the file to digest."},
-        "task_type": {"type": "string", "enum": digest_task_types},
-        "offset": {"type": "integer", "minimum": 0,
-                  "description": "Byte offset to start the window at. Defaults to the tail. "
-                                 "The window length is fixed and not the caller's to choose; "
-                                 "an offset that would shorten it is refused."},
-        "fields": {"type": "array", "items": {"type": "string"}, "maxItems": localfirst.MAX_EXTRACT_FIELDS,
-                  "description": "extract only: field names to return, null where absent."},
-        "priority": {"type": "string", "enum": ["interactive", "bulk"]},
-        "idempotency_key": {"type": "string", "maxLength": 256},
-    }, ["path", "task_type"])
     certified_file_schema = _schema({
         "path": {"type": "string", "description": "Absolute operator-policy matched file path."},
         "priority": {"type": "string", "enum": ["interactive", "bulk"]},
     }, ["path"])
-
-    def digest_file(args: dict[str, Any]) -> dict[str, Any]:
-        """Satisfy a digest intent, or run a digest on the assistant's own
-        initiative for a file the operator's policy already makes eligible.
-        Refuses by name at every step (design section 2.2); no assistant-
-        supplied classification or instruction ever reaches the local model.
-
-        The protected-path, repo-membership and glob checks below run
-        against ``real_path`` by name, before ``digest_read`` ever opens a
-        descriptor. A caller that wins the race in that specific gap can
-        still have some file read and receipted -- honestly, as whatever
-        was actually open when ``digest_read`` took its own fstat, never
-        misattributed to the file these name checks approved (that
-        misattribution, the severe part, is what ``digest_read`` closes).
-        Disclosed, not fixed, in design section 7: the same "detected, not
-        prevented" residual ``windows_privacy.read_private_file`` already
-        accepts elsewhere in this codebase.
-        """
-        if state_root is None:
-            return {"ok": False, "error": "local_first_unavailable"}
-        path = args.get("path")
-        task_type = args.get("task_type")
-        offset_arg = args.get("offset")
-        fields = tuple(args.get("fields") or ())
-        priority = args.get("priority", "interactive")
-        idempotency_key = args.get("idempotency_key")
-        if (not isinstance(path, str) or not path or not os.path.isabs(path)
-                or task_type not in localfirst.DIGEST_TASK_TYPES):
-            return {"ok": False, "error": "digest_path_refused:input_invalid"}
-        if queue.backend_id == "gemma_certified" and task_type == "extract":
-            return {"ok": False, "error": f"digest_task_refused:{UNSUPPORTED_KIND_REASON}"}
-        if task_type not in queue.allowed_task_types:
-            return {"ok": False, "error": f"digest_task_refused:{UNSUPPORTED_KIND_REASON}"}
-        if queue.quality_disabled(task_type):
-            return {"ok": False, "error": "digest_task_refused:quality_disabled", "reason": "quality_disabled"}
-        if os.path.islink(path):
-            return {"ok": False, "error": "digest_path_refused:symlink"}
-        try:
-            if not os.path.isfile(path):
-                return {"ok": False, "error": "digest_path_refused:not_a_regular_file"}
-        except OSError as exc:
-            return {"ok": False, "error": f"digest_path_refused:{type(exc).__name__}"}
-        real_path = os.path.realpath(path)
-        local_queue_root = str(getattr(queue, "root", "") or "")
-        if _under_any(real_path, (state_root, local_queue_root, *protected)):
-            return {"ok": False, "error": "digest_path_refused:protected_or_state_path"}
-        repo_root = gate.repo_key(real_path)
-        if repo_root is None:
-            return {"ok": False, "error": "digest_path_refused:not_in_a_repository"}
-        try:
-            policy = autoroute.load_policy(state_root)
-        except autoroute.PolicyError as exc:
-            return {"ok": False, "error": f"digest_path_refused:policy_unreadable:{type(exc).__name__}"}
-        if not policy.local_first.enabled:
-            return {"ok": False, "error": "digest_path_refused:local_first_disabled"}
-        repo_policy = policy.for_repo(repo_root)
-        if not repo_policy.mechanical_ok or repo_policy.classification not in autoroute.LOCAL_CLASSIFICATIONS:
-            return {"ok": False, "error": "digest_path_refused:repo_not_mechanical_ok"}
-        globs = localfirst.effective_globs(repo_policy, policy.local_first)
-        if not localfirst.matches_any(real_path, repo_root, globs):
-            # The read gate falls back from a disabled certified pilot to
-            # summarize. Honor that same operator-selected file boundary.
-            selected = localfirst.file_task_for_path(
-                real_path, repo_root, repo_policy, policy.local_first,
-                allowed_pilot_tasks=queue.allowed_task_types & {"extract", "classify"}
-                if queue.backend_id == "gemma_certified" else frozenset(),
-                disabled_tasks=quality.disabled_types(queue.state_root, queue.backend_id))
-            if task_type != "summarize" or selected is None or selected[0] != "summarize":
-                return {"ok": False, "error": "digest_path_refused:no_glob_match"}
-        try:
-            instruction = localfirst.render_instruction(
-                task_type, max_chars=policy.local_first.digest_max_output_chars, fields=fields)
-        except localfirst.TemplateError as exc:
-            return {"ok": False, "error": f"digest_task_refused:{exc}"}
-        # Gemma's certified adapter accepts no arbitrary digest template. An
-        # absent instruction selects its fixed, attested summarize prompt.
-        # Keep the effective prompt in the idempotency binding, but omit the
-        # instruction key on the wire so a template cannot reach the child.
-        params = {"instruction": instruction}
-        if queue.backend_id == "gemma_certified":
-            instruction = gemma_child.CERTIFIED_SUMMARIZE_INSTRUCTION
-            params = {}
-        # A single call determines the window from the file's live size and
-        # reads exactly that window through the one descriptor it opens --
-        # deliberately not a separate os.stat(real_path) followed by
-        # read_window(real_path, ...): that shape stats and reads the name
-        # twice, and a caller who can replace the file in between gets a
-        # receipt for the file it validated while the job actually carries
-        # the replacement's bytes (found by an adversarial review; see
-        # localfirst.digest_read's docstring).
-        try:
-            (text, decode_replacements, size, mtime_ns,
-             computed_offset, window_bytes) = localfirst.digest_read(real_path, offset_arg)
-        except localfirst.WindowError as exc:
-            return {"ok": False, "error": f"digest_window_refused:{exc}"}
-        except localfirst.WindowReadError as exc:
-            return {"ok": False, "error": f"digest_read_refused:{exc}"}
-        window_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        # The fixed instruction is part of the idempotency binding.  It is
-        # operator-owned, but retaining it here keeps any future digest task
-        # template from silently sharing an unrelated result.
-        instruction_sha256 = hashlib.sha256(instruction.encode("utf-8")).hexdigest()
-        idem = idempotency_key or f"digest:{caller}:{task_type}:{window_sha256}:{instruction_sha256}{at_level}"
-        # Every purpose="work" call requires a checkpoint now. This mints
-        # and consumes its own, keyed by the same deterministic identity
-        # (``idem``) already derived above from the window and instruction
-        # this call already read -- the "digest path may mint internally
-        # from the already-read content" case, never a second content
-        # channel: the checkpoint itself carries only the byte/line metrics,
-        # never ``text``.
-        nonblank_lines = sum(1 for line in text.splitlines() if line.strip())
-        # File digests retain their original byte/line floor. The short
-        # coordinator-chore exemption applies to work_route_local and inline
-        # output, not to arbitrary small files selected for digesting.
-        digest_intake = AutomaticIntake(
-            queue, policy=replace(intake.policy, allow_short_chores=False), clock=intake.clock)
-        try:
-            checkpoint = digest_intake.checkpoint(
-                task_id=idem, task_type=task_type, classification=repo_policy.classification,
-                caller=caller, input_bytes=len(text.encode("utf-8")), nonblank_lines=nonblank_lines,
-                risk_flags=[], idempotency_key=idem)
-            intake_result = digest_intake.route(
-                task_type=task_type, input=text, params=params,
-                priority=priority, classification=repo_policy.classification, caller=caller,
-                purpose="work", checkpoint_id=checkpoint["checkpoint_id"])
-        except (AdmissionError, TypeError, ValueError) as exc:
-            return {"ok": False, "error": str(exc) or type(exc).__name__}
-        if intake_result.get("decision") != "local":
-            # A normal outcome, not an error: the intake refused (too small,
-            # a prohibited flag), and there is nothing further to record.
-            return {"ok": True, **intake_result}
-        job_id = intake_result.get("job_id")
-        receipt = localfirst.write_digest_receipt(
-            state_root, path=real_path, repo=repo_root, size=size, mtime_ns=mtime_ns,
-            offset=computed_offset, window_bytes=window_bytes, window_sha256=window_sha256,
-            decode_replacements=decode_replacements, task_type=task_type,
-            classification=repo_policy.classification, caller=caller,
-            job_id=job_id or "", intake_receipt_id=intake_result.get("receipt_id", ""))
-        if job_id:
-            localfirst.record_digest_job(
-                state_root, job_id, max_output_chars=policy.local_first.digest_max_output_chars)
-        try:
-            localfirst.retire_digest_intent(
-                state_root, real_path, binding={"path": real_path, "size": size, "mtime_ns": mtime_ns})
-        except OSError:
-            # The digest itself already succeeded; a tidy-up failure is not
-            # a reason to report this call as failed.
-            pass
-        return {"ok": True, "job_id": job_id, "receipt_id": intake_result.get("receipt_id"),
-                "deduplicated": intake_result.get("deduplicated", False),
-                "digest_receipt_created_at": receipt["created_at"],
-                "window": {"offset": computed_offset, "bytes": window_bytes, "sha256": window_sha256},
-                "classification": repo_policy.classification, "next_call": "work_result"}
 
     def certified_file(args: dict[str, Any], task_type: str) -> dict[str, Any]:
         """Submit an operator-selected certified task, bound to a stable file.
@@ -650,7 +477,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
                             "classification, UTF-8 byte count, nonblank-line count and risk "
                             "flags, plus the deterministic eligibility decision those metrics "
                             "produce. Carries no document text and no content hash. A later "
-                            "work_route_local or work_digest_file call that already holds the "
+                            "work_route_local call that already holds the "
                             "content validates it against this checkpoint's exact metrics."),
             "inputSchema": checkpoint_schema,
             "handler": lambda args: call(intake.checkpoint, {
@@ -696,20 +523,12 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             }, ["checkpoint_id", "reason"]),
             "handler": lambda args: call(intake.waive_chore, {**args, "caller": caller}),
         },
-        "work_digest_file": {
-            "description": ("Digest a mechanical artifact (a log or captured test output) the "
-                            "operator's policy has marked eligible, before reading it in full. "
-                            "The classification and the instruction are the operator's policy and "
-                            "a fixed template, never the caller's; satisfies a delegation-first "
-                            "gate local_digest_required denial or runs ahead of one."),
-            "inputSchema": digest, "handler": digest_file,
-        },
         "work_status": {
             "description": "Read local worker job status without reading its result.",
             "inputSchema": job, "handler": lambda args: call(queue.status, args),
         },
         "work_result": {
-            "description": "Read a terminal local draft and disposition. The draft remains untrusted until reviewed. A digest job's output is truncated to the policy's digest_max_output_chars, with output_truncated set.",
+            "description": "Read a terminal local draft and disposition. The draft remains untrusted until reviewed.",
             "inputSchema": job, "handler": work_result,
         },
         "work_feedback": {
@@ -863,7 +682,7 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             # classification is deliberately not a caller-supplied field (it
             # was removed from the schema above, not merely ignored): the
             # operator's routing-policy.json names the truth for a repo, the
-            # same reasoning work_digest_file's own docstring states ("no
+            # same reasoning certified file intake’s own docstring states ("no
             # assistant-supplied classification ... ever reaches the local
             # model"). An adversarial review found this handler previously
             # took the caller's own "classification" argument at face value
