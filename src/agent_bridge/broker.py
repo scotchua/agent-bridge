@@ -52,7 +52,7 @@ START_FIELDS = {"prompt", "source_classification", "label", "local_first", "exce
                 "research", "named_risk"}
 CONTINUE_FIELDS = START_FIELDS | {"conversation_id"}
 
-#: local_first.bypass's closed vocabulary (design section 2.8).
+#: local_first.bypass's closed vocabulary.
 LOCAL_FIRST_BYPASS_REASONS = frozenset({"needs_judgment", "not_mechanical", "local_unavailable"})
 
 
@@ -255,7 +255,7 @@ def _digest_receipt_routed_locally(cfg: Config, receipt_id: str) -> bool:
 
 
 def _validate_local_first(cfg: Config, prompt: str, local_first: Any) -> None:
-    """Consultation accountability (design section 2.8), not enforcement.
+    """Consultation accountability, not enforcement.
 
     When the operator has configured local-first accountability and this
     prompt is at or above its byte threshold, the call must carry

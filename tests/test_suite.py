@@ -559,7 +559,7 @@ def test_input_validation() -> None:
 
 
 def test_local_first_declaration() -> None:
-    """Consultation accountability (design section 2.8, optional Phase 4).
+    """Consultation accountability (design, optional Phase 4).
 
     Not enforcement: the bridge cannot verify a bypass reason is honest,
     only that one was given. Driven through the real MCP server subprocess,

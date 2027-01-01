@@ -102,7 +102,7 @@ SHELL_TOOLS = {
 }
 PATH_FIELDS = ("file_path", "notebook_path", "path", "Path", "TargetFile", "AbsolutePath",
                "filePath", "FilePath", "target_path")
-#: Reads are exempt from protected-path fallback checks.
+#: Tools that only read files.
 READ_TOOLS = {
     "claude": frozenset({"Read"}),
     "codex": frozenset(),

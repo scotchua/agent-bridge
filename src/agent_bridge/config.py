@@ -324,7 +324,7 @@ class Config:
 
     def local_first_receipt_max_age_seconds(self) -> int:
         """How fresh a `digest_receipt_id` must be to satisfy `local_first`
-        (design section 2.8, hardened after adversarial review).
+        (design, hardened after adversarial review).
 
         Existence and `decision == "local"` alone are not enough: nothing
         would otherwise bind a receipt to the call declaring it, so one

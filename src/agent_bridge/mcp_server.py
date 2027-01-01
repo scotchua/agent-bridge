@@ -82,7 +82,7 @@ def _isolation_note(peer: str) -> str:
     )
 
 
-#: Consultation accountability (design section 2.8, optional Phase 4). Not
+#: Consultation accountability (design, optional Phase 4). Not
 #: enforcement: the bridge cannot verify a bypass reason is honest, only
 #: that one was given. See _validate_local_first in broker.py for when this
 #: is actually required (the operator's own config, plus this prompt's size)

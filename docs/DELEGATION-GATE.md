@@ -6,7 +6,7 @@ A hook that runs before an assistant uses a tool. It has two modes, set by
 | `gate_mode` | What it refuses |
 |---|---|
 | `protected_files` (the default) | An edit to one of the protected files below, and an assistant running the operator's own `approve-` commands. |
-| `routing` | Edits and commands that change a protected file, and also work routed to another client, commands it cannot work out. The rest of this document describes this mode. |
+| `routing` | Edits and commands that change a protected file, work routed to another client, and commands it cannot work out. The rest of this document describes this mode. |
 
 To go back to the older behavior, set `"gate_mode": "routing"`. The next tool
 call uses it, with no restart and no reinstall.

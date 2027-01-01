@@ -399,7 +399,7 @@ def cmd_reporting(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def cmd_local_first(cfg: Config, args: argparse.Namespace) -> int:
-    """Consultation accountability (design section 2.8, optional Phase 4).
+    """Consultation accountability (design, optional Phase 4).
 
     Counts, by peer, how a large consultation prompt carried a local_first
     declaration when the operator configured it as required. This is
