@@ -4914,7 +4914,6 @@ def main() -> int:
     check("Research mode regressions", research_results.wasSuccessful())
     test_worker_quarantine_mutations()
     test_worker_run_peer_mutations()
-    test_worker_cleared_prompt_mutations()
     test_worker_execute_mutations()
     test_worker_main_mutations()
     test_contract_accepted_by_both_peers()
@@ -5005,61 +5004,12 @@ def test_worker_run_peer_mutations() -> None:
     expected = PeerOutcome(ErrorCategory.OK)
     with patch.object(worker.claude_backend, "run_consultation", return_value=expected) as claude, \
             patch.object(worker.codex_backend, "run_consultation") as codex:
-        actual = worker._run_peer(None, "claude", prompt=b"invented question",
+        actual = worker._run_peer(None, "claude", prompt="invented question",
                                   schema={}, schema_file="unused", peer_session_id="session-1",
                                   resume=True, workspace="unused", attempt_dir="unused", deadline=10)
         check("worker selects Claude for a Claude peer", actual is expected
               and claude.call_count == 1 and codex.call_count == 0
               and claude.call_args.kwargs["prompt"] == "invented question")
-
-
-def test_worker_cleared_prompt_mutations() -> None:
-    from types import SimpleNamespace
-    from unittest.mock import patch
-
-    schema = {"type": "object"}
-    request = {"job_id": "invented-job", "conversation_id": "invented-conversation",
-               "peer": "claude", "caller": "codex", "resume": False,
-               "prompt": "invented question", "redaction_handoff": None}
-    conversation = {"peer": "claude", "caller": "codex", "peer_session_id": None}
-    with tempfile.TemporaryDirectory() as job_dir:
-        cfg = SimpleNamespace(job_dir=lambda _job_id: job_dir,
-                              load_schema=lambda: (schema, "invented-schema-hash"))
-        schema_file = os.path.join(job_dir, "contract.schema.json")
-        with open(schema_file, "wb") as handle:
-            handle.write(json.dumps(schema, indent=2, sort_keys=True).encode("utf-8"))
-        with patch.object(store, "read_json_atomic", return_value=request), \
-                patch.object(registry, "load_conversation", return_value=conversation), \
-                patch.object(broker, "validate_handoff", return_value=None):
-            try:
-                worker._cleared_prompt(cfg, request, None, "invented question", schema,
-                                       schema_file, None, False)
-            except BrokerError as exc:
-                missing_pin_rejected = exc.category is ErrorCategory.INPUT_SCHEMA_INVALID
-            else:
-                missing_pin_rejected = False
-            check("worker cleared prompt requires a pin", missing_pin_rejected)
-
-        pinned = {"invented": "pin"}
-        request["redaction_handoff"] = pinned
-        with patch.object(store, "read_json_atomic", return_value=request), \
-                patch.object(registry, "load_conversation", return_value=conversation), \
-                patch.object(broker, "validate_handoff", return_value=pinned):
-            cleared = worker._cleared_prompt(cfg, request, pinned, "invented question",
-                                             schema, schema_file, None, False)
-            check("worker cleared prompt returns verified bytes",
-                  cleared == b"invented question")
-            with open(schema_file, "wb") as handle:
-                handle.write(b"{}")
-            try:
-                worker._cleared_prompt(cfg, request, pinned, "invented question",
-                                       schema, schema_file, None, False)
-            except BrokerError as exc:
-                changed_contract_rejected = exc.category is ErrorCategory.INPUT_SCHEMA_INVALID
-            else:
-                changed_contract_rejected = False
-            check("worker cleared prompt rejects a changed schema snapshot",
-                  changed_contract_rejected)
 
 
 def test_worker_execute_mutations() -> None:

@@ -29,6 +29,10 @@ store.set_umask()
 PASSED: list[str] = []
 FAILED: list[tuple[str, str]] = []
 
+SYNTHETIC_ANSWER = {"contract_version": "2", "status": "answer", "summary": "Synthetic answer",
+                    "analysis": [], "disagreements": [], "risks": [], "questions": [],
+                    "confidence": "low"}
+
 
 def check(name: str, condition: bool, detail: str = "") -> bool:
     if condition:

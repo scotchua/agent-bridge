@@ -172,20 +172,6 @@ def _start_schema(peer: str, allowed: tuple[str, ...] | None = None) -> dict[str
                     "exact prompt. Covers one send only."
                 ),
             },
-            "preparation_dir": {
-                "type": "string",
-                "description": (
-                    "Optional absolute local preparation directory. Must appear together "
-                    "with clearance_sha256 and cannot be used with label."
-                ),
-            },
-            "clearance_sha256": {
-                "type": "string",
-                "description": (
-                    "Optional SHA-256 of the exact clearance.json bytes. Must appear "
-                    "together with preparation_dir and cannot be used with label."
-                ),
-            },
         },
     }
 

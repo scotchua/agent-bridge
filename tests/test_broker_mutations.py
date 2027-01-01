@@ -11,8 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from harness import Sandbox
-import redaction_handoff
-from agent_bridge import broker, store
+from agent_bridge import broker, mcp_server, registry, store
 from agent_bridge.errors import BrokerError, ErrorCategory
 
 
@@ -37,6 +36,48 @@ class BrokerMutationTests(unittest.TestCase):
                 broker._validate_common(self.sandbox.cfg, {**args, "prompt": "   "},
                                         broker.START_FIELDS, "claude")
         self.assertEqual(caught.exception.category, ErrorCategory.INPUT_SCHEMA_INVALID)
+
+    def test_tools_refuse_removed_fields_before_storing_or_launching(self) -> None:
+        sb = Sandbox(enable_gemini=True)
+        self.addCleanup(sb.cleanup)
+        cfg = sb.cfg
+        fields = {"preparation_dir": sb.root, "clearance_sha256": "0" * 64}
+        state = Path(sb.state)
+
+        def snapshot():
+            return {path: path.read_bytes() if path.is_file() else None
+                    for path in state.rglob("*")}
+
+        for caller, peers in broker.PEERS_OF.items():
+            server = mcp_server.Server(caller, cfg, sb.config_path)
+            for peer in peers:
+                cid = str(uuid.uuid4())
+                registry.create_conversation(cfg, {
+                    "conversation_id": cid, "caller": caller, "peer": peer,
+                    "workspace": store.secure_mkdir(cfg.workspace(peer, cid)),
+                    "peer_session_id": "synthetic-session", "turns": 1, "closed": False,
+                })
+                before = snapshot()
+                with mock.patch.object(broker.preflight, "check_peer") as preflight, \
+                     mock.patch.object(broker, "_spawn_worker") as spawn:
+                    for verb in ("start", "continue"):
+                        name = f"{peer}_{verb}"
+                        schema = server.tools[name]["inputSchema"]
+                        self.assertTrue(fields.keys().isdisjoint(schema["properties"]))
+                        args = {"prompt": "Synthetic question", "source_classification": "synthetic"}
+                        if verb == "continue":
+                            args["conversation_id"] = cid
+                        for field, value in fields.items():
+                            with self.subTest(caller=caller, tool=name, field=field):
+                                result = server.call_tool({
+                                    "name": name, "arguments": {**args, field: value},
+                                })
+                                self.assertTrue(result["isError"])
+                                self.assertEqual(result["structuredContent"]["error_category"],
+                                                 ErrorCategory.INPUT_UNKNOWN_FIELD.value)
+                                self.assertEqual(snapshot(), before)
+                preflight.assert_not_called()
+                spawn.assert_not_called()
 
     def test_oversized_start_and_continue_report_safe_size_details(self) -> None:
         sandbox = Sandbox(limits={"prompt_max_chars": 10_000,
@@ -88,69 +129,6 @@ class BrokerMutationTests(unittest.TestCase):
         })
         self.assertGreater(result["actual_chars"], result["limit_chars"])
         self.assertNotIn(prompt, str(result))
-
-    def test_receipt_count_accepts_zero_but_not_negative(self) -> None:
-        self.assertTrue(broker._receipt_count(0))
-        self.assertFalse(broker._receipt_count(-1))
-
-    def test_receipt_duration_accepts_zero_but_not_negative(self) -> None:
-        self.assertTrue(broker._receipt_duration(0.0))
-        self.assertFalse(broker._receipt_duration(-1.0))
-
-    def test_receipt_think_accepts_off_on_or_a_known_level(self) -> None:
-        for value in (True, False, "low", "medium", "high"):
-            self.assertTrue(broker._receipt_think(value), value)
-        for value in (None, 0, 1, "", "xhigh", "LOW", ["low"], {}):
-            self.assertFalse(broker._receipt_think(value), value)
-
-    def test_receipt_hash_accepts_exact_lowercase_digest(self) -> None:
-        self.assertTrue(broker._receipt_hash("a" * 64))
-        self.assertFalse(broker._receipt_hash("a" * 63))
-
-    def test_receipt_chunk_counts_counts_each_state(self) -> None:
-        chunks = [{"status": "complete"}, {"status": "failed"}]
-        self.assertEqual(broker._receipt_chunk_counts(chunks), {
-            "pending": 0, "running": 0, "complete": 1, "failed": 1, "total": 2,
-        })
-
-    def test_receipt_pass_states_keeps_pass_order(self) -> None:
-        chunks = [{"pass": 2, "status": "failed"}, {"pass": 1, "status": "complete"}]
-        self.assertEqual([item["status"] for item in broker._receipt_pass_states(chunks)],
-                         ["complete", "failed"])
-
-    def test_validate_delegation_receipt_refuses_unknown_task(self) -> None:
-        record = {key: None for key in broker.RECEIPT_FIELDS}
-        record.update(version=2, contract=broker.RECEIPT_CONTRACT, invocation_id="a" * 32,
-                      task="invented-task", chunk_counts=broker._receipt_chunk_counts([]),
-                      chunks=[], passes=[], parser_repairs=0, triage_repairs=0,
-                      duration_seconds=0.0, result_status="unavailable",
-                      output_hash_kind="response_bodies", parser_status="not_run",
-                      request_options=[], input_count=0, output_count=0,
-                      human_review_required=True, semantic_coverage="unproven")
-        with self.assertRaisesRegex(ValueError, "invalid receipt task"):
-            broker._validate_delegation_receipt(record)
-
-    def test_handoff_json_refuses_nonfinite_constant(self) -> None:
-        with self.assertRaisesRegex(ValueError, "invalid handoff constant"):
-            broker._handoff_json(b'{"amount":NaN}')
-
-    def test_read_clearance_accepts_matching_digest(self) -> None:
-        prep = redaction_handoff.Preparation(self.sandbox, "claude")
-        self.assertEqual(broker._read_clearance(prep.args)["assembly"]["conversation_id"],
-                         prep.cid)
-
-    def test_initial_handoff_identity_returns_reviewed_identity(self) -> None:
-        identity = str(uuid.uuid4())
-        with mock.patch.object(broker, "_read_clearance", return_value={
-            "assembly": {"conversation_id": identity},
-        }):
-            self.assertEqual(broker._initial_handoff_identity({}), identity)
-
-    def test_validate_handoff_accepts_matching_preparation(self) -> None:
-        prep = redaction_handoff.Preparation(self.sandbox, "claude")
-        pinned = broker.validate_handoff(self.sandbox.cfg, prep.args, "claude", prep.cid,
-                                         prep.session_id, resume=False, caller="codex")
-        self.assertEqual(pinned["contract"], broker.PEER_HANDOFF_CONTRACT)
 
     def test_sqlite_uri_path_escapes_path_metacharacters(self) -> None:
         path = os.path.join(self.sandbox.root, "receipt%?#.sqlite3")

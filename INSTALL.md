@@ -18,7 +18,7 @@ the nightly check.
 On macOS, easy setup can also turn on background building. It checks both
 directions and starts the background service after the checks pass. The
 bridge uses one private Claude sign-in for questions and background jobs,
-and both use the same Codex sign-in. The one-year Claude token also works.
+and both use the same Codex sign-in. The [one-year Claude token](docs/bridge-health.md#claude-one-year-bridge-token) also works.
 
 The manual installer covers consultation and its optional local worker. It can
 also, on explicit opt-in, enable "automatic delegation": the durable stage
@@ -762,9 +762,6 @@ Run these as `./bin/agent-bridge-admin <command>`. On Windows use
   weekly limit. It starts at the next usage check that has a current reading,
   usually within 10 minutes. The service still stops at 100%, so this cannot
   lead to extra charges. The end is always shown before you answer.
-- `claude-token`: shows or maintains the non-secret Claude token date record
-  (`status`, `mark-set`, `clear-date`). See
-  [docs/bridge-health.md](docs/bridge-health.md).
 - `stage-reconcile`: lists expired stage owners or plans one release. A dry run
   until you add `--apply`. See
   [Orchestration and local-worker MCP](docs/orchestration-mcp.md#operator-stage-reconciliation).
