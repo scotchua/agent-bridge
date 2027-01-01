@@ -83,6 +83,17 @@ class ApprovalCardTests(unittest.TestCase):
         self.assertEqual((found["yeses"], found["more"]), ([str(self.repo)], False))
         self.assertEqual(self.card("recent", found["mark"])["yeses"], [])
 
+    def test_an_id_number_in_a_folder_name_is_never_shown(self):
+        self.repo = self.home / "client 123-45-6789"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        self.set_up()
+        shown = self.card("show-project", str(self.repo))
+        self.assertNotIn("6789", json.dumps(shown))
+        self.assertFalse(shown["project"].startswith("/"))  # The card then shows nothing and names the command.
+        one_yes.approve_project(self.root, str(self.repo), "own", seen=shown["seen"], approval_ref="test")
+        self.assertEqual(self.card("recent", "")["yeses"], ["a project with a number in its name"])
+
     def test_a_limit_yes_lasts_until_the_reset_that_was_shown(self):
         self.set_up()
         self.assertIn("error", self.card("show-limit", "codex"))
@@ -125,7 +136,20 @@ class ApprovalCardTests(unittest.TestCase):
         self.assertEqual(self.card("recent", "")["yeses"], ["sending review " + "a" * 8])
         saved = [json.loads(one.read_text(encoding="utf-8"))
                  for one in self.home.rglob(send_binding.EXCEPTIONS_DIR + "/*.json")]
-        self.assertEqual([one["body_sha256"] for one in saved], [shown["seen"]])
+        self.assertEqual([one["body_sha256"] for one in saved], ["a" * 64])
+
+    def test_two_open_cards_for_one_review_give_one_send(self):
+        self.set_up()
+        job = "a" * 32
+        self.held_review(job)
+        shown, twin = self.card("show-review", job), self.card("show-review", job)
+        self.assertEqual(shown, twin)
+        self.assertEqual(self.card("approve-review", job, shown["seen"]), {"approved": True})
+        self.assertIn("was approved after it was shown", self.card("approve-review", job, twin["seen"])["error"])
+        self.assertEqual(len(list(self.home.rglob(send_binding.EXCEPTIONS_DIR + "/*.json"))), 1)
+        self.assertEqual(len(self.card("recent", "")["yeses"]), 1)
+        # A new card says what it would do, so its yes counts.
+        self.assertEqual(self.card("approve-review", job, self.card("show-review", job)["seen"]), {"approved": True})
 
     def test_a_review_that_was_not_held_has_no_card(self):
         self.set_up()

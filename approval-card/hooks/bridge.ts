@@ -34,21 +34,21 @@ def show_review(job):
     places = [{"kind": p["class"], "file": p["side"] in ("head", "base"),
                "where": p["path"] if p["side"] in ("head", "base") else parts[p["side"]],
                "old": p["side"] == "base", "line": p["line"]} for p in receipt["identifier_locations"]]
-    reply(seen=receipt["review_sha256"], ref=job[:8], company=review_approval._COMPANY[receipt["reviewer_provider"]],
+    reply(seen=review_approval.seen(receipt), ref=job[:8], company=review_approval._COMPANY[receipt["reviewer_provider"]],
           project=send_binding.safe_review_path(receipt["repo"]).split("/")[-1],
           commits=receipt["base"][:8] + " to " + receipt["head"][:8], places=places)
 
 def approve_review(job, seen):
     receipt = review_approval.refused_review(queue, job)
-    if receipt["review_sha256"] != seen:
-        reply(error="That review changed after it was shown. Nothing was approved.")
     ref = "operator-card:" + job + ":" + stamp
-    one_yes.record_review(root, job[:8], approval_ref=ref)
-    review_approval.grant(receipt, approval_ref=ref)
+    review_approval.grant_shown(receipt, seen, approval_ref=ref,
+                                record=lambda: one_yes.record_review(root, job[:8], approval_ref=ref))
     reply(approved=True)
 
+# A folder's own name can hold an ID number. The card then can't show it, and says what to do instead.
 def show_project(folder):
-    reply(**one_yes.project_request(root, folder))
+    shown = one_yes.project_request(root, folder)
+    reply(**{**shown, "project": send_binding.safe_review_path(shown["project"])})
 
 def approve_project(folder, seen, answer):
     one_yes.approve_project(root, folder, answer, seen=seen, approval_ref="operator-card:" + stamp)
@@ -80,7 +80,10 @@ def recent(before):
             service = one_yes.SERVICES.get(row.get("service"))
             if row.get("kind") == "review":
                 return "sending review " + str(row["review"])
-            return service + " usage limit" if service else str(row["project"])
+            if service:
+                return service + " usage limit"
+            project = str(row["project"])
+            return project if send_binding.safe_review_path(project) == project else "a project with a number in its name"
         except (AttributeError, KeyError, TypeError, ValueError):
             return "an entry that cannot be read"
     count = before.split(":")[0]
