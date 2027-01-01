@@ -41,6 +41,7 @@ class ErrorCategory(str, enum.Enum):
     STATE_ROOT_INSECURE = "state_root_insecure"
     PEER_HOME_CONFIG_PRESENT = "peer_home_config_present"
     PEER_AUTH_FAILURE = "peer_auth_failure"
+    GROK_API_KEY_CONFIGURED = "grok_api_key_configured"
     PEER_CLIENT_CHOICE_REQUIRED = "peer_client_choice_required"
     HERMES_SERVICE_CHANGED = "hermes_service_changed"
     HERMES_SERVICE_UNKNOWN = "hermes_service_unknown"
@@ -108,6 +109,7 @@ DETERMINISTIC: frozenset[ErrorCategory] = frozenset({
     ErrorCategory.STATE_ROOT_INSECURE,
     ErrorCategory.PEER_HOME_CONFIG_PRESENT,
     ErrorCategory.PEER_AUTH_FAILURE,
+    ErrorCategory.GROK_API_KEY_CONFIGURED,
     ErrorCategory.PEER_CLIENT_CHOICE_REQUIRED,
     ErrorCategory.HERMES_SERVICE_CHANGED,
     ErrorCategory.HERMES_SERVICE_UNKNOWN,
@@ -236,6 +238,7 @@ _HINTS: dict[ErrorCategory, str] = {
     ErrorCategory.PEER_CLI_UNSUPPORTED: "The tool did not follow the expected command or reply format, so check its installed version.",
     ErrorCategory.HERMES_FALLBACK_UNVERIFIED: "Hermes may send this question to a backup service, so check that its fallback list is empty.",
     ErrorCategory.HERMES_HELPER_SERVICE: "Hermes may show this question to a second service that names or shortens chats, so set its title and compression models to the service you allowed.",
+    ErrorCategory.GROK_API_KEY_CONFIGURED: "Grok's settings may use an API key, so check the sign-in settings in Grok.",
     ErrorCategory.PEER_TEMPORARILY_LIMITED: "The service is limiting requests right now, so try again later.",
     ErrorCategory.PEER_TURNED_OFF: (
         "Gemini is turned off in Agent Bridge on this computer, or its settings can't be read. To turn it on, "

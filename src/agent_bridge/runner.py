@@ -463,6 +463,7 @@ def answer_peer_env(cfg, peer: str, executable: str) -> dict[str, str]:
         env[home_key] = os.path.abspath(os.path.expanduser(location))
     if peer == "grok":
         env["GROK_MEMORY"] = "0"
+        env["GROK_DISABLE_AUTOUPDATER"] = "1"
     return env_with_script_runtime(executable, env)
 
 

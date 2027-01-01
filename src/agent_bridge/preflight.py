@@ -187,7 +187,8 @@ def _require_known_version(cfg: Config, peer: str, executable: str, version: str
         raise BrokerError(ErrorCategory.PREFLIGHT_VERSION_MISMATCH) from exc
 
 
-def check_peer(cfg: Config, peer: str, *, deadline: float | None = None) -> dict[str, Any]:
+def check_peer(cfg: Config, peer: str, *, deadline: float | None = None,
+               enforce_version: bool = True) -> dict[str, Any]:
     """Verify the peer executable runs and its version is allowed, unless updates are followed."""
     spec = cfg.peer(peer)
     executable = resolve_executable(cfg, peer) or ""
@@ -210,7 +211,7 @@ def check_peer(cfg: Config, peer: str, *, deadline: float | None = None) -> dict
     # Easy setup records the version its live check used, but lets the person's
     # tools update: a new version must never stop the bridge.
     follows = spec.get("follow_updates") is True
-    if not follows:
+    if enforce_version and not follows:
         _require_known_version(cfg, peer, executable, version, allowed)
     return {
         "executable": executable,

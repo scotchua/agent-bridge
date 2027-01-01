@@ -358,6 +358,15 @@ def settings_bytes(overlay: dict[str, Any]) -> bytes:
     return (json.dumps(overlay, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
+def activation_overlay(candidate: config.Config, preserve: dict[str, Any] | None,
+                       answer_peers: dict[str, Any] | None) -> dict[str, Any]:
+    # These peers have their own check. Adding one does not invalidate the
+    # evidence for the Claude, Codex and Gemini canaries.
+    if answer_peers:
+        candidate = config.Config(config.merge(candidate.raw, {"peers": answer_peers}), candidate.path)
+    return setup_cmd.candidate_overlay(candidate, preserve=preserve)
+
+
 def _peer_pin(peer: str, active: config.Config) -> dict[str, Any]:
     candidates = [p for p in setup_cmd.find_all(peer) if setup_cmd.is_durable(p)]
     rows: list[tuple[int, str, str]] = []
@@ -940,6 +949,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
            earlier: Earlier | None = None,
            operator_settings_before: bytes | None | Literal[False] = False,
            preserve_settings: dict[str, Any] | None = None,
+           answer_peers: dict[str, Any] | None = None,
+           answer_peer_choices: dict[str, Any] | None = None,
            keep_disabled_background_entries: bool = False) -> dict[str, Any] | None:
     """``earlier`` says how the bridge was started before: entries that still say so are ours to update.
 
@@ -1186,7 +1197,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
     # The one switch for client-derived cloud routes. It replaces the three
     # legacy keys, which new installs no longer write. Anything else in the
     # file, such as the job runner's allow_client_derived, is kept as found.
-    operator_bytes = operator_settings.with_routes(answers["client_derived_routes"], home, operator_environ)
+    operator_bytes = operator_settings.with_routes(answers["client_derived_routes"], home, operator_environ,
+                                                   answer_peer_choices=answer_peer_choices)
     if operator_settings_before not in (False, originals[paths["operator_settings"]]):
         raise ValueError("the client data setting changed while setup was running, so it was left as it is")
     if originals[paths["operator_settings"]] != operator_bytes:
@@ -1198,12 +1210,12 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
         return None
     # From the candidate checked above, never read again: another setup may
     # have replaced the file since.
-    active_bytes = settings_bytes(setup_cmd.candidate_overlay(candidate, preserve=preserve_settings))
+    active_bytes = settings_bytes(activation_overlay(candidate, preserve_settings, answer_peers))
     if originals[active_path] != active_bytes:
         updates[active_path] = active_bytes
     # The privacy choices go in before anything that can start the bridge, so
     # stopping halfway never leaves it running with the shipped defaults.
-    first = [path for path in (active_path, paths["operator_settings"]) if path in updates]
+    first = [path for path in (paths["operator_settings"], active_path) if path in updates]
     updates = {path: updates[path] for path in [*first, *(p for p in updates if p not in first)]}
 
     def read(path: str) -> bytes | None:
@@ -1370,12 +1382,15 @@ def apply(answers: dict[str, Any], candidate_path: str, results_path: str, root:
           accept_short: bool = False, earlier: Earlier | None = None,
           operator_settings_before: bytes | None | Literal[False] = False,
           preserve_settings: dict[str, Any] | None = None,
+          answer_peers: dict[str, Any] | None = None,
+          answer_peer_choices: dict[str, Any] | None = None,
           keep_disabled_background_entries: bool = False) -> dict[str, Any] | None:
     lock = os.path.join(home or os.path.expanduser("~"), ".agent-bridge", "onboarding", "install.lock")
     with store.file_lock(lock):
         return _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results,
                       earlier_sha, accept_short=accept_short, earlier=earlier,
                       operator_settings_before=operator_settings_before, preserve_settings=preserve_settings,
+                      answer_peers=answer_peers, answer_peer_choices=answer_peer_choices,
                       keep_disabled_background_entries=keep_disabled_background_entries)
 
 
@@ -1429,6 +1444,49 @@ def _remove_managed_text(path: str, name: str, body: str) -> bytes | None:
     if (begin + managed + end).replace("\r\n", "\n") != expected:
         return None
     return (before + after).encode("utf-8")
+
+
+def _remove_answer_peers(home, root, operator_path, updates, originals, conflicts):
+    environ = os.environ if _same_directory(home, os.path.expanduser("~")) else {}
+    try:
+        content = operator_settings.without_answer_peer_choices(home, environ)
+        if content is not None:
+            updates[operator_path] = content
+    except (OSError, ValueError):
+        conflicts.append("The client data setting could not be read, so ask Claude or Codex to check it.")
+
+    active_path = config.local_config_path(root)
+    try:
+        original = _bytes(active_path)
+        overlay = json.loads(original) if original is not None else {}
+        peers = overlay.get("peers", {}) if isinstance(overlay, dict) else {}
+        for peer in config.ANSWER_ONLY_PEERS:
+            spec = peers.get(peer) if isinstance(peers, dict) else None
+            if isinstance(spec, dict) and spec.get("enabled") is True:
+                spec["enabled"] = False
+                originals[active_path] = original
+        if active_path in originals:
+            updates[active_path] = settings_bytes(overlay)
+    except (OSError, ValueError):
+        conflicts.append("The bridge settings could not be read, so ask Claude or Codex to check them.")
+        return
+
+    notes_path = os.path.join(os.path.dirname(default_answers_path(home)), GUIDED_NOTES)
+    try:
+        notes = read_notes(notes_path)
+        if not notes.get("answer_peers") or not _same_directory(notes.get("folder", ""), root):
+            return
+        if active_path in updates:
+            before = hashlib.sha256(original).hexdigest()
+            if before in notes.get("settings", []):
+                notes["settings"] = [hashlib.sha256(updates[active_path]).hexdigest()]
+        notes.pop("answer_peers")
+        content = settings_bytes({**notes, "checksum": notes_checksum(notes)})
+        note_paths = (notes_path, notes_path + ".copy")
+        originals.update({path: _bytes(path) for path in note_paths})
+        updates.update(dict.fromkeys(note_paths, content))
+    except (OSError, ValueError):
+        pass
 
 
 def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
@@ -1495,6 +1553,7 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
             if answers["targets"]["claude_desktop"]:
                 remove_json(paths["desktop_json"], "agent-bridge-orchestration", orchestration_for_claude)
     if not delegation_only:
+        _remove_answer_peers(home, root, paths["operator_settings"], updates, originals, conflicts)
         for key in ("agents", "claude_md"):
             content = _remove_managed_text(paths[key], "instructions", f"Read {paths['shared']} before bridge work.\n")
             if content is None and BEGIN.format(name="instructions") in _read_text(paths[key]):
@@ -1548,7 +1607,13 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
     if apply_changes:
         lock = os.path.join(home, ".agent-bridge", "onboarding", "install.lock")
         with store.file_lock(lock):
-            _commit_updates(updates, originals, shared_paths=_host_owned_paths(paths))
+            def read(path: str) -> bytes | None:
+                if path == paths["operator_settings"]:
+                    environ = os.environ if _same_directory(home, os.path.expanduser("~")) else {}
+                    operator_settings.usable_document(home, environ)
+                return _bytes(path)
+
+            _commit_updates(updates, originals, shared_paths=_host_owned_paths(paths), read=read)
             if remove_launch_agent and _bytes(paths["launch_agent"]) == plist_original:
                 try:
                     os.unlink(paths["launch_agent"])

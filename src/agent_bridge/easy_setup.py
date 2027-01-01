@@ -23,10 +23,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from xml.parsers.expat import ExpatError
 
-from . import (config, drift, onboard, operator_settings, packaged, packaged_setup, preflight, python_runtime,
+from . import (answer_peer_check, config, drift, onboard, operator_settings, packaged, packaged_setup, preflight, python_runtime,
                qualification, restart_worker, runner, setup_cmd, store)
+from .backends import grok_backend, hermes_backend
 from .capacity_router import StageRouter
-from .errors import BrokerError
+from .errors import BrokerError, ErrorCategory
 from .execution import claude_config, verify_policy
 from .onboard import together
 from .orchestration import config as orchestration_config, delegation, delegation_verify, gate
@@ -292,6 +293,104 @@ def wants_gemini(record: dict[str, Any], ask: Callable[[str], str]) -> bool | No
     last = saved.get("gemini")
     return yes("Do you also want to use Google's Gemini?", ask,
                last["enabled"] if last else not saved and bool(installed("gemini")))
+
+
+def answer_peer_offers(active: config.Config, last: dict[str, bool], ask: Callable[[str], str]):
+    """Only offer installed programs. Keep the last answer even if a check fails."""
+    paths, route = {}, None
+    last = dict(last)
+    for peer in config.ANSWER_ONLY_PEERS:
+        path = preflight.discover_executable(peer)
+        if not path:
+            continue
+        if peer == "hermes":
+            try:
+                route = answer_peer_check.hermes_route(active, path)
+            except (BrokerError, OSError, ValueError):
+                print("Hermes is off because the bridge could not tell which service it uses, so run hermes model.")
+                paths[peer] = None
+                continue
+            intro = f"Hermes is set to {route[2]}."
+        else:
+            intro = ("Grok is being tested. It uses your own plan. "
+                     "We don't know what Grok does when your plan runs out.")
+        selected = last[peer] = yes(f"{intro} Do you want to ask {peer.capitalize()} questions?",
+                                    ask, last.get(peer) is True)
+        paths[peer] = os.path.abspath(path) if selected else None
+    return paths, route, last
+
+
+def allow_hermes_client(cfg: config.Config, executable: str, route, home: str, ask: Callable[[str], str]):
+    service, _, display = route
+    choice = {"allow": True, **service}
+    if not yes(f"May Hermes send client questions to {display}?", ask,
+               operator_settings.peer_client_choice("hermes", home) == choice):
+        return None
+    try:
+        with answer_peer_check.hermes_settings(cfg, executable) as command:
+            current, model, _ = hermes_backend._route(command)
+            if current != service:
+                raise BrokerError(ErrorCategory.HERMES_SERVICE_CHANGED)
+            try:
+                hermes_backend._require_same_helpers(command, service)
+            except BrokerError as exc:
+                if exc.category is not ErrorCategory.HERMES_HELPER_SERVICE:
+                    raise
+                if not yes("Setup can point the models Hermes uses to name and shorten chats at the same service. "
+                           "Make that change?", ask, False):
+                    return None
+                for task in ("title_generation", "compression"):
+                    for field, value in (("model", model), ("base_url", service["address"] or ""),
+                                         ("provider", service["provider"])):
+                        result = command("config", "set", f"auxiliary.{task}.{field}", value)
+                        if result.category is not ErrorCategory.OK:
+                            raise BrokerError(result.category)
+                hermes_backend._require_same_helpers(command, service)
+    except (BrokerError, OSError, ValueError):
+        print("Client questions for Hermes are off because setup could not confirm its settings, so check them in Hermes.")
+        return None
+    return choice
+
+
+def finish_answer_peers(candidate: config.Config, specs: dict[str, Any], paths: dict[str, str | None],
+                        route, clients: bool, home: str, ask: Callable[[str], str]):
+    choices, tested = {}, {}
+    for peer in config.ANSWER_ONLY_PEERS:
+        path = paths.get(peer)
+        if not path:
+            if peer in specs or peer in paths:
+                specs.setdefault(peer, {})["enabled"] = False
+            continue
+        spec = specs.setdefault(peer, {})
+        needs_check = spec.get("enabled") is not True or spec.get("executable") != path
+        spec.update(enabled=True, executable=path, follow_updates=True)
+        cfg = config.Config(config.merge(candidate.raw, {"peers": {peer: spec}}), candidate.path)
+        category = ErrorCategory.OK
+        if needs_check:
+            print(f"Asking {peer.capitalize()} a test question. The first answer can take a few minutes.")
+            category, identity = answer_peer_check.ask(peer, cfg, expected_service=route[0] if peer == "hermes" else None)
+            if identity is not None:
+                tested[peer] = identity
+        elif peer == "grok":
+            try:
+                grok_backend.require_plan(cfg, path)
+            except BrokerError as exc:
+                category = exc.category
+            except OSError:
+                category = ErrorCategory.PEER_SPAWN_FAILURE
+        if category is not ErrorCategory.OK:
+            reason = answer_peer_check.problem(peer, category)
+            print(f"{peer.capitalize()} is off because {reason}.")
+            spec["enabled"] = False
+        elif clients:
+            if peer == "hermes":
+                choice = allow_hermes_client(cfg, path, route, home, ask)
+                if choice:
+                    choices[peer] = choice
+            elif yes("May Grok send client questions to xAI?", ask,
+                     operator_settings.peer_client_choice(peer, home) is True):
+                choices[peer] = True
+    return choices, tested
 
 
 def wants_background(record: dict[str, Any], ask: Callable[[str], str]) -> bool:
@@ -567,7 +666,9 @@ def client_data_answer(home: str, answers: dict[str, Any], before: bytes | None)
     if new - routes:
         keep_private(os.path.dirname(setting.path))
     # Where the file doesn't decide, an older setup's own setting still counts, so a no is written there too.
-    if routes - new or "peer" not in new and setting.source != operator_settings.SOURCE_OPERATOR:
+    stale_choices = "peer" not in new and any(
+        operator_settings.peer_client_choice(peer, home) is not None for peer in config.ANSWER_ONLY_PEERS)
+    if routes - new or "peer" not in new and (setting.source != operator_settings.SOURCE_OPERATOR or stale_choices):
         with store.file_lock(os.path.join(home, ".agent-bridge", "onboarding", "install.lock")):
             if client_file(home) != before:
                 raise Stop(CLIENT_DATA_CHANGED)
@@ -764,6 +865,12 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     source = config.local_config_path(moved)
     active = config.load(source) if source_before is not None else config.load()
     saved_settings = store.read_json(source) if source_before is not None else None
+    answer_paths, hermes_route, last_answers = answer_peer_offers(active, record.get("answer_peers", {}), ask)
+    if last_answers != record.get("answer_peers", {}):
+        record = {**record, "answer_peers": last_answers}
+        save_record(home, record)
+    answer_specs = {peer: active.raw["peers"].pop(peer)
+                    for peer in config.ANSWER_ONLY_PEERS if peer in active.raw["peers"]}
     saved_hashes = record.get("settings") or []
     was_building = bool(saved_hashes and record["answers"].get("automatic_delegation", {}).get("enabled"))
     if len(saved_hashes) > 1 and source_before != saved_hashes[-1]:
@@ -845,9 +952,15 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         active = earlier_active
         background_claude(active, home, False, was_building)
         sign_in(("claude",), codex_home, ask, run, active)
-    planned = onboard.settings_bytes(setup_cmd.candidate_overlay(
-        config.load_effective(candidate_path), preserve=saved_settings))
+    if client_file(home) != client_saved:
+        raise Stop(CLIENT_DATA_CHANGED)
+    candidate = config.load_effective(candidate_path)
+    answer_choices, answer_tested = finish_answer_peers(candidate, answer_specs, answer_paths, hermes_route,
+                                                        "peer" in answers["client_derived_routes"], home, ask)
+    planned = onboard.settings_bytes(onboard.activation_overlay(candidate, saved_settings, answer_specs))
     notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
+    if last_answers:
+        notes["answer_peers"] = last_answers
     for key in ("manual_answers_sha256", "daily_check_offered"):
         if key in record:
             notes[key] = record[key]
@@ -867,6 +980,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
             background = onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home,
                                        accept_short=True, earlier=earlier, delegation_results=building_results,
                                        operator_settings_before=client_saved, preserve_settings=saved_settings,
+                                       answer_peers=answer_specs, answer_peer_choices=answer_choices,
                                        keep_disabled_background_entries=sys.platform == "darwin" and not building)
     except Exception:
         if settings_now() == before:  # Else it could not all be undone, and running this again finishes it.
@@ -877,12 +991,16 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         raise
     final_notes = {**notes, "settings": [settings_now()]}
     save_record(home, final_notes)
+    if answer_specs:
+        drift.record_answer_peer_setup(home, answer_specs, answer_tested)
     python_runtime.record(home=home)
     # The last look, so Done is never said over a different answer, however late it was changed. The answer
     # must be in the file itself: without it, an older setup's own setting counts again.
     setting = operator_settings.resolve(home)
     if (setting.fail_closed or setting.source != operator_settings.SOURCE_OPERATOR
-            or setting.routes != frozenset(answers["client_derived_routes"])):
+            or setting.routes != frozenset(answers["client_derived_routes"])
+            or any(operator_settings.peer_client_choice(peer, home) != answer_choices.get(peer)
+                   for peer in config.ANSWER_ONLY_PEERS)):
         raise Stop(CLIENT_DATA_CHANGED)
     if building:
         hook = (background or {}).get("gate") or {}
@@ -899,6 +1017,9 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     daily_finished = sys.platform not in {"darwin", "win32"} or offer_daily_check(home, ask, final_notes, moved)
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""
+    for peer, spec in answer_specs.items():
+        if spec["enabled"]:
+            also += f'  "Ask {peer.capitalize()} what it thinks of this plan."\n'
     print(f"\nDone. Quit and reopen {apps}, then ask Claude:\n"
           f'  "Ask Codex what it thinks of this plan."\n{also}'
           f"Keep this folder where it is: {config.REPO_ROOT}")

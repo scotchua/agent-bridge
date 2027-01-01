@@ -32,6 +32,8 @@ class AnswerPeerTests(unittest.TestCase):
         for peer in config.ANSWER_ONLY_PEERS:
             profile = self.root / peer
             profile.mkdir()
+            if peer == "grok":
+                (profile / "auth.json").write_text('{"fixture": true}', encoding="utf-8")
             self.profiles[peer] = profile
             self.sandbox.cfg.raw["peers"][peer] = {
                 "enabled": True, "executable": self.sandbox._executable_for(

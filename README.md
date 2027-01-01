@@ -914,3 +914,12 @@ Gemini (via Google Antigravity `agy`) participates in three-way consultation alo
 - **Known limit (agy 1.6.0):** agy keeps `manage_task` (this conversation's own background tasks) declared even under a no-tools agent, and it fails open on a workspace hook that cannot start, times out or prints unparseable output. If the gate fails that way, `manage_task` could run before the stdout check stops the peer. This residual is accepted by the operator; it closes when agy offers fail-closed workspace hooks or a way to remove the tool. Research mode is not available for the Gemini peer.
 - **Canaries:** `canaries/run_canaries.py` supports `--direction claude-to-gemini` and `--direction codex-to-gemini` in addition to `gemini-to-claude`, `gemini-to-codex`, `claude-to-codex`, and `codex-to-claude`.
 
+## Hermes and Grok (optional)
+
+Hermes and Grok only answer questions. Setup offers each one if its program is
+already on your computer. Once it is on, tell Claude or Codex “Ask Hermes what
+it thinks of this plan” or “Ask Grok what it thinks of this plan.” To turn
+either one off, open setup again and answer no.
+
+Hermes uses the service you chose in Hermes. Grok is being tested and uses
+your own plan. We don't know what Grok does when your plan runs out.

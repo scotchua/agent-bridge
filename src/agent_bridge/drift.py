@@ -28,8 +28,10 @@ from typing import Any
 from xml.etree import ElementTree as ET
 
 from . import config as bridge_config
-from . import python_runtime, revision
+from . import answer_peer_check, operator_settings, preflight, python_runtime, revision
 from . import store
+from .backends import grok_backend
+from .errors import BrokerError, ErrorCategory
 from .platform import platform as host_platform
 from .platform.base import windowless_child_flags
 
@@ -1488,6 +1490,124 @@ def _check_gemini(bridge: Any | None, current: dict[str, Any], checked: dict[str
     return result["ok"] is True
 
 
+def _answer_peer_state(home: str) -> str:
+    return os.path.join(paths(home)["root"], "answer-peers.json")
+
+
+def _read_answer_peer_state(path: str) -> dict[str, Any]:
+    state = store.read_json_or_none(path)
+    return ({peer: entry for peer, entry in state.items() if isinstance(entry, dict)}
+            if isinstance(state, dict) else {})
+
+
+def record_answer_peer_setup(home: str, specs: dict[str, Any], tested: dict[str, Any]) -> None:
+    """Start watching the version and service that passed setup."""
+    path = _answer_peer_state(home)
+    try:
+        with store.file_lock(path + ".lock", timeout=1):
+            state = _read_answer_peer_state(path)
+            for peer, spec in specs.items():
+                if peer in tested:
+                    day = state.get(peer, {}).get("day")
+                    state[peer] = {"identity": tested[peer], "day": day, "reason": ErrorCategory.OK.value}
+                elif not spec["enabled"]:
+                    day = state.pop(peer, {}).get("day")
+                    if day:
+                        state[peer] = {"day": day}
+            store.atomic_write_json(path, state)
+    except (OSError, ValueError):
+        pass  # The nightly check can learn the starting version on its first run.
+
+
+def _answer_peer_result(peer: str, category: ErrorCategory, checked: dict[str, Any],
+                        needs: list[str], no_alert: list[str]) -> str:
+    soft = category in (ErrorCategory.PEER_AUTH_FAILURE, ErrorCategory.PEER_PLAN_USED_UP, ErrorCategory.PEER_USAGE_HELD,
+                        ErrorCategory.PEER_TEMPORARILY_LIMITED, ErrorCategory.PEER_TIMEOUT)
+    ok = None if soft else category is ErrorCategory.OK
+    if ok:
+        message = f"{peer.capitalize()} changed and its test question passed."
+    else:
+        prefix = f"{peer.capitalize()} could not pass its check"
+        message = f"{prefix} because {answer_peer_check.problem(peer, category)}."
+    checked[peer] = {"ok": ok, "reason": None if ok else category.value}
+    (needs if ok is False else no_alert).append(message)
+    return message
+
+
+def _check_answer_peers(home: str, bridge: bridge_config.Config | None, checked: dict[str, Any],
+                        needs: list[str], no_alert: list[str]) -> list[str]:
+    if not isinstance(bridge, bridge_config.Config):
+        return []
+    path = _answer_peer_state(home)
+    enabled = [peer for peer in bridge_config.ANSWER_ONLY_PEERS if bridge.peer_enabled(peer)]
+    if not enabled and not os.path.isfile(path):
+        return []
+    changed = []
+    today = time.strftime("%Y-%m-%d")
+    try:
+        with store.file_lock(path + ".lock", timeout=1):
+            previous = _read_answer_peer_state(path)
+            state = {peer: {"day": today} for peer, saved in previous.items()
+                     if peer not in enabled and saved.get("day") == today}
+            for peer in enabled:
+                saved = state[peer] = previous.get(peer, {})
+                try:
+                    info = preflight.check_peer(bridge, peer, enforce_version=False)
+                    version, executable = info["observed_version"], info["executable"]
+                    identity = {"version": version}
+                    service = None
+                    if peer == "hermes":
+                        service, _, _ = answer_peer_check.hermes_route(bridge, executable)
+                        identity["service"] = service
+                        choice = operator_settings.peer_client_choice("hermes", home)
+                        routes = operator_settings.client_derived_routes(
+                            home, legacy=[bridge.raw.get("client_derived_routes", [])])
+                        if ("peer" in routes
+                                and isinstance(choice, dict) and choice.get("allow") is True
+                                and any(key not in choice or choice[key] != value for key, value in service.items())):
+                            message = "Hermes changed services, so client questions are paused until you run setup again."
+                            no_alert.append(message)
+                            if saved.get("paused_service") != service:
+                                _audit(home, peer=peer, message=message)
+                            saved = {**saved, "paused_service": service}
+                    else:
+                        grok_backend.require_plan(bridge, executable)
+                except (BrokerError, OSError, ValueError) as exc:
+                    category = exc.category if isinstance(exc, BrokerError) else ErrorCategory.PEER_SPAWN_FAILURE
+                    message = _answer_peer_result(peer, category, checked, needs, no_alert)
+                    if saved.get("message") != message:
+                        _audit(home, peer=peer, message=message)
+                    state[peer] = {**saved, "message": message}
+                    continue
+
+                state[peer] = saved
+                if identity == saved.get("identity"):
+                    category = ErrorCategory(saved.get("reason", ErrorCategory.OK.value))
+                    if category is not ErrorCategory.OK:
+                        _answer_peer_result(peer, category, checked, needs, no_alert)
+                    continue
+                if saved.get("day") == today:
+                    continue
+
+                changed.append(peer)
+                # Spend the nightly turn before starting the CLI, even if
+                # the check is interrupted or another doctor starts.
+                state[peer] = {**saved, "day": today}
+                store.atomic_write_json(path, {**previous, **state})
+                category, _ = answer_peer_check.ask(peer, bridge, expected_service=service, expected_version=version)
+                message = _answer_peer_result(peer, category, checked, needs, no_alert)
+                state[peer].update(identity=identity, reason=category.value, message=message)
+                try:
+                    _audit(home, peer=peer, message=message)
+                except OSError:
+                    pass
+            if state != previous:
+                store.atomic_write_json(path, state)
+    except (OSError, ValueError):
+        pass
+    return changed
+
+
 def run_cli_check(name: str, entry: dict[str, Any], *, model: str | None = None,
                   default_model: bool = False, claude_config_dir: str | None = None,
                   codex_home: str | None = None, runner: Any = _run) -> dict[str, Any]:
@@ -1679,6 +1799,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     needs.extend(version_needs)
     if "gemini" in to_check and _check_gemini(bridge, current, checked, needs, no_alert):
         passed.add("gemini")
+    answer_peers_changed = _check_answer_peers(home, bridge, checked, needs, no_alert) if selected_live is None else []
     to_check.discard("gemini")
     for name in sorted(to_check):
         if name == "codex" and (checked["codex_models"].get("ok") is False or checked["codex_models"].get("status") == "pending"):
@@ -1739,7 +1860,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     from .rulebook import attach as rulebook_attach
     settings = getattr(bridge, "rulebook", {})
     _, rulebook = rulebook_attach.build(settings if isinstance(settings, dict) else {})
-    return {"ok": not needs, "inventory": current, "consumers": current.get("consumers", []), "changed": changed, "moved": _moved(current, baseline), "requalified": sorted(passed), "needs_you": needs, "no_alert": no_alert, "checks": checked,
+    return {"ok": not needs, "inventory": current, "consumers": current.get("consumers", []), "changed": changed + answer_peers_changed, "moved": _moved(current, baseline), "requalified": sorted(passed), "needs_you": needs, "no_alert": no_alert, "checks": checked,
             "rulebook": {key: rulebook[key] for key in ("rulebook_status", "manifest_version", "scan_result")},
             "launcher_python": launcher_python, "runtime_revisions": runtime,
             "changed_during_checks": sorted(changed_during_checks)}
@@ -2319,6 +2440,7 @@ def scheduled_baseline(config_path: str | None = None, *, home: str | None = Non
     passed: set[str] = set()
     if nightly:
         checks["sign_in"] = _sign_in_checks(current, bridge, needs)
+        _check_answer_peers(home, bridge, checks, needs, no_alert)
         if _check_gemini(bridge, current, checks, needs, no_alert):
             passed, changed = _qualified_passes_still_live(
                 current, {"gemini"}, config_path=config_path, home=home, bridge=bridge,

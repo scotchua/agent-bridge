@@ -75,6 +75,7 @@ class Computer:
         self.version, self.installs, self.check_passes, self.durable = "1.0", True, True, True
         self.plan_works = True
         self.ran, self.asked = [], []
+        self.answer_programs, self.answer_replies, self.answer_asked = {}, {}, []
         # The Gemini question is answered and recorded apart, so other replies keep their order.
         self.gemini_reply, self.gemini_asked = "", []
         self.background_reply, self.background_asked = "", []
@@ -89,6 +90,7 @@ class Computer:
                                                           executable=sys.executable)),
             mock.patch.object(setup_cmd, "find_all",
                               side_effect=lambda peer: ["/programs/" + peer] if peer in self.programs else []),
+            mock.patch.object(preflight, "discover_executable", side_effect=self.answer_programs.get),
             mock.patch.object(setup_cmd, "is_durable", side_effect=lambda path: self.durable),
             mock.patch.object(setup_cmd, "version_of", side_effect=lambda path: self.version),
             mock.patch.object(setup_cmd, "claude_signed_in", side_effect=lambda *_: "claude" in self.signed),
@@ -130,8 +132,13 @@ class Computer:
         self.gemini_asked.clear()
         self.background_asked.clear()
         self.daily_asked.clear()
+        self.answer_asked.clear()
 
         def ask(question):
+            for start, reply in self.answer_replies.items():
+                if question.startswith(start):
+                    self.answer_asked.append(question)
+                    return reply
             if question.startswith(QUESTION):
                 self.gemini_asked.append(question)
                 return self.gemini_reply

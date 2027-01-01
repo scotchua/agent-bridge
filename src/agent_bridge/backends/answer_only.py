@@ -43,7 +43,11 @@ def failure_category(result):
     if result.returncode == 0:
         return ErrorCategory.OK
 
-    text = (result.stdout + b"\n" + result.stderr).decode("utf-8", "replace").lower()
+    return diagnostic_category((result.stdout + b"\n" + result.stderr).decode("utf-8", "replace"))
+
+
+def diagnostic_category(text):
+    text = text.lower()
     if any(marker in text for marker in ("unrecognized argument", "unexpected argument",
                                          "unknown option", "unknown flag", "unknown argument", "invalid choice")):
         return ErrorCategory.PEER_CLI_UNSUPPORTED
