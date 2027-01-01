@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -203,13 +204,17 @@ class BackgroundTests(unittest.TestCase):
         self.codex_home = Path(pc.home, ".agent-bridge", "codex-home")
         self.claude_login = self.token = self.active = False
         self.load_works = True
+        self.reloading = False
         self.tools = Path("/Library/Developer/CommandLineTools")
         self.failed_directions = set()
         self.events, self.consultation_homes = [], []
         self.paths = onboard._paths(pc.home)
         pc.background_reply = "y"
         easy_setup.sys.platform = "darwin"
+        self.clock = 0.0
         for patch in (
+            mock.patch.object(easy_setup, "time", SimpleNamespace(
+                **{**vars(time), "monotonic": lambda: self.clock, "sleep": self.sleep})),
             mock.patch.object(onboard, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)),
             mock.patch.object(delegation, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)),
             mock.patch.object(delegation, "os", SimpleNamespace(**{**vars(os), "getuid": lambda: 1000})),
@@ -293,8 +298,17 @@ class BackgroundTests(unittest.TestCase):
             self.active = self.load_works
         if args[0] == "bootout":
             self.events.append("stop")
+            self.assertTrue(self.restart_request.is_file() or not self.reloading)  # It takes no more jobs by now.
             self.active = False
         return mock.Mock(returncode=int(args[0] == "print" and not self.active))
+
+    @property
+    def restart_request(self):
+        queue = delegation.paths_for(self.pc.home, config.REPO_ROOT)["execution_queue_root"]
+        return Path(queue, ".execution-restart-request.json")
+
+    def sleep(self, seconds):
+        self.clock += seconds
 
     def assert_not_installed(self):
         self.assertFalse(self.active)
@@ -438,21 +452,30 @@ class BackgroundTests(unittest.TestCase):
         self.pc.go()
         self.pc.background_reply = ""
         real = self.launchctl
-        refused = lambda args: mock.Mock(returncode=5, stderr=b"") if args[0] == "bootout" else real(args)
-        with mock.patch.object(delegation, "_launchctl", side_effect=refused), \
-                mock.patch.object(easy_setup.time, "sleep"):
-            shown = self.pc.go()
-        self.assertIn("Restart this Mac to finish the update.", shown)
-        self.assertIn("Done.", shown)
-        self.assertEqual(self.events.count("start"), 1)
+        for slow_status in (False, True):
+            tried = []
+
+            def refused(args):
+                if args[0] == "bootout":
+                    tried.append(args)
+                    return mock.Mock(returncode=5, stderr=b"")
+                if slow_status and len(tried) == 1:  # The first look after the refusal tells nothing.
+                    tried.append(args)
+                    raise subprocess.TimeoutExpired(["launchctl"], 20)
+                return real(args)
+            with self.subTest(slow_status=slow_status), \
+                    mock.patch.object(delegation, "_launchctl", side_effect=refused):
+                shown = self.pc.go()
+                self.assertIn("Restart this Mac to finish the update.", shown)
+                self.assertIn("Done.", shown)
+                self.assertEqual(self.events.count("start"), 1)
+                self.assertTrue(self.restart_request.is_file())  # The service takes no job, and starts again.
 
     def test_a_slow_command_that_worked_is_not_called_a_failure(self):
-        self.pc.go()
-        self.pc.background_reply = ""
-        for slow in ("bootout", "bootstrap"):
+        for slow in ("first bootstrap", "bootout", "bootstrap"):
             def launchctl(args):
                 result = self.launchctl(args)
-                if args[0] == slow:
+                if args[0] == slow.split()[-1]:
                     raise subprocess.TimeoutExpired(["launchctl"], 20)
                 return result
             self.events.clear()
@@ -460,8 +483,12 @@ class BackgroundTests(unittest.TestCase):
                 shown = self.pc.go()
                 self.assertIn("Done.", shown)
                 self.assertNotIn("Restart this Mac", shown)
-                self.assertEqual([event for event in self.events if event in {"stop", "start"}], ["stop", "start"])
+                self.assertEqual([event for event in self.events if event in {"stop", "start"}],
+                                 ["stop", "start"] if self.reloading else ["start"])
                 self.assertTrue(self.active)
+                self.assertFalse(self.restart_request.exists())
+            self.pc.background_reply = ""
+            self.reloading = True
 
     def test_a_failed_first_check_does_not_stop_setup(self):
         drift.scheduled_baseline.side_effect = TypeError
@@ -477,7 +504,7 @@ class BackgroundTests(unittest.TestCase):
         self.load_works = True
         self.pc.background_reply = ""
         self.assertIn("Done.", self.pc.go())
-        self.assertEqual(self.events, ["questions", "jobs", "start", "start"])
+        self.assertEqual(set(self.events[2:]), {"start"})
 
     def test_repeat_reuses_the_pass(self):
         self.pc.go()

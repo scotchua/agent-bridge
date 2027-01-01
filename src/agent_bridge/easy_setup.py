@@ -349,40 +349,48 @@ def background_claude(active: config.Config, home: str, building: bool, was_buil
         spec.pop("extra_env", None)
 
 
-def start_background(home: str) -> dict[str, Any]:
-    """Start the service, or load it again: a running one keeps the version and the Python it started with."""
+def start_background(home: str) -> bool:
+    """Start the service, or load it again: a running one keeps the version and the Python it started with.
+
+    launchd's own state decides each step. Its commands can time out and still have worked.
+    """
     plist = delegation.launch_agent_path(home)
-    started = delegation.activate_launch_agent(plist, apply=True)
-    if started.get("status") != "already_active":
-        return started
-    queue = delegation.paths_for(home, config.REPO_ROOT)["execution_queue_root"]
-    try:
-        with store.file_lock(os.path.join(queue, ".execution-restart.lock"), timeout=10):  # No job starts meanwhile.
-            idle = restart_worker._running_jobs(queue) == 0
-            if idle:
-                delegation.deactivate_launch_agent(plist, apply=True)
-    except OSError:
-        idle = False
-    if not idle:
-        print("\nA background job may still be running, so the background service wasn't updated. "
-              "Run setup again when that job has finished.")
-        return started
-    # What launchd has loaded decides, since a slow command can time out and still have worked.
-    for _ in range(50):  # The service can take a few seconds to close.
-        if delegation.launch_agent_status(home).get("status") != "active":
-            break
-        time.sleep(0.2)
-    else:
-        print("\nThe background service couldn't be updated. Restart this Mac to finish the update.")
-        return started
-    deadline = time.monotonic() + 10
-    while True:
-        started = delegation.activate_launch_agent(plist, apply=True)
-        if delegation.launch_agent_status(home).get("status") == "active":
-            return {"status": "activated"}
-        if time.monotonic() >= deadline:
-            return started
-        time.sleep(0.2)
+
+    def becomes(*wanted: str, start: bool = False) -> str:
+        deadline = time.monotonic() + 10
+        while True:
+            if start:
+                delegation.activate_launch_agent(plist, apply=True)
+            status = str(delegation.launch_agent_status(home).get("status"))
+            if status in wanted or time.monotonic() >= deadline:
+                return status
+            time.sleep(0.2)
+
+    status = becomes("active", "inactive")
+    if status == "active":
+        queue = Path(delegation.paths_for(home, config.REPO_ROOT)["execution_queue_root"])
+        # After this request the service takes no more jobs, so a slow unload can't cut one off. A service
+        # that can't be unloaded acts on it too: it closes, and launchd starts it again with the new version.
+        request = queue / ".execution-restart-request.json"
+        try:
+            with store.file_lock(str(queue / ".execution-restart.lock"), timeout=10):
+                idle = restart_worker._running_jobs(str(queue)) == 0
+                if idle:
+                    store.atomic_write_json(str(request), {"restart": True})
+        except OSError:
+            idle = False
+        if not idle:
+            print("\nA background job may still be running, so the background service wasn't updated. "
+                  "Run setup again when that job has finished.")
+            return True
+        delegation.deactivate_launch_agent(plist, apply=True)
+        status = becomes("inactive")
+        if status != "inactive":
+            print("\nThe background service may still be the earlier version. Restart this Mac to finish the update.")
+            return True
+        with contextlib.suppress(OSError):  # If it stays, the new service only starts once more.
+            request.unlink(missing_ok=True)
+    return status == "inactive" and becomes("active", start=True) == "active"
 
 
 def stop_background(home: str, answers: dict[str, Any]) -> None:
@@ -893,9 +901,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
             StageRouter(orchestration_config.load(settings).capacity_db)
         with contextlib.suppress(Exception):
             drift.scheduled_baseline(settings, home=home)
-        started = start_background(home)
-        if (started.get("status") not in {"already_active", "activated"}
-                or delegation.launch_agent_status(home).get("status") != "active"):
+        if not start_background(home):
             raise Stop("The background service couldn't start, so run setup again to retry.")
     daily_finished = sys.platform != "darwin" or offer_daily_check(home, ask, final_notes, moved)
     apps = together([peer.title() for peer in peers])

@@ -1853,9 +1853,10 @@ class IsolatedDriftTests(unittest.TestCase):
         self.assertEqual(len(report["attention"]), 3)
 
     def test_losing_the_codex_hooks_trust_is_noticed(self) -> None:
-        def seen(trust: str) -> dict:
+        def seen(trust: str, definition: str = "one", trusted: str | None = "a") -> dict:
             found = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
-            found["hooks"]["codex"]["trust"] = trust
+            found["hooks"]["codex"].update(trust=trust, definition=definition,
+                                           trusted_hash=trusted if trust == "recorded" else None)
             return found
 
         def nightly(current: dict) -> list:
@@ -1883,6 +1884,10 @@ class IsolatedDriftTests(unittest.TestCase):
                 self.assertEqual(len(nightly(seen("needs_review"))), 1)
                 needs = " ".join(drift.store.read_json(drift.paths(str(self.home))["attention"])["needs_you"])
                 self.assertIn("not trusted", needs)
+        # Codex keeps its earlier approval when the hook changes, but asks for a new one.
+        for definition, trusted, notices in (("one", "a", 0), ("two", "a", 1), ("two", "b", 0), ("three", "b", 1)):
+            Path(drift.paths(str(self.home))["alerts"]).unlink(missing_ok=True)  # Else one notice a day.
+            self.assertEqual(len(nightly(seen("recorded", definition, trusted))), notices, (definition, trusted))
 
     def test_scheduled_baseline_uses_only_free_checks(self) -> None:
         current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
