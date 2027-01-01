@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 
+from ..config import ANSWER_ONLY_PEERS
 from ..registry import TERMINAL_STATUSES
 from .dispatch import reply_text
 
@@ -39,7 +40,7 @@ class PeerRounds:
 
     def prepare(self, caller, args):
         required = {'request_id', 'targets', 'question', 'source_classification'}
-        if caller not in self.participants or not isinstance(args, dict) or not required <= args.keys() or args.keys() - required - {'context'}:
+        if caller not in self.participants or caller in ANSWER_ONLY_PEERS or not isinstance(args, dict) or not required <= args.keys() or args.keys() - required - {'context'}:
             raise ValueError('Invalid round')
         targets = args['targets']
         max_targets = max(0, len(self.participants) - 1)
@@ -181,7 +182,8 @@ class PeerRounds:
                 return {'status': 'failed', 'error': 'Peer disconnected or verification required; no call made'}
             if not active(): return {'status': 'failed', 'error': 'Stopped before dispatch'}
             result = getattr(adapter, 'start_selected', adapter.start)(prompt, classification)
-            if not result.get('ok'): raise ValueError('Peer refused request')
+            if not result.get('ok'):
+                return {'status': 'failed', 'error': result.get('error_hint', 'Peer refused request')}
             job = result['job_id']
             deadline = time.monotonic() + adapter.timeout
             while active():
@@ -189,8 +191,9 @@ class PeerRounds:
                 if not poll.get('ok'): raise ValueError('Polling failed')
                 if poll.get('status') in TERMINAL_STATUSES:
                     answer = adapter.read(job)
-                    if not answer.get('ok'): raise ValueError('Peer failed')
-                    value = reply_text(answer['peer_response'])
+                    if not answer.get('ok'):
+                        return {'status': 'failed', 'error': answer.get('error_hint', 'Peer failed')}
+                    value = reply_text(answer['peer_response'], service=answer.get('peer_service'))
                     if not value.strip() or len(value) > 100000: raise ValueError('Invalid reply')
                     return {'status': 'completed', 'text': value, 'untrusted': True}
                 if time.monotonic() >= deadline: break

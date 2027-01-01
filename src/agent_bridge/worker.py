@@ -28,12 +28,13 @@ from typing import Any
 
 from . import broker, envelope, preflight, provenance, receipts, registry, runner, schema_validate, send_binding, store
 from .rulebook import attach as rulebook_attach
-from .backends import claude_backend, codex_backend, gemini_backend
+from .backends import claude_backend, codex_backend, gemini_backend, grok_backend, hermes_backend
 from .backends.base import PeerOutcome, argv_shape
-from .config import Config, load as load_config
+from .config import ANSWER_ONLY_PEERS, Config, load as load_config
 from .errors import CORRECTIVE, DETERMINISTIC, TRANSIENT, ErrorCategory, BrokerError
 
 MAX_ATTEMPTS = 2
+ANSWER_BACKENDS = {backend.PEER: backend for backend in (hermes_backend, grok_backend)}
 
 
 def _quarantine(cfg: Config, job_dir: str, attempt: int, outcome: PeerOutcome) -> str:
@@ -231,13 +232,19 @@ def execute(job_dir: str) -> int:
     final: PeerOutcome | None = None
     category = ErrorCategory.INTERNAL_ERROR
     size_details: dict[str, int | str] = {}
-    validated: dict[str, Any] | None = None
+    validated: dict[str, Any] | str | None = None
     violations: list[str] = []
     effective_codex_model = None
     model_source = "configured"
     rulebook_evidence = None
+    answer_only = peer in ANSWER_ONLY_PEERS
+    max_attempts = 1 if answer_only else MAX_ATTEMPTS
 
     try:
+        if answer_only:
+            broker.resolve_peer(caller, peer, cfg=cfg)
+            if not cfg.peer_enabled(peer):
+                raise BrokerError(ErrorCategory.PEER_TURNED_OFF)
         # A model picked for this consultation is checked again here, because
         # the job may have waited. The configured model's retirement and
         # activation records do not apply to it.
@@ -267,6 +274,7 @@ def execute(job_dir: str) -> int:
                     consultation_hold.mark(cfg, job_id, peer, model=True, caller=caller)
                 consultation_hold.schedule_waiter(cfg, job_id, peer, model=True, caller=caller)
                 return 0
+        broker.require_usage_available(cfg, peer)
         schema, schema_sha = cfg.load_schema()
         peer_info = preflight.check_peer(cfg, peer, deadline=deadline)
         workspace = store.secure_mkdir(cfg.workspace(peer, conversation_id))
@@ -320,7 +328,7 @@ def execute(job_dir: str) -> int:
                         ("start_model" not in conversation or conversation["start_model"] != effective_codex_model)):
                     raise BrokerError(ErrorCategory.MODEL_RETIRED_START_NEW)
 
-        prompt_text = (
+        prompt_text = request["prompt"] if answer_only else (
             envelope.build_continuation(request["prompt"], cfg.contract_version)
             if resume
             else envelope.build_initial(request["prompt"], schema, cfg.contract_version)
@@ -334,7 +342,7 @@ def execute(job_dir: str) -> int:
             time.monotonic() - stage_started, 3)})
         stage_started = time.monotonic()
 
-        for attempt in range(len(attempts_log) + 1, MAX_ATTEMPTS + 1):
+        for attempt in range(len(attempts_log) + 1, max_attempts + 1):
             if time.monotonic() >= deadline:
                 category = ErrorCategory.PEER_TIMEOUT
                 break
@@ -369,6 +377,25 @@ def execute(job_dir: str) -> int:
                     or _conversation_refuses_research(cfg, conversation_id)):
                 category = ErrorCategory.SOURCE_CLASSIFICATION_REFUSED
                 break
+            if answer_only:
+                # A resumed session may already contain client work even when
+                # the current question is public.
+                client_content = (broker._client_derived(request)
+                                  or (resume and registry.research_refused(conversation)))
+                if client_content:
+                    if "peer" not in cfg.client_derived_routes:
+                        raise BrokerError(ErrorCategory.SOURCE_CLASSIFICATION_REFUSED)
+                    broker.require_client_choice(peer)
+                peer_workspace = store.secure_mkdir(os.path.join(attempt_dir, "workspace"))
+                preflight.assert_workspace_empty(peer_workspace)
+                route = None
+                if peer == hermes_backend.PEER:
+                    route = hermes_backend.check_service(
+                        cfg, executable=peer_info["executable"],
+                        session_id=peer_session_id if resume else None, workspace=peer_workspace,
+                        attempt_dir=attempt_dir, deadline=deadline, client_content=client_content,
+                        previous_service=conversation.get("hermes_service"),
+                    )
             try:
                 # U3: bind this attempt's exact bytes and release them just
                 # before the backend starts. Client-derived only.
@@ -384,13 +411,21 @@ def execute(job_dir: str) -> int:
             except send_binding.SendRefused:
                 category = ErrorCategory.SOURCE_CLASSIFICATION_REFUSED
                 break
-            outcome = _run_peer(
-                cfg, peer, prompt=send_prompt, schema=schema, schema_file=schema_file,
-                peer_session_id=peer_session_id, resume=resume,
-                workspace=workspace, attempt_dir=attempt_dir,
-                deadline=deadline, research=research, caller=caller,
-                **({"model_override": effective_codex_model} if peer == "codex" and model_source == "activated" else {}),
-            )
+            if answer_only:
+                outcome = ANSWER_BACKENDS[peer].run_consultation(
+                    cfg, executable=peer_info["executable"],
+                    prompt=send_prompt, session_id=peer_session_id if resume else None,
+                    workspace=peer_workspace, attempt_dir=attempt_dir, deadline=deadline,
+                    client_content=client_content, route=route,
+                )
+            else:
+                outcome = _run_peer(
+                    cfg, peer, prompt=send_prompt, schema=schema, schema_file=schema_file,
+                    peer_session_id=peer_session_id, resume=resume,
+                    workspace=workspace, attempt_dir=attempt_dir,
+                    deadline=deadline, research=research, caller=caller,
+                    **({"model_override": effective_codex_model} if peer == "codex" and model_source == "activated" else {}),
+                )
             stages.extend({**stage, "attempt": attempt} for stage in outcome.elapsed_stages)
             validation_started = time.monotonic()
             final = outcome
@@ -457,9 +492,14 @@ def execute(job_dir: str) -> int:
                     except (OSError, ValueError, TypeError, TimeoutError):
                         pass
 
-            if category is ErrorCategory.OK and not isinstance(outcome.payload, dict):
+            if category is ErrorCategory.OK and answer_only:
+                if isinstance(outcome.payload, str) and outcome.payload.strip():
+                    validated = outcome.payload
+                else:
+                    category = ErrorCategory.PEER_BLANK_ANSWER
+            if category is ErrorCategory.OK and not answer_only and not isinstance(outcome.payload, dict):
                 category = ErrorCategory.PEER_OUTPUT_MALFORMED
-            if category is ErrorCategory.OK:
+            if category is ErrorCategory.OK and not answer_only:
                 # Version first: a peer answering a different contract version
                 # will not be fixed by a corrective retry, so it must not spend
                 # one. Only then is the payload validated against the schema.
@@ -498,7 +538,9 @@ def execute(job_dir: str) -> int:
             if validated is not None:
                 category = ErrorCategory.OK
                 break
-            if attempt >= MAX_ATTEMPTS:
+            if answer_only:
+                break
+            if attempt >= max_attempts:
                 # Keep the substantive category. "Retry budget exhausted" tells
                 # the caller nothing actionable and, worse, its hint does not
                 # mention the quarantine that actually happened.
@@ -540,7 +582,7 @@ def execute(job_dir: str) -> int:
             _quarantine(cfg, job_dir, len(attempts_log), final)
 
     except BrokerError as exc:
-        if exc.category is ErrorCategory.PREFLIGHT_VERSION_MISMATCH:
+        if not answer_only and exc.category is ErrorCategory.PREFLIGHT_VERSION_MISMATCH:
             from . import consultation_hold
             if consultation_hold.allowed(cfg):
                 with registry.admission_gate(cfg):
@@ -644,6 +686,9 @@ def execute(job_dir: str) -> int:
         "budget_seconds": cfg.request_timeout(peer),
         "implementation": impl,
     }
+    service = final.notes.get("peer_service") if final else None
+    if service:
+        record["peer_service"] = service
     if published.get("redaction_handoff"):
         record["redaction_handoff"] = published["redaction_handoff"]
     if rulebook_evidence is not None:
@@ -661,6 +706,7 @@ def execute(job_dir: str) -> int:
             "peer_identity": f"{peer} ({record['peer_observed_version']})",
             "conversation_id": conversation_id,
             "response": validated,
+            **({"peer_service": service} if service else {}),
         })
     # One locked pass: increment the turn counter, persist the peer session id,
     # and clear this job's claim on the conversation. The increment happens
@@ -675,6 +721,8 @@ def execute(job_dir: str) -> int:
         if peer_session_id_final and ownership_verified:
             changes["peer_session_id"] = peer_session_id_final
             changes["increment_turns"] = True
+            if final and final.notes.get("hermes_service"):
+                changes["hermes_service"] = final.notes["hermes_service"]
             if peer == "codex" and not request["resume"]:
                 changes["start_model"] = effective_codex_model
             if request.get("model_choice"):
@@ -700,7 +748,7 @@ def execute(job_dir: str) -> int:
     store.append_ledger(cfg.ledger_path, record)
     if commit_succeeded:
         retired = registry.retire_attempt_markers(cfg, job_id)
-        if retired:
+        if retired and not answer_only:
             runner.pause_after_marker_transition(cfg.peer_extra_env(peer), "committed")
     # Existing MCP processes cache their error enum. Keep a category they
     # understand on disk; newer readers promote only this closed diagnostic.

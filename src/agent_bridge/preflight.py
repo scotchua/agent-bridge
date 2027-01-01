@@ -13,12 +13,13 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import tomllib
 from typing import Any
 
 from . import store
-from .config import Config
+from .config import ANSWER_ONLY_PEERS, Config
 from .errors import BrokerError, ErrorCategory
 
 def _now() -> str:
@@ -86,13 +87,16 @@ def observed_version(
     timeout: int = 20,
     extra_env: dict[str, str] | None = None,
     deadline: float | None = None,
+    *, child_env: dict[str, str] | None = None, cwd: str | None = None,
 ) -> str:
     try:
         from . import runner
-        if deadline is not None:
+        env = child_env if child_env is not None else runner.env_with_script_runtime(
+            executable, runner.scrubbed_env(extra_env))
+        if deadline is not None or child_env is not None:
             proc = runner.run(
-                [executable, *version_argv], cwd=os.path.dirname(executable),
-                env=runner.env_with_script_runtime(executable, runner.scrubbed_env(extra_env)), stdin_data="",
+                [executable, *version_argv], cwd=cwd or os.path.dirname(executable),
+                env=env, stdin_data="",
                 timeout=timeout, deadline=deadline, grace=0.1,
                 stdout_cap=10000, stderr_cap=10000)
             if proc.timed_out:
@@ -104,7 +108,7 @@ def observed_version(
         proc = subprocess.run(
             [executable, *version_argv],
             capture_output=True, timeout=timeout, check=False, shell=False,
-            env=runner.env_with_script_runtime(executable, runner.scrubbed_env(extra_env)),
+            env=env,
         )
     except FileNotFoundError as exc:
         raise BrokerError(ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING) from exc
@@ -119,7 +123,7 @@ def observed_version(
 
 
 #: What each peer's CLI is called on PATH, when the config does not pin a path.
-DEFAULT_EXECUTABLE_NAMES = {"claude": "claude", "codex": "codex", "gemini": "agy"}
+DEFAULT_EXECUTABLE_NAMES = {"claude": "claude", "codex": "codex", "gemini": "agy", **{p: p for p in ANSWER_ONLY_PEERS}}
 
 
 def discover_executable(peer: str) -> str | None:
@@ -144,12 +148,17 @@ def resolve_executable(cfg: Config | None, peer: str) -> str | None:
             if os.path.isfile(pinned) and os.access(pinned, os.X_OK):
                 return pinned
         return None
+    if cfg is not None and peer in ANSWER_ONLY_PEERS and not cfg.peer_enabled(peer):
+        return None
     pinned = cfg.peer(peer).get("executable") if cfg is not None else None
     if isinstance(pinned, str) and pinned:
         pinned = os.path.expanduser(pinned)
         if os.path.isfile(pinned) and os.access(pinned, os.X_OK):
-            return pinned
-    return discover_executable(peer)
+            return os.path.abspath(pinned) if peer in ANSWER_ONLY_PEERS else pinned
+        if peer in ANSWER_ONLY_PEERS:
+            return None
+    found = discover_executable(peer)
+    return os.path.abspath(found) if found and peer in ANSWER_ONLY_PEERS else found
 
 
 def _require_known_version(cfg: Config, peer: str, executable: str, version: str,
@@ -184,12 +193,19 @@ def check_peer(cfg: Config, peer: str, *, deadline: float | None = None) -> dict
     executable = resolve_executable(cfg, peer) or ""
     if not executable or not os.path.isfile(executable) or not os.access(executable, os.X_OK):
         raise BrokerError(ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING)
-    version = observed_version(
-        executable,
-        list(spec.get("version_argv") or ["--version"]),
-        extra_env=cfg.peer_extra_env(peer),
-        deadline=deadline,
-    )
+    if peer in ANSWER_ONLY_PEERS:
+        from . import runner
+        if os.name == "nt" and executable.lower().endswith((".cmd", ".bat")):
+            if any(char in executable for char in '%!&|^<>"\r\n'):
+                raise BrokerError(ErrorCategory.PEER_CLI_UNSUPPORTED)
+        with tempfile.TemporaryDirectory(prefix="bridge-version-") as cwd:
+            version = observed_version(executable, ["--version"], deadline=deadline, cwd=cwd,
+                                       child_env=runner.answer_peer_env(cfg, peer, executable))
+    else:
+        version = observed_version(
+            executable, list(spec.get("version_argv") or ["--version"]),
+            extra_env=cfg.peer_extra_env(peer), deadline=deadline,
+        )
     allowed = list(spec.get("allowed_versions") or [])
     # Easy setup records the version its live check used, but lets the person's
     # tools update: a new version must never stop the bridge.

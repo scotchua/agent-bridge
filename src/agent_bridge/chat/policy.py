@@ -1,6 +1,6 @@
 """Room policy preserves the bridge's client-data refusal."""
 from pathlib import Path
-from ..config import Config
+from ..config import Config, PEERS
 from .storage import LABELS
 from .windows_security import verify_private_directory
 
@@ -30,8 +30,6 @@ class RoomPolicy:
     def _allowed(self, target: str) -> tuple[str, ...]:
         if self.cfg is None:
             return LABELS
-        if target in ('hermes', 'grok'):
-            return self.cfg.allowed_classifications
         return tuple(self.cfg.peer_allowed_classifications(target))
 
     def effective_classification(self, labels: list[str]) -> str:
@@ -44,13 +42,7 @@ class RoomPolicy:
         return next((label for label in ('internal', 'synthetic') if label in labels), 'public')
 
     def authorize(self, target: str, classification: str) -> None:
-        if self.cfg is not None:
-            if target not in ('hermes', 'grok'):
-                try:
-                    self.cfg.peer(target)
-                except (KeyError, ValueError):
-                    raise ValueError('Unknown peer') from None
-        elif target not in ('claude', 'codex', 'hermes', 'grok'):
+        if target not in PEERS:
             raise ValueError('Unknown peer')
         normalized = 'client_derived' if classification == 'client-derived' else classification
         if (classification not in LABELS

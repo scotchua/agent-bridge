@@ -21,7 +21,7 @@ class StorageMutationTests(unittest.TestCase):
 
     def test_init_rejects_unknown_database_version(self):
         with self.store.db() as db:
-            db.execute('PRAGMA user_version=2')
+            db.execute('PRAGMA user_version=3')
         with self.assertRaisesRegex(ValueError, 'Unsupported chat database version'):
             RoomStore(self.path)
 

@@ -48,20 +48,13 @@ class BuildAppMutationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Client-derived material is not enabled'):
             self.build_offline(self.base / 'client-room', allow_client=True)
 
-    def test_build_app_requires_hermes_file(self):
-        executable = self.base / 'hermes-folder'
-        executable.mkdir()
-        with self.assertRaisesRegex(ValueError, 'Hermes executable must be a file'):
-            self.build_offline(self.base / 'hermes-room', hermes_executable=executable)
-
-    def test_build_app_excludes_unready_hermes_from_participants(self):
-        executable = self.base / 'hermes.exe'
-        executable.write_bytes(b'invented executable')
-        with patch.object(launch.HermesAdapter, 'status', return_value={'state': 'unavailable'}):
-            server, store, dispatcher, _ = self.build_offline(
-                self.base / 'hermes-room', hermes_executable=executable)
-        self.assertIn('hermes', dispatcher.adapters)
-        self.assertNotIn('hermes', store.participants)
+    def test_room_shows_enabled_hermes_even_if_the_cli_is_missing(self):
+        cfg = config.load(config.DEFAULT_CONFIG_PATH)
+        cfg.raw["peers"]["hermes"] = {"enabled": True, "executable": str(self.base / "missing")}
+        with patch.object(launch.config, 'load', return_value=cfg):
+            server, store, dispatcher, _ = self.build_offline(self.base / 'hermes-room')
+        self.assertIn('hermes', store.participants)
+        self.assertEqual(dispatcher.adapters['hermes'].status()['state'], 'not_set_up')
         self.assertNotIn('hermes', server.rounds_token)
 
     def test_build_app_caps_prompt_at_both_limits(self):

@@ -336,6 +336,15 @@ def client_derived_routes(home: str | os.PathLike[str] | None = None,
     return resolve(home, environ, legacy=legacy).routes
 
 
+def peer_client_choice(peer: str) -> Any:
+    """Read the current service-specific client choice from trusted settings."""
+    document, _ = _read_document(settings_path())
+    if document is None or not _supported_version(document.get("version")):
+        return None
+    choices = document.get("peer_client_choices")
+    return choices.get(peer) if isinstance(choices, dict) else None
+
+
 def existing_allow_client_derived(home: str | os.PathLike[str] | None = None,
                                   environ: Mapping[str, str] | None = None) -> Any:
     """The runner's legacy key as found in a trusted file, or None when unset."""

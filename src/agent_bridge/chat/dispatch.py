@@ -5,9 +5,9 @@ import time
 from ..registry import TERMINAL_STATUSES
 
 
-def reply_text(content):
+def reply_text(content, *, service=None):
     if isinstance(content, str):
-        return content
+        return f"Hermes uses {service}.\n\n{content}" if service else content
     if not isinstance(content, dict) or content.get('contract_version') != '2':
         return json.dumps(content, ensure_ascii=False, indent=2)
     parts = [content['summary']]
@@ -68,7 +68,7 @@ class Dispatcher:
                     if not reply.get('ok'):
                         raise ValueError(reply.get('error_hint', 'Agent request failed'))
                     content = reply['peer_response']
-                    text = reply_text(content)
+                    text = reply_text(content, service=reply.get('peer_service'))
                     self.store.finish(job, text, classification, result['conversation_id'])
                     return True
                 if time.monotonic() >= deadline:

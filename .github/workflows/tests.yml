@@ -118,7 +118,7 @@ jobs:
           python3 -m unittest discover -s tests -p "test_peer_rounds.py"
           python3 -m unittest discover -s tests -p "test_peer_http.py"
           python3 -m unittest discover -s tests -p "test_peer_mcp.py"
-          python3 -m unittest discover -s tests -p "test_peer_hermes.py"
+          python3 -m unittest discover -s tests -p "test_answer_peers.py"
 
       - name: Portable onboarding and optional local worker
         run: |

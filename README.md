@@ -37,11 +37,9 @@ their providers through your own accounts.
 An optional experimental **Agent Room** ([peer rounds](docs/PEER-ROUNDS.md))
 adds a local, human-approved place to put a selected question to several
 assistants at once and keep their replies side by side. It reuses the existing
-Claude/Codex bridge and is off unless you start it. Two optional third-party
-providers can join the room if you opt in: **Hermes**, through its installed
-CLI, and **Grok**, through a manually approved local queue that the Grok Bot
-desktop app works ([setup](docs/GROK-ROOM-SETUP.md)). Neither is ever selected
-by default, and replies never trigger another round automatically.
+consultation bridge. The Room can also send questions to Hermes and Grok
+when they are enabled in the bridge settings. A new Room selects Claude and
+Codex, and replies wait for a person to start the next round.
 
 ## Why you might want this
 
@@ -857,11 +855,10 @@ confirmation.
 | `docs/DATA-RETENTION.md` | Local storage, cleanup and provider-history boundaries. |
 | `docs/orchestration-mcp.md` | Manual advanced orchestration, local routing and external execution-worker setup. |
 | `docs/DELEGATION-GATE.md` | Host-enforced delegation-first gate, automatic routing, the audit report, and their stated limits. |
-| `docs/PEER-ROUNDS.md` | Agent Room, human-approved peer rounds, and the optional Hermes provider. |
+| `docs/PEER-ROUNDS.md` | Agent Room and human-approved peer rounds. |
 | `docs/session-messaging-setup.md` | Optional messages that wake a closed Claude Code session: setup, safety check, limits and removal. |
-| `docs/GROK-ROOM-SETUP.md` | The optional Grok Bot local queue and its two-command boundary. |
-| `start_chat.py` / `grok_room.py` | Agent Room launcher; the Grok Bot's queue helper. |
-| `src/agent_bridge/chat/` | Agent Room server, storage, peer rounds and the Hermes and Grok adapters. |
+| `start_chat.py` | Agent Room launcher. |
+| `src/agent_bridge/chat/` | Agent Room server, storage and peer rounds. |
 | `docs/audits/automatic-delegation-2026-09-15.md` | What the automatic component was live-tested against, and what remains unproven. |
 | `docs/AUTHORITY.md` | Standing-authority library and macOS action-only service (staged actions, receipts, grants). Not a production installer; execution refuses until trusted adapters exist. |
 | `src/agent_bridge/authority/` | The standing-authority code described in `docs/AUTHORITY.md`. |

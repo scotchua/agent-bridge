@@ -9,24 +9,22 @@ class PolicyConfig:
         self.client_derived_routes = frozenset(routes)
         self.allowed_classifications = ('public', 'synthetic')
 
-    def peer(self, target):
-        if target not in ('claude', 'codex'):
-            raise ValueError('Unrecognized peer entry')
-        return {}
-
     def peer_allowed_classifications(self, target):
-        return ('public', 'synthetic', 'client_derived')
+        allowed = ('public',) if target in ('hermes', 'grok') else self.allowed_classifications
+        return (*allowed, 'client_derived') if 'peer' in self.client_derived_routes else allowed
 
 
 class AllowedTests(unittest.TestCase):
     def test_unconfigured_policy_uses_all_room_labels(self):
         self.assertEqual(RoomPolicy(False)._allowed('claude'), LABELS)
 
-    def test_global_policy_applies_to_hermes_and_grok(self):
+    def test_per_peer_policy_applies_to_hermes_and_grok(self):
         policy = RoomPolicy(PolicyConfig())
         for target in ('hermes', 'grok'):
             with self.subTest(target=target):
-                self.assertEqual(policy._allowed(target), ('public', 'synthetic'))
+                self.assertEqual(policy._allowed(target), ('public',))
+                with self.assertRaisesRegex(ValueError, 'refuses this classification'):
+                    policy.authorize(target, 'synthetic')
 
 
 class EffectiveClassificationTests(unittest.TestCase):

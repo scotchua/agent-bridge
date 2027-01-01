@@ -20,7 +20,10 @@ from .errors import BrokerError, ErrorCategory
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_CONFIG_PATH = os.path.join(REPO_ROOT, "config", "broker.json")
 SUPPORTED_CONFIG_VERSIONS = ("1",)
-PEERS = ("claude", "codex", "gemini")
+CALLER_PEERS = ("claude", "codex", "gemini")
+ANSWER_ONLY_PEERS = ("hermes", "grok")
+OPTIONAL_PEERS = ("gemini", *ANSWER_ONLY_PEERS)
+PEERS = (*CALLER_PEERS, *ANSWER_ONLY_PEERS)
 DEFAULT_PEER_TIMEOUT_SECONDS = 900
 WORK_KINDS = ("lookup", "production", "visual", "design", "review")
 DIFFICULTIES = ("routine", "hard", "named_risk")
@@ -81,8 +84,9 @@ class Config:
         for peer in ("claude", "codex"):
             if peer not in raw["peers"]:
                 raise ValueError(f"config missing peers.{peer}")
-        if "gemini" in raw["peers"] and not isinstance(raw["peers"]["gemini"], dict):
-            raise ValueError("peers.gemini must be an object")
+        for peer in OPTIONAL_PEERS:
+            if peer in raw["peers"] and not isinstance(raw["peers"][peer], dict):
+                raise ValueError(f"peers.{peer} must be an object")
         # Validate the opt-in at load time. A malformed local overlay must not
         # become permissive merely because a particular process has not yet
         # asked about classifications.
@@ -110,7 +114,7 @@ class Config:
                     or row[0] not in TIERS or row[1] not in self.EFFORT_LEVELS):
                 raise ValueError(f"dispatch_selection.table.{key} requires [tier, effort]")
         candidates = value["candidates"]
-        if not isinstance(candidates, dict) or set(candidates) != set(PEERS):
+        if not isinstance(candidates, dict) or set(candidates) != set(CALLER_PEERS):
             raise ValueError("dispatch_selection.candidates requires claude, codex and gemini")
         for provider, tiers in candidates.items():
             if not isinstance(tiers, dict) or set(tiers) != set(TIERS):
@@ -121,7 +125,7 @@ class Config:
                         or name.lower() in ("auto", "default") for name in names):
                     raise ValueError(f"dispatch_selection.candidates.{provider}.{tier} requires a list of model IDs or families")
         refinements = value.get("profile_candidates", {})
-        if not isinstance(refinements, dict) or set(refinements) - set(PEERS):
+        if not isinstance(refinements, dict) or set(refinements) - set(CALLER_PEERS):
             raise ValueError("dispatch_selection.profile_candidates requires an object keyed by provider")
         for provider, profiles in refinements.items():
             path = f"dispatch_selection.profile_candidates.{provider}"
@@ -362,8 +366,8 @@ class Config:
     def peer(self, name: str) -> dict[str, Any]:
         if name not in PEERS:
             raise ValueError(f"unknown peer {name!r}")
-        if name == "gemini" and "gemini" not in self.raw["peers"]:
-            return dict(_DEFAULT_GEMINI_PEER)
+        if name in OPTIONAL_PEERS and name not in self.raw["peers"]:
+            return dict(_DEFAULT_GEMINI_PEER) if name == "gemini" else {}
         return dict(self.raw["peers"][name])
 
     def peer_enabled(self, peer: str) -> bool:
@@ -373,6 +377,8 @@ class Config:
         spec = self.peer(peer)
         if spec.get("enabled") is False:
             return False
+        if peer in ANSWER_ONLY_PEERS:
+            return spec.get("enabled") is True
         if peer == "gemini":
             exe = spec.get("executable")
             return isinstance(exe, str) and bool(exe.strip())
@@ -384,6 +390,8 @@ class Config:
         A no to Gemini in setup holds here, whatever Gemini's own list of
         connections says. No setting at all is not a no.
         """
+        if caller in ANSWER_ONLY_PEERS:
+            return f"{caller.capitalize()} only answers questions."
         if caller == "gemini" and self.peer("gemini").get("enabled") is False:
             return ("agent-bridge: Gemini is turned off in Agent Bridge on this computer. To turn it on, "
                     "run Agent Bridge's setup again and answer yes to Gemini.")

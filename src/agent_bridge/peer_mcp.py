@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import urllib.request
 
+from .config import ANSWER_ONLY_PEERS
 from .mcp_server import Server
 from .chat.storage import PARTICIPANTS
 from .chat.windows_security import verify_private_directory
@@ -92,8 +93,11 @@ class PeerServer(Server):
         if nested:
             self.tools = {}
             return
+        if caller in ANSWER_ONLY_PEERS:
+            raise ValueError('Unknown caller')
         registered = client.registered_participants() if hasattr(client, 'registered_participants') else getattr(client, 'participants', PARTICIPANTS)
-        if caller not in registered: raise ValueError('Unknown caller')
+        if caller not in registered:
+            raise ValueError('Unknown caller')
         self.client = client
         peer_ids = tuple(registered)
         self.participants = peer_ids

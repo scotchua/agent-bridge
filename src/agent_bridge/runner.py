@@ -454,6 +454,18 @@ def scrubbed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def answer_peer_env(cfg, peer: str, executable: str) -> dict[str, str]:
+    """Only pass the platform environment and the CLI's profile location."""
+    env = scrubbed_env()
+    home_key = f"{peer.upper()}_HOME"
+    location = (cfg.peer(peer).get("extra_env") or {}).get(home_key) or os.environ.get(home_key)
+    if location:
+        env[home_key] = os.path.abspath(os.path.expanduser(location))
+    if peer == "grok":
+        env["GROK_MEMORY"] = "0"
+    return env_with_script_runtime(executable, env)
+
+
 def credential_context(env: dict[str, str]) -> dict[str, str]:
     """Non-secret identity/store selectors only; never tokens or full env."""
     return {k: env[k] for k in ("HOME", "USER", "LOGNAME", "CODEX_HOME",
