@@ -284,6 +284,8 @@ class BackgroundTests(unittest.TestCase):
             self.events.append("start")
             # The service looks for this at once, and would alert without it.
             drift.scheduled_baseline.assert_called_with(self.paths["delegation_config"], home=self.pc.home)
+            settings = json.loads(Path(self.paths["delegation_config"]).read_text())
+            self.assertTrue(Path(settings["capacity_db"]).is_file())
             self.loaded = Path(self.paths["launch_agent"]).read_bytes()
             self.assertTrue(Path(self.pc.local).is_file())
             self.assertTrue(Path(self.paths["delegation_config"]).is_file())
@@ -431,6 +433,35 @@ class BackgroundTests(unittest.TestCase):
             self.assertIn("Run setup again when that job has finished.", shown)
             self.assertIn("Done.", shown)
             self.assertNotIn("stop", self.events)
+
+    def test_a_service_that_cannot_be_unloaded_keeps_running(self):
+        self.pc.go()
+        self.pc.background_reply = ""
+        real = self.launchctl
+        refused = lambda args: mock.Mock(returncode=5, stderr=b"") if args[0] == "bootout" else real(args)
+        with mock.patch.object(delegation, "_launchctl", side_effect=refused), \
+                mock.patch.object(easy_setup.time, "sleep"):
+            shown = self.pc.go()
+        self.assertIn("Restart this Mac to finish the update.", shown)
+        self.assertIn("Done.", shown)
+        self.assertEqual(self.events.count("start"), 1)
+
+    def test_a_slow_command_that_worked_is_not_called_a_failure(self):
+        self.pc.go()
+        self.pc.background_reply = ""
+        for slow in ("bootout", "bootstrap"):
+            def launchctl(args):
+                result = self.launchctl(args)
+                if args[0] == slow:
+                    raise subprocess.TimeoutExpired(["launchctl"], 20)
+                return result
+            self.events.clear()
+            with self.subTest(slow=slow), mock.patch.object(delegation, "_launchctl", side_effect=launchctl):
+                shown = self.pc.go()
+                self.assertIn("Done.", shown)
+                self.assertNotIn("Restart this Mac", shown)
+                self.assertEqual([event for event in self.events if event in {"stop", "start"}], ["stop", "start"])
+                self.assertTrue(self.active)
 
     def test_a_failed_first_check_does_not_stop_setup(self):
         drift.scheduled_baseline.side_effect = TypeError

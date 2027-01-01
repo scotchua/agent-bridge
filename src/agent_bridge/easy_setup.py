@@ -25,10 +25,11 @@ from xml.parsers.expat import ExpatError
 
 from . import (config, drift, onboard, operator_settings, packaged, packaged_setup, preflight, python_runtime,
                qualification, restart_worker, runner, setup_cmd, store)
+from .capacity_router import StageRouter
 from .errors import BrokerError
 from .execution import claude_config, verify_policy
 from .onboard import together
-from .orchestration import delegation, delegation_verify, gate
+from .orchestration import config as orchestration_config, delegation, delegation_verify, gate
 
 NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini"}
 #: Settings like these could make a sign-in use a paid key, or save it where the
@@ -366,12 +367,22 @@ def start_background(home: str) -> dict[str, Any]:
         print("\nA background job may still be running, so the background service wasn't updated. "
               "Run setup again when that job has finished.")
         return started
-    for _ in range(50):
+    # What launchd has loaded decides, since a slow command can time out and still have worked.
+    for _ in range(50):  # The service can take a few seconds to close.
+        if delegation.launch_agent_status(home).get("status") != "active":
+            break
+        time.sleep(0.2)
+    else:
+        print("\nThe background service couldn't be updated. Restart this Mac to finish the update.")
+        return started
+    deadline = time.monotonic() + 10
+    while True:
         started = delegation.activate_launch_agent(plist, apply=True)
-        if started.get("status") == "activated":
+        if delegation.launch_agent_status(home).get("status") == "active":
+            return {"status": "activated"}
+        if time.monotonic() >= deadline:
             return started
         time.sleep(0.2)
-    return {"status": "activation_failed"}
 
 
 def stop_background(home: str, answers: dict[str, Any]) -> None:
@@ -876,8 +887,12 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         hook = (background or {}).get("gate") or {}
         if not hook.get("installed") or hook.get("policy_error"):
             raise Stop("Setup couldn't finish installing the background building hook. Run setup again to retry.")
-        with contextlib.suppress(Exception):  # Without it, the service's first look raises an alert.
-            drift.scheduled_baseline(onboard._paths(home)["delegation_config"], home=home)
+        # Without these two, the service's first look raises an alert.
+        settings = onboard._paths(home)["delegation_config"]
+        with contextlib.suppress(Exception):
+            StageRouter(orchestration_config.load(settings).capacity_db)
+        with contextlib.suppress(Exception):
+            drift.scheduled_baseline(settings, home=home)
         started = start_background(home)
         if (started.get("status") not in {"already_active", "activated"}
                 or delegation.launch_agent_status(home).get("status") != "active"):
