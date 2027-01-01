@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from unittest import mock
 from xml.etree import ElementTree as ET
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from agent_bridge import config, drift, easy_setup, onboard, store
 from agent_bridge.platform import base
 
