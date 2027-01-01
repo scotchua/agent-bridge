@@ -59,6 +59,14 @@ class CodexContinuationTests(unittest.TestCase):
         self.assertEqual(result['round_status'], ['missing', 'complete'])
         self.assertEqual(result['rounds'], 2)
 
+    def test_a_blank_last_message_keeps_the_work(self):
+        result = self.run_mode('blank_once')
+        self.assertEqual(result['round_status'], ['missing', 'complete'])
+        self.assertIn('VERIFICATION.md', Path(result['patch']).read_text())
+        result = self.run_mode('nomessage', max_continuations=1)
+        self.assertEqual(result['stop_reason'], 'max_continuations')
+        self.assertIn('VERIFICATION.md', Path(result['patch']).read_text())
+
     def test_blocked_stops(self):
         result = self.run_mode('blocked')
         self.assertEqual(result['round_status'], ['blocked: needs input'])
