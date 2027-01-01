@@ -510,7 +510,9 @@ class IsolatedDriftTests(unittest.TestCase):
         self.assertIn("gemma_model", drift.changes(current, baseline))
 
     def test_schedule_is_nightly_and_uses_launchctl_wrapper(self) -> None:
-        with mock.patch.object(drift, "_schedule_launchctl") as launcher, mock.patch.object(drift, "discover_config", return_value=str(self.config)):
+        with mock.patch.object(drift.sys, "platform", "darwin"), \
+             mock.patch.object(drift, "_schedule_launchctl") as launcher, \
+             mock.patch.object(drift, "discover_config", return_value=str(self.config)):
             path = drift.install_schedule(home=str(self.home)); data = plistlib.loads(Path(path).read_bytes()); drift.remove_schedule(home=str(self.home))
         self.assertEqual(data["StartCalendarInterval"], {"Hour": 3, "Minute": 30})
         self.assertEqual(data["ProgramArguments"][2:6], ["doctor", "--requalify-only", "--scheduled", "--quiet"])

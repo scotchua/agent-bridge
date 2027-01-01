@@ -8,8 +8,17 @@ return values and error handling expected by the callers.
 from __future__ import annotations
 
 import contextlib
+import os
 import subprocess
+import sys
 from typing import Any, Iterator, NamedTuple, Protocol
+
+
+def windowless_child_flags() -> int:
+    """Keep console children of a Windows GUI Python windowless too."""
+    if sys.platform == "win32" and os.path.basename(sys.executable).lower() == "pythonw.exe":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return 0
 
 
 class StreamReadResult(NamedTuple):

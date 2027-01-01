@@ -98,6 +98,7 @@ class Computer:
             mock.patch.object(setup_cmd, "uses_plan", side_effect=lambda peer, *_: peer not in self.paid),
             mock.patch.object(config, "local_config_path", return_value=self.local),
             mock.patch.object(drift, "_schedule_launchctl"),
+            mock.patch.object(drift, "_windows_read_task", return_value=(None, False)),
             mock.patch.object(drift, "scheduled_baseline"),
         ):
             patch.start()
@@ -624,17 +625,17 @@ class OptionalSetupTests(unittest.TestCase):
     def mac(self):
         pc = Computer(self)
         easy_setup.sys.platform = "darwin"
-        patch = mock.patch.object(onboard, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable))
-        patch.start()
-        self.addCleanup(patch.stop)
+        for module in (onboard, drift):
+            patch = mock.patch.object(module, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable))
+            patch.start()
+            self.addCleanup(patch.stop)
         return pc
 
-    def test_only_a_mac_gets_the_offer(self):
-        for windows in (False, True):
-            pc = Computer(self, windows=windows)
-            pc.go()
-            self.assertEqual(pc.daily_asked, [])
-            drift._schedule_launchctl.assert_not_called()
+    def test_linux_does_not_get_the_offer(self):
+        pc = Computer(self)
+        pc.go()
+        self.assertEqual(pc.daily_asked, [])
+        drift._schedule_launchctl.assert_not_called()
 
     def test_daily_check_defaults_on_then_uses_the_current_choice(self):
         pc = self.mac()
@@ -946,7 +947,10 @@ class OptionalSetupTests(unittest.TestCase):
 class FirstRunTests(unittest.TestCase):
     def test_new_windows_pc_goes_from_nothing_to_on_by_pressing_enter(self):
         pc = Computer(self, programs=(), signed=(), windows=True)
-        shown = pc.go()
+        with mock.patch.object(drift, "sys", mock.Mock(wraps=sys, platform="win32")), \
+             mock.patch.object(drift, "_windows_schedule_user", return_value="S-1-5-21-1-2-3-1000"):
+            shown = pc.go()
+        self.assertEqual(pc.daily_asked, [f"{easy_setup.DAILY_QUESTION} [Y/n] "])
         self.assertEqual(pc.kinds(), ["install", "install", "login", "login", "check"])
         self.assertIn("Done.", shown)
         self.assertNotIn("{", shown)
@@ -955,6 +959,17 @@ class FirstRunTests(unittest.TestCase):
         settings = json.loads(Path(pc.local).read_text())
         self.assertEqual(settings["allowed_source_classifications"], ["internal", "public", "synthetic"])
         self.assertEqual(python_runtime.recorded(pc.home), os.path.abspath(sys.executable))
+
+    def test_windows_still_finishes_when_the_nightly_check_is_refused(self):
+        pc = Computer(self, windows=True)
+        pc.daily_reply = "yes"
+        with mock.patch.object(drift, "sys", mock.Mock(wraps=sys, platform="win32")), \
+             mock.patch.object(drift, "_windows_schedule_user", return_value="S-1-5-21-1-2-3-1000"), \
+             mock.patch.object(drift, "install_schedule", side_effect=PermissionError):
+            shown = pc.go()
+        self.assertIn("Setup couldn't change the nightly check.", shown)
+        self.assertIn("Done.", shown)
+        self.assertEqual(pc.code, 0)
 
     def test_client_work_and_automatic_work_stay_off(self):
         pc = Computer(self)

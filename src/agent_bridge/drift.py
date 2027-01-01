@@ -6,6 +6,8 @@ baseline.  It never starts a provider or a local model.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import math
@@ -23,11 +25,13 @@ import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree as ET
 
 from . import config as bridge_config
 from . import python_runtime, revision
 from . import store
 from .platform import platform as host_platform
+from .platform.base import windowless_child_flags
 
 CACHE_SECONDS = 600.0
 PROBE_FAILURE_CACHE_SECONDS = 30.0
@@ -179,7 +183,8 @@ def _version(path: str | None, runner: Any | None = None) -> str | None:
         else:
             completed = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       timeout=10, check=False, shell=False, env=_probe_env(path))
+                                       timeout=10, check=False, shell=False, env=_probe_env(path),
+                                       creationflags=windowless_child_flags())
     except (OSError, subprocess.SubprocessError):
         return None
     if completed is None or completed.returncode != 0:
@@ -322,7 +327,7 @@ def _codex_native_identity(path: str | None, runner: Any | None = None) -> tuple
         if runner is None:
             result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, timeout=QUICK_CHECK_TIMEOUT,
-                                    check=False, shell=False)
+                                    check=False, shell=False, creationflags=windowless_child_flags())
         else:
             result = runner(argv, cwd=str(executable.parent), text="")
         if result is None or result.returncode != 0:
@@ -831,7 +836,8 @@ def _run_with_cause(argv: list[str], *, cwd: str, text: str, timeout: int = 20,
                     env: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess | None, str | None]:
     try:
         result = subprocess.run(argv, cwd=cwd, input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                timeout=timeout, check=False, shell=False, env=_probe_env(argv[0], env))
+                                timeout=timeout, check=False, shell=False, env=_probe_env(argv[0], env),
+                                creationflags=windowless_child_flags())
     except subprocess.TimeoutExpired:
         return None, "timeout"
     except (OSError, subprocess.SubprocessError):
@@ -2345,6 +2351,245 @@ def schedule_path(home: str | None = None) -> str:
     return os.path.join(_home(home), "Library", "LaunchAgents", SCHEDULE_LABEL + ".plist")
 
 
+def _windows_task_name(sid: str) -> str:
+    return f"\\Agent Bridge Nightly Check ({sid})"
+
+
+def _windows_schedule_user() -> str:
+    from .session_messaging import account
+
+    return account.current()
+
+
+def schedule_location(home: str | None = None) -> str:
+    if sys.platform == "win32":
+        return _windows_task_name(_windows_schedule_user())
+    return schedule_path(home)
+
+
+def _windows_system_dir() -> Path:
+    from .session_messaging.win_sandbox import windows_folder
+
+    return windows_folder() / "System32"
+
+
+def _windows_system_run(program: Path, *args: str, timeout: int = 10) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run([str(_windows_system_dir() / program), *args],
+                              stdin=subprocess.DEVNULL, capture_output=True, shell=False,
+                              timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired as exc:
+        raise OSError(f"{program.name} did not respond.") from exc
+
+
+def _windows_powershell(script: str, *, timeout: int = 10) -> subprocess.CompletedProcess:
+    program = Path("WindowsPowerShell", "v1.0", "powershell.exe")
+    command = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return _windows_system_run(program, "-NoProfile", "-NonInteractive", "-EncodedCommand", command,
+                               timeout=timeout)
+
+
+def _powershell_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _windows_read_task(name: str) -> tuple[bytes | None, bool]:
+    # The scheduler API distinguishes a missing task from access denied without
+    # relying on localized schtasks output. Transfer XML without a console code page.
+    result = _windows_powershell(r"""
+$ErrorActionPreference = 'Stop'
+$service = New-Object -ComObject 'Schedule.Service'
+$service.Connect()
+$folder = $service.GetFolder('\')
+try {
+    $task = $folder.GetTask(""" + _powershell_literal(name) + r""")
+} catch {
+    if ($_.Exception.GetBaseException().HResult -eq -2147024894) { exit 3 }
+    throw
+}
+[Console]::WriteLine([int]$task.State)
+[Console]::Write([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($task.Xml)))
+""")
+    if result.returncode == 3:
+        return None, False
+    if result.returncode == 0:
+        state, _, xml = result.stdout.partition(b"\n")
+        state = state.strip()
+        if state in {b"0", b"1", b"2", b"3", b"4"} and xml.strip():
+            try:
+                # Task Scheduler's state values 2 and 4 mean queued and running.
+                return b"\xff\xfe" + base64.b64decode(xml.strip(), validate=True), state in {b"2", b"4"}
+            except binascii.Error:
+                pass
+    raise OSError("Windows could not read the nightly check task.")
+
+
+def read_schedule(home: str | None = None) -> bytes | None:
+    if sys.platform == "win32":
+        return _windows_read_task(schedule_location(home))[0]
+    from . import onboard
+
+    return onboard._bytes(schedule_path(home))
+
+
+_TASK_NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+_TASK_NS = {"": _TASK_NAMESPACE}
+# Task Scheduler may include these defaults when exporting a task again.
+_TASK_DEFAULTS = {
+    "CalendarTrigger": {"Enabled": "true", "RandomDelay": "PT0S", "ExecutionTimeLimit": "PT72H"},
+    "Principal": {"RunLevel": "LeastPrivilege"},
+    "Settings": {"AllowHardTerminate": "true", "AllowStartOnDemand": "true",
+                 "AllowDemandStart": "true", "MultipleInstancesPolicy": "IgnoreNew",
+                 "Enabled": "true", "Hidden": "false", "Priority": "7", "WakeToRun": "false",
+                 "RunOnlyIfIdle": "false", "RunOnlyIfNetworkAvailable": "false",
+                 "UseUnifiedSchedulingEngine": "false", "DisallowStartOnRemoteAppSession": "false"},
+    "IdleSettings": {"Duration": "PT10M", "WaitTimeout": "PT1H",
+                     "StopOnIdleEnd": "true", "RestartOnIdle": "false"},
+}
+_TASK_DESCRIPTION = "Agent Bridge schedule "
+
+
+def _windows_task(python: str, folder: str, settings: str | None, sid: str) -> ET.Element:
+    program = [os.path.join(folder, "setup_bridge.py"), "doctor", "--requalify-only", "--scheduled", "--quiet"]
+    if settings is not None:
+        program += ["--config", settings]
+    arguments = subprocess.list2cmdline(program)
+    inputs = json.dumps([python, folder, arguments, sid]).encode("ascii")
+    description = _TASK_DESCRIPTION + store.sha256_bytes(inputs) + " " + json.dumps(settings)
+
+    # The default namespace applies to the whole serialized XML document.
+    task = ET.Element("Task", {"version": "1.2", "xmlns": _TASK_NAMESPACE})
+    info = ET.SubElement(task, "RegistrationInfo")
+    ET.SubElement(info, "Description").text = description
+    ET.SubElement(info, "URI").text = _windows_task_name(sid)
+    trigger = ET.SubElement(ET.SubElement(task, "Triggers"), "CalendarTrigger")
+    ET.SubElement(trigger, "StartBoundary").text = "2020-01-01T03:30:00"
+    # Windows requires a boundary or indefinite repetition for missed runs.
+    ET.SubElement(trigger, "EndBoundary").text = "9999-01-01T00:00:00"
+    ET.SubElement(trigger, "Enabled").text = "true"
+    ET.SubElement(ET.SubElement(trigger, "ScheduleByDay"), "DaysInterval").text = "1"
+    principal = ET.SubElement(ET.SubElement(task, "Principals"), "Principal", id="AgentBridge")
+    ET.SubElement(principal, "UserId").text = sid
+    ET.SubElement(principal, "LogonType").text = "InteractiveToken"
+    ET.SubElement(principal, "RunLevel").text = "LeastPrivilege"
+    options = ET.SubElement(task, "Settings")
+    for key, value in {
+        "MultipleInstancesPolicy": "IgnoreNew", "DisallowStartIfOnBatteries": "false",
+        "StopIfGoingOnBatteries": "false", "StartWhenAvailable": "true",
+        "WakeToRun": "false", "ExecutionTimeLimit": "PT1H",
+    }.items():
+        ET.SubElement(options, key).text = value
+    action = ET.SubElement(ET.SubElement(task, "Actions", Context="AgentBridge"), "Exec")
+    ET.SubElement(action, "Command").text = python
+    ET.SubElement(action, "Arguments").text = arguments
+    ET.SubElement(action, "WorkingDirectory").text = folder
+    return task
+
+
+def _task_shape(element: ET.Element) -> tuple:
+    """Compare task definitions after XML formatting and default-value changes."""
+    name = element.tag.removeprefix("{" + _TASK_NAMESPACE + "}")
+    defaults = _TASK_DEFAULTS.get(name, {})
+    attrs = dict(element.attrib)
+    if name == "Task":
+        attrs.pop("version", None)  # Scheduler can upgrade the schema on export.
+    children = []
+    for child in element:
+        shape = _task_shape(child)
+        tag, attrs_child, value, descendants = shape
+        if not attrs_child and not descendants and (
+                (tag in defaults and value == defaults[tag])
+                or (name == "Settings" and tag == "IdleSettings" and not value)):
+            continue
+        children.append(shape)
+    return name, sorted(attrs.items()), (element.text or "") if not len(element) else "", sorted(children)
+
+
+class ScheduleEdited(ValueError):
+    def __init__(self) -> None:
+        super().__init__("The nightly check schedule was left alone because it was edited.")
+
+
+def _windows_schedule_settings(content: bytes, sid: str) -> str | None:
+    try:
+        task = ET.fromstring(content)
+        description = task.findtext("RegistrationInfo/Description", "", _TASK_NS)
+        python = task.findtext("Actions/Exec/Command", "", _TASK_NS)
+        folder = task.findtext("Actions/Exec/WorkingDirectory", "", _TASK_NS)
+        if description.startswith(_TASK_DESCRIPTION) and os.path.isabs(python) and os.path.isabs(folder):
+            _, _, saved = description[len(_TASK_DESCRIPTION):].partition(" ")
+            settings = json.loads(saved)
+            if settings is None or (isinstance(settings, str) and os.path.isabs(settings)):
+                expected = ET.fromstring(ET.tostring(_windows_task(python, folder, settings, sid)))
+                if _task_shape(task) == _task_shape(expected):
+                    return settings
+    except (ET.ParseError, ValueError) as exc:
+        raise ScheduleEdited from exc
+    raise ScheduleEdited
+
+
+def existing_schedule(content: bytes) -> str | None:
+    """The settings named by an unedited task, even if its checkout is gone."""
+    if sys.platform == "win32":
+        return _windows_schedule_settings(content, _windows_schedule_user())
+    data = plistlib.loads(content)
+    program = data.get("ProgramArguments") if isinstance(data, dict) else None
+    if isinstance(program, list) and len(program) in {6, 8} and all(isinstance(arg, str) for arg in program):
+        python, script = program[:2]
+        check_flag = program[3]
+        settings = program[7] if len(program) == 8 else None
+        if (os.path.isabs(python) and os.path.isabs(script) and os.path.basename(script) == "setup_bridge.py"
+                and check_flag in {"--requalify-only", "--update"}
+                and (settings is None or os.path.isabs(settings))
+                and any(content == schedule_contents(python, script, settings, check_flag=check_flag, legacy=legacy)
+                        for legacy in (False, True))):
+            return settings
+    raise ValueError("Unrecognized nightly check schedule")
+
+
+class ScheduleNoPythonw(OSError):
+    def __init__(self) -> None:
+        super().__init__("The nightly check can't be set up because pythonw.exe is missing.")
+
+
+def _install_windows_schedule(config_path: str | None, home: str | None) -> str:
+    python = Path(sys.executable).absolute().with_name("pythonw.exe")
+    if not python.is_file():
+        raise ScheduleNoPythonw
+    sid = _windows_schedule_user()
+    name = _windows_task_name(sid)
+    settings = discover_config(config_path, home=home)
+    definition = _windows_task(str(python), bridge_config.REPO_ROOT, settings, sid)
+    # Close the XML file before schtasks opens it, including on Windows.
+    with tempfile.TemporaryDirectory(prefix="agent-bridge-task-") as temp:
+        xml = Path(temp) / "nightly.xml"
+        ET.ElementTree(definition).write(xml, encoding="utf-16", xml_declaration=True)
+        original, busy = _windows_read_task(name)
+        if original is not None:
+            _windows_schedule_settings(original, sid)
+            if busy:
+                raise ScheduleBusy
+        result = _windows_system_run(Path("schtasks.exe"), "/create", "/tn", name,
+                                     "/xml", str(xml), *(["/f"] if original is not None else []))
+        if result.returncode != 0:
+            raise OSError("Windows could not register the nightly check task.")
+    return name
+
+
+def _remove_windows_schedule() -> bool:
+    sid = _windows_schedule_user()
+    name = _windows_task_name(sid)
+    content, busy = _windows_read_task(name)
+    if content is None:
+        return False
+    _windows_schedule_settings(content, sid)
+    if busy:
+        raise ScheduleBusy
+    if _windows_system_run(Path("schtasks.exe"), "/delete", "/tn", name, "/f").returncode != 0:
+        raise OSError("Windows could not remove the nightly check task.")
+    return True
+
+
 def _schedule_launchctl(path: str, *, remove: bool = False) -> dict[str, Any]:
     from .orchestration import delegation
     if sys.platform != "darwin": return {"status": "unsupported_platform"}
@@ -2376,7 +2621,9 @@ def schedule_contents(python: str, script: str, config_path: str | None, *,
 
 
 def install_schedule(config_path: str | None = None, *, home: str | None = None) -> str:
-    """Install the nightly launchd requalification job."""
+    """Install the nightly requalification job."""
+    if sys.platform == "win32":
+        return _install_windows_schedule(config_path, home)
     from . import onboard
 
     if hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -2415,6 +2662,8 @@ def install_schedule(config_path: str | None = None, *, home: str | None = None)
 
 
 def remove_schedule(*, home: str | None = None) -> bool:
+    if sys.platform == "win32":
+        return _remove_windows_schedule()
     from . import onboard
 
     if hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -2516,6 +2765,22 @@ def _desktop_notify(message: str, title: str) -> None:
     if os.environ.get(NO_DESKTOP_ALERTS_ENV) == "1":
         return
     try:
+        if sys.platform == "win32":
+            _windows_powershell(r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+$icon = New-Object System.Windows.Forms.NotifyIcon
+try {
+    $icon.Icon = [System.Drawing.SystemIcons]::Information
+    $icon.Visible = $true
+    $icon.ShowBalloonTip(5000, """ + _powershell_literal(title) + ", " + _powershell_literal(message) + r""",
+                         [System.Windows.Forms.ToolTipIcon]::Info)
+    Start-Sleep -Seconds 6
+} finally {
+    $icon.Dispose()
+}
+""", timeout=15)
+            return
         subprocess.run(["osascript", "-e", f'display notification "{message}" with title "{title}"'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False, shell=False)
     except (OSError, subprocess.SubprocessError): pass
 

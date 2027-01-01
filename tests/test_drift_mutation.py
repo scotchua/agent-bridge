@@ -178,6 +178,7 @@ class DriftMutationTests(unittest.TestCase):
              self.assertRaisesRegex(OSError, "invented-failure"):
             drift._schedule_launchctl(str(self.home / "invented.plist"))
 
+    @mock.patch.object(drift.sys, "platform", "darwin")
     def test_remove_schedule_reports_removed_file(self) -> None:
         schedule = self.home / "invented.plist"
         schedule.write_text("invented")

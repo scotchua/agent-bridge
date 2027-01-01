@@ -26,6 +26,9 @@ class AttentionTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.home = self._tmp.name
         self.addCleanup(self._tmp.cleanup)
+        platform = mock.patch.object(drift, "sys", mock.Mock(wraps=sys, platform="darwin"))
+        platform.start()
+        self.addCleanup(platform.stop)
         patcher = mock.patch.object(drift.subprocess, "run")
         self.run_mock = patcher.start()
         self.addCleanup(patcher.stop)

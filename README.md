@@ -81,7 +81,7 @@ what is missing and where to get it, and asks before a short live check that
 uses your subscriptions. Then quit and reopen your apps and say, for example,
 "Ask Codex what it thinks of this plan."
 
-On a Mac, setup also offers a check at 3:30 each night. If Claude, Codex, or an
+On a Mac or Windows PC, setup also offers a check at 3:30 each night. If Claude, Codex, or an
 enabled Gemini has changed, the check can ask small made-up questions using
 your existing sign-ins. It also tells you when you need to sign in again. Your
 apps handle their own updates. Run setup again and say no to turn the check off.
@@ -363,13 +363,11 @@ day by default. `~/.agent-bridge/drift/settings.json` can set
 final attempt gives one attention item with the next step, `setup_bridge.py doctor`.
 The doctor output lists automatic-requalification attempts and today's budget.
 
-Easy setup on a Mac offers the nightly recheck. For a manual installation, you
-can install one per-user LaunchAgent with
-`python3 setup_bridge.py doctor --install-schedule` (macOS only). Remove it
-with `--remove-schedule`.
-Installing that schedule is consent for automatic requalification only when
-`auto_requalify` is absent; `auto_requalify: false` overrides it and `true`
-enables it. It checks at login and each night at 03:30 local time. If an
+Easy setup on macOS and Windows offers the nightly recheck. For a manual
+installation, use `python3 setup_bridge.py doctor --install-schedule` or
+`--remove-schedule`. It runs at 3:30 local time. On Windows it runs while
+you are signed in. On macOS it also runs at login, and the schedule enables
+automatic requalification when `auto_requalify` is absent. If an
 installed job-runner plugin requires a particular Codex version, doctor reports
 the required and installed versions when they are incompatible. Doctor
 inventories the configured executables,

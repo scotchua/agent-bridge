@@ -5,7 +5,7 @@ setting yourself, follow
 [Manual setup with Claude or Codex](docs/SETUP-WITH-AN-AGENT.md). The steps below
 remain the lower-level verification and troubleshooting reference.
 
-On macOS, easy setup offers a nightly check at 3:30 local time. It can ask a
+On macOS and Windows, easy setup offers a nightly check at 3:30 local time. It can ask a
 few test questions after Claude, Codex, or an enabled Gemini changes. Your
 apps handle their own updates. Setup moves the schedule to the current folder
 when you keep it, and removes it when you say no. Uninstall

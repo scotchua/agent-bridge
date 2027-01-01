@@ -370,7 +370,8 @@ class HardeningTests(unittest.TestCase):
             self.assertEqual(Path(paths["codex_toml"]).read_bytes(), before)
             self.assertEqual(Path(paths["claude_json"]).read_text(encoding="utf-8"), '{"theme": "dark"}')
 
-    def test_uninstall_composes_peer_and_local_and_preserves_user_text(self):
+    @mock.patch("agent_bridge.drift._windows_read_task", return_value=(None, False))
+    def test_uninstall_composes_peer_and_local_and_preserves_user_text(self, _):
         with tempfile.TemporaryDirectory() as tmp:
             choices=onboard.validate_answers(answers(local_ollama={"enabled":True,"endpoint":"http://127.0.0.1:11434","model":"example:local","allow_internal":False}))
             paths=onboard._paths(tmp)
@@ -456,7 +457,8 @@ class ReviewRegressionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 onboard._managed_text_update(path, "instructions", "version two", previous_body="different content")
 
-    def test_uninstall_reports_edited_registration(self):
+    @mock.patch("agent_bridge.drift._windows_read_task", return_value=(None, False))
+    def test_uninstall_reports_edited_registration(self, _):
         with tempfile.TemporaryDirectory() as tmp:
             paths = onboard._paths(tmp)
             store.atomic_write_json(paths["claude_json"], {"mcpServers": {"codex-peer": {"command": "user-edited"}}})

@@ -194,6 +194,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -p "test_setup_first_run.py"
           python3 -m unittest discover -s tests -p "test_easy_setup.py"
+          python3 -m unittest discover -s tests -p "test_windows_nightly_check.py"
           python3 -m unittest discover -s tests -p "test_connections.py"
           python3 -m unittest discover -s tests -p "test_windows_privacy.py"
           python3 -m unittest discover -s tests -p "test_execution_outcome_contract.py"

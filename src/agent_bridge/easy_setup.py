@@ -640,23 +640,6 @@ def building_check(path: str, staged: dict[str, Any], callers: tuple[str, ...],
     return f"The small background test for {names} didn't pass."
 
 
-def existing_schedule(content: bytes) -> str | None:
-    """The settings file of a schedule doctor wrote, including one from a gone folder."""
-    data = plistlib.loads(content)
-    program = data.get("ProgramArguments") if isinstance(data, dict) else None
-    if isinstance(program, list) and len(program) in {6, 8} and all(isinstance(arg, str) for arg in program):
-        python, script = program[:2]
-        check_flag = program[3]
-        settings = program[7] if len(program) == 8 else None
-        if (os.path.isabs(python) and os.path.isabs(script) and os.path.basename(script) == "setup_bridge.py"
-                and check_flag in {"--requalify-only", "--update"}
-                and (settings is None or os.path.isabs(settings))
-                and any(content == drift.schedule_contents(python, script, settings, check_flag=check_flag, legacy=legacy)
-                        for legacy in (False, True))):
-            return settings
-    raise ValueError("Unrecognized nightly check schedule")
-
-
 def is_inside(path: str, folder: str) -> bool:
     """Whether reaching ``path`` needs ``folder``, by any spelling and before or after links."""
     return os.path.isdir(folder) and any(
@@ -667,15 +650,24 @@ def is_inside(path: str, folder: str) -> bool:
 def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any], moved: str | None = None) -> bool:
     """Whether the nightly check matches the answer and needs nothing from ``moved``, the earlier folder."""
     try:
-        path = drift.schedule_path(home)
-        present = os.path.lexists(path)
+        windows = sys.platform == "win32"
+        original = read_error = None
+        if windows:
+            try:
+                original = drift.read_schedule(home)
+            except OSError as exc:
+                read_error = exc
+        present = original is not None if windows else os.path.lexists(drift.schedule_path(home))
         opted_out = qualification._settings(home).get("auto_requalify") is False
         enabled = yes(DAILY_QUESTION, ask, not opted_out and (present or not notes.get("daily_check_offered")))
         notes["daily_check_offered"] = True
         save_record(home, notes)
+        if read_error is not None:
+            raise read_error
         try:
-            original = onboard._bytes(path)
-            settings = existing_schedule(original) if original is not None else None
+            if not windows:
+                original = drift.read_schedule(home)
+            settings = drift.existing_schedule(original) if original is not None else None
         except (IsADirectoryError, ValueError, plistlib.InvalidFileException, ExpatError, OverflowError, TypeError):
             print("The nightly check schedule was left alone because it was edited.")
             return False
@@ -686,14 +678,14 @@ def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any
                       "to the nightly check, then run it again and say yes.")
                 return False
             drift.install_schedule(settings, home=home)
-            settings = existing_schedule(onboard._bytes(path))
+            settings = drift.existing_schedule(drift.read_schedule(home))
             if settings and moved and is_inside(settings, moved):
                 print(f"Keep the earlier folder too. The nightly check uses a settings file in it: {settings}")
                 return False
-        else:  # It can still be loaded after its file is gone.
+        elif original is not None or not windows:  # A Mac job can be loaded after its file is gone.
             drift.remove_schedule(home=home)
-    except drift.ScheduleBusy as busy:
-        print(busy)
+    except (drift.ScheduleBusy, drift.ScheduleNoPythonw, drift.ScheduleEdited) as exc:
+        print(exc)
         return False
     except (Exception, KeyboardInterrupt):
         print("Setup couldn't change the nightly check.")
@@ -904,7 +896,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
             drift.scheduled_baseline(settings, home=home)
         if not start_background(home):
             raise Stop("The background service couldn't start, so run setup again to retry.")
-    daily_finished = sys.platform != "darwin" or offer_daily_check(home, ask, final_notes, moved)
+    daily_finished = sys.platform not in {"darwin", "win32"} or offer_daily_check(home, ask, final_notes, moved)
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""
     print(f"\nDone. Quit and reopen {apps}, then ask Claude:\n"

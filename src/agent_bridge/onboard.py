@@ -1515,14 +1515,19 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
         else:
             conflicts.append(f"{paths['launch_agent']}: LaunchAgent file was edited or is unrecognized")
     def nightly_check() -> list[str]:
-        from . import drift, easy_setup
-        path = drift.schedule_path(home)
-        if delegation_only or sys.platform != "darwin":
+        from . import drift
+        if delegation_only or sys.platform not in {"darwin", "win32"}:
             return []
+        path = "Agent Bridge Nightly Check"
         try:
-            original = _bytes(path)
+            path = drift.schedule_location(home)
+            original = drift.read_schedule(home)
             if original is not None:
-                easy_setup.existing_schedule(original)
+                drift.existing_schedule(original)
+        except OSError:
+            reason = "couldn't be read" if sys.platform == "win32" else "was edited or is unrecognized"
+            conflicts.append(f"{path}: the nightly check {reason}")
+            return []
         except Exception:  # Anything that doesn't read as a schedule is someone's own.
             conflicts.append(f"{path}: the nightly check was edited or is unrecognized")
             return []
@@ -1532,6 +1537,9 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
             return [path] if original is not None else []
         except drift.ScheduleBusy as busy:
             conflicts.append(str(busy))
+            return []
+        except drift.ScheduleEdited:
+            conflicts.append(f"{path}: the nightly check was edited or is unrecognized")
             return []
         except (OSError, ValueError):
             conflicts.append(f"{path}: the nightly check couldn't be turned off")

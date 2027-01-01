@@ -415,7 +415,7 @@ class WindowsPlatform:
         # between CreateProcess returning and AssignProcessToJobObject, which is
         # microseconds against a CLI that has not finished loading. Descendants
         # created after assignment are covered.
-        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | base.windowless_child_flags()
         try:
             proc = subprocess.Popen(  # noqa: S603 - fixed argv, shell explicitly off
                 argv,
