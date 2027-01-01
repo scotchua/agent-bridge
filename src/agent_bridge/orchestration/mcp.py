@@ -1026,10 +1026,11 @@ def build_tools(caller: str, router: StageRouter, queue: LocalQueue,
             },
             "execution_cancel": {
                 "description": "Take a job or review you sent out of the queue before it starts. "
-                               "Use the owner_id you sent it with. A job that has started, or "
-                               "that another chat sent, is left alone.",
+                               "Give owner_id only if you sent the job with one. A job that has "
+                               "started is left alone. Cancel a job another chat sent only when "
+                               "the user asks for it.",
                 "inputSchema": _schema({"job_id": {"type": "string"}, "owner_id": {"type": "string"}},
-                                       ["job_id", "owner_id"]),
+                                       ["job_id"]),
                 "handler": lambda args: call(
                     lambda **kwargs: execution.cancel(caller=caller, **kwargs), args),
             },

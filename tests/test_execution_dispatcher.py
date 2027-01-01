@@ -146,6 +146,18 @@ class ExecutionDispatcherTests(unittest.TestCase):
             self.queue.cancel(job["job_id"], caller="codex", owner_id="owner-1")
         self.assertEqual(self.queue.status(job["job_id"])["state"], "complete")
 
+    def test_a_job_sent_without_a_stage_is_cancelled_by_its_id_alone(self):
+        none = dict.fromkeys(("item_id", "stage", "owner_id", "stage_revision"))
+        job = self.submit(**none)["job_id"]
+        owned = self.submit(idempotency_key="owned")["job_id"]
+        for wrong in ({"caller": "claude"}, {"caller": "codex", "owner_id": "owner-1"}):
+            with self.assertRaisesRegex(ExecutionAdmissionError, "not_your_job"):
+                self.queue.cancel(job, **wrong)
+        with self.assertRaisesRegex(ExecutionAdmissionError, "not_your_job"):
+            self.queue.cancel(owned, caller="codex")
+        self.assertEqual(self.queue.cancel(job, caller="codex")["error"], "cancelled_by_sender")
+        self.assertEqual(self.queue.status(owned)["state"], "queued")
+
     def submit_gemini(self):
         with mock.patch("agent_bridge.orchestration.execution_queue.gemini_sessions.check_active_conflict",
                         return_value=None):

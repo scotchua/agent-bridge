@@ -2608,9 +2608,10 @@ class ExecutionQueue:
         return {provider for provider in providers
                 if running[provider] < self.jobs_per_provider.get(provider, 1)}
 
-    def cancel(self, job_id: str, *, caller: str, owner_id: str) -> dict[str, Any]:
+    def cancel(self, job_id: str, *, caller: str, owner_id: str | None = None) -> dict[str, Any]:
         """Take a waiting job out of line. It must be the caller's own and not started.
 
+        A job sent without a stage has no owner_id, so the caller alone owns it.
         The worker claims a job under the same lock, so a job is either
         cancelled or started, never both. Nothing is deleted.
         """
