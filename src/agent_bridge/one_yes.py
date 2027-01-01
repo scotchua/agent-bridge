@@ -49,6 +49,15 @@ def _approvals_folder(state_root: str) -> None:
     store.secure_mkdir(folder)
 
 
+def record_review(state_root: str, ref: str, *, approval_ref: str, now: float | None = None) -> None:
+    """Put a yes to one held review on the same record, by its short reference."""
+    try:
+        _log(state_root, {"kind": "review", "review": ref, "approval_ref": approval_ref,
+                          "at": time.time() if now is None else now})
+    except OSError:
+        raise ApprovalError("The approval could not be saved.") from None
+
+
 def _log(state_root: str, entry: dict) -> None:
     """Every yes is on record before it takes effect."""
     path = os.path.join(state_root, LOG_FILE)

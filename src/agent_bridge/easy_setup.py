@@ -438,13 +438,23 @@ def approval_card(on: bool, run: Callable[..., Any]) -> None:
     folder = os.path.join(config.REPO_ROOT, "approval-card")
     steps = ([["marketplace", "add", folder], ["install", f"{name}@{name}"]] if on else
              [["uninstall", f"{name}@{name}"], ["marketplace", "remove", name]])
+
+    def claude(*step: str) -> Any:
+        return run([program, "plugin", *step], check=True, timeout=120, stdin=subprocess.DEVNULL, text=True,
+                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=runner.env_with_script_runtime(program, env))
+
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith(NOT_FOR_SIGN_IN)}
     try:
         program = installed("claude")[0]
+        if not on:
+            # Someone else's list may have the same name. Remove only the one that came from a bridge folder.
+            listed = json.loads(claude("marketplace", "list", "--json").stdout)
+            if not any(one.get("name") == name and one.get("source") == "directory"
+                       and os.path.basename(str(one.get("path")).rstrip("/")) == "approval-card" for one in listed):
+                return
         for step in steps:
-            run([program, "plugin", *step], check=True, timeout=120, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=runner.env_with_script_runtime(program, env))
-    except (IndexError, OSError, subprocess.SubprocessError):
+            claude(*step)
+    except (AttributeError, IndexError, OSError, TypeError, ValueError, subprocess.SubprocessError):
         if on:
             print("\nClaude couldn't add the card that asks for your permission, so you'll be given a command "
                   "to run instead. Update Claude and run setup again to add the card.")

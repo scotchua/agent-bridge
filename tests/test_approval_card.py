@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from agent_bridge import one_yes
+from agent_bridge import one_yes, send_binding
 from agent_bridge.capacity_router import StageRouter
 from agent_bridge.orchestration import autoroute, capacity_feed, delegation
 from test_capacity_feed import NOW, codex_bucket, snapshot
@@ -101,6 +101,31 @@ class ApprovalCardTests(unittest.TestCase):
         self.assertIn("error", self.card("approve-limit", "codex", "[]"))
         self.assertEqual(self.card("approve-limit", "codex", shown["seen"]), {"approved": True})
         self.assertEqual(self.card("recent", "")["yeses"], ["Codex usage limit"])
+
+    def held_review(self, job, where="Test Data/example.txt"):
+        folder = Path(self.root, "execution-queue", job, "harness", "review-1")
+        folder.mkdir(parents=True)
+        (folder / "receipt.json").write_text(json.dumps({
+            "status": "refused", "reason": send_binding.REFUSED_IDENTIFIERS, "review_sha256": job[0] * 64,
+            "reviewer_provider": "codex", "repo": str(self.repo), "base": "1" * 40, "head": "2" * 40,
+            "identifier_classes": ["email"],
+            "identifier_locations": [{"class": "email", "side": "head", "path": where, "line": 1}]}), encoding="utf-8")
+
+    def test_a_review_yes_covers_the_one_shown_and_is_named_later(self):
+        self.set_up()
+        first, second = "a" * 32, "b" * 32
+        for job in (first, second):
+            self.held_review(job)
+        shown, other = self.card("show-review", first), self.card("show-review", second)
+        self.assertEqual((shown["ref"], other["ref"]), ("a" * 8, "b" * 8))  # Two alike can be told apart.
+        self.assertEqual(shown["places"][0]["where"], "Test Data/example.txt")
+        self.assertIn("error", self.card("approve-review", first, other["seen"]))
+        self.assertEqual(self.card("recent", "")["yeses"], [])
+        self.assertEqual(self.card("approve-review", first, shown["seen"]), {"approved": True})
+        self.assertEqual(self.card("recent", "")["yeses"], ["sending review " + "a" * 8])
+        saved = [json.loads(one.read_text(encoding="utf-8"))
+                 for one in self.home.rglob(send_binding.EXCEPTIONS_DIR + "/*.json")]
+        self.assertEqual([one["body_sha256"] for one in saved], [shown["seen"]])
 
     def test_a_review_that_was_not_held_has_no_card(self):
         self.set_up()

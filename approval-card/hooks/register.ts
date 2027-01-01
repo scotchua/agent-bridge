@@ -122,7 +122,7 @@ export const register: Register = on => {
     })
     await $.tool.register({
       name: 'ask_to_allow_review',
-      description: 'When a code review was refused with identifiers_need_exception, ask the user to allow that exact review once. The card reaches the user on any device. Never answer it for them. After a yes, send the same review again: same brief, commits and reviewer, with a new idempotency key.',
+      description: 'When a code review was refused with identifiers_need_exception, ask the user to allow that exact review once. First tell the user what the review is and the first 8 characters of its job id, because the card shows those. The card reaches the user on any device. Never answer it for them. After a yes, send the same review again: same brief, commits and reviewer, with a new idempotency key.',
       inputSchema: { type: 'object', properties: { job_id: { type: 'string', description: "The refused review's job id." } }, required: ['job_id'] },
     })
     const started = await next(e)

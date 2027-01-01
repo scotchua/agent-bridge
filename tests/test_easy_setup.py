@@ -209,6 +209,7 @@ class BackgroundTests(unittest.TestCase):
         self.failed_directions = set()
         self.events, self.consultation_homes = [], []
         self.card, self.card_error = [], None
+        self.card_list = [{"name": "agent-bridge-approvals", "source": "directory", "path": "/earlier/approval-card"}]
         self.paths = onboard._paths(pc.home)
         pc.background_reply = "y"
         easy_setup.sys.platform = "darwin"
@@ -256,7 +257,7 @@ class BackgroundTests(unittest.TestCase):
             self.card.append(command[2:])
             if self.card_error:
                 raise self.card_error
-            return mock.Mock(returncode=0)
+            return mock.Mock(returncode=0, stdout=json.dumps(self.card_list) if "list" in command else "")
         if "login" in command and command[0].endswith("/claude"):
             env = kwargs["env"]
             self.assertFalse({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"} & set(env))
@@ -334,10 +335,25 @@ class BackgroundTests(unittest.TestCase):
         self.card.clear()
         self.pc.background_reply = "n"
         self.assertIn("Done.", self.pc.go())
-        self.assertEqual(self.card, [["uninstall", f"{name}@{name}"], ["marketplace", "remove", name]])
+        look = ["marketplace", "list", "--json"]
+        self.assertEqual(self.card, [look, ["uninstall", f"{name}@{name}"], ["marketplace", "remove", name]])
         self.card.clear()
         self.assertIn("Done.", self.pc.go())
         self.assertEqual(self.card, [])
+
+    def test_someone_elses_list_with_the_same_name_is_kept(self):
+        name, look = "agent-bridge-approvals", ["marketplace", "list", "--json"]
+        for listed in ([{"name": name, "source": "github", "repo": "team/tools"}],
+                       [{"name": name, "source": "directory", "path": "/team/tools"}],
+                       [{"name": "other", "source": "directory", "path": "/x/approval-card"}], [], {"a": 1}, None):
+            with self.subTest(listed=listed):
+                self.pc.background_reply = "y"
+                self.pc.go()
+                self.card.clear()
+                self.card_list = listed
+                self.pc.background_reply = "n"
+                self.assertIn("Done.", self.pc.go())
+                self.assertEqual(self.card, [look])
 
     def test_setup_finishes_without_the_approval_card(self):
         for error in (subprocess.CalledProcessError(1, "claude"), subprocess.TimeoutExpired("claude", 1), OSError()):

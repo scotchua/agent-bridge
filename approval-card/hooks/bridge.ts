@@ -34,7 +34,7 @@ def show_review(job):
     places = [{"kind": p["class"], "file": p["side"] in ("head", "base"),
                "where": p["path"] if p["side"] in ("head", "base") else parts[p["side"]],
                "old": p["side"] == "base", "line": p["line"]} for p in receipt["identifier_locations"]]
-    reply(seen=receipt["review_sha256"], company=review_approval._COMPANY[receipt["reviewer_provider"]],
+    reply(seen=receipt["review_sha256"], ref=job[:8], company=review_approval._COMPANY[receipt["reviewer_provider"]],
           project=send_binding.safe_review_path(receipt["repo"]).split("/")[-1],
           commits=receipt["base"][:8] + " to " + receipt["head"][:8], places=places)
 
@@ -42,7 +42,9 @@ def approve_review(job, seen):
     receipt = review_approval.refused_review(queue, job)
     if receipt["review_sha256"] != seen:
         reply(error="That review changed after it was shown. Nothing was approved.")
-    review_approval.grant(receipt, approval_ref="operator-card:" + job + ":" + stamp)
+    ref = "operator-card:" + job + ":" + stamp
+    one_yes.record_review(root, job[:8], approval_ref=ref)
+    review_approval.grant(receipt, approval_ref=ref)
     reply(approved=True)
 
 def show_project(folder):
@@ -76,6 +78,8 @@ def recent(before):
         try:
             row = json.loads(line)
             service = one_yes.SERVICES.get(row.get("service"))
+            if row.get("kind") == "review":
+                return "sending review " + str(row["review"])
             return service + " usage limit" if service else str(row["project"])
         except (AttributeError, KeyError, TypeError, ValueError):
             return "an entry that cannot be read"

@@ -10,19 +10,19 @@ export const reviewAnswer = 'Yes, send it once'
 export type Drawn = { text: string; options: string[] } | undefined
 // `file` is false for the brief and other text that isn't a file.
 export type Place = { kind: string; file: boolean; where: string; old: boolean; line: number }
-export type ReviewShown = { seen: string; company: string; project: string; commits: string; places: Place[] }
+export type ReviewShown = { seen: string; ref: string; company: string; project: string; commits: string; places: Place[] }
 export type ProjectShown = { project: string; client_work_allowed: boolean; seen: string }
 export type LimitShown = { service: string; used_percent: number; when: string; seen: string }
 
 // Only names that every screen shows as they are.
-const plainName = /^[A-Za-z0-9._/-]+$/
+const plainName = /^[A-Za-z0-9._/-]+(?: [A-Za-z0-9._/-]+)*$/
 const plainFolder = /^\/[A-Za-z0-9._/-]+(?: [A-Za-z0-9._/-]+)*$/
 // The app does not show a question of more than about 2,000 characters.
 const questionLimit = 1_900
 const kinds: Record<string, string> = { account: 'account number', ssn: 'Social Security number', ein: 'EIN', phone: 'phone number', email: 'email address' }
 
 export function reviewCard(shown: ReviewShown): Drawn {
-  if (!Array.isArray(shown.places)) return undefined
+  if (!Array.isArray(shown.places) || !/^[0-9a-f]{8}$/.test(shown.ref)) return undefined
   if (![shown.project, ...shown.places.filter(place => place.file).map(place => place.where)].every(name => plainName.test(name))) return undefined
   // Backticks keep the app from reading __ in a name as bold.
   const label = (place: Place) => place.file ? `\`${place.where}\`${place.old ? ' (old version)' : ''}` : place.where
@@ -36,6 +36,7 @@ export function reviewCard(shown: ReviewShown): Drawn {
   }
   const text = [
     'A code review was held because it may contain an ID number.',
+    `Review: ${shown.ref}`,
     `Project: \`${shown.project}\``,
     'What it looks like, and where:',
     ...[...rows].map(([where, lines]) =>
