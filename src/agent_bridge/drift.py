@@ -531,8 +531,11 @@ def _hook_state(home: str) -> dict[str, Any]:
         except (OSError, ValueError, AttributeError):
             pass
         answer[client] = {"path": locations[name], "present": present, "launcher_exists": launcher_exists}
+        if client == "codex" and present:
+            answer[client]["definition"] = hashlib.sha256(json.dumps(ours[0], sort_keys=True).encode()).hexdigest()
     try:
-        answer["codex"]["trust"] = gate.codex_trust_state(locations["codex_toml"], locations["codex_hooks"])
+        answer["codex"]["trust"], answer["codex"]["trusted_hash"] = gate.codex_trust(
+            locations["codex_toml"], locations["codex_hooks"])
     except (OSError, ValueError):
         answer["codex"]["trust"] = "unknown"
     # agy discovers PreToolUse hooks from each workspace's `.agents/hooks.json`;
@@ -557,12 +560,21 @@ def _missing_paths(current: dict[str, Any]) -> list[str]:
     return [name for name, state in current["paths"].items() if not state["exists"] and name not in unused]
 
 
+def _codex_hook_trust(current: dict[str, Any], baseline: dict[str, Any] | None) -> str | None:
+    """Codex keeps its earlier approval after the hook changes, though it then asks again."""
+    hook, before = current["hooks"].get("codex", {}), (baseline or {}).get("hooks", {}).get("codex", {})
+    if (hook.get("trust") == "recorded" and before.get("trust") == "recorded" and before.get("definition")
+            and hook.get("definition") != before["definition"]
+            and hook.get("trusted_hash") == before.get("trusted_hash")):
+        return "needs_review"
+    return hook.get("trust")
+
+
 def _newly_trusted(current: dict[str, Any], baseline: dict[str, Any] | None) -> bool:
     """Setup's baseline comes before the person accepts the Codex hook, and losing that later must be noticed."""
     hook = current["hooks"].get("codex", {})
-    return bool(baseline is not None and hook.get("trust") == "recorded" and hook.get("present")
-                and hook.get("launcher_exists")
-                and baseline.get("hooks", {}).get("codex", {}).get("trust") != "recorded")
+    return bool(baseline is not None and _codex_hook_trust(current, baseline) == "recorded" and hook.get("present")
+                and hook.get("launcher_exists") and baseline.get("hooks", {}).get("codex") != hook)
 
 
 def _codex_default_model(home: str) -> str | None:
@@ -1560,7 +1572,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     if background_off:
         pass
     elif not hooks["codex"]["present"] or not hooks["codex"]["launcher_exists"]: needs.append("Codex gate hook is missing or its launcher is absent; reinstall the gate hook, then run setup_bridge.py doctor.")
-    elif hooks["codex"].get("trust") != "recorded":
+    elif _codex_hook_trust(current, baseline) != "recorded":
         before = (baseline or {}).get("hooks", {}).get("codex", {}).get("trust")
         (needs if before == "recorded" else no_alert).append("Codex gate hook is not trusted; open Codex /hooks and trust it, then run setup_bridge.py doctor.")
     needs.extend(no_alert)

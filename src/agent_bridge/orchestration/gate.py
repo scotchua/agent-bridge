@@ -5573,27 +5573,32 @@ def codex_trust_state(codex_toml: str, hooks_path: str) -> str:
     this report does not recompute it, so ``recorded`` says trust was given
     to some definition at this position, not that it matches the current
     one. Codex shows "review required" again when it does not."""
+    return codex_trust(codex_toml, hooks_path)[0]
+
+
+def codex_trust(codex_toml: str, hooks_path: str) -> tuple[str, str | None]:
+    """The state above, and the trusted_hash Codex wrote."""
     import tomllib
     if not os.path.exists(hooks_path):
-        return "not_installed"
+        return "not_installed", None
     try:
         loaded = store.read_json(hooks_path)
         pre = loaded.get("hooks", {}).get("PreToolUse", [])
     except (OSError, ValueError, AttributeError):
-        return "not_installed"
+        return "not_installed", None
     index = next((i for i, item in enumerate(pre) if _is_ours(item)), None)
     if index is None:
-        return "not_installed"
+        return "not_installed", None
     if not os.path.exists(codex_toml):
-        return "needs_review"
+        return "needs_review", None
     with open(codex_toml, "rb") as handle:
         parsed = tomllib.loads(handle.read().decode("utf-8-sig"))
     state = parsed.get("hooks", {}) if isinstance(parsed.get("hooks"), dict) else {}
     key = f"{_codex_hook_key_path(hooks_path)}:pre_tool_use:{index}:0"
     entry = state.get("state", {}).get(key) if isinstance(state.get("state"), dict) else None
     if isinstance(entry, dict) and entry.get("trusted_hash"):
-        return "recorded"
-    return "needs_review"
+        return "recorded", str(entry["trusted_hash"])
+    return "needs_review", None
 
 
 def _automatic_routing_state(paths: dict[str, str]) -> dict[str, Any]:
