@@ -432,6 +432,24 @@ def stop_background(home: str, answers: dict[str, Any]) -> None:
         print("Setup kept background building settings that had been changed.")
 
 
+def approval_card(on: bool, run: Callable[..., Any]) -> None:
+    """Add or remove the yes or no card in the person's own Claude app. Setup never depends on it."""
+    name = "agent-bridge-approvals"
+    folder = os.path.join(config.REPO_ROOT, "approval-card")
+    steps = ([["marketplace", "add", folder], ["install", f"{name}@{name}"]] if on else
+             [["uninstall", f"{name}@{name}"], ["marketplace", "remove", name]])
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith(NOT_FOR_SIGN_IN)}
+    try:
+        program = installed("claude")[0]
+        for step in steps:
+            run([program, "plugin", *step], check=True, timeout=120, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=runner.env_with_script_runtime(program, env))
+    except (IndexError, OSError, subprocess.SubprocessError):
+        if on:
+            print("\nClaude couldn't add the card that asks for your permission, so you'll be given a command "
+                  "to run instead. Update Claude and run setup again to add the card.")
+
+
 def refuse_other_gemini_entry(home: str, first_time: bool, earlier: onboard.Earlier | None = None) -> None:
     """Only after a yes to Gemini. Its own list is of no concern to anyone who doesn't use it."""
     ours = onboard._command("gemini", config.REPO_ROOT)
@@ -903,6 +921,9 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
             drift.scheduled_baseline(settings, home=home)
         if not start_background(home):
             raise Stop("The background service couldn't start, so run setup again to retry.")
+        approval_card(True, run)
+    elif was_building:
+        approval_card(False, run)
     daily_finished = sys.platform != "darwin" or offer_daily_check(home, ask, final_notes, moved)
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""

@@ -1,0 +1,112 @@
+"""The approval card's own program, run the way the card runs it."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from agent_bridge import one_yes
+from agent_bridge.capacity_router import StageRouter
+from agent_bridge.orchestration import autoroute, capacity_feed, delegation
+from test_capacity_feed import NOW, codex_bucket, snapshot
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "approval-card" / "hooks" / "bridge.ts").read_text(encoding="utf-8")
+PROGRAM = re.search(r"export const program = `\n(.*?)`\n", SOURCE, re.DOTALL).group(1)
+LAUNCHER = re.search(r"export const launcher = '(.*)'\n", SOURCE).group(1)
+
+
+@unittest.skipIf(os.name == "nt", "handing off work is not supported on Windows")
+class ApprovalCardTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve() / "home"
+        bridge = self.home / ".agent-bridge"
+        bridge.mkdir(parents=True, mode=0o700)
+        (bridge / "launcher-python").write_text(sys.executable + "\n", encoding="utf-8")
+        os.chmod(bridge / "launcher-python", 0o600)
+        self.repo = self.home / "demo"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+
+    def card(self, *call, bridge=ROOT):
+        done = subprocess.run(
+            ["/usr/bin/env", "-i", f"HOME={self.home}", "PATH=/usr/bin:/bin", "/bin/sh", "-c", LAUNCHER,
+             "agent-bridge-approvals", str(bridge), *call],
+            input=PROGRAM, capture_output=True, text=True, timeout=60, cwd=self.home)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def set_up(self):
+        paths = delegation.paths_for(str(self.home), str(ROOT))
+        self.root, self.database = paths["state_root"], paths["capacity_db"]
+        for folder in (self.root, os.path.join(self.root, "routing"), paths["execution_queue_root"]):
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+        settings = delegation.build_config(str(self.home), str(ROOT), local_worker_executable=None)
+        Path(paths["config"]).write_bytes(delegation.render_config_bytes(settings))
+        os.chmod(paths["config"], 0o600)
+
+    def access(self):
+        return autoroute.load_policy(self.root).for_explicit_repo(str(self.repo))
+
+    def test_it_says_so_when_work_cannot_be_handed_off_here(self):
+        self.assertIn("not set up", self.card("show-project", str(self.repo))["error"])
+
+    def test_it_says_so_when_the_bridge_is_too_old(self):
+        old = self.home / "old"
+        (old / "bin").mkdir(parents=True)
+        shutil.copy(ROOT / "bin" / "agent-bridge-python", old / "bin")
+        self.assertIn("too old", self.card("recent", "", bridge=old)["error"])
+
+    def test_looking_at_a_project_allows_nothing_and_a_yes_allows_only_it(self):
+        self.set_up()
+        shown = self.card("show-project", str(self.repo))
+        self.assertEqual(shown["project"], str(self.repo))
+        self.assertEqual(self.access().rule, "none")
+        self.assertIn("error", self.card("approve-project", str(self.repo), "0" * 64, "own"))
+        self.assertIn("error", self.card("approve-project", str(self.repo), shown["seen"], ""))
+        self.assertEqual(self.access().rule, "none")
+        self.assertEqual(self.card("approve-project", str(self.repo), shown["seen"], "own"), {"approved": True})
+        self.assertEqual(self.access().entry.classification, one_yes.PROJECT_ANSWERS["own"])
+        found = self.card("recent", "")
+        self.assertEqual((found["yeses"], found["more"]), ([str(self.repo)], False))
+        self.assertEqual(self.card("recent", found["mark"])["yeses"], [])
+
+    def test_a_limit_yes_lasts_until_the_reset_that_was_shown(self):
+        self.set_up()
+        self.assertIn("error", self.card("show-limit", "codex"))
+        snapshots = Path(self.root, "snapshots")
+        snapshots.mkdir()
+        router, now = StageRouter(self.database), time.time()
+        shift = now - NOW
+        reading = snapshot("codex", [dict(bucket, freshness_at=bucket["freshness_at"] + shift,
+                                          resets_at=bucket["resets_at"] + shift) for bucket in [codex_bucket(95)]])
+        reading["received_at"] += shift
+        (snapshots / "codex.json").write_text(json.dumps(reading), encoding="utf-8")
+        capacity_feed.feed(router, snapshots, 90)
+        shown = self.card("show-limit", "codex")
+        self.assertEqual((shown["service"], shown["used_percent"]), ("codex", 95))
+        self.assertRegex(shown["when"], r"^[A-Za-z0-9,:+ -]{5,60}$")  # The card shows nothing else.
+        self.assertIn("error", self.card("approve-limit", "codex", "[]"))
+        self.assertEqual(self.card("approve-limit", "codex", shown["seen"]), {"approved": True})
+        self.assertEqual(self.card("recent", "")["yeses"], ["Codex usage limit"])
+
+    def test_a_review_that_was_not_held_has_no_card(self):
+        self.set_up()
+        for call in (("show-review", "a" * 32), ("approve-review", "a" * 32, "b" * 64)):
+            self.assertIn("error", self.card(*call))
+
+
+if __name__ == "__main__":
+    unittest.main()

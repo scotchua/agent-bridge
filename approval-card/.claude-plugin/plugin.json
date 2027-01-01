@@ -1,0 +1,6 @@
+{
+  "name": "agent-bridge-approvals",
+  "version": "0.1.0",
+  "description": "Shows a yes or no card when Agent Bridge needs your permission.",
+  "types": "./types/index.d.ts"
+}

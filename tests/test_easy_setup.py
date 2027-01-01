@@ -208,6 +208,7 @@ class BackgroundTests(unittest.TestCase):
         self.tools = Path("/Library/Developer/CommandLineTools")
         self.failed_directions = set()
         self.events, self.consultation_homes = [], []
+        self.card, self.card_error = [], None
         self.paths = onboard._paths(pc.home)
         pc.background_reply = "y"
         easy_setup.sys.platform = "darwin"
@@ -250,6 +251,12 @@ class BackgroundTests(unittest.TestCase):
         return {"authMethod": "chatgpt"} if peer in self.pc.signed else {}
 
     def run_program(self, command, **kwargs):
+        if command[1:2] == ["plugin"]:
+            self.assertNotIn("CLAUDE_CONFIG_DIR", kwargs["env"])  # The person's own app, not the bridge's sign-in.
+            self.card.append(command[2:])
+            if self.card_error:
+                raise self.card_error
+            return mock.Mock(returncode=0)
         if "login" in command and command[0].endswith("/claude"):
             env = kwargs["env"]
             self.assertFalse({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"} & set(env))
@@ -315,6 +322,30 @@ class BackgroundTests(unittest.TestCase):
         self.assertFalse(Path(self.paths["delegation_config"]).exists())
         self.assertFalse(Path(self.paths["launch_agent"]).exists())
         self.assertNotIn("agent-bridge-orchestration", self.pc.codex_settings().get("mcp_servers", {}))
+
+    def test_the_approval_card_comes_and_goes_with_background_building(self):
+        card = os.path.join(config.REPO_ROOT, "approval-card")
+        name = "agent-bridge-approvals"
+        listed = json.loads(Path(card, ".claude-plugin", "marketplace.json").read_text(encoding="utf-8"))
+        self.assertEqual((listed["name"], listed["plugins"][0]["name"]), (name, name))
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/elsewhere"}):
+            self.pc.go()
+        self.assertEqual(self.card, [["marketplace", "add", card], ["install", f"{name}@{name}"]])
+        self.card.clear()
+        self.pc.background_reply = "n"
+        self.assertIn("Done.", self.pc.go())
+        self.assertEqual(self.card, [["uninstall", f"{name}@{name}"], ["marketplace", "remove", name]])
+        self.card.clear()
+        self.assertIn("Done.", self.pc.go())
+        self.assertEqual(self.card, [])
+
+    def test_setup_finishes_without_the_approval_card(self):
+        for error in (subprocess.CalledProcessError(1, "claude"), subprocess.TimeoutExpired("claude", 1), OSError()):
+            self.card_error = error
+            shown = self.pc.go()
+            self.assertIn("Claude couldn't add the card", shown)
+            self.assertIn("Done.", shown)
+            self.assertTrue(self.active)
 
     def test_first_yes_uses_one_sign_in_per_service_and_checks_before_loading(self):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/elsewhere",
