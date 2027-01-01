@@ -170,7 +170,8 @@ class LocalWorkerTests(unittest.TestCase):
                 self.assertEqual(fields["source_classification"]["enum"], labels)
                 self.assertIn(", ".join(labels), fields["source_classification"]["description"])
                 self.assertIn("gemini", fields["caller"]["enum"])
-                self.assertIn("visible to the AI chat", tool["description"])
+                self.assertIn("does not hide the text", tool["description"])
+                self.assertEqual("Label anything with client information client_derived" in tool["description"], client)
                 self.assertEqual("refuses client work" in tool["description"], not client)
 
     def test_client_opt_in_and_internal_alias_are_independent(self):
@@ -217,6 +218,26 @@ class LocalWorkerTests(unittest.TestCase):
                     self.assert_metadata_only(status_checked=False)
                 else:
                     self.assertEqual(_Ollama.traffic, [])
+
+    def test_once_client_work_is_on_every_label_needs_cloud_off(self):
+        server = LocalWorkerServer(self.endpoint, "chosen", allow_internal=True, allow_client_data=True)
+        _Ollama.generate_response["model"] = "chosen"
+        for label in ("synthetic", "public", "internal", "client_derived"):
+            with self.subTest(label=label):
+                _Ollama.traffic.clear()
+                _Ollama.status_answers = [(200, b'{"cloud":{"disabled":false}}')]
+                self.assertEqual(self.guarded_draft(server, source_classification=label)["error"], "cloud_not_off")
+                self.assert_metadata_only(status_checked=True)
+                self.assertTrue(self.guarded_draft(server, source_classification=label)["ok"])
+
+    def test_client_draft_is_withheld_when_the_answer_shows_a_cloud_model(self):
+        server = LocalWorkerServer(self.endpoint, "chosen", allow_client_data=True)
+        for sign in ({"remote_model": "elsewhere"}, {"remote_host": "https://example.invalid"}):
+            with self.subTest(sign=sign):
+                _Ollama.generate_response = {"model": "chosen", "response": "example private answer", "done": True, **sign}
+                answer = self.guarded_draft(server)
+                self.assertEqual(answer["error"], "local_model_error")
+                self.assertNotIn("output", answer)
 
     def test_client_requires_http_200_and_an_exact_true_cloud_disabled_field(self):
         server = LocalWorkerServer(self.endpoint, "chosen", allow_client_data=True)

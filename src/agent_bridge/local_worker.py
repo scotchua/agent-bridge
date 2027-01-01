@@ -125,7 +125,8 @@ def admitted_classifications(allow_internal: bool, allow_client_data: bool) -> l
 
 def build_tools(allow_internal: bool, allow_client_data: bool = False) -> dict[str, dict[str, Any]]:
     admitted = admitted_classifications(allow_internal, allow_client_data)
-    client_policy = ("Client work requires Ollama's Cloud setting to be off." if allow_client_data else
+    client_policy = ("Label anything with client information client_derived. Ollama's Cloud setting must be off."
+                     if allow_client_data else
                      "This worker refuses client work.")
     return {
         "local_worker_info": {
@@ -138,8 +139,8 @@ def build_tools(allow_internal: bool, allow_client_data: bool = False) -> dict[s
         "local_worker_process": {
             "description": (
                 "Run a bounded inline text task on the configured local Ollama model. "
-                "The text and draft are visible to the AI chat that sent them. Local processing "
-                "saves work in the cloud while that chat can still see the text. " + client_policy + " "
+                "This saves work in the cloud. It does not hide the text or the draft from the AI chat "
+                "that sent them. " + client_policy + " "
                 "Secret and credential labels are refused. It cannot read files, execute "
                 "commands, use remote endpoints, download models, or fall back to cloud. "
                 "It only connects to its configured loopback endpoint and cannot verify "
@@ -317,6 +318,8 @@ class LocalWorkerServer:
         if classification == "internal_nonclient":
             classification = "internal"
         client_work = classification == "client_derived"
+        # Once client work is allowed, check every request: a label can be wrong.
+        guarded = "client_derived" in self.classifications
         risk_flags = args.get("risk_flags", [])
         if not isinstance(risk_flags, list) or any(
                 not isinstance(flag, str) or flag not in KNOWN_RISK_FLAGS for flag in risk_flags):
@@ -351,7 +354,7 @@ class LocalWorkerServer:
             request["think"] = False
         try:
             while True:
-                if client_work and (detail := self._cloud_preflight()) is not None:
+                if guarded and (detail := self._cloud_preflight()) is not None:
                     return self._failure("cloud_not_off", detail)
                 try:
                     result = self._post_json("/api/generate", request, self.timeout_seconds)
@@ -366,10 +369,10 @@ class LocalWorkerServer:
             return self._failure("local_model_unavailable", _explain(
                 exc, self.timeout_seconds, "try again, or send less text"))
         actual_model = result.get("model")
-        if client_work:
-            if (not isinstance(actual_model, str) or
+        if guarded:
+            if (not isinstance(actual_model, str) or self._has_cloud_marker(result) or
                     _model_with_tag(actual_model) != _model_with_tag(self.model)):
-                return self._failure("local_model_error", "Ollama did not name the configured model in its answer.")
+                return self._failure("local_model_error", "Ollama's answer did not come from the configured local model.")
         elif not isinstance(actual_model, str) or len(actual_model) > MAX_MODEL_BYTES:
             actual_model = "unknown"
         output = result.get("response") if isinstance(result, dict) else None

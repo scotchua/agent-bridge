@@ -310,10 +310,10 @@ commands, download models or provide a cloud fallback. Other local runtimes
 need a separately tested adapter.
 
 For client work, turn Cloud off in Ollama’s settings and restart Ollama. On a
-server without the app, start Ollama with `OLLAMA_NO_CLOUD=1`. The worker checks
-the setting before sending client text and checks the model named in the reply.
-The text and draft stay visible to the AI chat that sent them. Running the model
-locally saves work in the cloud while that chat can still see the text.
+server without the app, start Ollama with `OLLAMA_NO_CLOUD=1`. Once client work
+is on, the worker checks the setting before sending any text and checks the
+model named in the reply. This saves work in the cloud. It does not hide the
+text or the draft from the AI chat that sent them.
 
 It works with models Ollama stores as GGUF or safetensors. A request can ask the
 model to reason first with `thinking` set to `low`, `medium` or `high`, which is

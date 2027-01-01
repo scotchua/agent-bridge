@@ -760,12 +760,13 @@ _IDENTIFIER_RULE = (
     "operator's explicit approval and a separately logged, scope-matched exception.")
 
 
-def _client_instruction(routes: list[str], names: str = "Claude and Codex") -> str:
+def _client_instruction(routes: list[str], names: str = "Claude and Codex", *, local_worker: bool = False) -> str:
     """One line describing exactly which routes accept client-derived work."""
     peer, execution = "peer" in routes, "execution" in routes
     if not peer and not execution:
         return ("Never route client-derived, confidential, secret, credential, or identifying "
-                "material through bridge consultation or execution tools.")
+                "material through the bridge" + (", except client_derived text through local_worker_process"
+                                                if local_worker else "") + ".")
     where = ("consultations and execution jobs" if peer and execution else
              "consultations only; execution jobs refuse it" if peer else
              "execution jobs only; consultations refuse it")
@@ -780,7 +781,8 @@ def _shared_instructions(answers: dict[str, Any]) -> str:
             "Use the consultation bridge only for consultation; implementation jobs go through the "
             "orchestration execution tools.",
             "Allowed source labels: " + ", ".join(allowed) + ".",
-            _client_instruction(answers.get("client_derived_routes", []), names),
+            _client_instruction(answers.get("client_derived_routes", []), names,
+                                local_worker=bool(answers["local_ollama"].get("allow_client_data"))),
             "Use start, poll, read, and continue deliberately. Share only the selected context needed for the question.",
             names + " are peers. A consultation is evidence, not approval; do not duplicate approvals or create recursive bridge calls.",
             "Exact tools first: grep, rg, head, tail, and bounded reads. They beat any model at finding a string.",
@@ -799,7 +801,7 @@ def _shared_instructions(answers: dict[str, Any]) -> str:
             text.append(f"{peer} may receive only: {', '.join(labels)}.")
     local = answers["local_ollama"]
     if local["enabled"]:
-        text.append(f"Use local_worker_process for short inline tasks on the installed Ollama model {local['model']} "
+        text.append(f"When the user asks for local work, use local_worker_process for short text on the installed Ollama model {local['model']} "
                     f"at {local['endpoint']}. Supply the true classification and any risk flags.")
         text.append("The text and draft stay visible to the AI chat that sent them. The worker refuses secret and "
                     "credential labels and risk flags for confidential material, exact sensitive identifiers, "
@@ -807,7 +809,8 @@ def _shared_instructions(answers: dict[str, Any]) -> str:
         allow_client_data = local.get("allow_client_data", False)
         labels = admitted_classifications(local["allow_internal"], allow_client_data)
         if allow_client_data:
-            text.append("The worker checks that Ollama's Cloud setting is off before sending client work.")
+            text.append("Label anything with client information client_derived. The worker checks that Ollama's Cloud setting "
+                        "is off before it sends any text.")
         else:
             text.append("The direct worker refuses client work.")
         text.append("The direct worker admits " + ", ".join(labels) + ".")

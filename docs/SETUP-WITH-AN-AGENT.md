@@ -78,8 +78,10 @@ checkout, normally under `~/.agent-bridge/`.
   stop that affected setup and explain the current limitation rather than
   presenting a checkbox as a protection the bridge cannot provide.
 - **Do you have a local model you want connected?** If yes, ask for the installed
-  Ollama model's exact name and local endpoint, and whether non-client internal
-  text is allowed. No automatic model download. Other local runtimes need a
+  Ollama model's exact name and local endpoint, and whether it may receive
+  private material, including their clients' information. A yes sets both
+  `allow_internal` and `allow_client_data`, and Ollama's Cloud setting must be
+  off. A no leaves both false. No automatic model download. Other local runtimes need a
   separately tested adapter; do not quietly treat them as Ollama.
 - **Do you want automatic delegation?** This is a separate, advanced opt-in,
   off by default. Only raise it if the user is asking for more than
@@ -207,7 +209,7 @@ instruction file and bridge configuration are retained for inspection or reuse.
 | Bidirectional consultation and continuation | Selected context, not whole-history synchronization |
 | Shared collaboration and model-effort guidance | Available models and account entitlements differ |
 | Per-recipient privacy choices | Label admission, not automatic redaction/read confinement |
-| Optional existing local Ollama worker | Bounded inline text work; no client input, downloads or cloud fallback |
+| Optional existing local Ollama worker | Bounded inline text work; client input only if the user turns it on; no downloads or cloud fallback |
 | Mac and native Windows setup paths | Local Mac tests do not prove a live Windows install |
 | Instructions for either assistant to conduct setup | User handles login and meaningful permission choices |
 

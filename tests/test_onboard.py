@@ -249,6 +249,10 @@ class OnboardingTests(unittest.TestCase):
                 instructions = onboard._shared_instructions(choices)
                 self.assertIn("local_worker_process", instructions)
                 self.assertIn("visible to the AI chat", instructions)
+                self.assertNotIn("Use local_worker_process for", instructions)
+                self.assertEqual("through the bridge, except client_derived text through local_worker_process."
+                                 in instructions, allowed)
+                self.assertEqual("Label anything with client information client_derived." in instructions, allowed)
                 self.assertEqual("The direct worker refuses client work." in instructions, not allowed)
                 self.assertEqual("The direct worker admits synthetic, public, internal, internal_nonclient, client_derived."
                                  in instructions, allowed)
