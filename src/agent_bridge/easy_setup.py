@@ -435,10 +435,10 @@ def stop_background(home: str, answers: dict[str, Any]) -> None:
         print("Setup kept background building settings that had been changed.")
 
 
-def approval_card(on: bool, run: Callable[..., Any], folder: str | None = None) -> bool:
+def approval_card(on: bool, run: Callable[..., Any], folders: list[str] | None = None) -> bool:
     """Add or remove the yes or no card in the person's own Claude app. Setup never depends on it.
 
-    ``folder`` is the bridge folder whose card setup added. False means it may still be there.
+    ``folders`` are the bridge folders setup added a card from. False means one may still be there.
     """
     name, ours = "agent-bridge-approvals", False
 
@@ -454,13 +454,13 @@ def approval_card(on: bool, run: Callable[..., Any], folder: str | None = None) 
             version = re.match(r"(\d+)\.(\d+)\.(\d+)", claude("--version"))
             if not version or tuple(map(int, version.groups())) < CARD_NEEDS_CLAUDE:
                 raise ValueError("this Claude can't run the card")
-            claude("plugin", "marketplace", "add", os.path.join(folder or config.REPO_ROOT, "approval-card"))
+            claude("plugin", "marketplace", "add", os.path.join(config.REPO_ROOT, "approval-card"))
             claude("plugin", "install", f"{name}@{name}")
             return True
         # Someone else's list may have the same name. Remove only the one setup added.
-        card = os.path.realpath(os.path.join(folder or config.REPO_ROOT, "approval-card"))
+        cards = {os.path.realpath(os.path.join(folder, "approval-card")) for folder in folders or []}
         ours = any(one.get("name") == name and one.get("source") == "directory"
-                   and os.path.realpath(str(one.get("path"))) == card
+                   and os.path.realpath(str(one.get("path"))) in cards
                    for one in json.loads(claude("plugin", "marketplace", "list", "--json")))
         if ours:
             claude("plugin", "marketplace", "remove", name)  # This removes the card too.
@@ -946,7 +946,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         if not start_background(home):
             raise Stop("The background service couldn't start, so run setup again to retry.")
         # Noted first and until it is gone, so a later run can still remove it.
-        final_notes["approval_card"] = config.REPO_ROOT
+        final_notes["approval_card"] = sorted({*final_notes.get("approval_card", []), config.REPO_ROOT})
         save_record(home, final_notes)
         approval_card(True, run)
     elif final_notes.get("approval_card") and approval_card(False, run, final_notes["approval_card"]):

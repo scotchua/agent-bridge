@@ -347,6 +347,15 @@ class BackgroundTests(unittest.TestCase):
             self.assertIn("Done.", self.pc.go())
             self.assertEqual(self.card, steps)
 
+    def test_a_card_left_in_an_earlier_folder_is_still_known_after_a_move(self):
+        self.pc.go()
+        notes = easy_setup.load_record(self.pc.home)
+        self.assertEqual(notes["approval_card"], [config.REPO_ROOT])
+        easy_setup.save_record(self.pc.home, {**notes, "approval_card": ["/earlier"]})
+        self.card_error = subprocess.TimeoutExpired("claude", 1)
+        self.pc.go()
+        self.assertEqual(easy_setup.load_record(self.pc.home)["approval_card"], sorted(["/earlier", config.REPO_ROOT]))
+
     def test_someone_elses_list_with_the_same_name_is_kept(self):
         name, look = "agent-bridge-approvals", ["marketplace", "list", "--json"]
         for listed in ([{"name": name, "source": "github", "repo": "team/tools"}],
@@ -365,21 +374,21 @@ class BackgroundTests(unittest.TestCase):
         name = "agent-bridge-approvals"
         self.card_list = [{"name": name, "source": "directory", "path": "/earlier/approval-card"}]
         with mock.patch.object(easy_setup, "installed", return_value=["/bin/claude"]):
-            for folder, steps in ((None, 1), ("/other", 1), ("/earlier", 2)):
+            for folder, steps in ((None, 1), (["/other"], 1), (["/other", "/earlier"], 2)):
                 with self.subTest(folder=folder):
                     self.card.clear()
                     self.assertTrue(easy_setup.approval_card(False, self.run_program, folder))
                     self.assertEqual(len(self.card), steps)
             for listed in ({"a": 1}, None):  # Not understood, so nothing is known to be gone.
                 self.card_list = listed
-                self.assertFalse(easy_setup.approval_card(False, self.run_program, "/earlier"))
+                self.assertFalse(easy_setup.approval_card(False, self.run_program, ["/earlier"]))
 
             def stuck(command, **kwargs):
                 if "remove" in command:
                     raise subprocess.TimeoutExpired("claude", 1)
                 return mock.Mock(stdout=json.dumps([{"name": name, "source": "directory", "path": "/earlier/approval-card"}]))
             with contextlib.redirect_stdout(io.StringIO()) as shown:
-                self.assertFalse(easy_setup.approval_card(False, stuck, "/earlier"))
+                self.assertFalse(easy_setup.approval_card(False, stuck, ["/earlier"]))
             self.assertIn("Run setup again to remove it", shown.getvalue())
 
     def test_setup_finishes_without_the_approval_card(self):

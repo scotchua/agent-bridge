@@ -41,7 +41,7 @@ export function reviewCard(shown: ReviewShown): Drawn {
     'What it looks like, and where:',
     ...[...rows].map(([where, lines]) =>
       `\u2022 ${where}: ${[...lines].map(([line, found]) => `line ${line} (${found.join(' or ')})`).join(', ')}`),
-    `Yes sends this exact review to ${shown.company}, once, within 7 days (changes ${shown.commits}). Choose it only if these are made-up numbers or you're fine sending them.`,
+    `Yes sends this exact review to ${shown.company}, once, within 7 days (changes ${shown.commits}). Choose it only if these are made-up numbers or you're fine sending them. Agent Bridge looks for ID numbers, phone numbers and email addresses. It does not look for passwords.`,
   ].join('\n')
   return text.length <= questionLimit ? { text, options: [no, reviewAnswer] } : undefined
 }

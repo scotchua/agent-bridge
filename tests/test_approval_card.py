@@ -151,6 +151,19 @@ class ApprovalCardTests(unittest.TestCase):
         # A new card says what it would do, so its yes counts.
         self.assertEqual(self.card("approve-review", job, self.card("show-review", job)["seen"]), {"approved": True})
 
+    def test_only_a_record_nobody_else_could_change_is_shown(self):
+        self.set_up()
+        one_yes.record_review(self.root, "a" * 8, approval_ref="test")
+        one_yes.record_review(self.root, "not a review", approval_ref="test")
+        self.assertEqual(self.card("recent", "")["yeses"], ["sending review " + "a" * 8, "an entry that cannot be read"])
+        log = Path(self.root, one_yes.LOG_FILE)
+        os.chmod(log, 0o666)
+        self.assertIn("other accounts can change it", self.card("recent", "")["error"])
+        os.chmod(log, 0o600)
+        log.rename(log.with_name("real"))
+        log.symlink_to(log.with_name("real"))
+        self.assertIn("is a link", self.card("recent", "")["error"])
+
     def test_a_review_that_was_not_held_has_no_card(self):
         self.set_up()
         for call in (("show-review", "a" * 32), ("approve-review", "a" * 32, "b" * 64)):

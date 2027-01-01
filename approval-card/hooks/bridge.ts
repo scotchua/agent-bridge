@@ -7,14 +7,14 @@
 export const launcher = '. "$1/bin/agent-bridge-python" && agent_bridge_resolve_python || exit 3; exec "$PY" -I -B - "$@"'
 
 export const program = `
-import datetime, hashlib, json, os, sys
+import datetime, hashlib, json, os, re, sys
 bridge, action, *given = sys.argv[1:]
 sys.path.insert(0, os.path.join(bridge, "src"))
 def reply(**fields):
     print(json.dumps(fields)); raise SystemExit(0)
 try:
     from pathlib import Path
-    from agent_bridge import drift, one_yes, review_approval, send_binding
+    from agent_bridge import drift, one_yes, operator_settings, review_approval, send_binding
     from agent_bridge.orchestration import config as orchestration_config
 except ImportError:
     reply(error="This Agent Bridge is too old for this card. Update it first.")
@@ -66,11 +66,11 @@ def approve_limit(service, seen):
 # Given the mark of the lines already shown, name the ones added since. A log
 # that was replaced no longer matches its mark, so all of it is shown again.
 def recent(before):
-    try:
-        with open(os.path.join(root, one_yes.LOG_FILE), "rb") as handle:
-            lines = list(handle)
-    except FileNotFoundError:
-        lines = []
+    try:  # Only a log that nobody else could have written.
+        text = operator_settings._read_trusted(os.path.join(root, one_yes.LOG_FILE))
+    except operator_settings._Refused:
+        reply(error="The record of your approvals is a link, or other accounts can change it.")
+    lines = (text or "").encode("utf-8").splitlines(keepends=True)
     def mark(count):
         return str(count) + ":" + hashlib.sha256(b"".join(lines[:count])).hexdigest()
     def name(line):
@@ -78,8 +78,8 @@ def recent(before):
         try:
             row = json.loads(line)
             service = one_yes.SERVICES.get(row.get("service"))
-            if row.get("kind") == "review":
-                return "sending review " + str(row["review"])
+            if row.get("kind") == "review" and re.fullmatch("[0-9a-f]{8}", row["review"]):
+                return "sending review " + row["review"]
             if service:
                 return service + " usage limit"
             project = str(row["project"])

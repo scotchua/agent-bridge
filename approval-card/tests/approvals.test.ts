@@ -147,6 +147,7 @@ const place = { kind: 'account', file: true, where: 'src/config.py', old: false,
 test('the review card names every place, and never the text', () => {
   const text = reviewCard({ ...review, places: [...review.places, place, { ...place, line: 12 }, { ...place, old: true }, { ...place, file: false, where: 'the review brief', line: 3, kind: 'email' }] })!.text
   expect(text).toContain('Review: aaaaaaaa\n')
+  expect(text).toContain('It does not look for passwords.')
   expect(text).toContain('\u2022 `test_a.py`: line 7 (account number or phone number)\n')
   expect(text).toContain('\u2022 `src/config.py`: line 9 (account number), line 12 (account number)\n')
   expect(text).toContain('\u2022 `src/config.py` (old version): line 9 (account number)\n')
