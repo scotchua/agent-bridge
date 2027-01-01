@@ -1557,7 +1557,7 @@ def _check_answer_peers(home: str, bridge: bridge_config.Config | None, checked:
                     identity = {"version": version}
                     service = None
                     if peer == "hermes":
-                        service, _, _ = answer_peer_check.hermes_route(bridge, executable)
+                        service, _ = answer_peer_check.hermes_route(bridge, executable)
                         identity["service"] = service
                         choice = operator_settings.peer_client_choice("hermes", home)
                         routes = operator_settings.client_derived_routes(

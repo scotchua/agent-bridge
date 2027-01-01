@@ -10,15 +10,12 @@ from unittest.mock import patch
 
 from harness import FAKES, Sandbox
 
-from agent_bridge import broker, config, mcp_server, operator_settings, store
+from agent_bridge import answer_peer_check, broker, config, mcp_server, operator_settings, store
 from agent_bridge.backends.answer_only import NO_TOOLS_NOTE
 from agent_bridge.chat.__main__ import build_app
 from agent_bridge.chat.storage import RoomStore
 from agent_bridge.orchestration.execution_queue import ExecutionAdmissionError, ExecutionQueue
 from agent_bridge.peer_mcp import PeerServer
-
-
-LOCAL_CHOICE = {"allow": True, "provider": "custom:local", "address": "127.0.0.1:11434"}
 
 
 class AnswerPeerTests(unittest.TestCase):
@@ -68,6 +65,10 @@ class AnswerPeerTests(unittest.TestCase):
         store.atomic_write_json(operator_settings.settings_path(), {
             "version": 1, "client_derived_routes": ["peer"], "peer_client_choices": choices,
         })
+
+    def hermes_yes(self):
+        cfg = self.sandbox.cfg
+        return {"allow": True, **answer_peer_check.hermes_route(cfg, cfg.peer("hermes")["executable"])[0]}
 
     def fake(self, peer, **options):
         store.atomic_write_bytes(str(self.profiles[peer] / "fake-settings.json"), json.dumps(options).encode("utf-8"))
@@ -141,7 +142,7 @@ class AnswerPeerTests(unittest.TestCase):
             self.assertEqual(self.ask(peer, classification="client-derived")["error_category"],
                              "peer_client_choice_required")
             self.assertFalse(self.calls(peer))
-        self.choice(grok=True, hermes=LOCAL_CHOICE)
+        self.choice(grok=True, hermes=self.hermes_yes())
         for peer in config.ANSWER_ONLY_PEERS:
             refused = self.ask(peer, "Check this 123-45-6789.", classification="client-derived")
             self.assertEqual(refused["error_category"], "source_classification_refused")
@@ -168,9 +169,6 @@ class AnswerPeerTests(unittest.TestCase):
         self.assertIn("models.example.com", kept)
         self.assertNotIn("private-route-key", kept)
         self.assertNotIn("fixture-key", kept)
-        self.choice(hermes={"allow": True, "provider": provider, "address": "127.0.0.1:11434"})
-        self.assertEqual(self.ask("hermes", classification="client-derived")["error_category"],
-                         "hermes_service_changed")
 
     def test_hermes_service_words_never_promise_a_local_model_by_mistake(self):
         here = "http://127.0.0.1:11434/v1"
@@ -188,10 +186,38 @@ class AnswerPeerTests(unittest.TestCase):
                 answer = self.ask("hermes")
                 self.assertTrue(answer["ok"], answer)
                 self.assertEqual(answer["peer_service"], shown)
-        for saved in (None, {"provider": "openrouter"}, {"default": "fake-model", "provider": "custom:gone"}):
-            with self.subTest(saved=saved):
-                self.fake("hermes", config={"model": saved})
-                self.assertEqual(self.ask("hermes")["error_category"], "hermes_service_unknown")
+        self.fake("hermes", config={"model": None})
+        self.assertEqual(self.ask("hermes")["peer_service"], "pick a service by itself")
+        self.fake("hermes", config={"model": {"provider": "custom:gone"}})
+        self.assertEqual(self.ask("hermes")["error_category"], "hermes_service_unknown")
+
+    def test_any_change_to_the_hermes_service_pauses_client_questions(self):
+        here, there = "http://127.0.0.1:11434/v1", "https://models.example.com/v1"
+        for before, after in (
+            ({"model": {"provider": "auto", "base_url": here}}, {"model": {"provider": "auto", "base_url": there}}),
+            ({"model": {"provider": "mine"}, "providers": {"mine": {"api": here}}},
+             {"model": {"provider": "mine"}, "providers": {"mine": {"api": there}}}),
+            ({"model": {"provider": "custom:mine", "base_url": there}},
+             {"model": {"provider": "custom:mine", "base_url": there.replace("https", "http")}}),
+            ({"model": {"provider": "openrouter"}}, {"model": {"provider": "another"}}),
+        ):
+            with self.subTest(after=after):
+                self.fake("hermes", config=before)
+                self.choice(hermes=self.hermes_yes())
+                self.assertTrue(self.ask("hermes", classification="client-derived")["ok"])
+                asked = len(self.calls("hermes"))
+                self.fake("hermes", config=after)
+                self.assertEqual(self.ask("hermes", classification="client-derived")["error_category"],
+                                 "hermes_service_changed")
+                self.assertEqual(len(self.calls("hermes")), asked)
+                self.assertTrue(self.ask("hermes")["ok"])
+
+    def test_what_a_failed_hermes_printed_is_not_saved(self):
+        self.fake("hermes", error="HTTP 500 at https://models.example.com/private-route-key/v1")
+        self.assertFalse(self.ask("hermes")["ok"])
+        kept = [path for path in Path(self.sandbox.cfg.state_root).rglob("*")
+                if path.is_file() and b"private-route-key" in path.read_bytes()]
+        self.assertEqual(kept, [])
 
     def test_source_size_and_live_client_permission_checks(self):
         for peer in config.ANSWER_ONLY_PEERS:

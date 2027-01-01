@@ -17,7 +17,7 @@ HERMES = "Hermes is set to"
 GROK = "Grok is being tested"
 HERMES_CLIENT = "Hermes decides which service"
 GROK_CLIENT = "May Grok send client questions"
-LOCAL = {"provider": "custom:local", "address": "127.0.0.1:11434"}
+LOCAL = {"provider": "custom:local", "address": "127.0.0.1"}
 REMOTE = {"provider": "openrouter", "default": "fixture/model"}
 SCHEDULED_BASELINE = drift.scheduled_baseline
 
@@ -44,7 +44,10 @@ class AnswerPeerSetupTests(unittest.TestCase):
                 (self.profiles[peer] / "auth.json").write_text('{"fixture": true}', encoding="utf-8")
 
     def choices(self):
-        return operator_settings.usable_document(self.pc.home).get("peer_client_choices", {})
+        saved = operator_settings.usable_document(self.pc.home).get("peer_client_choices", {})
+        if "hermes" in saved:
+            self.assertRegex(saved["hermes"].pop("setting"), "^[0-9a-f]{64}$")
+        return saved
 
     def enabled(self, peer):
         return config.load(self.pc.local).peer_enabled(peer)
@@ -124,7 +127,7 @@ class AnswerPeerSetupTests(unittest.TestCase):
     def test_unknown_hermes_and_signed_out_grok_stay_off(self):
         self.install("hermes", "grok")
         (self.profiles["grok"] / "auth.json").unlink()
-        self.fake("hermes", config={"model": {"secret": "fixture-secret"}})
+        self.fake("hermes", config={"model": {"provider": "custom:gone", "secret": "fixture-secret"}})
         self.pc.answer_replies[GROK] = "y"
         shown = self.pc.go()
         self.assertEqual(len(self.pc.answer_asked), 1)

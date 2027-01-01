@@ -88,11 +88,9 @@ A peer with `usage_hold` set to `true` in its broker settings pauses new questio
 
 Client work needs both the `peer` route and a choice in
 `operator-settings.json` under `peer_client_choices`. The Grok value is
-`true`. The Hermes value is an object with `"allow": true`, a `provider`
-and an `address`, as easy setup writes them, for example
-`"provider": "custom:my-computer"` and `"address": "127.0.0.1:11434"`. The
-address is only the host and port, or `null` when Hermes has none saved. When
-Hermes is set to something else, client questions pause until you choose again.
+`true`. For Hermes, run easy setup: it saves your yes together with the
+service Hermes is set to. When that setting changes, client questions pause
+until you run setup and say yes again.
 
 Hermes decides which service gets a question. It can switch to a backup, and it
 can use another model to name or shorten a chat. The bridge can't control that,

@@ -310,7 +310,7 @@ def answer_peer_offers(active: config.Config, last: dict[str, bool], ask: Callab
                 print("Hermes is off because the bridge could not tell which service it uses, so run hermes model.")
                 paths[peer] = None
                 continue
-            intro = f"Hermes is set to {route[2]}."
+            intro = f"Hermes is set to {route[1]}."
         else:
             intro = ("Grok is being tested. It uses your own plan. "
                      "We don't know what Grok does when your plan runs out.")
@@ -321,7 +321,7 @@ def answer_peer_offers(active: config.Config, last: dict[str, bool], ask: Callab
 
 
 def allow_hermes_client(route, home: str, ask: Callable[[str], str]):
-    service, _, display = route
+    service, display = route
     choice = {"allow": True, **service}
     return choice if yes(f"Hermes decides which service each question goes to. It is set to {display}, and it can "
                          "also use others you set up in Hermes. May it get client questions?", ask,

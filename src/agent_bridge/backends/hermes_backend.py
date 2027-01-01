@@ -1,6 +1,7 @@
 """Ask the model selected in Hermes through its quiet, one-turn CLI."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -12,7 +13,6 @@ from . import answer_only
 
 PEER = "hermes"
 PROVIDER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:()-]{0,127}")
-MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+-]{0,255}")
 
 
 def _setting(ask, key):
@@ -39,10 +39,10 @@ def _text(value):
     return value.strip() if isinstance(value, str) else ""
 
 
-def _custom_address(ask, provider):
-    """The address saved under a service the person added to Hermes, or ""."""
+def _saved_addresses(ask, provider):
+    """Every address saved under this name for a service the person added to Hermes."""
     keyed, listed = _setting(ask, "providers"), _setting(ask, "custom_providers")
-    entries = [(key, entry) for key, entry in keyed.items()] if isinstance(keyed, dict) else []
+    entries = list(keyed.items()) if isinstance(keyed, dict) else []
     entries += [(None, entry) for entry in listed] if isinstance(listed, list) else []
     found = set()
     for key, entry in entries:
@@ -52,46 +52,49 @@ def _custom_address(ask, provider):
                  for name in (key, entry.get("name"), entry.get("provider_key"))} - {""}
         if provider.removeprefix("custom:") in names:
             found.update(filter(None, (_text(entry.get(field)) for field in ("api", "url", "base_url"))))
-    if len(found) > 1:
-        raise BrokerError(ErrorCategory.HERMES_SERVICE_UNKNOWN)
-    return found.pop() if found else ""
+    return sorted(found)
 
 
 def _route(ask):
-    """The service Hermes is set to: its name and host, its model, and words for a person.
+    """The service Hermes is set to, and words for a person.
 
     Hermes can still use a backup or pick a service itself, so this says what
     Hermes is set to, never who answered.
     """
     saved = _setting(ask, "model")
-    saved = {"default": saved} if isinstance(saved, str) else saved if isinstance(saved, dict) else {}
-    provider, model = _text(saved.get("provider")).lower() or "auto", _text(saved.get("default"))
-    if not PROVIDER.fullmatch(provider) or not MODEL.fullmatch(model):
+    saved = saved if isinstance(saved, dict) else {}
+    provider, address = _text(saved.get("provider")).lower() or "auto", _text(saved.get("base_url"))
+    if not PROVIDER.fullmatch(provider):
         raise BrokerError(ErrorCategory.HERMES_SERVICE_UNKNOWN)
+    added = _saved_addresses(ask, provider)
+    # An address can hold a key, so only its host is kept to show. The
+    # fingerprint covers the rest, so any change to it still counts as a change.
+    setting = hashlib.sha256(json.dumps([provider, address, added]).encode("utf-8")).hexdigest()
+    service = {"provider": provider, "address": None, "setting": setting}
     if provider == "auto":
-        return {"provider": provider, "address": None}, model, "pick a service by itself"
-    address = (_custom_address(ask, provider) if provider.startswith("custom:") else "") or _text(saved.get("base_url"))
+        return service, "pick a service by itself"
+    if provider.startswith("custom:") and added:
+        if len(added) > 1:
+            raise BrokerError(ErrorCategory.HERMES_SERVICE_UNKNOWN)
+        address = added[0]
     if not address:
         if provider.startswith("custom"):
             raise BrokerError(ErrorCategory.HERMES_SERVICE_UNKNOWN)
-        return {"provider": provider, "address": None}, model, provider
+        return service, provider
     try:
         endpoint = urlsplit(address)
-        host, port = endpoint.hostname, endpoint.port
+        host = endpoint.hostname
         if not host or not re.fullmatch(r"[a-zA-Z0-9_.:-]+", host) or endpoint.scheme not in ("http", "https"):
             raise ValueError
     except ValueError:
         raise BrokerError(ErrorCategory.HERMES_SERVICE_UNKNOWN) from None
-    # Only the host is kept: the rest of an address can hold a key.
     local = provider.startswith("custom:") and host in {"127.0.0.1", "localhost", "::1"}
-    return ({"provider": provider, "address": f"{host}:{port}" if port else host}, model,
-            "a model on this computer" if local else f"{provider} ({host})")
+    return {**service, "address": host}, "a model on this computer" if local else f"{provider} ({host})"
 
 
 def _require_service_choice(service):
     choice = answer_only.require_client_choice(PEER)
-    if (choice.get("provider") != service["provider"] or "address" not in choice
-            or choice["address"] != service["address"]):
+    if any(choice.get(key) != value for key, value in service.items()):
         raise BrokerError(ErrorCategory.HERMES_SERVICE_CHANGED)
 
 
@@ -103,17 +106,17 @@ def check_service(cfg, *, executable, session_id, workspace, attempt_dir, deadli
 
     if client_content:
         answer_only.require_client_choice(PEER)
-    service, model, display = _route(ask)
+    service, display = _route(ask)
     if client_content:
         _require_service_choice(service)
     if session_id and service != previous_service:
         raise BrokerError(ErrorCategory.HERMES_SESSION_SERVICE_CHANGED)
-    return service, model, display
+    return service, display
 
 
 def run_consultation(cfg, *, executable, prompt, session_id, workspace, attempt_dir, deadline,
                      client_content, route):
-    service, model, display = route
+    service, display = route
     budget = max(1, math.floor(deadline - time.monotonic()))
     argv = [executable, "chat", "--query-file", "-", "-Q", "--source", "tool",
             "--ignore-rules", "-t", "clarify", "--max-turns", "1", "--run-budget", str(budget)]
@@ -123,11 +126,15 @@ def run_consultation(cfg, *, executable, prompt, session_id, workspace, attempt_
         argv += answer_only.resume_args(session_id) + ["--no-restore-cwd"]
     outcome = answer_only.run(cfg, PEER, argv, workspace=workspace, attempt_dir=attempt_dir,
                               deadline=deadline, stdin_data=prompt)
+    # Hermes can print the address it called, which can hold a key, and the
+    # bridge saves what a failed question printed.
+    stdout, stderr = outcome.raw_stdout, outcome.raw_stderr
+    outcome.raw_stdout = outcome.raw_stderr = b""
     if outcome.category is not ErrorCategory.OK:
         return outcome
-    answer = outcome.raw_stdout.decode("utf-8", "replace").strip()
+    answer = stdout.decode("utf-8", "replace").strip()
     ids = re.findall(rb"^session_id:[ \t]*([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})[ \t]*\r?$",
-                     outcome.raw_stderr, re.M)
+                     stderr, re.M)
     if not answer:
         outcome.category = ErrorCategory.PEER_BLANK_ANSWER
     elif len(ids) != 1:
@@ -137,7 +144,6 @@ def run_consultation(cfg, *, executable, prompt, session_id, workspace, attempt_
     else:
         outcome.payload = answer
         outcome.peer_session_id = ids[0].decode("ascii")
-        outcome.observed_model = model
         outcome.extraction_path = "stdout"
         outcome.notes.update(peer_service=display, hermes_service=service)
     return outcome
