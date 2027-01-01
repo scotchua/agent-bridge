@@ -440,6 +440,14 @@ class ShellWordTests(unittest.TestCase):
 
 
 class JudgmentTests(GateCase):
+    def test_retired_script_names_use_ordinary_shell_rules(self):
+        command = "python3 {} > result.txt"
+        ordinary = self.judge("claude", "Bash", {"command": command.format("script.py")})
+        for name in ("release_install.py", "close_publish.py"):
+            with self.subTest(name=name):
+                self.assertEqual(self.judge("claude", "Bash", {"command": command.format(name)}),
+                                 ordinary)
+
     def test_no_receipt_is_a_deny_that_says_how_to_proceed(self):
         decision = self.judge("claude", "Edit", {"file_path": str(self.repo / "src" / "a.py")})
         self.assertFalse(decision.allowed)

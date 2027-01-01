@@ -60,8 +60,8 @@ installed only when asked for:
 ./bin/agent-bridge-gate-hook install --root . --config <orchestration.json> --clients gemini --apply
 ```
 
-The usage-limit override, the release installer and the publishing step are no
-longer refused here. Each still checks for its own approval when it runs.
+The usage-limit override is no longer refused here. It still checks for its own
+approval when it runs.
 
 # Routing mode: the delegation-first gate
 
@@ -562,24 +562,6 @@ writes outside repositories.
 Mixed repository/task writes must also satisfy
 the repository receipts, and repositories inside the task tree keep their
 ordinary receipt checks. Protected-state checks run first in every case.
-
-One task-folder write has its own recognised form: the manifest-bound
-release installer. Only its exact canonical command is allowed, only for a
-manifest pinned by digest under the protected state root with independent
-root-owned system authorization for that digest and state root,
-and only into the named existing task under that task's live claim and
-ledger owner. The protected-state, link, repository and ownership checks
-cover its whole write set (payloads, their temporaries, folders it may
-create, `task.json` and its temporary). Other recognised literal launches
-are denied (`release_install_unresolved`), including launches through `nice`,
-`time`, `timeout`, `nohup`, `env` and `sudo`. This is a routing aid for
-recognised launch spellings, not approval enforcement. Read commands and
-commit messages that only mention the installer route normally;
-opaque bodies and dynamic spellings keep ordinary heuristic routing. The
-gate and installer independently verify system authorization, so forging
-state-root cache files cannot approve a release. Hooked clients must lack
-root access; clients running as root cannot use the approval exemption. See
-[RELEASE-INSTALL.md](RELEASE-INSTALL.md).
 
 Stages therefore carry a generation (`implementation`, `implementation#2`), so
 a completed or superseded decision is history rather than a wall, and a stage
