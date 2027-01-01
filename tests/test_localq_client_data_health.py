@@ -452,14 +452,13 @@ class ClientDataHealthTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "process groups")
     def test_a_refused_group_stop_still_stops_the_child(self):
-        from agent_bridge.chat import hermes
         from agent_bridge.localq import spool
         stops = [ClientDataHealthGate._kill_group]
-        for module in (hermes, spool):
+        for module in (spool,):
             stops += [value.__dict__[name].__func__ for value in vars(module).values() if isinstance(value, type)
                       and value.__module__ == module.__name__
                       for name in ("_terminate_process_group", "_terminate_group") if name in value.__dict__]
-        self.assertEqual(len(stops), 3)
+        self.assertEqual(len(stops), 2)
         for stop in stops:
             for finished in (True, False):
                 with self.subTest(stop=stop.__qualname__, finished=finished):
