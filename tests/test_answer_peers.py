@@ -200,6 +200,8 @@ class AnswerPeerTests(unittest.TestCase):
             ({"model": {"provider": "custom:mine", "base_url": there}},
              {"model": {"provider": "custom:mine", "base_url": there.replace("https", "http")}}),
             ({"model": {"provider": "openrouter"}}, {"model": {"provider": "another"}}),
+            ({"model": {"provider": "mine"}, "providers": {"mine": {"api": here, "base_url": there}}},
+             {"model": {"provider": "mine"}, "providers": {"mine": {"api": there, "base_url": here}}}),
         ):
             with self.subTest(after=after):
                 self.fake("hermes", config=before)

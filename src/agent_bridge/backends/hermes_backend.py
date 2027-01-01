@@ -40,19 +40,19 @@ def _text(value):
 
 
 def _saved_addresses(ask, provider):
-    """Every address saved under this name for a service the person added to Hermes."""
+    """Every address saved under this name for a service the person added to Hermes, in the order Hermes looks."""
     keyed, listed = _setting(ask, "providers"), _setting(ask, "custom_providers")
     entries = list(keyed.items()) if isinstance(keyed, dict) else []
     entries += [(None, entry) for entry in listed] if isinstance(listed, list) else []
-    found = set()
+    found = []
     for key, entry in entries:
         if not isinstance(entry, dict):
             continue
         names = {_text(name).lower().replace(" ", "-").removeprefix("custom:")
                  for name in (key, entry.get("name"), entry.get("provider_key"))} - {""}
         if provider.removeprefix("custom:") in names:
-            found.update(filter(None, (_text(entry.get(field)) for field in ("api", "url", "base_url"))))
-    return sorted(found)
+            found += filter(None, (_text(entry.get(field)) for field in ("api", "url", "base_url")))
+    return found
 
 
 def _route(ask):
@@ -74,7 +74,7 @@ def _route(ask):
     if provider == "auto":
         return service, "pick a service by itself"
     if provider.startswith("custom:") and added:
-        if len(added) > 1:
+        if len(set(added)) > 1:
             raise BrokerError(ErrorCategory.HERMES_SERVICE_UNKNOWN)
         address = added[0]
     if not address:
