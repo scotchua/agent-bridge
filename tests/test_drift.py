@@ -1837,21 +1837,24 @@ class IsolatedDriftTests(unittest.TestCase):
         baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
         current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
         gone = lambda name: {"path": str(self.home / name), "exists": False}
-        current["paths"] = {"capacity_db": gone("capacity.sqlite3"), "local_queue_root": gone("local-queue"),
-                            "worker_state": gone("local-worker-state"),
+        current["paths"] = {"local_queue_root": gone("local-queue"), "worker_state": gone("local-worker-state"),
                             "worker_executable": gone("no-local-worker-configured")}
         baseline["paths"] = dict(current["paths"])
         report = self.quick_with_baseline(current, baseline, config=str(self.config))
         self.assertEqual((report["ok"], report["changed"], report["attention"]), (True, [], []))
+        # Setup makes this one, so it is never missing without a reason.
+        lost = {**current, "paths": {**current["paths"], "capacity_db": gone("capacity.sqlite3")}}
+        report = self.quick_with_baseline(lost, baseline, config=str(self.config))
+        self.assertEqual(len(report["attention"]), 1)
+        self.assertIn("capacity_db is missing", report["attention"][0])
         current["paths"]["worker_executable"] = gone("local_worker.py")
         report = self.quick_with_baseline(current, baseline, config=str(self.config))
         self.assertIn("worker_executable", report["changed"])
-        self.assertEqual(len(report["attention"]), 1)
+        self.assertEqual(len(report["attention"]), 3)
 
-    def test_losing_what_a_new_setup_gained_later_is_noticed(self) -> None:
-        def seen(exists: bool, trust: str) -> dict:
+    def test_losing_the_codex_hooks_trust_is_noticed(self) -> None:
+        def seen(trust: str) -> dict:
             found = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
-            found["paths"] = {"capacity_db": {"path": str(self.home / "capacity.sqlite3"), "exists": exists}}
             found["hooks"]["codex"]["trust"] = trust
             return found
 
@@ -1869,17 +1872,16 @@ class IsolatedDriftTests(unittest.TestCase):
             return notify.call_args_list
 
         # Someone can turn background work on long after the baseline was made.
-        before = seen(False, "needs_review")
-        before.update(paths={}, hooks={"claude": before["hooks"]["claude"], "codex": {}})
-        for baseline in (seen(False, "needs_review"), before):
+        before = seen("needs_review")
+        before.update(hooks={"claude": before["hooks"]["claude"], "codex": {}})
+        for baseline in (seen("needs_review"), before):
             shutil.rmtree(drift.paths(str(self.home))["root"], ignore_errors=True)
-            with self.subTest(paths=baseline["paths"]):
+            with self.subTest(hook=baseline["hooks"]["codex"]):
                 drift._write_baseline(str(self.home), baseline)
-                self.assertEqual(nightly(seen(False, "needs_review")), [])
-                self.assertEqual(nightly(seen(True, "recorded")), [])
-                self.assertEqual(len(nightly(seen(False, "needs_review"))), 1)
+                self.assertEqual(nightly(seen("needs_review")), [])
+                self.assertEqual(nightly(seen("recorded")), [])
+                self.assertEqual(len(nightly(seen("needs_review"))), 1)
                 needs = " ".join(drift.store.read_json(drift.paths(str(self.home))["attention"])["needs_you"])
-                self.assertIn("capacity_db is missing", needs)
                 self.assertIn("not trusted", needs)
 
     def test_scheduled_baseline_uses_only_free_checks(self) -> None:

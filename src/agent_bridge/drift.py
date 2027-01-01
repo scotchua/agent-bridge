@@ -548,30 +548,21 @@ def _absolute_paths(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
             for name, value in raw.items() if isinstance(value, str) and os.path.isabs(os.path.expanduser(value))}
 
 
-#: The bridge makes these the first time it needs them, so a new setup doesn't have them yet.
-_MADE_WHEN_NEEDED = {"capacity_db", "local_queue_root", "worker_state"}
-
-
-def _missing_paths(current: dict[str, Any], baseline: dict[str, Any] | None) -> list[str]:
-    """Configured paths a person has to repair. Having no local model is not one of them."""
+def _missing_paths(current: dict[str, Any]) -> list[str]:
+    """Configured paths a person has to repair. Without a local model, its three are never made."""
     from .orchestration.delegation import NO_WORKER_SENTINEL
-    before = (baseline or {}).get("paths", {})
-    return [name for name, state in current["paths"].items()
-            if not state["exists"]
-            and (name not in _MADE_WHEN_NEEDED or before.get(name) == {**state, "exists": True})
-            and not (name == "worker_executable" and os.path.basename(state["path"]) == NO_WORKER_SENTINEL)]
+    worker = current["paths"].get("worker_executable", {}).get("path", "")
+    unused = ({"worker_executable", "worker_state", "local_queue_root"}
+              if os.path.basename(worker) == NO_WORKER_SENTINEL else set())
+    return [name for name, state in current["paths"].items() if not state["exists"] and name not in unused]
 
 
-def _now_in_place(current: dict[str, Any], baseline: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
-    """What a new setup didn't have yet and now has, so losing it later is noticed."""
-    if baseline is None:
-        return {"paths": {}, "hooks": {}}
-    paths_before, hook = baseline.get("paths", {}), current["hooks"].get("codex", {})
-    trusted = (hook.get("trust") == "recorded" and hook.get("present") and hook.get("launcher_exists")
-               and baseline.get("hooks", {}).get("codex", {}).get("trust") != "recorded")
-    return {"paths": {name: state for name, state in current["paths"].items() if name in _MADE_WHEN_NEEDED
-                      and state["exists"] and paths_before.get(name) != state},
-            "hooks": {"codex": hook} if trusted else {}}
+def _newly_trusted(current: dict[str, Any], baseline: dict[str, Any] | None) -> bool:
+    """Setup's baseline comes before the person accepts the Codex hook, and losing that later must be noticed."""
+    hook = current["hooks"].get("codex", {})
+    return bool(baseline is not None and hook.get("trust") == "recorded" and hook.get("present")
+                and hook.get("launcher_exists")
+                and baseline.get("hooks", {}).get("codex", {}).get("trust") != "recorded")
 
 
 def _codex_default_model(home: str) -> str | None:
@@ -800,8 +791,8 @@ def _merge_good_baseline(old: dict[str, Any] | None, current: dict[str, Any], pa
     for section in ("paths", "hooks", "config_path"):
         if current[section] == old.get(section):
             merged[section] = current[section]
-    for section, found in _now_in_place(current, old).items():
-        merged.setdefault(section, {}).update(found)
+    if _newly_trusted(current, old):
+        merged.setdefault("hooks", {})["codex"] = current["hooks"]["codex"]
     merged["codex_default_model"] = current["codex_default_model"]
     for name in TRACKED_PEERS:
         entry = current["executables"].get(name)
@@ -1563,7 +1554,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     if stale_clients:
         no_alert.append("Stale client-owned MCP servers: " + ", ".join(stale_clients)
                         + ". Restart those sessions or run /reload-plugins.")
-    for name in _missing_paths(current, baseline):
+    for name in _missing_paths(current):
         needs.append(f"Configured path {name} is missing; repair the orchestration config and run setup_bridge.py doctor.")
     if not background_off and (not hooks["claude"]["present"] or not hooks["claude"]["launcher_exists"]): needs.append("Claude gate hook is missing or its launcher is absent; reinstall the gate hook, then run setup_bridge.py doctor.")
     if background_off:
@@ -1660,7 +1651,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
         for name in ("claude", "codex"))
     if "ollama_models" in changed:
         _log_local_model_change(home, baseline, current)
-    if (baseline is None or passed or metadata_refreshed or any(_now_in_place(current, baseline).values())
+    if (baseline is None or passed or metadata_refreshed or _newly_trusted(current, baseline)
             or {"ollama", "ollama_models"} & set(changed)) and not _unavailable_versions(current):
         _write_baseline(home, _merge_good_baseline(baseline, current, passed,
                                                     live_components=selected_live))
@@ -1797,7 +1788,7 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
     if not resolved:
         names.append("orchestration_config")
         attention.append("No installed orchestration config was found; install the gate, then run setup_bridge.py doctor.")
-    for name in _missing_paths(current, baseline):
+    for name in _missing_paths(current):
         names.append(name)
         attention.append(f"Configured path {name} is missing; repair the orchestration config and run setup_bridge.py doctor.")
     for name in current["executables"]:
