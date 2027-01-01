@@ -170,7 +170,9 @@ def _require_known_version(cfg: Config, peer: str, executable: str, version: str
                           and item.get("sha256") == digest.hexdigest()
                           and isinstance(item.get("qualification_key"), str)
                           for item in admitted)
-        if (admitted and not matched) or (allowed and version not in allowed and not matched):
+        # Gemini admissions resolve existing version-pin holds. A recorded
+        # pass does not add a hash pin to a version the operator already allows.
+        if (not matched and ((peer != "gemini" and admitted) or (allowed and version not in allowed))):
             raise BrokerError(ErrorCategory.PREFLIGHT_VERSION_MISMATCH)
     except (OSError, ValueError, RecursionError) as exc:
         raise BrokerError(ErrorCategory.PREFLIGHT_VERSION_MISMATCH) from exc

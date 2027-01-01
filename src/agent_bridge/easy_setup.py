@@ -640,19 +640,20 @@ def building_check(path: str, staged: dict[str, Any], callers: tuple[str, ...],
     return f"The small background test for {names} didn't pass."
 
 
-def existing_schedule(content: bytes) -> tuple[bool, str | None]:
-    """The update choice and settings file of a schedule doctor wrote, including one from a gone folder."""
+def existing_schedule(content: bytes) -> str | None:
+    """The settings file of a schedule doctor wrote, including one from a gone folder."""
     data = plistlib.loads(content)
     program = data.get("ProgramArguments") if isinstance(data, dict) else None
     if isinstance(program, list) and len(program) in {6, 8} and all(isinstance(arg, str) for arg in program):
         python, script = program[:2]
-        update = program[3] == "--update"
+        check_flag = program[3]
         settings = program[7] if len(program) == 8 else None
         if (os.path.isabs(python) and os.path.isabs(script) and os.path.basename(script) == "setup_bridge.py"
+                and check_flag in {"--requalify-only", "--update"}
                 and (settings is None or os.path.isabs(settings))
-                and any(content == drift.schedule_contents(python, script, settings, update=update, legacy=legacy)
+                and any(content == drift.schedule_contents(python, script, settings, check_flag=check_flag, legacy=legacy)
                         for legacy in (False, True))):
-            return update, settings
+            return settings
     raise ValueError("Unrecognized nightly check schedule")
 
 
@@ -674,7 +675,7 @@ def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any
         save_record(home, notes)
         try:
             original = onboard._bytes(path)
-            update, settings = existing_schedule(original) if original is not None else (False, None)
+            settings = existing_schedule(original) if original is not None else None
         except (IsADirectoryError, ValueError, plistlib.InvalidFileException, ExpatError, OverflowError, TypeError):
             print("The nightly check schedule was left alone because it was edited.")
             return False
@@ -684,8 +685,8 @@ def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any
                       "Put the file back and run setup again. To use the usual settings instead, run setup and say no "
                       "to the nightly check, then run it again and say yes.")
                 return False
-            drift.install_schedule(settings, home=home, update=update)
-            settings = existing_schedule(onboard._bytes(path))[1]
+            drift.install_schedule(settings, home=home)
+            settings = existing_schedule(onboard._bytes(path))
             if settings and moved and is_inside(settings, moved):
                 print(f"Keep the earlier folder too. The nightly check uses a settings file in it: {settings}")
                 return False

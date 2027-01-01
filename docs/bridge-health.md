@@ -27,6 +27,11 @@ identity, with a 15 minute backoff, and three automatic runs per provider per
 local day. Other providers continue normally. A final failure produces one
 attention item. Run `python3 setup_bridge.py doctor` as the single next step.
 
+Doctor checks the local sign-in status of each enabled, installed assistant
+before sending any test questions. Gemini uses its configured consultation
+model and must return one exact word. Gemini usage limits and connection
+failures are reported without an alert, and the nightly check tries again.
+
 Use `python3 setup_bridge.py doctor` to see the keys, attempts, and today's
 automatic budget. The consent and limits are in
 `~/.agent-bridge/drift/settings.json`; `auto_requalify: true` enables it.

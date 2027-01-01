@@ -6,10 +6,9 @@ setting yourself, follow
 remain the lower-level verification and troubleshooting reference.
 
 On macOS, easy setup offers a nightly check at 3:30 local time. It can ask a
-few test questions after Claude or Codex changes. New schedules created by
-easy setup leave app updates to you. If an existing schedule installs Codex
-updates, keeping the check keeps that choice. Setup moves the schedule to the
-current folder when you keep it, and removes it when you say no. Uninstall
+few test questions after Claude, Codex, or an enabled Gemini changes. Your
+apps handle their own updates. Setup moves the schedule to the current folder
+when you keep it, and removes it when you say no. Uninstall
 removes it too. A manually edited schedule is left as it is. If you set
 `auto_requalify` to `false` in `~/.agent-bridge/drift/settings.json`, the
 question starts at no and setup leaves that setting alone. A yes still turns on

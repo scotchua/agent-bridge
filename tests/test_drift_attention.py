@@ -48,7 +48,6 @@ class AttentionTests(unittest.TestCase):
     def test_opt_out_env_suppresses_desktop_alerts(self) -> None:
         os.environ[drift.NO_DESKTOP_ALERTS_ENV] = "1"
         drift.report_attention(self.home, DRIFTED)
-        drift._notify_updated("1.2.3")
         self.assertEqual(self.alerts(), 0)
 
     def test_state_is_rewritten_only_when_the_signature_changes(self) -> None:

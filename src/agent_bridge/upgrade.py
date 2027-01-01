@@ -475,7 +475,7 @@ def run(*, home: str, ask: Callable[[str], str] = input, out: Callable[[str], No
     # Doctor cannot make a useful comparison record until an orchestration
     # config has been installed.  Keep this separate from feature choices so
     # an operator can accept the one-off baseline but decline the nightly
-    # updater independently.
+    # check independently.
     config_path = drift.discover_config(home=home)
     baseline_missing = config_path is not None and drift._read_baseline(home) is None
     settings_path = os.path.join(_base(home), "drift", "settings.json")
@@ -487,12 +487,14 @@ def run(*, home: str, ask: Callable[[str], str] = input, out: Callable[[str], No
         record_baseline = _yes_default(ask("Run doctor once to record a baseline? [Y/n] "))
         decisions["doctor_baseline"] = "yes" if record_baseline else "not_now"
         if platform == "darwin":
-            out("Nightly doctor: checks for a quarantined Codex update each night. It is optional.")
+            out("Nightly doctor checks sign-in and tests assistants after they change.")
             install_nightly = _yes_default(ask("Install the nightly doctor schedule? [Y/n] "))
             decisions["doctor_schedule"] = "yes" if install_nightly else "not_now"
     if config_path is not None and "auto_requalify" not in existing_settings:
         automatic_requalify = _yes_default(ask(
-            "Automatically recheck the bridge after a Claude, Codex, or Ollama update? This can use a small number of Claude or Codex subscription turns; it never installs anything or uses paid fallback. [Y/n] "))
+            "Automatically recheck the bridge after an assistant or certified local model changes? "
+            "This can use a small number of Claude or Codex subscription turns, or a Gemini check using your sign-in. "
+            "It never installs anything or uses paid fallback. [Y/n] "))
         decisions["auto_requalify"] = "yes" if automatic_requalify else "not_now"
 
     include_hermes = ((shutil.which("hermes") if (existing_hermes or chosen_hermes) else None)

@@ -6,7 +6,6 @@ baseline.  It never starts a provider or a local model.
 from __future__ import annotations
 
 import argparse
-import datetime as datetime
 import hashlib
 import json
 import math
@@ -69,8 +68,6 @@ CLAUDE_FLAGS = (
     "--no-session-persistence", "--json-schema", "--max-budget-usd",
     "--safe-mode", "--allowedTools",
 )
-DEFAULT_QUARANTINE_HOURS = 72.0
-_VERSION_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?$")
 TRACKED_PEERS = ("claude", "codex", "gemini")
 OLLAMA_PIN_FIELDS = ("configured_digest", "model_present")
 OLLAMA_MODELS_FIELD = "installed_model_digests"
@@ -429,6 +426,8 @@ def runtime_revision_status(config_path: str | None = None, *, home: str | None 
 
 def _executable(name: str, bridge: Any | None) -> str | None:
     from . import preflight
+    if name == "gemini" and bridge is None:
+        return None
     value = preflight.resolve_executable(bridge, name)
     return (os.path.join(os.path.realpath(os.path.dirname(value)), os.path.basename(value))
             if name == "codex" and os.path.islink(value) else os.path.realpath(value)) if value and os.path.isfile(value) else None
@@ -678,11 +677,13 @@ def changes(current: dict[str, Any], baseline: dict[str, Any] | None) -> list[st
         return []
     answer: list[str] = []
     for name in current["executables"]:
-        # Baselines written before Gemini support have no row.  An absent,
-        # unconfigured agy is equivalent to that old absence, not drift.
-        if name == "gemini" and name not in baseline.get("executables", {}) \
-                and not current["executables"].get(name, {}).get("path"):
-            continue
+        if name == "gemini":
+            if not current["executables"][name].get("path"):
+                continue
+            # Older baselines recorded agy without sending a question.
+            if not baseline.get("gemini_qualified"):
+                answer.append(name)
+                continue
         if name == "codex" and current["executables"].get(name, {}).get("runtime_missing"):
             continue
         if not _same_executable(current["executables"].get(name), baseline.get("executables", {}).get(name)): answer.append(name)
@@ -716,7 +717,7 @@ def _read_baseline(home: str) -> dict[str, Any] | None:
 
 
 def _unavailable_versions(current: dict[str, Any]) -> list[str]:
-    return [name for name in TRACKED_PEERS
+    return [name for name in ("claude", "codex")
             if current["executables"].get(name, {}).get("path")
             and current["executables"][name].get("version") is None]
 
@@ -757,8 +758,7 @@ def _qualified_passes_still_live(current: dict[str, Any], passed: set[str], *,
     # The first record is not a requalification of a known identity.  Retain
     # the historical first-baseline behaviour; all later activations get the
     # closing identity read below.
-    watched = ({name for name in passed if name in {"claude", "codex", "gemma"}}
-               if has_baseline else set())
+    watched = passed & (set(TRACKED_PEERS) | {"gemma"} if has_baseline else {"gemini"})
     if not watched:
         return passed, set()
     try:
@@ -786,11 +786,10 @@ def _merge_good_baseline(old: dict[str, Any] | None, current: dict[str, Any], pa
         # compare unequal on the next doctor run instead of becoming trusted.
         merged = json.loads(json.dumps(current))
         for name in TRACKED_PEERS:
-            # Gemini is inventory-only here: agy credential and hook
-            # verification is intentionally unknown rather than a login or
-            # credential-file probe.
-            if name != "gemini" and name not in passed:
+            if name not in passed:
                 merged["executables"].pop(name, None)
+        if "gemini" in passed:
+            merged["gemini_qualified"] = True
         if "gemma" not in passed:
             merged["ollama"] = {}
             merged["gemma"] = {}
@@ -810,7 +809,11 @@ def _merge_good_baseline(old: dict[str, Any] | None, current: dict[str, Any], pa
         entry = current["executables"].get(name)
         if entry is None:
             continue
-        if name in passed or _same_executable(entry, old.get("executables", {}).get(name)):
+        if name in passed:
+            merged.setdefault("executables", {})[name] = entry
+            if name == "gemini":
+                merged["gemini_qualified"] = True
+        elif name != "gemini" and _same_executable(entry, old.get("executables", {}).get(name)):
             merged.setdefault("executables", {})[name] = entry
     allowed = live_components
     merged["ollama"] = _merge_ollama(
@@ -1342,6 +1345,11 @@ def _model_check(path: str | None, *, configured_model: str | None,
     return {"ok": True, "status": "ok"}
 
 
+def _version_key(value: str) -> tuple[int, ...]:
+    match = re.fullmatch(r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?", value.strip())
+    return tuple(int(part or 0) for part in match.groups()) if match else (0,)
+
+
 def _consumer_pins(home: str) -> list[dict[str, str]]:
     """Read, never modify, the live newest firm-tools plugin copies."""
     root = Path(home, ".claude", "plugins", "cache")
@@ -1376,53 +1384,102 @@ def _consumer_pins(home: str) -> list[dict[str, str]]:
     return answer
 
 
-def _version_key(value: str) -> tuple[int, ...]:
-    match = _VERSION_RE.match(value.strip())
-    return tuple(int(part or 0) for part in match.groups()) if match else (0,)
+def _cli_check_env(name: str, *, claude_config_dir: str | None = None,
+                   codex_home: str | None = None) -> dict[str, str]:
+    if name == "claude":
+        from .execution import claude_task
+        return claude_task._env(Path(claude_config_dir) if claude_config_dir else None)
+    from . import claude_token, runner
+    from .execution import codex_task
+    env = runner.scrubbed_env()
+    env.update(claude_token.disable_child_env())
+    env["CODEX_HOME"] = os.path.expanduser(codex_home) if codex_home else str(codex_task.DEFAULT_CODEX_HOME)
+    return env
 
 
-def _newer(candidate: str, installed: str | None) -> bool:
-    return installed is None or _version_key(candidate) > _version_key(installed)
-
-
-def _quarantine_hours(home: str, requested: float | None) -> float:
-    if requested is not None:
-        return max(0.0, requested)
-    try:
-        value = store.read_json(os.path.join(home, ".agent-bridge", "drift", "settings.json")).get("quarantine_hours")
-        if isinstance(value, (int, float)) and value >= 0:
-            return float(value)
-    except (OSError, ValueError, AttributeError):
-        pass
-    return DEFAULT_QUARANTINE_HOURS
-
-
-def _eligible_release(npm: Path, prefix: Path, *, quarantine_hours: float, runner: Any = _run,
-                      now: float | None = None) -> tuple[str | None, str | None]:
-    result = runner([str(npm), "view", "@openai/codex", "time", "--json"], cwd=str(prefix), text="")
-    if not result or result.returncode:
-        return None, None
-    try:
-        times = json.loads(_completed_text(result))
-    except ValueError:
-        return None, None
-    if not isinstance(times, dict):
-        return None, None
-    cutoff = datetime.datetime.fromtimestamp((now if now is not None else time.time()) - quarantine_hours * 3600, datetime.timezone.utc)
-    eligible: list[tuple[tuple[int, ...], str, str]] = []
-    for version, published in times.items():
-        if not isinstance(version, str) or not isinstance(published, str) or "-" in version or not _VERSION_RE.match(version):
+def _sign_in_checks(current: dict[str, Any], bridge: Any | None,
+                    needs: list[str]) -> dict[str, str]:
+    from . import health
+    from .errors import BrokerError
+    states = {}
+    for name, entry in current["executables"].items():
+        path = entry.get("path")
+        if not path or not os.path.isfile(path) or (bridge and not bridge.peer_enabled(name)):
             continue
         try:
-            released = datetime.datetime.fromisoformat(published.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if released.tzinfo is not None and released <= cutoff:
-            eligible.append((_version_key(version), version, published))
-    if not eligible:
-        return None, None
-    _, version, published = max(eligible)
-    return version, published
+            if name == "gemini":
+                if bridge is None:
+                    continue
+                env = health.peer_env(bridge, name)
+            else:
+                env = _cli_check_env(name, claude_config_dir=current["paths"].get("claude_config_dir", {}).get("path"),
+                                     codex_home=bridge.peer("codex").get("codex_home") if bridge else None)
+            state = health.auth_status(name, path, env)["state"]
+        except (BrokerError, OSError, ValueError):
+            state = "unknown"
+        states[name] = state
+        if state == "not_signed_in":
+            needs.append(f"{name.title()} needs you to sign in again. Run setup to do it.")
+    return states
+
+
+def _gemini_check(entry: dict[str, Any], bridge: Any) -> dict[str, Any]:
+    from .backends import gemini_backend
+    from .errors import BrokerError, ErrorCategory
+    expected = entry["path"]
+    word = "DRIFT_DOCTOR_WORD"
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}},
+              "required": ["answer"], "additionalProperties": False}
+    try:
+        if not entry.get("sha256") or os.path.realpath(gemini_backend._executable(bridge)) != expected:
+            return {"ok": False, "reason": "identity_changed_during_check"}
+        with tempfile.TemporaryDirectory(prefix="agent-bridge-doctor-") as directory:
+            schema_file = os.path.join(directory, "schema.json")
+            store.atomic_write_json(schema_file, schema)
+            outcome = gemini_backend.run_consultation(
+                bridge, prompt=f'Return exactly {word} as the value of "answer".',
+                schema_file=schema_file, conversation_id=None, resume=False,
+                workspace=directory, attempt_dir=directory,
+            )
+    except (BrokerError, OSError, ValueError):
+        return {"ok": False, "reason": "synthetic_failed"}
+    if outcome.category == ErrorCategory.OK:
+        ok = outcome.payload == {"answer": word}
+        return {"ok": ok, "reason": None if ok else "synthetic_failed", "receipt_id": "gemini-synthetic"}
+
+    # Decide from diagnostics only when there was no successful answer. Keep
+    # raw provider output (which can include account details) out of doctor.
+    diagnostics = (outcome.raw_stdout + b"\n" + outcome.raw_stderr).decode("utf-8", "replace")
+    diagnostic_failure = outcome.category in {ErrorCategory.PEER_NONZERO_EXIT, ErrorCategory.PEER_OUTPUT_MALFORMED}
+    refused = outcome.notes.get("tool_use_refused", {}).get("reason")
+    if diagnostic_failure or refused in {"unparseable_record", "record_before_init"}:
+        if re.search(r"\b(?:resource[_ ]exhausted|429|(?:usage|rate)[ _-]limits?|quota[ _-](?:exceeded|exhausted))\b",
+                     diagnostics, re.I):
+            return {"ok": None, "reason": "usage_limit"}
+        if re.search(r'\b(?:502|503|504|service[_ ]unavailable|econnrefused|econnreset|enotfound|eai_again|'
+                     r'network (?:error|unreachable)|(?:failed|unable) to connect|connection (?:refused|reset|timed out)|'
+                     r'could not resolve host|no (?:network|internet) connection|fetch failed)\b'
+                     r'|"status"\s*:\s*"unavailable"', diagnostics, re.I):
+            return {"ok": None, "reason": "unreachable"}
+    if outcome.category == ErrorCategory.PEER_TIMEOUT:
+        return {"ok": None, "reason": "unreachable"}
+    return {"ok": False, "reason": "synthetic_failed"}
+
+
+def _check_gemini(bridge: Any | None, current: dict[str, Any], checked: dict[str, Any],
+                  needs: list[str], no_alert: list[str]) -> bool:
+    entry = current["executables"].get("gemini", {})
+    if not bridge or not bridge.peer_enabled("gemini") or not entry.get("path"):
+        return False
+    if checked["sign_in"].get("gemini") == "not_signed_in":
+        return False
+    result = checked["gemini"] = _gemini_check(entry, bridge)
+    if result["ok"] is None:
+        why = "has reached its usage limit" if result["reason"] == "usage_limit" else "could not be reached"
+        no_alert.append(f"Gemini {why}. The nightly check will try again.")
+    elif not result["ok"]:
+        needs.append("Gemini changed but its synthetic check failed; repair it and run setup_bridge.py doctor.")
+    return result["ok"] is True
 
 
 def run_cli_check(name: str, entry: dict[str, Any], *, model: str | None = None,
@@ -1439,19 +1496,17 @@ def run_cli_check(name: str, entry: dict[str, Any], *, model: str | None = None,
             resolved, _ = model_resolver.resolve_for_lane("claude", model or "sonnet", "low", catalog=None)
             argv = claude_task._command(Path(path), resolved, "low")
             prompt = f"Create exactly {target.name} in the current directory containing the word DRIFT_DOCTOR_WORD."
-            result = runner(argv, cwd=directory, text=prompt, env=claude_task._env(Path(claude_config_dir) if claude_config_dir else None))
+            result = runner(argv, cwd=directory, text=prompt, env=_cli_check_env(name, claude_config_dir=claude_config_dir))
             ok = bool(result and result.returncode == 0 and target.is_file() and "DRIFT_DOCTOR_WORD" in target.read_text(encoding="utf-8", errors="replace"))
             matrix = contract_matrix.evaluate("claude_execution", argv, {"stdout": result.stdout if result else b""})
             return {"ok": ok, "reason": "permission_mode_auto_write_declined" if not ok else None, "matrix": matrix,
                     "receipt_id": "claude-synthetic"}
-        from . import claude_token, contract_matrix, runner as peer_runner
+        from . import contract_matrix
         from .execution import codex_task
         workspace = Path(directory)
         argv = codex_task._command(Path(path), None if default_model else model, None,
                                   workspace, workspace / "last-message.txt")
-        env = peer_runner.scrubbed_env()
-        env.update(claude_token.disable_child_env())
-        env["CODEX_HOME"] = os.path.expanduser(codex_home) if codex_home else str(codex_task.DEFAULT_CODEX_HOME)
+        env = _cli_check_env(name, codex_home=codex_home)
         result = runner(argv, cwd=directory, text="Reply with exactly DRIFT_DOCTOR_WORD.", env=env)
         stdout = result.stdout if result else b""
         matrix = contract_matrix.evaluate("codex_execution", argv, {"stdout": stdout})
@@ -1538,12 +1593,13 @@ def _background_off(home: str) -> bool:
 
 def doctor(config_path: str | None = None, *, home: str | None = None, accept_requalified: bool = False,
            force_checks: bool = False, bridge: Any | None = None, runner: Any = _run,
-           prequalified_codex: bool = False, live_components: set[str] | None = None) -> dict[str, Any]:
+           live_components: set[str] | None = None) -> dict[str, Any]:
     home = _home(home)
     # Inspect the previous record before refreshing it.  Doctor is a repair
     # path, but hiding the stale record it repaired would defeat its warning.
     launcher_python = python_runtime.doctor(home)
     record_failed = python_runtime.record(home=home) is None
+    bridge = _bridge() if bridge is None else bridge
     current = inventory(config_path, home=home, bridge=bridge, runner=runner); baseline = _read_baseline(home)
     runtime = runtime_revision_status(config_path, home=home)
     #: Setup already asked for these, or they pass by themselves. They are shown, but raise no alert.
@@ -1577,14 +1633,12 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
         (needs if before == "recorded" else no_alert).append("Codex gate hook is not trusted; open Codex /hooks and trust it, then run setup_bridge.py doctor.")
     needs.extend(no_alert)
     selected_live = None if live_components is None else set(live_components)
-    to_check = ({"claude", "codex"} if baseline is None or force_checks else set(changed) & {"claude", "codex"})
+    to_check = set(TRACKED_PEERS) if baseline is None or force_checks else set(changed) & set(TRACKED_PEERS)
     if selected_live is not None:
         to_check &= selected_live
     runtime_missing = current["executables"]["codex"].get("runtime_missing")
     if runtime_missing:
         needs.append("codex_runtime_missing: node")
-        to_check.discard("codex")
-    if prequalified_codex:
         to_check.discard("codex")
     # Nothing below can pass without the program, so say only that it is missing.
     absent = {name for name in ("claude", "codex")
@@ -1593,10 +1647,12 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
         needs.append(f"{name.capitalize()} was not found on this computer. Run setup to see how to install it.")
         checked[name] = {"ok": False, "reason": "executable_missing"}
     to_check -= absent
-    bridge = _bridge() if bridge is None else bridge
     peer = (lambda name: bridge.peer(name) if bridge else {})
     codex_spec = peer("codex")
     codex_effort = bridge.peer_reasoning_effort("codex") if bridge else None
+    checked["sign_in"] = _sign_in_checks(current, bridge, needs)
+    signed_out = {name for name, state in checked["sign_in"].items() if state == "not_signed_in"}
+    to_check -= signed_out
     # These cost neither quota nor a model turn and deliberately run on every
     # foreground doctor invocation, including when the binary did not change.
     checked["codex_flags"] = _help_has_flags(current["executables"]["codex"].get("path"), runner)
@@ -1610,12 +1666,14 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
                                              default_model=current.get("codex_default_model"), runner=runner, bridge=bridge, home=home, config_path=config_path)
     if checked["codex_models"].get("ok") is False:
         needs.append(str(checked["codex_models"]["reason"]))
-        # F1 gates both paid Codex turns, even when this invocation would
-        # otherwise reuse a prior staged qualification.
+        # The model catalog gates both Codex turns.
         checked["codex"] = {"ok": False, "reason": "model_check_failed"}
         checked["codex_default"] = {"ok": False, "reason": "model_check_failed"}
     checked["consumer_pins"], version_needs = _codex_version_monitor(current, runner)
     needs.extend(version_needs)
+    if "gemini" in to_check and _check_gemini(bridge, current, checked, needs, no_alert):
+        passed.add("gemini")
+    to_check.discard("gemini")
     for name in sorted(to_check):
         if name == "codex" and (checked["codex_models"].get("ok") is False or checked["codex_models"].get("status") == "pending"):
             checked[name] = {"ok": None, "reason": "model_check_pending"} if checked["codex_models"].get("status") == "pending" else {"ok": False, "reason": "model_check_failed"}
@@ -1625,10 +1683,11 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
         if checked[name].get("ok"): passed.add(name)
         elif name == "claude": needs.append("Claude Write was declined in permission mode auto or its synthetic check failed; repair Claude permissions and run setup_bridge.py doctor.")
         else: needs.append("Codex changed but its configured-model synthetic check failed; repair it and run setup_bridge.py doctor.")
-    if runtime_missing or checked["codex_models"].get("ok") is False or checked["codex_models"].get("status") == "pending":
+    if ("codex" in signed_out or runtime_missing or checked["codex_models"].get("ok") is False
+            or checked["codex_models"].get("status") == "pending"):
         pass
-    elif (("codex" in selected_live if selected_live is not None else
-           (baseline is None or "codex" in changed or force_checks)) and not prequalified_codex):
+    elif ("codex" in selected_live if selected_live is not None else
+          (baseline is None or "codex" in changed or force_checks)):
         checked["codex_default"] = run_cli_check("codex", current["executables"]["codex"], default_model=True, codex_home=codex_spec.get("codex_home"), runner=runner)
         if checked["codex_default"].get("reason") == "default_model_rejected":
             model = current.get("codex_default_model") or "(unset)"
@@ -1636,11 +1695,6 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
             # The executable is not fully qualified while its ordinary default
             # invocation is rejected, even if the bridge-pinned model worked.
             passed.discard("codex")
-    elif prequalified_codex:
-        # update() established the same configured and default-model synthetic
-        # checks in private staging.  Its live post-switch check is purposely
-        # free, so no job spends quota on an unchecked release.
-        passed.add("codex")
     gemma_changed = (bool({"gemma_model", "gemma_delegate", "gemma_validator"} & selected_live)
                      if selected_live is not None else
                      baseline is None or bool({"gemma_model", "gemma_delegate", "gemma_validator"} & set(changed)))
@@ -1663,10 +1717,14 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
         for name in ("claude", "codex"))
     if "ollama_models" in changed:
         _log_local_model_change(home, baseline, current)
-    if (baseline is None or passed or metadata_refreshed or _newly_trusted(current, baseline)
+    retry_gemini = ("gemini" in checked and "gemini" not in passed and baseline is not None
+                    and baseline.get("gemini_qualified") and "gemini" not in changed)
+    if (baseline is None or passed or metadata_refreshed or retry_gemini or _newly_trusted(current, baseline)
             or {"ollama", "ollama_models"} & set(changed)) and not _unavailable_versions(current):
-        _write_baseline(home, _merge_good_baseline(baseline, current, passed,
-                                                    live_components=selected_live))
+        merged = _merge_good_baseline(baseline, current, passed, live_components=selected_live)
+        if retry_gemini:
+            merged.pop("gemini_qualified", None)
+        _write_baseline(home, merged)
     # A foreground doctor is the explicit resolution action.  Do not leave a
     # worker holding otherwise qualified jobs on a ten-minute cached diff.
     _quick_cache.clear()
@@ -1814,7 +1872,7 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
     try:
         from . import qualification
         _clear_version_probe_failures(home, current, baseline)
-        for item in qualification.attention(home, _qualification_components({"changed": names}), current):
+        for item in qualification.attention(home, _qualification_components({"changed": names, "inventory": current}), current):
             attention.append(_qualification_attention_line(item, baseline))
     except Exception:
         pass
@@ -1890,8 +1948,13 @@ NO_AUTO_REQUALIFY_ENV = "AGENT_BRIDGE_NO_AUTO_REQUALIFY"
 
 
 def _qualification_components(status: dict[str, Any]) -> list[str]:
-    return [name for name in ("claude", "codex", "codex_model", "gemma_model", "gemma_delegate", "gemma_validator")
-            if name in set(status.get("changed", []))]
+    names = set(status.get("changed", []))
+    if "gemini" in names:
+        candidate = status.get("inventory")
+        if not isinstance(candidate, dict) or not candidate.get("executables", {}).get("gemini", {}).get("path"):
+            names.discard("gemini")
+    return [name for name in (*TRACKED_PEERS, "codex_model", "gemma_model", "gemma_delegate", "gemma_validator")
+            if name in names]
 
 
 def _qualification_attention_line(item: dict[str, Any], baseline: dict[str, Any] | None) -> str:
@@ -1901,7 +1964,7 @@ def _qualification_attention_line(item: dict[str, Any], baseline: dict[str, Any]
     new = "new identity"
     identity = item.get("identity", {})
     value = identity.get("identity", {}) if isinstance(identity, dict) else {}
-    if component in {"claude", "codex"}:
+    if component in TRACKED_PEERS:
         new = str(value.get("version") or "unknown version")
         old = str((baseline or {}).get("executables", {}).get(component, {}).get("version") or old)
     elif component == "gemma_model":
@@ -1915,7 +1978,7 @@ def _qualification_attention_line(item: dict[str, Any], baseline: dict[str, Any]
         return f"Automatic requalification for {component} cannot read consultation admissions. Next step: setup_bridge.py doctor."
     if item.get("reason") == "daily_budget_exhausted":
         return (f"Automatic requalification for {component} changed from {old} to {new}. "
-                f"The bridge tried automatic requalification, but today's automatic limit for {component if component in {'claude', 'codex'} else 'local'} is used up; it will try again tomorrow. "
+                f"The bridge tried automatic requalification, but today's automatic limit for {component if component in TRACKED_PEERS else 'local'} is used up; it will try again tomorrow. "
                 "Next step: setup_bridge.py doctor.")
     return (f"Automatic requalification for {component} changed from {old} to {new} did not pass after its allowed attempts. "
             "It tried the existing doctor checks. Next step: setup_bridge.py doctor.")
@@ -2105,9 +2168,28 @@ def automatic_requalify_child(config_path: str | None = None, *, home: str | Non
     passed = {name for name in selected - {"codex_model"} if name in requalified or
               (name in {"gemma_model", "gemma_delegate", "gemma_validator"} and "gemma" in requalified)}
     candidate = report.get("inventory", {})
+    checks = report.get("checks", {})
+    signed_out = {name for name, state in checks.get("sign_in", {}).items() if state == "not_signed_in"}
+    deferred: set[str] = set()
+    if "gemini" in selected:
+        expected = active.get("keys", {}).get("gemini", {}).get("identity")
+        gemini = candidate.get("executables", {}).get("gemini", {})
+        if expected != qualification.identity("gemini", candidate):
+            passed.discard("gemini")
+            deferred.add("gemini")
+        elif ("gemini" in signed_out or not gemini.get("path")
+              or checks.get("gemini", {}).get("reason") in {"usage_limit", "unreachable"}):
+            deferred.add("gemini")
+        elif "gemini" not in checks:
+            # A nightly run can finish this same qualification before the
+            # detached child picks up its reservation.
+            baseline = _read_baseline(actual_home)
+            if (baseline and baseline.get("gemini_qualified")
+                    and expected == qualification.identity("gemini", baseline)):
+                passed.add("gemini")
     matrices: dict[str, dict[str, Any]] = {}
     bridge = _bridge()
-    for name in selected & {"claude", "codex"}:
+    for name in (selected & {"claude", "codex"}) - signed_out:
         if packaged.enabled():
             try:
                 if not bridge or requalify_consent.read(bridge) != "granted":
@@ -2131,7 +2213,7 @@ def automatic_requalify_child(config_path: str | None = None, *, home: str | Non
         if set(outcomes) != expected or any(value.get("admissible") is not True for value in outcomes.values()):
             passed.discard(name)
     upgrade_flight = False
-    if "codex_model" in selected and bridge:
+    if "codex_model" in selected and bridge and "codex" not in signed_out:
         try:
             from . import model_retirement
             upgrade_flight = bool(model_retirement.upgrade_candidate(bridge.state_root,
@@ -2156,10 +2238,10 @@ def automatic_requalify_child(config_path: str | None = None, *, home: str | Non
         except Exception:
             pass
     try:
-        finished = qualification.finish(actual_home, passed, matrix_outcomes=matrices)
+        finished = qualification.finish(actual_home, passed, matrix_outcomes=matrices, deferred=deferred)
         if not upgrade_flight and any(item.get("component") == "codex_model" for item in finished.get("attention", [])):
             append_attention(actual_home, _RETIREMENT_MESSAGES["no_eligible_replacement"])
-        for name in passed & set(matrices):
+        for name in passed & (set(matrices) | {"gemini"}):
             if not bridge or not consultation_admission.activate(
                     actual_home, bridge.state_root, name, candidate,
                     lambda: inventory(config_path, home=actual_home, bridge=bridge)):
@@ -2188,22 +2270,20 @@ def automatic_requalify_child(config_path: str | None = None, *, home: str | Non
 
 
 def scheduled_baseline(config_path: str | None = None, *, home: str | None = None,
-                       bridge: Any | None = None, runner: Any = _run) -> dict[str, Any]:
-    """Record the first scheduled baseline without spending a model turn.
+                       bridge: Any | None = None, runner: Any = _run,
+                       nightly: bool = False) -> dict[str, Any]:
+    """Seed the baseline using the free checks.
 
-    The scheduled path is allowed to inspect inventory, both free CLI
-    compatibility checks, Codex's free model catalog, and the configured
-    Gemma file pins.  It deliberately does not call either synthetic CLI
-    check or the Gemma delegate.  A later nightly update can perform its
-    normal staged qualification once there is a comparison baseline.
+    A first nightly run also checks sign-in and qualifies Gemini. The setup
+    and upgrade callers only seed the baseline.
     """
     home = _home(home)
     baseline = _read_baseline(home)
     if baseline is not None:
         return {"ok": True, "baseline": "recorded", "recorded": False,
                 "needs_you": [], "checks": {}}
-    current = inventory(config_path, home=home, bridge=bridge, runner=runner)
     bridge = _bridge() if bridge is None else bridge
+    current = inventory(config_path, home=home, bridge=bridge, runner=runner)
     peer = (lambda name: bridge.peer(name) if bridge else {})
     checks = {
         "codex_flags": _help_has_flags(current["executables"]["codex"].get("path"), runner),
@@ -2228,16 +2308,27 @@ def scheduled_baseline(config_path: str | None = None, *, home: str | None = Non
     for name, state in current.get("gemma", {}).items():
         if state.get("path") and not state.get("pin_matches"):
             needs.append(f"Gemma {name} pin does not match; repair the configured pin, then run setup_bridge.py doctor.")
-    if needs:
-        return {"ok": False, "baseline": "missing", "recorded": False,
-                "inventory": current, "needs_you": needs, "checks": checks}
-    if _unavailable_versions(current):
-        return {"ok": True, "baseline": "missing", "recorded": False,
-                "inventory": current, "needs_you": [], "checks": checks}
-    _write_baseline(home, current)
-    _quick_cache.clear()
-    return {"ok": True, "baseline": "recorded", "recorded": True,
-            "inventory": current, "needs_you": [], "checks": checks}
+    ready = not needs and not _unavailable_versions(current)
+    no_alert: list[str] = []
+    passed: set[str] = set()
+    if nightly:
+        checks["sign_in"] = _sign_in_checks(current, bridge, needs)
+        if _check_gemini(bridge, current, checks, needs, no_alert):
+            passed, changed = _qualified_passes_still_live(
+                current, {"gemini"}, config_path=config_path, home=home, bridge=bridge,
+                runner=runner, has_baseline=False)
+            if changed:
+                checks["gemini"] = {"ok": False, "reason": "identity_changed_during_check"}
+                needs.append("Gemini changed while doctor was checking it; run setup_bridge.py doctor.")
+    if ready:
+        # The other rows are the free baseline. Only Gemini needs live proof
+        # to enter this initial record.
+        seeded = _merge_good_baseline(None, current, passed | {"claude", "codex", "gemma"})
+        _write_baseline(home, seeded)
+        _quick_cache.clear()
+    return {"ok": not needs, "baseline": "recorded" if ready else "missing", "recorded": ready,
+            "inventory": current, "needs_you": needs, "no_alert": no_alert, "checks": checks,
+            "requalified": sorted(passed) if ready else []}
 
 
 SCHEDULE_LABEL = "com.agent-bridge.drift-doctor"
@@ -2269,30 +2360,23 @@ def _schedule_launchctl(path: str, *, remove: bool = False) -> dict[str, Any]:
     return result
 
 
-def schedule_contents(python: str, script: str, config_path: str | None, *, update: bool,
-                      legacy: bool = False) -> bytes:
-    program = [python, script, "doctor", "--update" if update else "--requalify-only", "--scheduled", "--quiet"]
+def schedule_contents(python: str, script: str, config_path: str | None, *,
+                      check_flag: str = "--requalify-only", legacy: bool = False) -> bytes:
+    program = [python, script, "doctor", check_flag, "--scheduled", "--quiet"]
     if config_path:
         program += ["--config", config_path]
     content = plistlib.dumps({"Label": SCHEDULE_LABEL, "ProgramArguments": program, "RunAtLoad": True,
                               "StartCalendarInterval": {"Hour": 3, "Minute": 30}, "ProcessType": "Background"})
     if legacy:
         return content
-    # Paths and the update choice vary even in files that doctor wrote. Cover
-    # those fields too, so easy setup can spot hand edits to them.
+    # Paths and arguments vary even in files that doctor wrote. Cover those
+    # fields too, so easy setup can spot hand edits to them.
     marker = f"\n<!-- Agent Bridge schedule {store.sha256_bytes(content)} -->".encode("ascii")
     return content.replace(b"\n<plist", marker + b"\n<plist", 1)
 
 
-def install_schedule(config_path: str | None = None, *, home: str | None = None, update: bool = True) -> str:
-    """Install the nightly launchd job.
-
-    ``update=False`` schedules requalification only: the job re-runs the
-    synthetic checks for a changed Gemma model, Gemma file or CLI and records a
-    new baseline when they pass, which is what releases a dependency hold
-    without a person running the doctor by hand. It never installs a newer
-    Codex release; version changes stay with the operator.
-    """
+def install_schedule(config_path: str | None = None, *, home: str | None = None) -> str:
+    """Install the nightly launchd requalification job."""
     from . import onboard
 
     if hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -2302,7 +2386,7 @@ def install_schedule(config_path: str | None = None, *, home: str | None = None,
     path = schedule_path(home)
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     script = os.path.join(bridge_config.REPO_ROOT, "setup_bridge.py")
-    content = schedule_contents(os.path.abspath(sys.executable), script, resolved, update=update)
+    content = schedule_contents(os.path.abspath(sys.executable), script, resolved)
     original = onboard._bytes(path)
     if original == content:
         _schedule_launchctl(path)
@@ -2347,16 +2431,6 @@ def remove_schedule(*, home: str | None = None) -> bool:
     return True
 
 
-def _npm_for_prefix(prefix: Path, codex: Path) -> Path | None:
-    direct = prefix / "bin" / "npm"
-    if direct.is_file(): return direct
-    node = shutil.which("node", path=str(codex.parent))
-    if node:
-        candidate = Path(node).with_name("npm")
-        if candidate.is_file(): return candidate
-    return None
-
-
 def _codex_prefix(path: str) -> Path | None:
     resolved = Path(path).resolve()
     marker = Path("lib/node_modules/@openai/codex")
@@ -2369,28 +2443,13 @@ def _codex_prefix(path: str) -> Path | None:
     return None
 
 
-def _npm_version(npm: Path, prefix: Path) -> str | None:
-    result = _run([str(npm), "list", "-g", "--prefix", str(prefix), "@openai/codex", "--depth=0", "--json"], cwd=str(prefix), text="")
-    if not result: return None
-    match = re.search(r'"version"\s*:\s*"([^"]+)"', result.stdout.decode("utf-8", "replace"))
-    return match.group(1) if match else None
-
-
-def _npm_version_for_executable(executable: str | None, runner: Any = _run) -> str | None:
-    if not executable:
+def _npm_version_for_executable(executable: str | None) -> str | None:
+    prefix = _codex_prefix(executable) if executable else None
+    if prefix is None:
         return None
-    prefix = _codex_prefix(executable)
-    npm = _npm_for_prefix(prefix, Path(executable)) if prefix else None
-    if not npm or not prefix:
-        return None
-    result = runner([str(npm), "list", "-g", "--prefix", str(prefix), "@openai/codex", "--depth=0", "--json"], cwd=str(prefix), text="")
-    match = re.search(r'"version"\s*:\s*"([^"]+)"', _completed_text(result))
-    return match.group(1) if match else None
-
-
-def _consumer_message(pin: str, candidate: str) -> str:
-    return (f"firm-tools codex-job-runner pins {pin}; update that pin to {candidate} first "
-            "(source platform/firm-claude-plugins), then the nightly update will proceed.")
+    package = store.read_json_or_none(prefix / "lib" / "node_modules" / "@openai" / "codex" / "package.json")
+    version = package.get("version") if isinstance(package, dict) else None
+    return version if isinstance(version, str) else None
 
 
 def _consumer_version(value: Any) -> Any:
@@ -2408,7 +2467,7 @@ def _codex_version_monitor(current: dict[str, Any], runner: Any) -> tuple[dict[s
     codex = current["executables"]["codex"]
     executable = codex.get("path")
     reported = codex.get("version") if executable else None
-    npm_version = _npm_version_for_executable(executable, runner) if consumers else None
+    npm_version = _npm_version_for_executable(executable) if consumers else None
     installed = _consumer_version(reported or npm_version)
     if not installed:
         return {"ok": None, "status": "unknown", "reason": "installed_version_unknown",
@@ -2444,147 +2503,6 @@ def _codex_version_monitor(current: dict[str, Any], runner: Any) -> tuple[dict[s
                          f"{floor}. Installed Codex version is {installed}.")
     return {"ok": not needs, "status": "needs_you" if needs else "ok",
             "installed": installed, "consumers": consumers}, needs
-
-
-def _staging_checks(executable: str, *, bridge: Any | None, default_model: str | None,
-                    runner: Any) -> dict[str, Any]:
-    spec = bridge.peer("codex") if bridge else {}
-    effort = bridge.peer_reasoning_effort("codex") if bridge else None
-    models = _model_check(executable, configured_model=spec.get("model"), configured_effort=effort,
-                          default_model=default_model, runner=runner)
-    flags = _help_has_flags(executable, runner)
-    # A catalog that cannot be read is unknown, not a failed qualification.
-    synthetic = {"ok": False, "reason": "model_check_failed"} if models.get("ok") is False else run_cli_check(
-        "codex", {"path": executable}, model=spec.get("model"), codex_home=spec.get("codex_home"), runner=runner)
-    default = {"ok": False, "reason": "model_check_failed"} if models.get("ok") is False else run_cli_check(
-        "codex", {"path": executable}, default_model=True, codex_home=spec.get("codex_home"), runner=runner)
-    return {"models": models, "flags": flags, "codex": synthetic, "codex_default": default,
-            "ok": bool(flags.get("ok") and synthetic.get("ok") and default.get("ok") and models.get("ok") is not False)}
-
-
-def _post_switch_checks(executable: str, *, candidate: str, bridge: Any | None, default_model: str | None,
-                        runner: Any) -> dict[str, Any]:
-    """The post-switch check is intentionally free: no live model turn."""
-    version = runner([executable, "--version"], cwd=str(Path(executable).parent), text="")
-    spec = bridge.peer("codex") if bridge else {}
-    effort = bridge.peer_reasoning_effort("codex") if bridge else None
-    models = _model_check(executable, configured_model=spec.get("model"), configured_effort=effort,
-                          default_model=default_model, runner=runner)
-    flags = _help_has_flags(executable, runner)
-    version_text = _completed_text(version).strip()
-    return {"version": version_text, "candidate": candidate, "models": models, "flags": flags,
-            "ok": bool(version and version.returncode == 0 and candidate in version_text and flags.get("ok") and models.get("ok") is not False)}
-
-
-def _prune_staging(home: str) -> None:
-    root = Path(home, ".agent-bridge", "codex-staging")
-    try:
-        old = sorted((item for item in root.iterdir() if item.is_dir()), key=lambda item: item.stat().st_mtime, reverse=True)[2:]
-    except OSError:
-        return
-    for item in old:
-        try:
-            shutil.rmtree(item)
-        except OSError:
-            pass
-
-
-def update(config_path: str | None = None, *, home: str | None = None,
-           path_env: str | None = None, bridge: Any | None = None, runner: Any = _run,
-           npm_view: Any | None = None, quarantine_hours: float | None = None) -> dict[str, Any]:
-    """Qualify one quarantined release in private staging before any switch.
-
-    Injectable dependencies are intentional: tests must never discover PATH or
-    invoke npm outside their temporary root.
-    """
-    home = _home(home); bridge = _bridge() if bridge is None else bridge
-    path_env = os.environ.get("PATH", "") if path_env is None else path_env
-    candidates: set[str] = set()
-    if bridge:
-        value = bridge.peer("codex").get("executable")
-        if isinstance(value, str): candidates.add(value)
-    for item in path_env.split(os.pathsep):
-        candidate = os.path.join(item, "codex")
-        if os.path.isfile(candidate): candidates.add(candidate)
-    events: list[dict[str, Any]] = []; needs: list[str] = []
-    qualifications: dict[str, dict[str, Any]] = {}
-    qhours = _quarantine_hours(home, quarantine_hours)
-    for executable in sorted(candidates):
-        prefix = _codex_prefix(executable)
-        if prefix is None:
-            continue
-        npm = _npm_for_prefix(prefix, Path(executable))
-        writable_bits = prefix.stat().st_mode & 0o222
-        if not npm or not writable_bits or not os.access(prefix, os.W_OK):
-            events.append({"prefix": str(prefix), "status": "skipped_not_writable"}); continue
-        previous = _npm_version_for_executable(executable, runner)
-        candidate, published = (npm_view(npm, prefix, qhours) if npm_view else _eligible_release(npm, prefix, quarantine_hours=qhours, runner=runner))
-        if not candidate:
-            events.append({"prefix": str(prefix), "status": "npm_view_failed_or_no_eligible_release"})
-            needs.append(f"Codex release metadata could not be read or has no release older than {qhours:g} hours; the existing install was left untouched.")
-            continue
-        if not _newer(candidate, previous):
-            events.append({"prefix": str(prefix), "status": "not_newer", "previous": previous, "candidate": candidate, "published": published})
-            continue
-        qualification = qualifications.get(candidate)
-        if qualification is None:
-            staging = Path(home, ".agent-bridge", "codex-staging", candidate)
-            staging.mkdir(parents=True, exist_ok=True)
-            install = runner([str(npm), "install", "-g", "--prefix", str(staging), f"@openai/codex@{candidate}"], cwd=str(prefix), text="", timeout=120)
-            staged_bin = str(staging / "bin" / "codex")
-            if not install or install.returncode:
-                qualification = {"ok": False, "staging_npm_failed": True}
-            else:
-                qualification = _staging_checks(staged_bin, bridge=bridge,
-                                                 default_model=_codex_default_model(home), runner=runner)
-            qualifications[candidate] = qualification
-        if qualification.get("staging_npm_failed"):
-            events.append({"prefix": str(prefix), "status": "staging_npm_failed", "candidate": candidate, "published": published})
-            needs.append(f"Codex {candidate} could not be installed in private staging; the existing install was left untouched.")
-            continue
-        if not qualification["ok"]:
-            events.append({"prefix": str(prefix), "status": "staged_failed", "candidate": candidate, "published": published, "checks": qualification})
-            needs.append(f"Codex {candidate} failed private staging checks; the existing install was left untouched.")
-            continue
-        pin = next((item for item in _consumer_pins(home) if _consumer_version(item.get("version")) == previous), None)
-        if pin:
-            events.append({"prefix": str(prefix), "status": "blocked_by_consumer", "previous": previous, "candidate": candidate, "published": published})
-            needs.append(_consumer_message(previous or "(unknown)", candidate))
-            continue
-        switched = runner([str(npm), "install", "-g", "--prefix", str(prefix), f"@openai/codex@{candidate}"], cwd=str(prefix), text="", timeout=120)
-        if not switched or switched.returncode:
-            events.append({"prefix": str(prefix), "status": "npm_failed", "previous": previous, "candidate": candidate, "published": published})
-            needs.append(f"Codex update failed for {prefix}; the existing install was left untouched.")
-            continue
-        post = _post_switch_checks(executable, candidate=candidate, bridge=bridge,
-                                   default_model=_codex_default_model(home), runner=runner)
-        if not post["ok"] and previous:
-            rollback = runner([str(npm), "install", "-g", "--prefix", str(prefix), f"@openai/codex@{previous}"], cwd=str(prefix), text="", timeout=120)
-            rollback_checks = _post_switch_checks(executable, candidate=previous, bridge=bridge,
-                                                  default_model=_codex_default_model(home), runner=runner)
-            if rollback and rollback.returncode == 0 and rollback_checks["ok"]:
-                events.append({"prefix": str(prefix), "status": "rolled_back", "previous": previous, "current": candidate, "published": published, "checks": post, "rollback_checks": rollback_checks, "switched": True, "executable": executable})
-                needs.append(f"Codex updated to {candidate}, was rolled back to {previous}, because its post-switch check failed.")
-            else:
-                events.append({"prefix": str(prefix), "status": "rollback_failed", "previous": previous, "current": candidate, "published": published, "checks": post, "rollback_checks": rollback_checks, "switched": True, "executable": executable})
-                needs.append(f"Codex rollback failed for {prefix}: candidate {candidate} could not be verified and recorded version {previous} was not restored and rechecked.")
-        elif not post["ok"]:
-            events.append({"prefix": str(prefix), "status": "post_switch_failed_no_rollback", "previous": previous, "current": candidate, "published": published, "checks": post, "switched": True, "executable": executable})
-            needs.append(f"Codex post-switch check failed for {prefix} at candidate {candidate}; no recorded previous version was available for rollback.")
-        else:
-            events.append({"prefix": str(prefix), "status": "updated", "previous": previous, "current": candidate, "published": published, "checks": post, "switched": True, "executable": executable})
-    _prune_staging(home)
-    for event in events: _audit(home, action="codex_update", **event)
-    bridge_executable = bridge.peer("codex").get("executable") if bridge else None
-    bridge_executable = os.path.realpath(os.path.expanduser(bridge_executable)) if isinstance(bridge_executable, str) else None
-    switched = [event for event in events if event.get("switched")]
-    qualified = bool(bridge_executable and switched and all(event.get("status") == "updated" for event in switched)
-                     and any(os.path.realpath(event["executable"]) == bridge_executable for event in switched))
-    report = doctor(config_path, home=home, force_checks=False, bridge=bridge, runner=runner,
-                    prequalified_codex=qualified)
-    report["updates"], report["needs_you"] = events, [*needs, *report["needs_you"]]
-    report["ok"] = not report["needs_you"]
-    return report
 
 
 # A signature that already raised a desktop alert stays quiet this long, even
@@ -2689,39 +2607,31 @@ def _notify_attention(home: str, report: dict[str, Any]) -> None:
     report_attention(home, {**report, "needs_you": needs, "ok": not needs} if quiet else report)
 
 
-def _notify_updated(version: str) -> None:
-    _desktop_notify(f"Codex updated to {version}; all checks passed", "agent-bridge")
-
-
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # Old LaunchAgents may still invoke this exact scheduled command.
+    if all(flag in argv for flag in ("--update", "--scheduled", "--quiet")):
+        argv.remove("--update")
     parser = argparse.ArgumentParser(prog="setup_bridge.py doctor")
-    parser.add_argument("--config"); parser.add_argument("--json", action="store_true"); parser.add_argument("--quiet", action="store_true"); parser.add_argument("--accept-requalified", action="store_true"); parser.add_argument("--update", action="store_true"); parser.add_argument("--scheduled", action="store_true")
-    parser.add_argument("--quarantine-hours", type=float, default=None)
-    parser.add_argument("--requalify-only", action="store_true",
-                        help="With --scheduled or --install-schedule: requalify changed dependencies and record the baseline, never install a Codex update.")
+    parser.add_argument("--config"); parser.add_argument("--json", action="store_true"); parser.add_argument("--quiet", action="store_true"); parser.add_argument("--accept-requalified", action="store_true"); parser.add_argument("--scheduled", action="store_true")
+    parser.add_argument("--requalify-only", action="store_true", help="Requalify changed dependencies and record the baseline.")
     modes = parser.add_mutually_exclusive_group(); modes.add_argument("--install-schedule", action="store_true"); modes.add_argument("--remove-schedule", action="store_true")
     args = parser.parse_args(argv)
-    if args.requalify_only and args.update:
-        parser.error("--requalify-only and --update conflict: requalification never installs an update")
-    try:
-        if args.install_schedule: print(install_schedule(args.config, update=not args.requalify_only)); return 0
-        if args.remove_schedule: remove_schedule(); return 0
-        if args.scheduled and _read_baseline(_home()) is None:
-            report = scheduled_baseline(args.config)
-        elif args.requalify_only and os.environ.get(AUTO_REQUALIFY_ENV) == "1":
-            report = automatic_requalify_child(args.config)
-        else:
-            wants_update = args.update or (args.scheduled and not args.requalify_only)
-            report = update(args.config, quarantine_hours=args.quarantine_hours) if wants_update else doctor(args.config, accept_requalified=args.accept_requalified)
-    except (OSError, ValueError, PermissionError) as exc: print(str(exc), file=sys.stderr); return 1
     automatic_child = args.requalify_only and os.environ.get(AUTO_REQUALIFY_ENV) == "1"
+    try:
+        if args.install_schedule: print(install_schedule(args.config)); return 0
+        if args.remove_schedule: remove_schedule(); return 0
+        if automatic_child:
+            report = automatic_requalify_child(args.config)
+        elif args.scheduled and _read_baseline(_home()) is None:
+            report = scheduled_baseline(args.config, nightly=True)
+        else:
+            report = doctor(args.config, accept_requalified=args.accept_requalified)
+    except (OSError, ValueError, PermissionError) as exc: print(str(exc), file=sys.stderr); return 1
     if not automatic_child and not report["ok"] and args.quiet: _notify_attention(_home(), report)
-    elif not automatic_child and (args.update or args.scheduled) and args.quiet:
-        versions = [str(event.get("current")) for event in report.get("updates", []) if event.get("status") == "updated"]
-        if versions: _notify_updated(", ".join(versions))
     if args.json: print(json.dumps(report, sort_keys=True))
     elif not args.quiet:
-        for line in report["needs_you"]: print(line)
+        for line in dict.fromkeys([*report["needs_you"], *report.get("no_alert", [])]): print(line)
         rulebook = report.get("rulebook", {})
         status = rulebook.get("rulebook_status", "unset")
         if status == "ok":
@@ -2750,5 +2660,5 @@ def main(argv: list[str] | None = None) -> int:
                     f"{provider} {count}" for provider, count in sorted(automatic["today"].items())))
         except Exception:
             pass
-        if report["ok"] and not report["changed"]: print("Dependencies are unchanged.")
+        if report["ok"] and report.get("changed") == []: print("Dependencies are unchanged.")
     return 0 if report["ok"] else 1

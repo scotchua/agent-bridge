@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import time
+from collections.abc import Set
 from typing import Any
 
 from . import contract_matrix, store
@@ -213,7 +214,8 @@ def flight(home: str) -> dict[str, Any] | None:
 
 
 def finish(home: str, passed: set[str], *, now: float | None = None,
-           matrix_outcomes: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+           matrix_outcomes: dict[str, dict[str, Any]] | None = None,
+           deferred: Set[str] = frozenset()) -> dict[str, Any]:
     """Record a child result and return keys that now need one attention item."""
     now = time.time() if now is None else now
     locations = paths(home); attention: list[dict[str, Any]] = []
@@ -236,7 +238,14 @@ def finish(home: str, passed: set[str], *, now: float | None = None,
                         result.get("contract") != detail.get("identity", {}).get("contract", {}).get(lane)
                         for lane, result in outcomes.items()))):
                     passed = passed - {component}
-            if component in passed:
+            if component in deferred:
+                # Keep the daily reservation, but an unavailable service
+                # cannot use up an identity's qualification attempts.
+                tomorrow = datetime.datetime.fromtimestamp(now).date() + datetime.timedelta(days=1)
+                state.update({"last_result": "deferred", "last_result_at": now,
+                              "attempts": max(0, int(state.get("attempts", 0)) - 1),
+                              "next_eligible_at": datetime.datetime.combine(tomorrow, datetime.time()).timestamp()})
+            elif component in passed:
                 state.update({"last_result": "passed", "last_result_at": now})
             else:
                 exhausted = int(state.get("attempts", 0)) >= limit

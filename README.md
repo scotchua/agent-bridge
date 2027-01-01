@@ -81,11 +81,10 @@ what is missing and where to get it, and asks before a short live check that
 uses your subscriptions. Then quit and reopen your apps and say, for example,
 "Ask Codex what it thinks of this plan."
 
-On a Mac, setup also offers a check at 3:30 each night. If Claude or Codex has
-changed, the check can ask a few small test questions using your plans. A new
-nightly check from easy setup leaves app updates to you. If you already chose
-to have it install Codex updates, that choice carries over when you keep the
-nightly check. Run setup again and say no to turn the check off.
+On a Mac, setup also offers a check at 3:30 each night. If Claude, Codex, or an
+enabled Gemini has changed, the check can ask small made-up questions using
+your existing sign-ins. It also tells you when you need to sign in again. Your
+apps handle their own updates. Run setup again and say no to turn the check off.
 
 On a Mac, setup also asks whether Claude and Codex should do work for each
 other in the background. If you say yes, setup checks both directions with
@@ -337,12 +336,14 @@ the launcher-Python record, runs the CLIs' help to check their flags, and
 probes the Ollama endpoint (`OLLAMA_HOST`, default `http://127.0.0.1:11434`)
 whether or not you use a local model. Doctor records a changed dependency as
 accepted only when its own checks pass. `--accept-requalified` is accepted by
-the command line but currently changes nothing. `--requalify-only` (with
-`--scheduled` or `--install-schedule`) re-runs those checks and records a new
-baseline but never installs a Codex update.
+the command line but currently changes nothing. Doctor checks sign-in status
+without spending a model turn. It also tests a configured Gemini installation
+on its first check and after a change, using the same sign-in and model as a
+consultation. If Gemini reaches its usage limit or cannot be reached, the
+nightly check tries again the next night.
 
 During the upgrade guide you can opt in to automatic requalification. Once
-enabled, the worker that notices a changed Claude, Codex, or certified Gemma
+enabled, the worker that notices a changed Claude, Codex, Gemini, or certified Gemma
 identity starts one detached `doctor --requalify-only` run right away.
 Execution jobs continue after compatible CLI updates. They are held if the
 executable, version probe, or required isolation flags fail. Consultation
@@ -364,22 +365,14 @@ The doctor output lists automatic-requalification attempts and today's budget.
 
 Easy setup on a Mac offers the nightly recheck. For a manual installation, you
 can install one per-user LaunchAgent with
-`python3 setup_bridge.py doctor --install-schedule` (macOS only; elsewhere it
-writes the plist but nothing loads it). Add `--requalify-only` for the same
-check easy setup offers. Remove it with `--remove-schedule`.
+`python3 setup_bridge.py doctor --install-schedule` (macOS only). Remove it
+with `--remove-schedule`.
 Installing that schedule is consent for automatic requalification only when
 `auto_requalify` is absent; `auto_requalify: false` overrides it and `true`
-enables it. It checks at login and each night at 03:30 local time. When Codex
-updates are enabled, the nightly run waits
-72 hours after a Codex release before considering it (change this with
-`--quarantine-hours` or `~/.agent-bridge/drift/settings.json`), installs that
-exact version in a private staging prefix, and runs the free flag and model
-checks plus the synthetic checks there. Only then does it switch each writable
-npm-managed Codex installation. A failed post-switch free check restores that
-prefix's recorded version. Claude Code and Ollama are only inspected, never
-updated. If an installed job-runner plugin pins the Codex version, doctor
-reports the pin and the nightly run leaves Codex in place until that pin is
-updated. Doctor inventories the configured executables,
+enables it. It checks at login and each night at 03:30 local time. If an
+installed job-runner plugin requires a particular Codex version, doctor reports
+the required and installed versions when they are incompatible. Doctor
+inventories the configured executables,
 Ollama runtime, certified Gemma files, configured absolute paths, gate hooks,
 hook trust, and the Codex default model. When a Codex model is pinned, its
 model check ignores the config-file default; without a pin, it checks that

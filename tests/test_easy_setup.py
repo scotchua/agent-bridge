@@ -714,7 +714,7 @@ class OptionalSetupTests(unittest.TestCase):
         own = Path(pc.home, "my-settings.json")
         own.write_text("{}")
         old_script = str(Path(pc.home, "gone", "setup_bridge.py"))
-        path.write_bytes(drift.schedule_contents(sys.executable, old_script, str(own), update=False))
+        path.write_bytes(drift.schedule_contents(sys.executable, old_script, str(own)))
         pc.daily_reply = ""
         pc.go()
         program = plistlib.loads(path.read_bytes())["ProgramArguments"]
@@ -765,7 +765,7 @@ class OptionalSetupTests(unittest.TestCase):
                 mock.patch.object(drift, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)), \
                 mock.patch.object(delegation, "sys", mock.Mock(wraps=sys, platform="darwin")), \
                 mock.patch.object(delegation, "os", commands), mock.patch.object(delegation, "_launchctl", loaded):
-            old = drift.schedule_contents(sys.executable, str(Path(pc.home, "old", "setup_bridge.py")), None, update=True)
+            old = drift.schedule_contents(sys.executable, str(Path(pc.home, "old", "setup_bridge.py")), None, check_flag="--update")
             path.write_bytes(old)
             for pc.daily_reply in ("y", "n"):
                 shown = pc.go()
@@ -781,16 +781,17 @@ class OptionalSetupTests(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertEqual(loaded.call_args.args[0][0], "bootout")
 
-    def test_daily_check_moves_old_schedule_and_keeps_its_update_choice(self):
-        for update, reply in ((False, "y"), (True, "y"), (True, "n")):
-            with self.subTest(update=update, reply=reply):
+    def test_daily_check_replaces_or_removes_legacy_schedules(self):
+        for check_flag, legacy, reply in (("--requalify-only", True, "y"), ("--update", True, "y"),
+                                          ("--update", False, "y"), ("--update", False, "n")):
+            with self.subTest(check_flag=check_flag, legacy=legacy, reply=reply):
                 pc = self.mac()
                 pc.go()
                 path = Path(drift.schedule_path(pc.home))
                 old_script = os.path.join(config.REPO_ROOT, "setup_bridge.py")
                 old_python = str(Path(pc.home, "gone Python"))
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(drift.schedule_contents(old_python, old_script, None, update=update, legacy=True))
+                path.write_bytes(drift.schedule_contents(old_python, old_script, None, check_flag=check_flag, legacy=legacy))
                 drift._schedule_launchctl.reset_mock()
                 pc.daily_reply = reply
                 with newer_copy(pc) as root:
@@ -800,7 +801,7 @@ class OptionalSetupTests(unittest.TestCase):
                         expected.append(mock.call(str(path)))
                         args = plistlib.loads(path.read_bytes())["ProgramArguments"]
                         self.assertEqual(args[:2], [onboard._portable_python(), os.path.join(root, "setup_bridge.py")])
-                        self.assertEqual(args[3], "--update" if update else "--requalify-only")
+                        self.assertEqual(args[3], "--requalify-only")
                     else:
                         self.assertFalse(path.exists())
                 self.assertEqual(drift._schedule_launchctl.call_args_list, expected)
@@ -810,7 +811,7 @@ class OptionalSetupTests(unittest.TestCase):
         path = Path(drift.schedule_path(pc.home))
         path.parent.mkdir(parents=True)
         edited = drift.schedule_contents(sys.executable, os.path.join(config.REPO_ROOT, "setup_bridge.py"),
-                                        None, update=False).replace(b"--requalify-only", b"--update")
+                                        None).replace(b"--requalify-only", b"--update")
         path.write_bytes(edited)
         for pc.daily_reply in ("y", "n"):
             self.assertIn("schedule was left alone", pc.go())
@@ -857,7 +858,7 @@ class OptionalSetupTests(unittest.TestCase):
         pc.go()
         path = Path(drift.schedule_path(pc.home))
         path.write_bytes(drift.schedule_contents(sys.executable, os.path.join(config.REPO_ROOT, "setup_bridge.py"),
-                                                settings, update=False))
+                                                settings))
         with newer_copy(pc):
             shown = pc.go()
         self.assertIn(settings.encode(), path.read_bytes())
@@ -913,7 +914,7 @@ class OptionalSetupTests(unittest.TestCase):
             pc.go()
             path = Path(drift.schedule_path(pc.home))
             path.write_bytes(drift.schedule_contents(sys.executable, os.path.join(config.REPO_ROOT, "setup_bridge.py"),
-                                                    None, update=False))
+                                                    None))
             with newer_copy(pc):
                 shown = pc.go()
         self.assertIn("Keep the earlier folder too.", shown)
