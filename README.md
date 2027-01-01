@@ -872,8 +872,6 @@ confirmation.
 | `start_chat.py` / `grok_room.py` | Agent Room launcher; the Grok Bot's queue helper. |
 | `src/agent_bridge/chat/` | Agent Room server, storage, peer rounds and the Hermes and Grok adapters. |
 | `docs/audits/automatic-delegation-2026-09-15.md` | What the automatic component was live-tested against, and what remains unproven. |
-| `docs/AUTHORITY.md` | Standing-authority library and macOS action-only service (staged actions, receipts, grants). Not a production installer; execution refuses until trusted adapters exist. |
-| `src/agent_bridge/authority/` | The standing-authority code described in `docs/AUTHORITY.md`. |
 | `docs/audits/` | Dated audit and investigation records, kept as history (see its README). |
 | `setup_bridge.py` | Portable launcher. Subcommands: `setup` (plugin), `onboard`, `upgrade`, `doctor`, `local-status`, `local-quality`, `restart-worker`, `serve-peer`, `serve-local`, `serve-orchestration`. |
 | `examples/onboarding-answers.json` | Example setup-answer schema, not preapproved choices. |
