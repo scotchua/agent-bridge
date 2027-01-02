@@ -1570,7 +1570,8 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
                    + " or ".join(os.path.join(folder, "approval-card") for folder in folders))
         if not _same_directory(home, os.path.expanduser("~")):
             # Claude would answer for the account running this, not for that home.
-            conflicts.append(f"The approval card was left alone because {home} isn't this account's home; {by_hand}")
+            conflicts.append(f"The approval card was left alone because {home} isn't this account's home; "
+                             f"sign in to the account that owns it, then {by_hand}")
             return []
         if apply_changes:
             # This command prints JSON, so what went wrong is told there.
@@ -1582,7 +1583,7 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
             try:
                 easy_setup.save_record(home, {key: value for key, value in notes.items() if key != "approval_card"})
             except OSError:
-                conflicts.append("The approval card was removed, but setup's notes still list it; nothing more to do")
+                conflicts.append("The approval card was removed, but setup's notes may still list it; nothing more to do")
         return ["Claude's agent-bridge-approvals add-on"]
 
     if apply_changes:

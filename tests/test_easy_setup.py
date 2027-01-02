@@ -361,7 +361,7 @@ class BackgroundTests(unittest.TestCase):
         mine = False  # Another account's home: Claude here can't answer for it.
         other = remove(apply_changes=True, delegation_only=True)
         self.assertNotIn(this, other["would_change"])
-        self.assertTrue(any(name in line for line in other["preserved_conflicts"]))
+        self.assertTrue(any(name in line and "account that owns it" in line for line in other["preserved_conflicts"]))
         self.assertEqual(self.card, [])
         mine = True
         self.assertIn(this, remove()["would_change"])
