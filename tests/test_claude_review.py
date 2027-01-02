@@ -86,6 +86,20 @@ forms = {"fenced": "```json\n%s\n```", "open_fence": "```json\n%s", "double_fenc
 if mode in forms:
     envelope.pop("structured_output")
     envelope["result"] = forms[mode] % json.dumps(result)
+if mode == "tilde_fence":
+    envelope.pop("structured_output")
+    envelope["result"] = "~~~json\n" + json.dumps(result) + "\n  ~~~"
+if mode == "true_beside_one":
+    low = {**__FINDING__[0], "severity": "low", "line": 1}
+    envelope["structured_output"] = {"verdict": "approve", "findings": [low]}
+    envelope["result"] = json.dumps({"verdict": "approve", "findings": [{**low, "line": True}]})
+if mode == "status_429":
+    envelope.update(is_error=True, api_error_status=429, result="Request failed")
+if mode == "nested_login":
+    envelope = {"error": {"message": "Not logged in secret-fixture"}}
+if mode in ("login_exit_zero", "answer_then_login"):
+    print("Not logged in secret-fixture", file=sys.stderr)
+    envelope["is_error"] = mode == "login_exit_zero"
 if mode == "null_beside_approval":
     envelope["result"] = "```json\nnull\n```"
 if mode in ("limit", "signed_out"):
@@ -112,7 +126,7 @@ Path(__file__).with_name("provider.json").write_text(json.dumps({
 }), encoding="utf-8")
 Path(__file__).with_name("output.bin").write_bytes((line + "\n").encode("utf-8"))
 print(line)
-sys.exit(7 if mode in ("nonzero", "limit", "chatty_nonzero") else 0)
+sys.exit(7 if mode in ("nonzero", "limit", "chatty_nonzero", "status_429", "answer_then_login") else 0)
 '''
 
 
@@ -289,10 +303,22 @@ class ClaudeReviewTests(unittest.TestCase):
         self.assertEqual(self.verify(Path(result["receipt_path"]))[0], 0)
 
     def test_a_review_wrapped_in_a_code_fence_is_kept(self) -> None:
-        rc, result = self.review("fenced")
-        self.assertEqual(rc, 0, result)
-        self.assertEqual(result["validated_findings"], APPROVAL)
-        self.assertEqual(self.verify(Path(result["receipt_path"]))[0], 0)
+        for mode in ("fenced", "tilde_fence"):
+            with self.subTest(mode=mode):
+                rc, result = self.review(mode)
+                self.assertEqual(rc, 0, result)
+                self.assertEqual(result["validated_findings"], APPROVAL)
+                self.assertEqual(self.verify(Path(result["receipt_path"]))[0], 0)
+
+    def test_an_unfinished_turn_saves_nothing(self) -> None:
+        for mode in ("terminal_failure", "stopped_for_tool", "tool_attempt", "wrong_session", "error"):
+            self.assertEqual(self.review(mode)[0], 1)
+        self.assertEqual(list(self.tasks.rglob("answer.json")), [])
+
+    def test_answers_that_differ_only_by_true_and_one_are_refused(self) -> None:
+        rc, result = self.review("true_beside_one")
+        self.assertEqual(rc, 1, result)
+        self.assertNotIn("validated_findings", result)
 
     def test_an_answer_in_another_form_is_saved_but_never_approves(self) -> None:
         for mode in ("chatty", "chatty_nonzero", "open_fence", "double_fence", "null_beside_approval"):
@@ -307,12 +333,14 @@ class ClaudeReviewTests(unittest.TestCase):
 
     def test_a_limit_or_expired_sign_in_says_so_without_repeating_claude(self) -> None:
         for mode, reason in (("limit", "reached its usage limit"), ("signed_out", "Sign in to Claude again"),
-                             ("plain_login", "Sign in to Claude again"), ("stderr_login", "Sign in to Claude again")):
+                             ("plain_login", "Sign in to Claude again"), ("stderr_login", "Sign in to Claude again"),
+                             ("status_429", "reached its usage limit"), ("nested_login", "Sign in to Claude again"),
+                             ("login_exit_zero", "Sign in to Claude again"), ("answer_then_login", "Sign in to Claude again")):
             with self.subTest(mode=mode):
                 rc, result = self.review(mode)
                 self.assertEqual(rc, 1, result)
                 self.assertIn(reason, result["error_detail"])
-        self.assertEqual(list(self.tasks.rglob("answer.json")), [])
+                self.assertEqual(len(list(self.tasks.rglob("answer.json"))), mode == "answer_then_login")
         for path in self.tasks.rglob("*"):
             if path.is_file():
                 self.assertNotIn("secret-fixture", path.read_text(encoding="utf-8"))
