@@ -81,14 +81,20 @@ if mode == "tool_attempt":
 if mode == "fallback":
     envelope.pop("structured_output")
     envelope["result"] = json.dumps(result)
-if mode in ("fenced", "chatty"):
+forms = {"fenced": "```json\n%s\n```", "open_fence": "```json\n%s", "double_fence": "```json\n%s\n```\n```",
+         "chatty": "Here is my review: %s", "chatty_nonzero": "Here is my review: %s"}
+if mode in forms:
     envelope.pop("structured_output")
-    text = json.dumps(result)
-    envelope["result"] = "```json\n" + text + "\n```" if mode == "fenced" else "Here is my review: " + text
+    envelope["result"] = forms[mode] % json.dumps(result)
+if mode == "null_beside_approval":
+    envelope["result"] = "```json\nnull\n```"
 if mode in ("limit", "signed_out"):
     envelope.pop("structured_output")
     envelope["result"] = ("You've hit your limit, resets 3pm" if mode == "limit"
-                          else "OAuth token has expired. Please run /login")
+                          else "OAuth token has expired. Please run /login https://example.invalid/?code=secret-fixture")
+if mode in ("plain_login", "stderr_login"):
+    print("Not logged in. Please run /login secret-fixture", file=sys.stderr if mode == "stderr_login" else sys.stdout)
+    sys.exit(1)
 line = json.dumps(envelope)
 if mode == "ambiguous":
     line += "\n" + line
@@ -106,7 +112,7 @@ Path(__file__).with_name("provider.json").write_text(json.dumps({
 }), encoding="utf-8")
 Path(__file__).with_name("output.bin").write_bytes((line + "\n").encode("utf-8"))
 print(line)
-sys.exit(7 if mode in ("nonzero", "limit") else 0)
+sys.exit(7 if mode in ("nonzero", "limit", "chatty_nonzero") else 0)
 '''
 
 
@@ -289,19 +295,27 @@ class ClaudeReviewTests(unittest.TestCase):
         self.assertEqual(self.verify(Path(result["receipt_path"]))[0], 0)
 
     def test_an_answer_in_another_form_is_saved_but_never_approves(self) -> None:
-        rc, result = self.review("chatty")
-        self.assertEqual(rc, 1, result)
-        self.assertNotIn("validated_findings", result)
-        saved, = self.tasks.rglob("answer.json")
-        self.assertIn("Here is my review", json.loads(saved.read_text(encoding="utf-8"))["result"])
-        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        for mode in ("chatty", "chatty_nonzero", "open_fence", "double_fence", "null_beside_approval"):
+            with self.subTest(mode=mode):
+                rc, result = self.review(mode)
+                self.assertEqual(rc, 1, result)
+                self.assertNotIn("validated_findings", result)
+                saved, = self.tasks.rglob("answer.json")
+                self.assertLessEqual(set(json.loads(saved.read_text(encoding="utf-8"))), {"result", "structured_output"})
+                self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+                saved.unlink()
 
-    def test_a_limit_or_expired_sign_in_says_so(self) -> None:
-        for mode, reason in (("limit", "hit your limit"), ("signed_out", "has expired")):
+    def test_a_limit_or_expired_sign_in_says_so_without_repeating_claude(self) -> None:
+        for mode, reason in (("limit", "reached its usage limit"), ("signed_out", "Sign in to Claude again"),
+                             ("plain_login", "Sign in to Claude again"), ("stderr_login", "Sign in to Claude again")):
             with self.subTest(mode=mode):
                 rc, result = self.review(mode)
                 self.assertEqual(rc, 1, result)
                 self.assertIn(reason, result["error_detail"])
+        self.assertEqual(list(self.tasks.rglob("answer.json")), [])
+        for path in self.tasks.rglob("*"):
+            if path.is_file():
+                self.assertNotIn("secret-fixture", path.read_text(encoding="utf-8"))
 
     def test_finding_survives_receipt_and_requires_disposition(self) -> None:
         rc, result = self.review("finding")

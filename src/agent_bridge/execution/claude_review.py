@@ -20,13 +20,13 @@ from pathlib import Path
 from typing import Any, Mapping
 
 try:
-    from .. import model_rejection, model_rejection_memory, preflight, runner, store
-    from ..backends.base import strip_fences
+    from .. import model_rejection, model_rejection_memory, preflight, runner
+    from ..backends.base import looks_like_auth_failure
     from . import claude_task, codex_review, codex_task
 except ImportError:  # Direct invocation by the execution worker.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from agent_bridge import model_rejection, model_rejection_memory, preflight, runner, store
-    from agent_bridge.backends.base import strip_fences
+    from agent_bridge import model_rejection, model_rejection_memory, preflight, runner
+    from agent_bridge.backends.base import looks_like_auth_failure
     from agent_bridge.execution import claude_task, codex_review, codex_task
 
 from agent_bridge.orchestration import delegation
@@ -111,13 +111,42 @@ def _review_json(value: str | bytes) -> Any:
         raise TaskError("Claude review output is missing, malformed or ambiguous") from exc
 
 
+def _envelope(raw: bytes) -> dict[str, Any]:
+    try:
+        value = _review_json(raw)
+    except TaskError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _finished_answer(raw: bytes) -> dict[str, Any] | None:
+    """Only the review itself, and only from a turn Claude says it finished."""
+    envelope = _envelope(raw)
+    if envelope.get("subtype") != "success" or envelope.get("is_error") is not False:
+        return None
+    return {key: envelope[key] for key in ("result", "structured_output") if envelope.get(key)} or None
+
+
+def _reason(stdout: bytes, stderr: bytes = b"") -> str:
+    """Name a limit or a sign-in problem without repeating what Claude printed."""
+    envelope = _envelope(stdout)
+    if envelope.get("is_error") is False:
+        return ""
+    said = envelope.get("result") if envelope else stdout.decode("utf-8", "replace")
+    text = f"{said}\n{stderr.decode('utf-8', 'replace')}".lower()
+    if looks_like_auth_failure(text) or re.search(r"\b401\b|token has expired|log ?in again|sign in", text):
+        return ". Sign in to Claude again, then retry"
+    if re.search(r"hit your (?:[\w-]+ )?limit|(?:usage|rate|session|weekly)[ _-]limit|too many requests|\b429\b", text):
+        return ". Claude has reached its usage limit, so retry after it resets"
+    return ""
+
+
 def _read_result(raw: bytes, session: str) -> tuple[dict[str, Any], dict[str, Any]]:
     envelope = _review_json(raw)
     if (not isinstance(envelope, dict) or envelope.get("type") != "result"
             or envelope.get("subtype") != "success" or envelope.get("is_error") is not False
             or envelope.get("session_id") != session):
-        raise TaskError(claude_task._with_result_detail(
-            "Claude review output failed the success and session contract", raw))
+        raise TaskError("Claude review output failed the success and session contract" + _reason(raw))
     if (any(envelope.get(key) for key in ("permission_denials", "tool_calls", "tool_use"))
             or envelope.get("stop_reason") in ("tool_use", "pause_turn")):
         raise TaskError("Claude review reported a tool attempt")
@@ -133,7 +162,10 @@ def _read_result(raw: bytes, session: str) -> tuple[dict[str, Any], dict[str, An
     structured = envelope.get("structured_output")
     plain = envelope.get("result")
     if isinstance(plain, str) and plain.strip():
-        plain = _review_json(strip_fences(plain))
+        fenced = re.fullmatch(r"\s*```(?:json)?[ \t]*\n(.*)\n```\s*", plain, re.S)
+        plain = _review_json(fenced.group(1) if fenced else plain)
+        if not isinstance(plain, dict):
+            raise TaskError("Claude review output is missing, malformed or ambiguous")
     elif plain == "":
         plain = None
     if structured is not None and plain is not None and structured != plain:
@@ -239,17 +271,18 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD",
             receipt["model_rejection"] = rejection
             model_rejection_memory.record(rejection)
             raise claude_task.ModelUnavailable(claude_task.MODEL_UNAVAILABLE_DETAIL, rejection)
+        answer = _finished_answer(runner.redact_child_output(result.stdout, env))
+        if answer is not None:
+            # Kept so a person can still read an answer this lane can't accept.
+            claude_task._atomic_json(job / "answer.json", answer)
         if result.returncode:
-            raise TaskError(claude_task._with_result_detail(
-                "Claude review process did not complete successfully",
-                runner.redact_child_output(result.stdout, env)))
+            raise TaskError("Claude review process did not complete successfully"
+                            + _reason(result.stdout, result.stderr))
         # The raw provider response can include CLI metadata and credentials.
         # Validate exactly the review payload we will retain and fail on a token echo.
         raw = runner.redact_child_output(result.stdout, env)
         if raw != result.stdout:
             raise TaskError("Claude review output contained authentication data")
-        # Kept so an answer in an unexpected form can still be read by a person.
-        store.atomic_write_bytes(job / "answer.json", raw, owner_only=True)
         payload, metadata = _read_result(raw, session)
         receipt["response_metadata"] = metadata
         models = metadata["observed_models"]
