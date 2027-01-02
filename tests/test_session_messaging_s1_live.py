@@ -19,7 +19,6 @@ from uuid import uuid4
 
 from agent_bridge.chat.rounds import PeerRounds
 from agent_bridge.chat.storage import RoomStore
-from agent_bridge.authority.approvals import ApprovalBinder
 from agent_bridge.session_messaging import (egress, launcher, mcp_tools, profile, runner,
                                             wake_hooks)
 from agent_bridge.session_messaging.broker import Process
@@ -360,10 +359,8 @@ class ClaudeWakeHarness:
         broker = scratch.broker
         before = broker.registry.settings('target')
         body = ' '.join(CLAIMS)
-        with patch.object(ApprovalBinder, 'bind', autospec=True, side_effect=ApprovalBinder.bind) as bind:
-            self.check_approval_surfaces(scratch)
-            self.run_claude(scratch, observed, body)
-        bind.assert_not_called()
+        self.check_approval_surfaces(scratch)
+        self.run_claude(scratch, observed, body)
         self.assertEqual(broker.registry.settings('target'), before)
         launch = child.launches[0]
         assert_closed_origin(self, scratch.coordinator.provenance, 'claude_resume', launch)
@@ -535,48 +532,45 @@ class ClaudeWakeHarness:
         settings = scratch.broker.registry.settings(target.session_id)
         ceiling = coordinator.registry.providers[target.provider][0]
         wake = uuid4().hex
-        with patch.object(ApprovalBinder, 'bind', autospec=True,
-                          side_effect=AssertionError('Unexpected approval bind')) as bind:
-            self.check_approval_surfaces(scratch)
-            mid = scratch.send(body, thread='provenance')
-            wrapped = coordinator.messages.read(mid, target.session_id)
-            self.assertTrue(wrapped and body in wrapped)
-            prompt = 'Reply only to this session message.\n\n' + wrapped.split('\n', 1)[1]
-            # Exercise the transport directly for the pre-admission probe.
-            # The coordinator still requires recorded evidence for delivery.
-            self.assertTrue(lifecycle.acquire(target.session_id, wake))
+        self.check_approval_surfaces(scratch)
+        mid = scratch.send(body, thread='provenance')
+        wrapped = coordinator.messages.read(mid, target.session_id)
+        self.assertTrue(wrapped and body in wrapped)
+        prompt = 'Reply only to this session message.\n\n' + wrapped.split('\n', 1)[1]
+        # Exercise the transport directly for the pre-admission probe.
+        # The coordinator still requires recorded evidence for delivery.
+        self.assertTrue(lifecycle.acquire(target.session_id, wake))
+        try:
+            lifecycle.running(wake)
+            with self.observe_claude(scratch, body) as observed, \
+                 adapter.prepare(wake, target, prompt, ceiling) as prepared:
+                size = bound_measured_input(prepared.stdin, None, coordinator.input_config[target.provider])
+                self.assertIsNotNone(size)
+                self.assertLessEqual(size, coordinator.ledger.input_cap)
+                self.assertTrue(lifecycle.launching(wake, target.provider))
+                handle = adapter.start_prepared(prepared)
+                coordinator.bind(wake, handle)
+                lifecycle.launched(wake)
+                outcome, _, _ = adapter.wait(handle, coordinator.timeout)
+            if not coordinator.ledger.has_calls(wake):
+                coordinator.ledger.record_call(wake, target.provider, None)
+            coordinator.ledger.finish_wake(wake, target.session_id)
+            lifecycle.accounting_done(wake)
+        finally:
             try:
-                lifecycle.running(wake)
-                with self.observe_claude(scratch, body) as observed, \
-                     adapter.prepare(wake, target, prompt, ceiling) as prepared:
-                    size = bound_measured_input(prepared.stdin, None, coordinator.input_config[target.provider])
-                    self.assertIsNotNone(size)
-                    self.assertLessEqual(size, coordinator.ledger.input_cap)
-                    self.assertTrue(lifecycle.launching(wake, target.provider))
-                    handle = adapter.start_prepared(prepared)
-                    coordinator.bind(wake, handle)
-                    lifecycle.launched(wake)
-                    outcome, _, _ = adapter.wait(handle, coordinator.timeout)
-                if not coordinator.ledger.has_calls(wake):
-                    coordinator.ledger.record_call(wake, target.provider, None)
-                coordinator.ledger.finish_wake(wake, target.session_id)
-                lifecycle.accounting_done(wake)
+                released = lifecycle.finish(wake)
             finally:
-                try:
-                    released = lifecycle.finish(wake)
-                finally:
-                    scratch.assert_no_egress_refusals()
+                scratch.assert_no_egress_refusals()
 
         self.assertEqual(outcome, 'reply_posted', [row['reason'] for row in coordinator.audit.records()])
         self.assertTrue(scratch.switches.is_enabled(target.session_id))
         scratch.assert_released(wake, released, before)
-        bind.assert_not_called()
         self.assertEqual(scratch.broker.registry.settings(target.session_id), settings)
         self.assertTrue(all(row['provenance'] == 'bridge_non_approval' for row in coordinator.audit.records()))
         self.assertTrue(observed['launch_checked'])
         self.assertTrue(observed['tools_completed'])
         self.assertEqual(gate.fingerprint(CLAUDE_ROUTE, target.provider, target.cwd), fingerprint)
-        facts = {'approval_bind_calls': bind.call_count, 'approval_surfaces_closed': True,
+        facts = {'approval_surfaces_closed': True,
                  'launch_origin': gate.routes[CLAUDE_ROUTE].origin_kind, 'origin_env_stripped': True,
                  'setting_sources': '', 'strict_mcp_config': True, 'mcp_servers': 0,
                  'tool_calls': dict(observed['tool_calls']), 'tools_completed': observed['tools_completed'],

@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge.orchestration import autoroute, gate  # noqa: E402
 from agent_bridge.capacity_router import RoutingError  # noqa: E402
-from test_delegation_gate import GateCase, ReadGateCase  # noqa: E402
+from test_delegation_gate import GateCase  # noqa: E402
 
 
 class ReceiptNameMutationTests(unittest.TestCase):
@@ -115,11 +115,6 @@ class WorktreePruneMutationTests(unittest.TestCase):
             self.assertEqual(decision.code, "worktree_prune_root")
 
 
-class ReadToolPathsMutationTests(unittest.TestCase):
-    def test_read_tool_paths_ignores_a_non_string_path(self):
-        self.assertEqual(gate._read_tool_paths({"file_path": 42}, "/invented/repository"), [])
-
-
 class JudgeWriteMutationTests(GateCase):
     def write_decision(self, decide=None, **kwargs):
         return gate._judge_write(
@@ -178,27 +173,6 @@ class PresenceMutationTests(unittest.TestCase):
         append.assert_called_once()
 
 
-class ConfigMutationTests(unittest.TestCase):
-    def test_gate_paths_selects_the_certified_delegate(self):
-        with tempfile.TemporaryDirectory() as home:
-            config = Path(home) / "orchestration.json"
-            config.write_text(json.dumps({"state_root": str(Path(home) / "state"),
-                                          "capacity_db": str(Path(home) / "capacity.sqlite3"),
-                                          "local_backend": "gemma_certified",
-                                          "worker_executable": "/invented/legacy-worker",
-                                          "gemma_delegate_executable": "/invented/certified-delegate"}),
-                              encoding="utf-8")
-            self.assertEqual(gate.gate_paths_from_config(str(config))[3],
-                             "/invented/certified-delegate")
-
-    def test_gemma_pilot_tasks_are_enabled_only_for_the_certified_backend(self):
-        with tempfile.TemporaryDirectory() as home:
-            config = Path(home) / "orchestration.json"
-            config.write_text(json.dumps({"local_backend": "gemma_certified",
-                                          "gemma_pilot_tasks": ["extract"]}), encoding="utf-8")
-            self.assertEqual(gate.gemma_pilot_tasks_from_config(str(config)), frozenset({"extract"}))
-
-
 class HookInputMutationTests(unittest.TestCase):
     def test_hook_input_returns_decoded_utf8_bytes(self):
         stdin = SimpleNamespace(buffer=io.BytesIO("caf\u00e9".encode("utf-8")))
@@ -251,14 +225,6 @@ class MainMutationTests(unittest.TestCase):
                                         "--config", "/invented/config.json"]), 0)
         install.assert_called_once()
         watchdog.assert_not_called()
-
-
-class ReadThresholdMutationTests(ReadGateCase):
-    def test_judge_read_path_gates_a_file_exactly_at_the_size_threshold(self):
-        self.write_policy(read_gate_min_bytes=8500)
-        self.make_ready()
-        target = self.write_log(size=8500)
-        self.assertEqual(self.read("claude", target).code, "local_digest_required")
 
 
 if __name__ == "__main__":

@@ -308,7 +308,6 @@ class TheHook(Case):
             with self.subTest(words=words):
                 self.assertFalse(self.refused(run(words, command)))
                 self.assertTrue(self.refused(run(words, guarded)))
-        self.assertEqual(run(["--client=claude", "--event=PostToolUse", "--bad"], guarded), {})
         # A state folder without a configuration is the older gate.
         self.assertTrue(self.refused(run(["--client", "claude", "--state-root", str(self.state), "--bad"], command)))
         self.write_config(gate_mode="routing")
@@ -340,14 +339,6 @@ class TheHook(Case):
             with self.subTest(path=str(path)):
                 self.assertTrue(self.refused(self.run_module(
                     "claude", self.payload("claude", "Write", {"file_path": str(path)}), link / "damaged.json")))
-
-    def test_a_very_long_command_is_not_read(self):
-        with mock.patch("agent_bridge.orchestration.output_router.is_routable_command") as read:
-            answer = gate.inline_output_update(
-                "claude", self.payload("claude", "Bash", {"command": "x" * 5_000_000}),
-                gate.Decision("allow", "not_gated", ""), state_root=str(self.state), config_path=str(self.config))
-        self.assertIsNone(answer)
-        read.assert_not_called()
 
     def test_the_report_describes_the_mode_in_use(self):
         gate.install(str(self.home), str(ROOT), str(self.config), ("claude",), apply=True)

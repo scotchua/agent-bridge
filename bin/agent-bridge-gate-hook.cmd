@@ -30,13 +30,26 @@ if /i "%SUB%"=="audit" goto run_subcommand
 if /i "%SUB%"=="overlaps" goto run_subcommand
 if /i "%SUB%"=="-h" goto run_subcommand
 if /i "%SUB%"=="--help" goto run_subcommand
+REM Existing settings can still call the retired hook. Skip Python and captures.
+goto retired_post
+
+:retired_post
+if "%~1"=="" goto run_hook
+if /i "%~1"=="--event" if /i "%~2"=="PostToolUse" exit /b 0
+if /i "%~1"=="--config" set "GATE_CONFIG=%~2"
+if /i "%~1"=="--state-root" set "GATE_STATE=%~2"
+if /i "%~1"=="--client" set "GATE_CLIENT=%~2"
+shift
+goto retired_post
+
+:run_hook
 set "OUTPUT=%TEMP%\agent-bridge-gate-hook-%RANDOM%%RANDOM%.json"
 REM Buffer stdout until the child has exited cleanly.  A child that prints an
 REM allow and then dies must not leave that allow beside our fail-closed deny.
 "%AGENT_BRIDGE_PYTHON%" -P -m agent_bridge.orchestration.gate %* > "%OUTPUT%" 2>nul
 set "RC=%ERRORLEVEL%"
 if "%RC%"=="0" goto validate_decision
-goto phase5_check
+goto launcher_failed
 
 :validate_decision
 REM json.load requires one complete JSON document.  It accepts the gate's
@@ -49,36 +62,9 @@ if not errorlevel 1 (
 )
 del "%OUTPUT%" >nul 2>&1
 set "FAILURE=hook returned no valid decision"
-goto phase5_check
+goto launcher_failed
 
-REM A PostToolUse invocation (Phase 5, inline output measurement) never
-REM denies and the tool call it answers for has already finished, so the
-REM PreToolUse-shaped deny hint below would be meaningless here; the same
-REM argv-only mode selection the gate module itself uses.
-REM
-REM Checked positionally with %~1/%~2 and shift, rather than by piping %*
-REM through findstr: a review found that re-expanding %* re-parses the
-REM whole flattened argument line a second time, so an installed --config
-REM path that happened to contain the literal text "--event PostToolUse"
-REM (unlikely, but not impossible) would misclassify a real PreToolUse
-REM call as PostToolUse at the one moment the interpreter has already
-REM failed to start -- a silent {} instead of the fail-closed deny this
-REM whole branch exists to guarantee. %~1/%~2 read this script's own
-REM already-tokenized positional parameters instead, the same mechanism
-REM %SUB% above already relies on.
-:phase5_check
-if "%~1"=="" goto phase5_not_post
-if /i "%~1"=="--config" set "GATE_CONFIG=%~2"
-if /i "%~1"=="--state-root" set "GATE_STATE=%~2"
-if /i "%~1"=="--client" set "GATE_CLIENT=%~2"
-if /i "%~1"=="--event" if /i "%~2"=="PostToolUse" goto phase5_is_post
-shift
-goto phase5_check
-:phase5_is_post
-del "%OUTPUT%" >nul 2>&1
-echo {}
-exit /b 0
-:phase5_not_post
+:launcher_failed
 del "%OUTPUT%" >nul 2>&1
 REM A state folder named without a configuration is the older form of the
 REM command, which the gate always treats as routing mode.

@@ -58,16 +58,6 @@
       "-s",
       "tests",
       "-p",
-      "test_output_router.py"
-    ],
-    [
-      "python3",
-      "-m",
-      "unittest",
-      "discover",
-      "-s",
-      "tests",
-      "-p",
       "test_system_acceptance.py"
     ],
     [

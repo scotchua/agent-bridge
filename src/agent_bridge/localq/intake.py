@@ -126,8 +126,6 @@ class IntakePolicy:
     min_input_chars: int = 800
     min_nonblank_lines: int = 12
     min_input_bytes: int | None = None
-    # File-digest callers disable this exemption to retain their size floor.
-    allow_short_chores: bool = True
 
     @property
     def byte_threshold(self) -> int:
@@ -264,9 +262,7 @@ class AutomaticIntake:
             return "refused", "risk_flags_invalid"
         if set(flags) & PROHIBITED_FLAGS:
             return "refused", "prohibited_risk_flags"
-        # The flag states provenance, so it may not contradict the
-        # classification. (The classification alone suffices: the gate's own
-        # digest path sends client_derived with no flags.)
+        # A provenance flag must agree with the classification.
         if "client_derived" in flags and classification != "client_derived":
             return "refused", "risk_flags_invalid"
         if task_type not in MECHANICAL_TASKS:
@@ -281,7 +277,7 @@ class AutomaticIntake:
         # Short coordinator chores are useful work too. All privacy, safety,
         # capability and quality checks above still apply. Empty input never
         # becomes invented work, and other kinds retain the original floor.
-        short_chore = (self.policy.allow_short_chores and task_type in COORDINATOR_CHORES
+        short_chore = (task_type in COORDINATOR_CHORES
                        and input_bytes > 0 and nonblank_lines > 0)
         if not short_chore and input_bytes < self.policy.byte_threshold and nonblank_lines < self.policy.min_nonblank_lines:
             return "refused", "below_local_delegation_threshold"
@@ -303,7 +299,7 @@ class AutomaticIntake:
         classification, a UTF-8 byte count, a nonblank-line count, risk
         flags and an optional idempotency key. Never accepts document text
         or a bare content hash as the checkpoint's identity -- callers that
-        already hold the content (``work_digest_file``, ``route`` itself)
+        already hold the content (certified file intake and ``route`` itself)
         may mint one internally using a hash derived from that content as
         their own ``task_id``/idempotency key, but that is this method's
         caller choosing its own opaque correlation string, not a second

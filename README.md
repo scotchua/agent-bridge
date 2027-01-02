@@ -209,7 +209,6 @@ portable guided commands, see [SETUP-WITH-AN-AGENT.md](docs/SETUP-WITH-AN-AGENT.
 | Agent Room (optional) | A local, loopback-only room where you approve one selected question to several assistants and read their replies together. |
 | [Review Desk](docs/REVIEW-DESK.md) (optional) | Ask your team for a draft, collect work in workspaces like Newsletter and Client work, and see which local sessions need you. |
 | Optional third-party providers | Hermes (installed CLI, default profile) and Grok (a local queue a Grok Bot works through two approved commands). Off unless you opt in at launch; never pre-selected in a room. |
-| Output router (optional) | Large read-only command output (logs, test runs, `git log`/`diff`) summarized by your local model before it reaches the cloud assistant; the full output stays on disk. Off by default. |
 | Session messaging (optional) | One Claude Code session on this computer can message another that is closed. The message wakes it in a contained run that can read only the folders you allow and can only reply. Works on Mac, Windows 11 and Linux, in the terminal and the desktop app (Linux: terminal). Codex sessions cannot be woken yet. Off until you set it up ([setup and limits](docs/session-messaging-setup.md)). |
 | Exchange records | Prompts, replies, job status and available model/version/effort provenance. |
 | Guided installation and removal | Staged settings, verification, backups, conflict checks and an uninstall preview. |
@@ -417,24 +416,8 @@ more than consultation. It can:
   lets an assistant declare a route available;
 - queue a bounded implementation job for the other provider's subscription
   CLI;
-- **compel a local digest of a large log or other mechanical artifact before
-  a cloud model reads it whole**, in a repository the operator opts in and
-  marks `mechanical_ok` -- off by default, and never for text an assistant
-  never captured to a file; and
 - **make the routing decision automatically, and refuse implementation
-  without one**; and
-- **route large read-only command output to the local model before it
-  enters the assistant's context** (the output router). It is off by default
-  and switched on by `local_first.inline_output_router` in the operator's
-  routing policy, for Claude Code only; it also applies only in a repository
-  whose policy marks `mechanical_ok`, allows the `local` route and carries a
-  local-eligible classification. The command still runs exactly as
-  asked; its full output is kept on disk and the assistant receives a local
-  digest with the path to the full text. Any refusal, timeout or failure falls
-  back to the original output with a one-line note saying why. A digest adds
-  local-model latency (about 25 seconds in its first measured run) and, on
-  the certified Gemma backend, is short; the assistant may still need to open
-  the full output.
+  without one**.
 
 Cross-provider implementation runs in disposable Git worktrees and returns an
 unapplied patch. On POSIX, an admitted queue job creates those worktrees from
@@ -477,10 +460,7 @@ carries `summarize` by default (an operator can enable the `extract` and
 receipt-validator source files. By default it accepts the model digest from the
 validated receipt. Set `gemma_model_digest` to require one exact digest.
 Unsupported work refuses before queueing and never substitutes Qwen,
-Apple, or a cloud provider. Calibration and the live executor heartbeat are
-also bound to the selected backend, so an old private-worker process cannot
-satisfy Gemma readiness after a configuration change; restart the connected
-apps after changing the backend. The pinned delegate enforces certification
+Apple, or a cloud provider. Restart the connected apps after changing the backend. The pinned delegate enforces certification
 for the exact task, model and digest. The queue records Ollama updates and
 unpinned model changes without holding work. See
 [Orchestration and local-worker MCP](docs/orchestration-mcp.md#certified-gemma-local-backend).
@@ -620,85 +600,6 @@ Health or status visibility proves neither a valid authenticated session nor
 approval to act on a peer's answer. Admin status explicitly reports session
 validation as `not_checked` and `approval_granted` as false.
 
-### Local redaction handoffs
-
-The broker's closed start and continue argument sets accept the optional pair
-`preparation_dir` (an absolute local directory) and `clearance_sha256` (the
-SHA-256 of the exact `clearance.json` bytes). Existing requests without either
-field retain their behavior. The published MCP `tools/list` input schemas
-advertise this optional pair: both fields must appear together and cannot be
-used with `label`. No response-contract or config-version change is needed for
-the additive arguments.
-
-Keep preparations outside broker state, in a directory with an opaque name.
-Stage `output.txt`, `candidates.txt`, `receipt.json`, `certificate.json` and
-`prompt.txt`, with their exact byte hashes in the `artifacts` object of
-`preparation.json`. The manifest uses `redaction-handoff/v1`, retains the source
-classification and binds the receipt's invocation, input, canonical input,
-effective options, parent and attempt identities in `receipt_bindings`.
-The receipt must be a complete `local-delegate/v2` redaction success, including
-successful schema-constrained passes one and two. The certificate must bind an
-eligible `local-delegate-certification/v2` route to the same model digest,
-prompt, validator and effective options. Validation is copied locally; no
-plugin checkout is imported at runtime.
-
-For peer use, `prompt.txt` must contain the **fully assembled peer envelope**,
-using `envelope.build_initial` or `envelope.build_continuation` with the current
-response contract. A preparation originally assembled for `codex_task` must
-be assembled and reviewed again for the peer. Human review remains mandatory
-for the output, candidate review, preparation and exact assembled prompt.
-After review, record a new `clearance.json` with exactly these fields:
-
-```json
-{
-  "contract": "redaction-peer-handoff/v1",
-  "human_reviewed": true,
-  "preparation_sha256": "<SHA-256 of preparation.json bytes>",
-  "output_sha256": "<SHA-256 of output.txt bytes>",
-  "candidate_review_sha256": "<SHA-256 of candidates.txt bytes>",
-  "prompt_sha256": "<SHA-256 of prompt.txt bytes>",
-  "assembly": {
-    "caller": "codex",
-    "peer": "claude",
-    "contract_version": "2",
-    "contract_schema_sha256": "<SHA-256 of the configured schema file bytes>",
-    "mode": "initial",
-    "conversation_id": "<fresh canonical UUID chosen before review>",
-    "peer_session_id": "<same UUID for initial Claude; null for initial Codex>"
-  }
-}
-```
-
-For an initial handoff, the broker creates the reviewed conversation UUID and
-refuses reuse of an existing conversation. For a continuation, use mode
-`continuation`, the existing conversation ID and its exact peer session ID,
-with a separate preparation and clearance. Codex assigns its first session ID
-after invocation, so its initial clearance binds the fresh broker conversation
-and a null prior session. A `codex_task` clearance never authorizes a peer call.
-Hashes detect changed bytes; hashes do not authenticate a person, prove that a
-human reviewed them, or prove that redaction is semantically complete.
-
-The request payload and source classification must exactly equal the
-preparation. Client-derived material remains refused in both directions unless
-the operator has enabled the `peer` route in the operator settings file; each
-peer's configured allowance and the secret and credential refusals still
-apply. There is no bypass flag.
-Handoff requests cannot include a free-form label. Only the redacted payload,
-local preparation reference and hash bindings enter the request; raw input,
-candidate text, identifier lists and entity maps are not copied into requests,
-failure receipts or telemetry.
-
-The worker re-reads the artifacts and pinned clearance after assembly and
-immediately before every send, checking the actual UTF-8 prompt against the
-cleared bytes. Both backend pipe writers preserve those UTF-8 bytes. A changed
-payload, envelope, contract, candidate review, receipt, certificate, clearance
-or session produces a deterministic `input_schema_invalid` refusal before the
-affected send; classification gates use `source_classification_refused`.
-Identical transient retries recheck the bindings. A different corrective
-prompt cannot inherit clearance: the first cleared attempt may already have
-been sent, but no corrective retry is sent. Review a new preparation and submit
-a newly cleared continuation to recover.
-
 ## Honest limits
 
 - **Filesystem read isolation is incomplete on the Codex peer.** It is instructed
@@ -780,15 +681,6 @@ a newly cleared continuation to recover.
   CI. A bundled harness proves the lane can be constructed and its
   offline contract tested; it is not a substitute for the live synthetic
   verification this machine's signed-in CLIs still have to pass.
-- **The read gate's two clients are not equally strong, and it does not
-  compel everything.** Claude's `Read` tool is matched by name;
-  deterministic. Codex has no such tool, so its reads are recognised from
-  shell command text; a heuristic, the same strength its write gate already
-  is. Neither sees mechanical text an assistant never captures to a file,
-  which is the largest mechanical stream there is, or a shell reader the
-  heuristic does not recognise. `gate report`'s `read_gate` field states
-  each client's strength rather than leaving it implied.
-
 ## Checking it yourself
 
 `python3 setup_bridge.py local-status` reads the configured local queue and
@@ -872,8 +764,6 @@ confirmation.
 | `start_chat.py` / `grok_room.py` | Agent Room launcher; the Grok Bot's queue helper. |
 | `src/agent_bridge/chat/` | Agent Room server, storage, peer rounds and the Hermes and Grok adapters. |
 | `docs/audits/automatic-delegation-2026-09-15.md` | What the automatic component was live-tested against, and what remains unproven. |
-| `docs/AUTHORITY.md` | Standing-authority library and macOS action-only service (staged actions, receipts, grants). Not a production installer; execution refuses until trusted adapters exist. |
-| `src/agent_bridge/authority/` | The standing-authority code described in `docs/AUTHORITY.md`. |
 | `docs/audits/` | Dated audit and investigation records, kept as history (see its README). |
 | `setup_bridge.py` | Portable launcher. Subcommands: `setup` (plugin), `onboard`, `upgrade`, `doctor`, `local-status`, `local-quality`, `restart-worker`, `serve-peer`, `serve-local`, `serve-orchestration`. |
 | `examples/onboarding-answers.json` | Example setup-answer schema, not preapproved choices. |

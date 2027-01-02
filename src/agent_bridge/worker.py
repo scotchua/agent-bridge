@@ -19,6 +19,7 @@ prompt retried" is a checkable fact rather than a claim.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -26,7 +27,7 @@ import time
 import traceback
 from typing import Any
 
-from . import broker, envelope, preflight, provenance, receipts, registry, runner, schema_validate, send_binding, store
+from . import envelope, preflight, provenance, receipts, registry, runner, schema_validate, send_binding, store
 from .rulebook import attach as rulebook_attach
 from .backends import claude_backend, codex_backend, gemini_backend
 from .backends.base import PeerOutcome, argv_shape
@@ -59,7 +60,7 @@ def _run_peer(
     cfg: Config,
     peer: str,
     *,
-    prompt: str | bytes,
+    prompt: str,
     schema: dict[str, Any],
     schema_file: str,
     peer_session_id: str | None,
@@ -71,9 +72,6 @@ def _run_peer(
     model_override: str | None = None,
     caller: str | None = None,
 ) -> PeerOutcome:
-    # Backends accept text; their pipe writers encode UTF-8 without translation.
-    if isinstance(prompt, bytes):
-        prompt = prompt.decode("utf-8")
     if peer == "claude":
         session_id = peer_session_id or claude_backend.new_session_id()
         return claude_backend.run_consultation(
@@ -94,45 +92,6 @@ def _run_peer(
         workspace=workspace, attempt_dir=attempt_dir,
         deadline=deadline, research=research, model_override=model_override,
     )
-
-
-def _cleared_prompt(
-    cfg: Config, request: dict[str, Any], pinned: dict[str, Any] | None,
-    prompt: str, schema: dict[str, Any], schema_file: str,
-    peer_session_id: str | None, resume: bool,
-) -> bytes:
-    """Validate the bytes about to be invoked, including on an identical retry."""
-    try:
-        if request.get("redaction_handoff") != pinned or pinned is None:
-            raise ValueError("handoff pin changed")
-        if store.read_json_atomic(os.path.join(cfg.job_dir(request["job_id"]), "request.json")) != request:
-            raise ValueError("request changed")
-        conversation = registry.load_conversation(cfg, request["conversation_id"])
-        if (conversation.get("peer") != request["peer"]
-                or conversation.get("caller") != request["caller"]
-                or request["peer"] not in broker.PEERS_OF.get(request["caller"], ())
-                or conversation.get("peer_session_id") != peer_session_id
-                or resume != request["resume"]):
-            raise ValueError("conversation changed")
-        current_schema, _ = cfg.load_schema()
-        with open(schema_file, "rb") as handle:
-            snapshot = handle.read()
-        if (current_schema != schema
-                or snapshot != json.dumps(schema, indent=2, sort_keys=True).encode("utf-8")):
-            raise ValueError("contract changed")
-        args = {key: request[key] for key in broker.START_FIELDS if key in request}
-        if resume:
-            args["conversation_id"] = request["conversation_id"]
-        prompt_bytes = prompt.encode("utf-8")
-        checked = broker.validate_handoff(
-            cfg, args, request["peer"], request["conversation_id"], peer_session_id,
-            resume=resume, prompt_bytes=prompt_bytes, caller=request["caller"],
-        )
-        if checked != pinned:
-            raise ValueError("preparation changed")
-        return prompt_bytes
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
-        raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID) from exc
 
 
 def _conversation_refuses_research(cfg: Config, conversation_id: str) -> bool:
@@ -161,6 +120,27 @@ def execute(job_dir: str) -> int:
         max(0.0, worker_started - budget_started), 3)}]
     stage_started = worker_started
 
+    try:
+        admitted = registry.read_status(cfg, job_id)
+    except BrokerError as exc:
+        # Legacy jobs may initialize their status here.
+        if (exc.category is not ErrorCategory.JOB_NOT_FOUND
+                or os.path.lexists(os.path.join(job_dir, "status.json"))):
+            raise
+        admitted = {}
+    # Check the admitted status before a running write can drop the old pin.
+    if ({"preparation_dir", "clearance_sha256", "redaction_handoff"} & request.keys()
+            or "redaction_handoff" in admitted):
+        registry.write_status(
+            cfg, job_id, "failed", error_category=ErrorCategory.INPUT_UNKNOWN_FIELD.value,
+            conversation_id=conversation_id, peer=peer, caller=caller,
+            finished_at=store.utc_now(), worker_pid=None,
+        )
+        with contextlib.suppress(BrokerError):
+            registry.release_conversation_slot(cfg, conversation_id, job_id)
+        return 1
+    if registry.is_held(str(admitted.get("status", ""))):
+        return 1  # A recovery poll returned this launch to the hold.
     # The `running` write is load-bearing, so its success must be checked
     # rather than assumed. Terminal documents are immutable, so if this job was
     # already reconciled to failed while it sat queued, this write is a silent
@@ -168,24 +148,11 @@ def execute(job_dir: str) -> int:
     # still pass, a rival would see a terminal job and steal the claim, and two
     # workers would reach the same peer session: exactly the gap the handshake
     # exists to close, reopened by the immutability rule it depends on.
-    try:
-        admitted = registry.read_status(cfg, job_id)
-    except BrokerError as exc:
-        # Legacy jobs may initialize their status here; handoffs require a pin.
-        if (exc.category is not ErrorCategory.JOB_NOT_FOUND
-                or os.path.lexists(os.path.join(job_dir, "status.json"))
-                or broker.HANDOFF_FIELDS & set(request) or "redaction_handoff" in request):
-            raise
-        admitted = {}
-    if registry.is_held(str(admitted.get("status", ""))):
-        return 1  # A recovery poll returned this launch to the hold.
     while True:
         published = registry.write_status(
             cfg, job_id, "running", worker_pid=os.getpid(), started_at=store.utc_now(),
             conversation_id=conversation_id, peer=peer, caller=caller, attempts=0,
             expected_seq=int(admitted.get("seq", 0)) if admitted.get("resuming_from_hold") else None,
-            **({"redaction_handoff": admitted["redaction_handoff"]}
-               if "redaction_handoff" in admitted else {}),
         )
         if (admitted.get("resuming_from_hold") and published.get("status") == "queued"
                 and published.get("worker_pid") in (None, os.getpid())):
@@ -354,13 +321,6 @@ def execute(job_dir: str) -> int:
                     }
                 break
             attempt_dir = store.secure_mkdir(os.path.join(job_dir, "attempts", str(attempt)))
-            send_prompt = prompt_text
-            if (broker.HANDOFF_FIELDS & set(request) or "redaction_handoff" in request
-                    or "redaction_handoff" in published):
-                send_prompt = _cleared_prompt(
-                    cfg, request, published.get("redaction_handoff"), prompt_text,
-                    schema, schema_file, peer_session_id, resume,
-                )
             # Defence in depth behind the broker: web access is never allowed
             # for client-derived material, in this turn or any earlier turn of
             # the conversation, checked before any peer is spawned.
@@ -374,7 +334,7 @@ def execute(job_dir: str) -> int:
                 # before the backend starts. Client-derived only.
                 section, rulebook_evidence = rulebook_attach.build(cfg.rulebook)
                 send_prompt = rulebook_attach.release_payload(
-                    send_prompt, section.encode() if isinstance(send_prompt, bytes) else section,
+                    prompt_text, section,
                     send_binding.guard, route="peer", provider=peer,
                     classification=request["source_classification"],
                     exception_id=request.get("exception_id"),
@@ -577,7 +537,7 @@ def execute(job_dir: str) -> int:
         "direction": f"{caller}->{peer}",
         "source_classification": request["source_classification"],
         "label": request.get("label"),
-        # Consultation accountability (design section 2.8): a digest receipt
+        # Consultation accountability: a digest receipt
         # id or a typed bypass reason, or null when local-first was not
         # required for this call. Recorded, never itself verified for
         # honesty here -- broker._validate_local_first already did the one
@@ -644,8 +604,6 @@ def execute(job_dir: str) -> int:
         "budget_seconds": cfg.request_timeout(peer),
         "implementation": impl,
     }
-    if published.get("redaction_handoff"):
-        record["redaction_handoff"] = published["redaction_handoff"]
     if rulebook_evidence is not None:
         record["rulebook"] = rulebook_evidence
     receipt = None

@@ -63,8 +63,6 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(json.load(handle)["exception_id"], "exc-1")
 
     def test_request_without_an_id_keeps_its_old_shape(self):
-        # The worker revalidates handoff requests against START_FIELDS, so a
-        # stored null id would refuse every handoff (found by the full suite).
         started = self.sandbox.consult("claude")
         self.sandbox.wait(started["job_id"])
         path = os.path.join(self.sandbox.cfg.job_dir(started["job_id"]), "request.json")

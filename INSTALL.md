@@ -18,7 +18,7 @@ the nightly check.
 On macOS, easy setup can also turn on background building. It checks both
 directions and starts the background service after the checks pass. The
 bridge uses one private Claude sign-in for questions and background jobs,
-and both use the same Codex sign-in. The one-year Claude token also works.
+and both use the same Codex sign-in. The [one-year Claude token](docs/bridge-health.md#claude-one-year-bridge-token) also works.
 
 The manual installer covers consultation and its optional local worker. It can
 also, on explicit opt-in, enable "automatic delegation": the durable stage
@@ -667,10 +667,8 @@ Install by hand with:
 ```
 
 Without `--apply` this is a dry run. `--clients claude,codex` is the default.
-Add `--include-post` to also register the optional PostToolUse entry that
-measures inline command output for the output router. It applies to Claude
-Code only and is off by default. A later install without the flag leaves an
-entry you already registered as it is. `--remove` uninstalls the hook.
+Reinstalling or using `--remove` also clears any legacy Agent Bridge
+`PostToolUse` entry.
 
 Codex shows "New hook - review required" the next time it starts. Accept the
 hook in its `/hooks` view. Until then it does not run for Codex.
@@ -764,9 +762,6 @@ Run these as `./bin/agent-bridge-admin <command>`. On Windows use
   weekly limit. It starts at the next usage check that has a current reading,
   usually within 10 minutes. The service still stops at 100%, so this cannot
   lead to extra charges. The end is always shown before you answer.
-- `claude-token`: shows or maintains the non-secret Claude token date record
-  (`status`, `mark-set`, `clear-date`). See
-  [docs/bridge-health.md](docs/bridge-health.md).
 - `stage-reconcile`: lists expired stage owners or plans one release. A dry run
   until you add `--apply`. See
   [Orchestration and local-worker MCP](docs/orchestration-mcp.md#operator-stage-reconciliation).
