@@ -865,6 +865,7 @@ confirmation.
 | `config/broker.json` | Machine-neutral defaults. |
 | `tests/` | Offline tests, including onboarding and local-worker coverage. |
 | `canaries/run_canaries.py` | Live checks required before activation. |
+| `approval-card/` | The Claude add-on that shows a yes or no card when the bridge needs permission. Setup adds it with background building. |
 | `bin/` | Setup, MCP and administration wrappers: `agent-bridge-setup`, `-mcp`, `-admin`, `-gate-hook`, `-orchestration`, `-execution-worker`, `-capacity-feed`, `-reliability-report`, `-orchestration-verify`, `-plugin-setup` and `-plugin-mcp` (`.cmd` twins for Windows where supported), plus the sourced `agent-bridge-python` helper. |
 
 Bridge state defaults to `~/.agent-bridge`. Keep setup answers, live results

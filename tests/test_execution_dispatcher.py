@@ -146,6 +146,18 @@ class ExecutionDispatcherTests(unittest.TestCase):
             self.queue.cancel(job["job_id"], caller="codex", owner_id="owner-1")
         self.assertEqual(self.queue.status(job["job_id"])["state"], "complete")
 
+    def test_a_job_sent_without_a_stage_is_cancelled_by_its_id_alone(self):
+        none = dict.fromkeys(("item_id", "stage", "owner_id", "stage_revision"))
+        job = self.submit(**none)["job_id"]
+        owned = self.submit(idempotency_key="owned")["job_id"]
+        for wrong in ({"caller": "claude"}, {"caller": "codex", "owner_id": "owner-1"}):
+            with self.assertRaisesRegex(ExecutionAdmissionError, "not_your_job"):
+                self.queue.cancel(job, **wrong)
+        with self.assertRaisesRegex(ExecutionAdmissionError, "not_your_job"):
+            self.queue.cancel(owned, caller="codex")
+        self.assertEqual(self.queue.cancel(job, caller="codex")["error"], "cancelled_by_sender")
+        self.assertEqual(self.queue.status(owned)["state"], "queued")
+
     def submit_gemini(self):
         with mock.patch("agent_bridge.orchestration.execution_queue.gemini_sessions.check_active_conflict",
                         return_value=None):
@@ -753,6 +765,63 @@ class NoStageTests(unittest.TestCase):
             self.assertEqual(self.queue.result(job["job_id"])["state"], "complete")
         self.assertEqual([request["kind"] for request in self.fake.requests], ["execution", "review"])
         self.assertEqual(self.router.live_item_ids(), [])
+
+    def claude_review(self, **more):
+        local = SimpleNamespace(backend_id="private_worker", allowed_task_types=frozenset())
+        tools = mcp.build_tools("codex", self.router, local, None,
+                                execution=self.queue, state_root=str(self.root / "state"))
+        review = tools["review_dispatch"]
+        self.assertIn("claude", review["inputSchema"]["properties"]["provider"]["enum"])
+        return review["handler"]({
+            "provider": "claude", "repo": str(self.repo), "brief": str(self.brief),
+            "base": self.base, "head": "HEAD", "model": "sonnet", "effort": "medium", **more})
+
+    def test_claude_reviews_an_exact_range_without_build_checks(self):
+        self.base = head_commit(self.repo)
+        self.commit("Codex <noreply@example.test>")
+        job = self.claude_review()
+        self.assertTrue(job["ok"], job)
+        request = json.loads((self.queue.root / job["job_id"] / "request.json").read_text())
+        self.assertEqual((request["kind"], request["provider"], request["author_provider"]),
+                         ("review", "claude", "codex"))
+        self.assertEqual((request["base"], request["head"]), (self.base, head_commit(self.repo)))
+        self.assertEqual(request["verify_argv"], [])
+        self.assertEqual((request["model"], request["effort"]), ("sonnet", "medium"))
+
+    def test_claude_accepts_named_author_only_when_commit_history_is_readable(self):
+        self.base = head_commit(self.repo)
+        (self.repo / "change.txt").write_text("No attribution", encoding="utf-8")
+        commit_all(self.repo, "Synthetic change")
+        self.assertEqual(mcp._trailer_authors(str(self.repo), self.base, head_commit(self.repo)), set())
+        with mock.patch.object(mcp, "_trailer_authors", return_value=None):
+            self.assertEqual(self.claude_review(author_provider="codex")["error"],
+                             "review_dispatch_refused:author_provider_unknown")
+        self.assertTrue(self.claude_review(author_provider="codex")["ok"])
+
+    def test_claude_is_refused_as_author_even_with_another_stage_author(self):
+        same = {"ok": False, "error": "review_dispatch_refused:author_and_reviewer_same_provider"}
+        self.assertEqual(self.claude_review(author_provider="codex"), same)
+        with mock.patch.object(self.router, "require_live_execution_binding",
+                               return_value={"author_route": "codex", "state": "owned"}):
+            self.assertEqual(self.claude_review(item_id="item-1", stage="review", owner_id="owner",
+                                               stage_revision=1), same)
+        self.assertEqual(self.queue.state_report(), {})
+
+    def test_claude_client_review_is_refused_even_with_execution_opt_in(self):
+        self.base = head_commit(self.repo)
+        self.commit("Codex <noreply@example.test>")
+        self.allow("client_derived")
+        self.queue.client_derived_routes = frozenset({"execution"})
+        with mock.patch.object(mcp, "_execution_route_classifications", return_value=frozenset({
+                "synthetic", "public", "internal_nonclient", "client_derived"})):
+            self.assertEqual(self.claude_review(), {
+                "ok": False, "error": "review_dispatch_refused:claude_review_classification_not_eligible"})
+        with self.assertRaisesRegex(ExecutionAdmissionError, "claude_review_classification_not_eligible"):
+            self.queue.submit(caller="codex", provider="claude", repo=str(self.repo), brief=str(self.brief),
+                              base=self.base, head=head_commit(self.repo), classification="client_derived",
+                              model="sonnet", effort="medium", kind="review", verify_argv=[],
+                              author_provider="codex", client_derived_admitted=True)
+        self.assertEqual(self.queue.state_report(), {})
 
     def test_the_other_checks_still_apply(self):
         self.capacity(False)
@@ -1597,6 +1666,78 @@ class CoherentDeadlineHarnessTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(stdout_path.stat().st_mode), 0o600)
         self.assertEqual(capture["stdout_sha256"], hashlib.sha256(
             stdout_path.read_bytes()).hexdigest())
+
+
+@unittest.skipUnless(os.name == "posix", "review worker is POSIX only")
+class ClaudeReviewExecutorTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        self.job = root / "job"
+        self.job.mkdir()
+        self.harness = root / "claude_review.py"
+        self.harness.touch()
+        self.store = root / "claude-store"
+        self.executable = root / "claude"
+        self.request = {
+            "kind": "review", "provider": "claude", "classification": "synthetic",
+            "author_provider": "codex", "base": "a" * 40, "head": "b" * 40,
+            "brief": str(root / "brief.md"), "repo": str(root), "model": "sonnet",
+            "effort": "high", "verify_argv": [], "timeout_seconds": 60,
+        }
+
+    def executor(self, store, review=None):
+        return SubprocessHarnessExecutor(Harnesses(
+            codex=self.harness, claude=self.harness, python=Path(sys.executable),
+            claude_review=review, claude_config_dir=store, provider_executable=lambda _: str(self.executable)))
+
+    def test_review_argv_selects_the_dedicated_harness_store_and_slot(self):
+        stopped = RuntimeError("stop before spawn")
+        claim = SimpleNamespace(receipt={"provider_slot": 1})
+        with (
+            mock.patch.object(execution_queue.claude_config, "is_ready", return_value=True) as ready,
+            mock.patch.object(execution_queue.slot_home, "prepare", return_value=self.store) as prepare,
+            mock.patch.object(execution_queue.rulebook_attach, "build", return_value=("", {"attached": False})),
+            mock.patch.object(execution_queue, "_make_scratch", return_value=self.job),
+        ):
+            executor = self.executor(self.store, self.harness)
+            with mock.patch.object(executor, "_spawn", side_effect=stopped) as spawn:
+                with self.assertRaisesRegex(RuntimeError, "stop before spawn"):
+                    executor(self.request, self.job, claim=claim)
+        prepare.assert_called_once_with("claude", 1)
+        ready.assert_called_with(self.store, home=self.store)
+        argv = spawn.call_args.args[0]
+        self.assertEqual(argv[:4], [sys.executable, "-P", str(self.harness), "run"])
+        self.assertEqual(argv[4:], [
+            self.request["brief"], "--repo", self.request["repo"], "--base", self.request["base"], "--head", self.request["head"],
+            "--classification", "synthetic", "--author-provider", "codex", "--reviewer-provider", "claude",
+            "--model", "sonnet", "--reasoning-effort", "high", "--tasks-dir", str(self.job / "harness"),
+            "--dispatch-record", str(self.job / "request.json"), "--timeout", "60", "--claude-bin",
+            str(self.executable), "--claude-config-dir", str(self.store),
+        ])
+        self.assertEqual(spawn.call_args.kwargs["env"][execution_queue.slot_home.SLOT_ENV], "1")
+
+    def test_missing_review_harness_does_not_run_claude_task(self):
+        with mock.patch.object(execution_queue.claude_config, "is_ready", return_value=True):
+            executor = self.executor(self.store)
+            with mock.patch.object(executor, "_spawn") as spawn:
+                with self.assertRaisesRegex(ExecutionAdmissionError, "review_harness_unavailable"):
+                    executor(self.request, self.job)
+            spawn.assert_not_called()
+
+    def test_no_shared_configuration_or_client_work_at_launch(self):
+        executor = self.executor(None, self.harness)
+        with mock.patch.object(executor, "_spawn") as spawn:
+            with self.assertRaisesRegex(ExecutionAdmissionError, "claude_config_dir_unavailable"):
+                executor(self.request, self.job)
+            with self.assertRaisesRegex(ExecutionAdmissionError, "claude_review_classification_not_eligible"):
+                executor({**self.request, "classification": "client_derived"}, self.job)
+            with self.assertRaisesRegex(ExecutionAdmissionError, "review_direction_invalid"):
+                executor({**self.request, "author_provider": "claude"}, self.job)
+            with self.assertRaisesRegex(ExecutionAdmissionError, "review_verify_argv_forbidden"):
+                executor({**self.request, "verify_argv": [["git", "status"]]}, self.job)
+        spawn.assert_not_called()
 
 
 class HarnessVerdictTests(unittest.TestCase):

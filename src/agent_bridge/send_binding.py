@@ -728,8 +728,12 @@ def _load_exception(exception_id: str, *, body_sha256: str, route: str, provider
 _REVIEW_EXCEPTION = re.compile(r"review-[0-9a-f]{40}-[0-9a-f]{12}")
 
 
+def review_exception_prefix(review_sha256: str) -> str:
+    return f"review-{review_sha256[:40]}-"
+
+
 def new_review_exception_id(review_sha256: str) -> str:
-    return f"review-{review_sha256[:40]}-{secrets.token_hex(6)}"
+    return review_exception_prefix(review_sha256) + secrets.token_hex(6)
 
 
 def _find_review_exception(review_sha256: str, *, route: str, provider: str,
@@ -743,7 +747,7 @@ def _find_review_exception(review_sha256: str, *, route: str, provider: str,
     for name in names:
         exception_id, extension = os.path.splitext(name)
         if (extension != ".json" or not _REVIEW_EXCEPTION.fullmatch(exception_id)
-                or not exception_id.startswith(f"review-{review_sha256[:40]}-")
+                or not exception_id.startswith(review_exception_prefix(review_sha256))
                 or os.path.lexists(os.path.join(folder, "spent", exception_id))):
             continue
         with contextlib.suppress(SendRefused):
