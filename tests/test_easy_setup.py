@@ -550,6 +550,38 @@ class BackgroundTests(unittest.TestCase):
         self.assertTrue(self.claude_login)
         self.assertNotIn("accept the Agent Bridge hook", shown)
 
+    def test_a_no_waits_while_the_service_closes(self):
+        """launchd answers, or even refuses, before a service it is closing has gone."""
+        for answer in (0, 36):
+            self.pc.signed.add("claude")
+            self.pc.background_reply = "y"
+            self.pc.go()
+            closing = []
+
+            def launchctl(args):
+                if args[0] == "bootout":
+                    self.launchctl(args)
+                    closing.append(self.clock + 20)
+                    return mock.Mock(returncode=answer, stderr=b"")
+                if args[0] == "print" and closing and self.clock < closing[0]:
+                    return mock.Mock(returncode=0)
+                return self.launchctl(args)
+            self.pc.background_reply = "n"
+            with self.subTest(answer=answer), mock.patch.object(delegation, "_launchctl", side_effect=launchctl):
+                self.assertIn("Done.", self.pc.go())
+                self.assertFalse(Path(self.paths["launch_agent"]).exists())
+
+    def test_a_service_that_never_closes_is_not_called_off(self):
+        self.pc.go()
+        self.pc.background_reply = "n"
+
+        def launchctl(args):
+            return mock.Mock(returncode=5, stderr=b"") if args[0] == "bootout" else self.launchctl(args)
+        with mock.patch.object(delegation, "_launchctl", side_effect=launchctl), \
+                self.assertRaisesRegex(easy_setup.Stop, "couldn't stop"):
+            self.pc.go()
+        self.assertTrue(Path(self.paths["launch_agent"]).exists())
+
     def test_a_closed_window_before_and_after_apply_can_continue(self):
         apply = onboard.apply
         for after in (False, True):
