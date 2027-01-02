@@ -347,6 +347,27 @@ class BackgroundTests(unittest.TestCase):
             self.assertIn("Done.", self.pc.go())
             self.assertEqual(self.card, steps)
 
+    def test_uninstalling_the_bridge_removes_the_card_too(self):
+        self.pc.background_reply = "y"
+        self.pc.go()
+        name, look = "agent-bridge-approvals", ["marketplace", "list", "--json"]
+        answers, this = easy_setup.load_record(self.pc.home)["answers"], "Claude's agent-bridge-approvals add-on"
+
+        def remove(**kwargs):
+            self.card.clear()
+            with mock.patch.object(onboard.subprocess, "run", self.run_program):
+                return onboard.uninstall(answers, config.REPO_ROOT, home=self.pc.home, **kwargs)
+        self.assertIn(this, remove()["would_change"])
+        self.assertEqual(self.card, [])
+        self.card_error = subprocess.TimeoutExpired("claude", 1)
+        failed = remove(apply_changes=True, delegation_only=True)
+        self.assertNotIn(this, failed["would_change"])
+        self.assertTrue(any(name in line for line in failed["preserved_conflicts"]))
+        self.card_error = None
+        self.assertIn(this, remove(apply_changes=True, delegation_only=True)["would_change"])
+        self.assertEqual(self.card, [look, ["marketplace", "remove", name]])
+        self.assertNotIn(this, remove(apply_changes=True)["would_change"])
+
     def test_a_card_left_in_an_earlier_folder_is_still_known_after_a_move(self):
         self.pc.go()
         notes = easy_setup.load_record(self.pc.home)

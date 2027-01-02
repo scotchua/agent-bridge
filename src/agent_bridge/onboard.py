@@ -7,11 +7,14 @@ personal MCP configuration after an explicit, validated ``apply``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import time
 import tomllib
@@ -1553,6 +1556,27 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
             conflicts.append(f"{path}: the nightly check couldn't be turned off")
             return []
 
+    def permission_card() -> list[str]:
+        """The yes or no card easy setup added to Claude. It goes with background building."""
+        from . import easy_setup
+        try:
+            notes = easy_setup.load_record(home)
+        except (easy_setup.Stop, OSError):
+            return []
+        folders = notes.get("approval_card")
+        if not folders:
+            return []
+        if apply_changes:
+            # This command prints JSON, so what went wrong is told there.
+            with contextlib.redirect_stdout(io.StringIO()):
+                removed = easy_setup.approval_card(False, subprocess.run, folders)
+            if not removed:
+                conflicts.append("Claude's agent-bridge-approvals add-on couldn't be removed; "
+                                 "remove it in Claude with /plugin")
+                return []
+            easy_setup.save_record(home, {key: value for key, value in notes.items() if key != "approval_card"})
+        return ["Claude's agent-bridge-approvals add-on"]
+
     if apply_changes:
         lock = os.path.join(home, ".agent-bridge", "onboarding", "install.lock")
         with store.file_lock(lock):
@@ -1562,9 +1586,9 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
                     os.unlink(paths["launch_agent"])
                 except OSError:
                     pass
-            extras = nightly_check()
+            extras = nightly_check() + permission_card()
     else:
-        extras = nightly_check()
+        extras = nightly_check() + permission_card()
     if not delegation_only:
         # Read last, so it is what is there now, whatever was removed or reported above.
         for name, value in gemini_servers(home).items():
