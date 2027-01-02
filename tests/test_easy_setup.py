@@ -574,13 +574,21 @@ class BackgroundTests(unittest.TestCase):
     def test_a_service_that_never_closes_is_not_called_off(self):
         self.pc.go()
         self.pc.background_reply = "n"
+        for cut_off in (False, True):  # A status check that is cut off says nothing about the service.
+            refused = []
 
-        def launchctl(args):
-            return mock.Mock(returncode=5, stderr=b"") if args[0] == "bootout" else self.launchctl(args)
-        with mock.patch.object(delegation, "_launchctl", side_effect=launchctl), \
-                self.assertRaisesRegex(easy_setup.Stop, "couldn't stop"):
-            self.pc.go()
-        self.assertTrue(Path(self.paths["launch_agent"]).exists())
+            def launchctl(args):
+                if args[0] == "bootout":
+                    refused.append(args)
+                    return mock.Mock(returncode=5, stderr=b"")
+                if cut_off and len(refused) == 1:
+                    refused.append(args)
+                    return mock.Mock(returncode=-15)
+                return self.launchctl(args)
+            with self.subTest(cut_off=cut_off), mock.patch.object(delegation, "_launchctl", side_effect=launchctl), \
+                    self.assertRaisesRegex(easy_setup.Stop, "couldn't stop"):
+                self.pc.go()
+            self.assertTrue(Path(self.paths["launch_agent"]).exists())
 
     def test_a_closed_window_before_and_after_apply_can_continue(self):
         apply = onboard.apply

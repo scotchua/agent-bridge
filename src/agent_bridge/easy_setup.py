@@ -404,7 +404,7 @@ def stop_background(home: str, answers: dict[str, Any]) -> None:
                     and installed_config is not None
                     and receipt.get("config_sha256") == store.sha256_bytes(installed_config))
     if report["launch_agent_deactivation"] is not None or owns_service:
-        if delegation.launch_agent_status(home)["status"] == "active":
+        if delegation.launch_agent_status(home)["status"] != "inactive":
             running = restart_worker._running_jobs(delegation.paths_for(home, root)["execution_queue_root"])
             if running is None:
                 raise Stop("Setup couldn't tell whether a background job is running, so background work is still on. "

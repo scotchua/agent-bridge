@@ -398,6 +398,8 @@ def launch_agent_status(home: str) -> dict[str, Any]:
         probe = _launchctl(["print", target])
     except (OSError, subprocess.SubprocessError) as exc:
         return {"status": "unknown", "error": type(exc).__name__}
+    if probe.returncode < 0:  # Cut off by a signal: no answer either way.
+        return {"status": "unknown", "error": "interrupted"}
     return {"status": "active" if probe.returncode == 0 else "inactive", "target": target}
 
 
