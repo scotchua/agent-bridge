@@ -11,8 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-import redaction_handoff  # noqa: E402
-from harness import Sandbox  # noqa: E402
+from harness import SYNTHETIC_ANSWER, Sandbox  # noqa: E402
 from agent_bridge import broker, drift, mcp_server, registry, send_binding, store, worker  # noqa: E402
 from agent_bridge.backends import claude_backend, codex_backend  # noqa: E402
 from agent_bridge.backends.base import PeerOutcome  # noqa: E402
@@ -478,31 +477,27 @@ class ConversationExposureTests(unittest.TestCase):
         self.assertTrue(worker._conversation_refuses_research(self.sb.cfg, cid))
 
 
-class ClearedPromptRetryTests(unittest.TestCase):
-    """A handoff job re-validates its bytes through _cleared_prompt on a retry."""
-
-    def test_identical_retry_of_a_handoff_job_keeps_research(self) -> None:
+class ResearchRetryTests(unittest.TestCase):
+    def test_identical_retry_keeps_research(self) -> None:
         for research in (True, False):
-            with self.subTest(research=research), redaction_handoff.local_job("claude") as (
-                    sb, prep, sends, sender):
-                prep.args["research"] = research
-                job = redaction_handoff.admit(sb, prep, "claude")
-                request = store.read_json_atomic(
-                    os.path.join(sb.cfg.job_dir(job["job_id"]), "request.json"))
-                self.assertIs(request["research"], research)
-                valid = sender.side_effect
-
-                def flaky(cfg, peer, **kwargs):
-                    if not sends:
-                        sends.append(kwargs)
-                        return PeerOutcome(ErrorCategory.PEER_NONZERO_EXIT)
-                    return valid(cfg, peer, **kwargs)
-
-                sender.side_effect = flaky
-                worker.execute(sb.cfg.job_dir(job["job_id"]))
-                self.assertEqual(len(sends), 2)
-                self.assertEqual([call["research"] for call in sends], [research, research])
-                self.assertEqual(sends[0]["prompt"], sends[1]["prompt"])
+            with self.subTest(research=research):
+                sb = Sandbox()
+                self.addCleanup(sb.cleanup)
+                with patch.object(broker, "_spawn_worker", return_value=os.getpid()), \
+                     patch.object(worker.preflight, "check_peer", return_value={}), \
+                     patch.object(worker, "_run_peer", side_effect=[
+                         PeerOutcome(ErrorCategory.PEER_NONZERO_EXIT),
+                         PeerOutcome(ErrorCategory.OK, payload=SYNTHETIC_ANSWER.copy(),
+                                     peer_session_id="synthetic-session"),
+                     ]) as send:
+                    job = sb.consult("codex", research=research)
+                    job_dir = sb.cfg.job_dir(job["job_id"])
+                    request = store.read_json_atomic(os.path.join(job_dir, "request.json"))
+                    self.assertIs(request["research"], research)
+                    self.assertEqual(worker.execute(job_dir), 0)
+                calls = [call.kwargs for call in send.call_args_list]
+                self.assertEqual([call["research"] for call in calls], [research, research])
+                self.assertEqual(calls[0]["prompt"], calls[1]["prompt"])
                 self.assertEqual(registry.read_status(sb.cfg, job["job_id"])["status"], "complete")
 
 

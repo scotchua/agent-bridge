@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import datetime as dt
 import io
 import json
@@ -10,6 +10,7 @@ import os
 import tempfile
 import unittest
 import uuid
+from pathlib import Path
 from unittest import mock
 
 from harness import Sandbox
@@ -30,6 +31,28 @@ class AdminMutationTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.sandbox.cleanup()
+
+    def test_removed_token_command_is_unknown_and_status_ignores_old_files(self):
+        home = Path(self.sandbox.root) / "home"
+        bridge = home / ".agent-bridge"
+        bridge.mkdir(parents=True)
+        old_files = {"claude-token.json": '{"set_on":"2026-01-01"}',
+                     "claude-token-attention.json": '{"day":"2026-02-01","line":"old reminder"}'}
+        for name, content in old_files.items():
+            (bridge / name).write_text(content, encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
+            error = io.StringIO()
+            with self.assertRaises(SystemExit) as rejected, redirect_stderr(error):
+                admin.main(["claude-token", "status"])
+            self.assertEqual(rejected.exception.code, 2)
+            self.assertIn("invalid choice: 'claude-token'", error.getvalue())
+
+            code, status = output(lambda: admin.main(["--config", self.sandbox.config_path, "status"]))
+            self.assertEqual(code, 0)
+            self.assertNotIn("claude_token_attention", json.loads(status))
+        self.assertEqual({path.name: path.read_text(encoding="utf-8") for path in bridge.iterdir()},
+                         old_files)
 
     def conversation(self, **fields) -> tuple[str, str]:
         cid = str(uuid.uuid4())

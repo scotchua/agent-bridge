@@ -84,20 +84,6 @@ class GeminiToolSurfaceTests(unittest.TestCase):
 
 
 class GeminiSafetyTests(unittest.TestCase):
-    def test_clearance_binds_caller_and_peer(self):
-        import redaction_handoff
-        sb = Sandbox()
-        self.addCleanup(sb.cleanup)
-        prep = redaction_handoff.Preparation(sb, "claude")
-        prep.clearance["assembly"]["caller"] = "gemini"
-        prep.publish()
-        broker.validate_handoff(sb.cfg, prep.args, "claude", prep.cid,
-                                prep.session_id, resume=False, caller="gemini")
-        for caller, peer in (("codex", "claude"), ("gemini", "codex"), ("claude", "codex")):
-            with self.subTest(caller=caller, peer=peer), self.assertRaises(BrokerError):
-                broker.validate_handoff(sb.cfg, prep.args, peer, prep.cid,
-                                        prep.session_id, resume=False, caller=caller)
-
     def test_client_derived_follows_route_parity(self):
         cfg = mock.Mock()
         cfg.raw = {}
@@ -460,8 +446,7 @@ class ItemDMatrixAndHardeningTests(unittest.TestCase):
     def test_cross_caller_continue_never_reaches_preflight(self) -> None:
         started = broker.start(self.sb.cfg, "codex", {"prompt": "owner codex", "source_classification": "synthetic"})
         self.sb.wait(started["job_id"])
-        with mock.patch.object(broker, "validate_handoff") as vh, \
-             mock.patch.object(broker, "_request_preflight") as rp:
+        with mock.patch.object(broker, "_request_preflight") as rp:
             with self.assertRaises(BrokerError) as caught:
                 broker.continue_(self.sb.cfg, "gemini", {
                     "conversation_id": started["conversation_id"],
@@ -469,7 +454,6 @@ class ItemDMatrixAndHardeningTests(unittest.TestCase):
                     "source_classification": "synthetic",
                 }, peer="claude")
             self.assertEqual(caught.exception.category, ErrorCategory.CONVERSATION_NOT_FOUND)
-            vh.assert_not_called()
             rp.assert_not_called()
 
     def test_client_info_persisted_and_three_arg_handler_supported(self) -> None:
@@ -494,35 +478,6 @@ class ItemDMatrixAndHardeningTests(unittest.TestCase):
         custom = server.call_tool({"name": "claude_start", "arguments": {"prompt": "p", "source_classification": "synthetic"}})
         self.assertTrue(custom["structuredContent"]["ok"])
         self.assertEqual(seen[0][0], "gemini")
-
-    def test_worker_cleared_prompt_refuses_cross_peer_replay(self) -> None:
-        import redaction_handoff
-        from agent_bridge import worker
-        prep = redaction_handoff.Preparation(self.sb, "claude")
-        prep.clearance["assembly"]["caller"] = "gemini"
-        prep.publish()
-        conv_id = prep.cid
-        job_id = "00000000-0000-4000-8000-000000000999"
-        workspace = store.secure_mkdir(self.sb.cfg.workspace("codex", conv_id))
-        registry.create_conversation(self.sb.cfg, {
-            "conversation_id": conv_id, "caller": "gemini", "peer": "codex",
-            "peer_session_id": None, "workspace": workspace, "turns": 0, "closed": False,
-        })
-        schema, _ = self.sb.cfg.load_schema()
-        schema_file = os.path.join(self.sb.root, "schema.json")
-        store.atomic_write_bytes(schema_file, json.dumps(schema, indent=2, sort_keys=True).encode("utf-8"))
-        jdir = store.secure_mkdir(self.sb.cfg.job_dir(job_id))
-        pinned = broker.validate_handoff(self.sb.cfg, prep.args, "claude", conv_id, prep.session_id, resume=False, caller="gemini")
-        req = {
-            "job_id": job_id, "conversation_id": conv_id, "caller": "gemini", "peer": "codex",
-            "resume": False, "prompt": prep.args["prompt"], "source_classification": prep.args["source_classification"],
-            "preparation_dir": prep.args["preparation_dir"], "clearance_sha256": prep.args["clearance_sha256"],
-            "redaction_handoff": pinned,
-        }
-        store.atomic_write_json(os.path.join(jdir, "request.json"), req)
-        with self.assertRaises(BrokerError) as caught:
-            worker._cleared_prompt(self.sb.cfg, req, pinned, prep.args["prompt"], schema, schema_file, None, False)
-        self.assertEqual(caught.exception.category, ErrorCategory.INPUT_SCHEMA_INVALID)
 
     def test_mcp_disabled_verification_and_depth_guard(self) -> None:
         from agent_bridge import preflight

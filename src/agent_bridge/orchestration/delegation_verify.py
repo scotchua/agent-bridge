@@ -8,26 +8,14 @@ client-derived/confidential input. It requires this machine's own signed-in
 provider CLIs and a supported platform for the execution harnesses, so it
 cannot be exercised from an offline test; ``delegation.validate_evidence``
 is what an offline test checks against a fixed, synthetic result document.
-
-The ``calibrate`` subcommand is a separate live check for the local-first
-read gate (``docs/LOCAL-FIRST-DESIGN.md``): it measures the configured local
-model's own latency at three window sizes on this machine and writes the
-record ``readiness()`` reads. It shares this module's isolation discipline
-(a disposable queue root, never the operator's real one) but nothing else:
-it makes no provider calls, and it refuses outright rather than measuring a
-machine that is busy or throttled, because a number measured under load is
-not a number the gate should trust.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import platform
 import shutil
-import sqlite3
-import statistics
 import stat
 import subprocess
 import sys
@@ -38,7 +26,7 @@ from typing import Any
 
 from .. import config as bridge_config, preflight, setup_cmd, store
 from ..execution import codex_task
-from . import autoroute, delegation, localfirst
+from . import delegation
 from .config import load as load_orchestration_config
 from .execution_queue import (
     ExecutionAdmissionError,
@@ -61,11 +49,6 @@ LOCAL_MODEL_INPUT = "\n".join(
 ) + "\n"
 TERMINAL_STATES = frozenset({"complete", "failed", "blocked"})
 MAX_DRAIN_ATTEMPTS = 50
-CALIBRATION_RESOURCE_WAIT_ATTEMPTS = 120
-CALIBRATION_RESOURCE_POLL_SECONDS = 5.0
-# Three consecutive unavailable samples are enough to distinguish a missing
-# platform sampler from the one-off probe failures that calibration tolerates.
-CALIBRATION_RESOURCE_UNAVAILABLE_LIMIT = 3
 
 
 def _empty_row(reason: str) -> dict[str, Any]:
@@ -205,7 +188,7 @@ def _run_direction(executor: Any, _unused_queue_root: Any,
     }
 
 
-#: The one fixed instruction every local-model verification/calibration run
+#: The one fixed instruction every local-model verification run
 #: sends. It matches the certified delegate's own certified summarize
 #: prompt (``gemma_child.CERTIFIED_SUMMARIZE_INSTRUCTION``) exactly, so a
 #: run against ``gemma_certified`` sends the certified prompt rather than a
@@ -214,7 +197,7 @@ _LOCAL_MODEL_INSTRUCTION = "Summarize in one sentence."
 
 
 def _local_model_params(cfg: Any) -> dict[str, Any]:
-    """The params object this check/calibration actually sends, matching
+    """The params object this check actually sends, matching
     whichever backend ``cfg`` configures rather than a hard-coded provider.
 
     ``gemma_certified`` accepts no "provider" key at all -- nothing here
@@ -270,242 +253,6 @@ def _local_model_check_in(cfg: Any, service: Any) -> dict[str, Any]:
     return {"status": "complete", "source_classification": "synthetic"}
 
 
-#: A fixed, deterministic ASCII line so the synthetic input is exactly the
-#: requested byte length: every character is one UTF-8 byte, so slicing the
-#: ASCII-only sentence stems keep byte and character lengths identical. Sixteen
-#: long, distinct sentences exercise the real summarize selector without the
-#: hundreds of near-duplicate sentence IDs created by the original repeated
-#: line. Sixteen also keeps every sentence below the delegate's ten-percent
-#: summary-output budget at all calibrated sizes. No real or invented user
-#: narrative is present.
-_CALIBRATION_STEMS = tuple(
-    f"Synthetic workload record {index} measures an invented queue with no client data and notes that "
-    for index in range(1, 17)
-)
-
-
-def _synthetic_calibration_input(byte_length: int, run_index: int = 0) -> str:
-    if byte_length < 1024 or run_index < 0 or run_index > 99:
-        raise ValueError("calibration_input_invalid")
-    sentence_bytes = byte_length - (len(_CALIBRATION_STEMS) - 1)
-    base, extra = divmod(sentence_bytes, len(_CALIBRATION_STEMS))
-    sentences = []
-    for index, stem in enumerate(_CALIBRATION_STEMS):
-        target = base + (1 if index < extra else 0)
-        prefix = f"{stem}run {run_index:02d} position {index + 1} contains "
-        filler_length = target - len(prefix) - 1
-        if filler_length < 1:
-            raise ValueError("calibration_input_invalid")
-        filler_unit = f"neutral measured detail {index + 1} remains stable "
-        filler = (filler_unit * (filler_length // len(filler_unit) + 1))[:filler_length]
-        sentences.append(prefix + filler + ".")
-    result = " ".join(sentences)
-    if len(result.encode("ascii")) != byte_length:
-        raise AssertionError("calibration_input_size_mismatch")
-    return result
-
-
-def _production_queue_busy(local_queue_root: Any) -> bool:
-    """Whether the operator's real local queue currently shows a running job.
-
-    Read-only, and never creates the database: a queue that has never run a
-    job is not busy. Calibration must not compete with a real job for the
-    same physical model, so this is checked against the *configured*
-    ``local_queue_root`` before anything is submitted to the disposable
-    queue calibration actually measures against.
-    """
-    database = os.path.join(str(local_queue_root), "localq.sqlite3")
-    if not os.path.isfile(database):
-        return False
-    uri = ("file:" + os.path.realpath(database).replace("%", "%25")
-          .replace("?", "%3F").replace("#", "%23") + "?mode=ro")
-    try:
-        connection = sqlite3.connect(uri, uri=True, timeout=5.0)
-    except sqlite3.Error:
-        return False
-    try:
-        row = connection.execute(
-            "SELECT COUNT(*) FROM jobs WHERE status='running'").fetchone()
-        return bool(row and row[0])
-    except sqlite3.Error:
-        return False
-    finally:
-        connection.close()
-
-
-def calibrate(config_path: str, *, clock: Any = time.time,
-              sampler: Any = None, monotonic: Any = time.monotonic,
-              sleeper: Any = time.sleep) -> dict[str, Any]:
-    """Measure the configured local model's latency at three window sizes.
-
-    Refuses rather than measuring, in order: the production queue showing a
-    job in flight right now (``calibration_refused:executor_busy``); no
-    usable worker configured (``calibration_refused:worker_not_configured``);
-    and this machine's own resource sample not admitting interactive work
-    (``calibration_refused:resource_<reason>``). Only past all three does it
-    submit anything, and everything it submits goes to a queue root created
-    and destroyed inside this call, never the configured one.
-
-    ``sampler`` is the same seam ``localq.service.Service`` already exposes,
-    threaded through rather than re-invented: omitted (the CLI never passes
-    one), this measures with the real ``MacSampler``, exactly what
-    production does. A test supplies a portable stand-in so the happy path
-    is exercised on every CI platform, not only macOS, the same reasoning
-    ``tests/test_automatic_delegation_e2e.py`` already applies to the local
-    lane's own end-to-end coverage.
-    """
-    cfg = load_orchestration_config(config_path)
-    if _production_queue_busy(cfg.local_queue_root):
-        return {"ok": False, "error": "calibration_refused:executor_busy"}
-
-    gemma_backend = getattr(cfg, "local_backend", "private_worker") == "gemma_certified"
-    if not gemma_backend:
-        worker = Path(cfg.worker_executable)
-        if worker.name == delegation.NO_WORKER_SENTINEL or not worker.is_file():
-            return {"ok": False, "error": "calibration_refused:worker_not_configured"}
-    # The executable this calibration's own record identifies and hashes:
-    # the configured productive backend's own binary, never a hard-coded
-    # one. For "private_worker" this is unchanged (``cfg.worker_executable``);
-    # for "gemma_certified" it is the certified delegate itself, which
-    # ``orchestration.config.load`` already required to exist.
-    calibration_target = (cfg.gemma_delegate_executable if gemma_backend
-                          else cfg.worker_executable)
-
-    from ..localq.service import Service  # deferred: only needed on this path
-
-    queue_root = Path(tempfile.mkdtemp(prefix="agent-bridge-calibrate-"))
-    try:
-        service = Service.for_config(cfg, root=str(queue_root), sampler=sampler)
-        # Wait out a transient deferral (a warm or busy moment, or a one-off
-        # sampler failure) with the same budget each sample run gets.  A
-        # repeatedly unavailable sampler is a permanent configuration or
-        # platform problem, however, so refuse after three consecutive
-        # readings rather than consuming the full wait budget. The deadline
-        # bounds the pre-check even if probes themselves are slow.
-        resource_deadline = monotonic() + (
-            CALIBRATION_RESOURCE_WAIT_ATTEMPTS * CALIBRATION_RESOURCE_POLL_SECONDS)
-        unavailable_readings = 0
-        admissible = False
-        for wait_index in range(CALIBRATION_RESOURCE_WAIT_ATTEMPTS):
-            if monotonic() >= resource_deadline:
-                detail = "deadline_exceeded"
-                break
-            resource = service.queue.state_report().get("resource", {})
-            verdict = resource.get("verdict") if isinstance(resource, dict) else None
-            if isinstance(verdict, dict):
-                admissible = verdict.get("interactive") == "admissible"
-                detail = "interactive_not_admissible"
-            else:
-                admissible = False
-                detail = resource.get("reason", "unavailable") if isinstance(resource, dict) else "unavailable"
-            if admissible:
-                break
-            if detail == "resource_sample_unavailable":
-                unavailable_readings += 1
-                if unavailable_readings >= CALIBRATION_RESOURCE_UNAVAILABLE_LIMIT:
-                    break
-            else:
-                unavailable_readings = 0
-            if wait_index + 1 < CALIBRATION_RESOURCE_WAIT_ATTEMPTS:
-                remaining = resource_deadline - monotonic()
-                if remaining <= 0:
-                    detail = "deadline_exceeded"
-                    break
-                sleeper(min(CALIBRATION_RESOURCE_POLL_SECONDS, remaining))
-        if not admissible:
-            return {"ok": False, "error": f"calibration_refused:resource_{detail}"}
-
-        sizes: dict[str, Any] = {}
-        for size in localfirst.CALIBRATION_SIZES:
-            runs_s: list[float] = []
-            resource_waits_s: list[float] = []
-            outcomes: list[str] = []
-            for run_index in range(localfirst.CALIBRATION_RUNS_PER_SIZE):
-                # Back-to-back model calls can legitimately make the normal
-                # resource guard defer the next job while the Mac cools. Wait
-                # for that guard *before* starting the latency clock instead
-                # of hammering run_once until a fixed attempt count expires
-                # and misreporting a never-started job as a model failure.
-                wait_started = monotonic()
-                admitted = False
-                for wait_index in range(CALIBRATION_RESOURCE_WAIT_ATTEMPTS):
-                    current_resource = service.queue.state_report().get("resource", {})
-                    current_verdict = (current_resource.get("verdict", {})
-                                       if isinstance(current_resource, dict) else {})
-                    if (isinstance(current_verdict, dict)
-                            and current_verdict.get("interactive") == "admissible"):
-                        admitted = True
-                        break
-                    if wait_index + 1 < CALIBRATION_RESOURCE_WAIT_ATTEMPTS:
-                        sleeper(CALIBRATION_RESOURCE_POLL_SECONDS)
-                resource_waits_s.append(monotonic() - wait_started)
-                if not admitted:
-                    outcomes.append("failed")
-                    runs_s.append(0.0)
-                    continue
-
-                text = _synthetic_calibration_input(size, run_index)
-                submitted = service.queue.submit(
-                    task_type="summarize", input=text,
-                    params=_local_model_params(cfg),
-                    priority="interactive", classification="synthetic", caller="codex",
-                    purpose="test",
-                    idempotency_key=f"calibrate-{size}-{run_index}-{int(clock() * 1000)}")
-                job_id = submitted["job_id"]
-                started = clock()
-                drain_deadline = monotonic() + float(service.queue.caps.timeout_seconds) + 60.0
-                while monotonic() < drain_deadline:
-                    if service.queue.status(job_id)["status"] in ("complete", "failed"):
-                        break
-                    service.queue.run_once("localq-calibration")
-                    if service.queue.status(job_id)["status"] == "queued":
-                        sleeper(CALIBRATION_RESOURCE_POLL_SECONDS)
-                elapsed = clock() - started
-                outcome = service.queue.result(job_id)
-                status = outcome.get("status", "failed")
-                outcomes.append("complete" if status == "complete" else "failed")
-                runs_s.append(elapsed)
-            eligible = [seconds for seconds, outcome in zip(runs_s, outcomes)
-                       if outcome == "complete"]
-            # A run that never reached ``complete`` makes the whole tier
-            # ineligible: a median over a failure is not a latency, and
-            # ``readiness`` refuses to trust a size unless every one of its
-            # measured runs actually finished (see ``_covering_calibration``).
-            sizes[str(size)] = {
-                "runs_s": runs_s, "outcomes": outcomes,
-                "resource_waits_s": resource_waits_s,
-                "median_s": statistics.median(eligible) if len(eligible) == len(runs_s) else None,
-                "max_s": max(eligible) if len(eligible) == len(runs_s) else None,
-            }
-
-        host = {"platform": platform.system(), "cpu_count": os.cpu_count(),
-               "python_version": platform.python_version()}
-        record = localfirst.build_calibration_record(
-            worker_executable=str(calibration_target), worker_state=str(cfg.worker_state),
-            sizes=sizes, sampler_snapshot=resource, host=host,
-            backend_id=str(getattr(cfg, "local_backend", "private_worker")),
-            thinking=service.queue.thinking, clock=clock)
-        localfirst.write_calibration_record(str(cfg.state_root), record)
-    finally:
-        shutil.rmtree(queue_root, ignore_errors=True)
-
-    try:
-        budget = autoroute.load_policy(str(cfg.state_root)).local_first.latency_budget_seconds
-    except autoroute.PolicyError:
-        budget = autoroute.LocalFirstConfig().latency_budget_seconds
-    fits_budget = {size: (entry["median_s"] is not None and entry["median_s"] <= budget)
-                  for size, entry in sizes.items()}
-    ready = bool(fits_budget) and all(fits_budget.values())
-    result = {"ok": ready, "record": record, "latency_budget_seconds": budget,
-              "fits_budget": fits_budget}
-    if not ready:
-        # The durable record remains useful diagnostic evidence, but a CLI
-        # caller (especially the activation launcher) must not confuse
-        # "measurement finished" with "the configured route is ready".
-        result["error"] = "calibration_failed:incomplete_or_over_budget"
-    return result
-
-
 def run(config_path: str, *, callers: tuple[str, ...],
         peer_config: bridge_config.Config | None = None) -> dict[str, Any]:
     cfg = load_orchestration_config(config_path)
@@ -552,24 +299,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--callers",
                         help="Comma-separated subset of codex,claude naming which side is verified.")
     parser.add_argument("--out", help="Durable path for the result artifact.")
-    sub = parser.add_subparsers(dest="command")
-    calibrate_parser = sub.add_parser(
-        "calibrate",
-        help="Measure the configured local model's latency for the local-first read gate. "
-             "Writes <state_root>/local/calibration.json. Makes no provider calls.")
-    calibrate_parser.add_argument("--config", required=True,
-                                  help="Private orchestration config path.")
     args = parser.parse_args(argv)
     store.set_umask()
-
-    if args.command == "calibrate":
-        try:
-            result = calibrate(args.config)
-        except Exception as exc:  # noqa: BLE001 - always leave a durable, honest record
-            print(f"calibration failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-            return 1
-        print(json.dumps(result, indent=2, sort_keys=True, default=str))
-        return 0 if result.get("ok") else 1
 
     if not args.config or not args.callers or not args.out:
         parser.error("--config, --callers and --out are required")

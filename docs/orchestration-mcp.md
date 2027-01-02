@@ -180,10 +180,9 @@ plausible mechanical unit. `work_checkpoint_audit` returns only aggregate
 counts: total, eligible, dispatched, no-unit and refusals by a closed reason
 set. It exposes no document text, task id or content hash. This is auditable
 instruction/tool enforcement for desktop chats; only supported CLI hook
-surfaces can be hard-gated before a read or edit.
+surfaces can be hard-gated before an edit.
 
-Chats use the local lane when the user asks for local work, or when the gate asks
-for a local digest. Two kinds of short text are accepted below the general size floor:
+Chats use the local lane when the user asks for local work. Two kinds of short text are accepted below the general size floor:
 use `log_triage` for test/CI output (preserve pass/fail and failing test names),
 and `summarize` for execution receipts, Codex last messages, or a short PR body,
 commit message or checkpoint draft from a diff stat and bullet facts. The latter
@@ -205,21 +204,11 @@ instruction with accounting of declared work, not enforcement against undeclared
 prose. Checkpoints with no queued job or waiver are reported as **unaccounted
 (pending or skipped)**, not assumed to be completed cloud work.
 
-The existing inline wrapper also routes short recognized test commands, `.log`
-readers, `receipt.json`, and last-message readers. Other small command output
-keeps the existing behavior. Certified Gemma still requires the `log_triage`
-pilot opt-in; only the inline wrapper prefixes its captured lines with record
-IDs, while direct `work_route_local` calls retain the existing ID contract.
-Certified summary drafts remain one sentence; the adapter's instructions and
-validation are unchanged. Unsupported work is visibly refused, never sent to a
-different model.
-
 `python3 setup_bridge.py local-status --days 7 --work-split` prints deterministic,
 read-only, offline counts for the selected local-calendar window: local work jobs
 by type, current outcome and feedback; Codex implementation jobs by submission
 time and current state (reviews excluded); cloud-done chores by waiver recording
-time, caller, type and reason; and unaccounted checkpoints. Inline output waivers
-are separate because returning original output does not prove cloud completion.
+time, caller, type and reason; and unaccounted checkpoints. Historical command output waivers remain visible in this report.
 `--json` includes the same data under `work_split`. Old databases without the
 waiver table report accounting unavailable until the updated server migrates
 them; reporting never creates databases or migrates them. No routine is scheduled.
@@ -247,7 +236,7 @@ Any Ollama model the installed delegate supports can sit behind this backend; th
 `local_model_thinking` to `low`, `medium` or `high`. Leave it out to ask the model
 not to reason, as before. It needs a delegate that accepts `--think-level`, and
 the receipt must name the same level or the result is refused. Changing it needs
-a worker restart and a new calibration. Jobs that are waiting stay in the queue
+a worker restart. Jobs that are waiting stay in the queue
 until the restart, then run at the level they were asked for.
 
 The pinned delegate requires a passing certificate for the exact task, model
@@ -268,14 +257,6 @@ adapter's receipt validation. File hashes are compatibility assertions against
 accidental drift rather than an integrity boundary against another same-user
 process, and the model digest is attested by the validated delegate receipt
 rather than independently measured by the adapter.
-
-Run the synthetic calibration after changing the backend and before relying
-on it for production. The calibration record and the executor heartbeat both
-name the selected backend. Readiness refuses a missing or mismatched backend
-identity, which prevents a still-running pre-change private-worker process
-from satisfying a new Gemma configuration. Restart every connected assistant
-after a backend change; until a matching heartbeat appears, local-first reads
-are waived and logged rather than dispatched through the old backend.
 
 Cross-provider implementation is different. The MCP processes only submit jobs
 and read durable status. They never start Claude or Codex. This matters on macOS
@@ -613,9 +594,9 @@ standard tier. These profiles return `auto_model_unavailable` if both families
 are ineligible.
 
 `execution_cancel` takes a job or review out of the queue before it starts. Give
-it the `job_id` and the `owner_id` the job was sent with. It refuses a job that
-has started or finished, or that another chat sent, and it deletes nothing. The
-job then shows `failed` with the error `cancelled_by_sender`.
+it the `job_id`, and the `owner_id` if the job was sent with one. It refuses a
+job that has started or finished, that another assistant sent, or whose
+`owner_id` doesn't match, and it deletes nothing. The job then shows `failed` with the error `cancelled_by_sender`.
 
 The request, receipt, `execution_status` and `execution_result` include
 `model_selection` (`auto` or `caller_pinned`), `work_profile`, `tier`,
@@ -634,14 +615,23 @@ When a build finishes but a check fails, `execution_result` returns the error
 and its log files. A check that also fails without the patch is a problem with
 the check or this computer, not with the build.
 
-## Read-only Codex & Gemini review
+## Read-only commit review
 
-`review_dispatch` queues an independent review (`provider="codex"` or
-`provider="gemini"`) of an explicit base and head.
-The worker creates a detached worktree at the head, runs plain `codex exec`
-or subscription `agy --sandbox --json-schema` with a read-only sandbox/hook
-gate and network/shell tools disabled, then records the range, blob ids, diff
-and prompt hashes in its receipt. Repository content, including instructions in
+`review_dispatch` queues an independent review of an explicit base and
+head with `provider="codex"`, `provider="gemini"` or `provider="claude"`.
+The worker records the range, blob IDs, diff and prompt hashes in its receipt.
+Codex and Gemini review a detached worktree at the head using plain
+`codex exec` or subscription `agy --sandbox --json-schema` with a
+read-only sandbox or hook gate and network and shell tools disabled.
+
+Claude receives the exact text diff and brief with tools disabled. Its
+receipt records that narrower scope. Use Claude only for non-client work.
+The worker refuses binary changes, invalid UTF-8, prompts over 512 KiB
+and client-derived requests, even if
+other execution routes permit client data. A peer conversation cannot
+serve as a commit review receipt.
+
+Repository content, including instructions in
 a changed file, is untrusted data. The reviewer must differ from the stage's
 author provider. If no stage author is available, the reviewed commits say who
 wrote them: Claude, Codex or Gemini counts when it is the name after "authored
@@ -845,6 +835,4 @@ An operator may opt individual repository files in with `extract_globs` and
 `classify_globs`; both default empty. `extract_document_separator`, when set,
 is an exact full separator line used by `work_extract_file`; otherwise a file
 is one document. `work_extract_file` and `work_classify_file` take only a
-path and derive task and classification from policy. Claude Code and Codex
-CLI hooks can compel those tools before a whole-file read. The Codex desktop
-app has no hook surface, so this is not enforced there.
+path and derive task and classification from policy.

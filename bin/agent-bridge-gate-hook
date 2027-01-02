@@ -12,6 +12,23 @@
 # deny; otherwise it is a deny only for an edit that names a protected file, so
 # a broken installation does not stop everyone's work.
 set -u
+# Existing settings can still call the retired hook. Skip even Python setup.
+case "${1:-}" in
+  install|report|audit|overlaps|-h|--help) ;;
+  *)
+    previous=""
+    for word in "$@"; do
+      case "$previous" in
+        --event) [ "$word" != PostToolUse ] || exit 0; previous=""; continue ;;
+        --client|--config|--state-root) previous=""; continue ;;
+      esac
+      case "$word" in
+        --event=PostToolUse) exit 0 ;;
+        --event|--client|--config|--state-root) previous=$word ;;
+      esac
+    done
+    ;;
+esac
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO=$(dirname -- "$HERE")
 . "$HERE/agent-bridge-python"
@@ -37,23 +54,17 @@ case "${1:-}" in
     ;;
 esac
 
-# PostToolUse only measures output after a tool has finished; it never makes a
-# permission decision.  Determine that mode from argv before starting the
-# child, including when the child later returns malformed output.
-post_event=false
 client=""
 config=""
 state_root=""
 previous=""
 for word in "$@"; do
   case "$previous" in
-    --event) if [ "$word" = "PostToolUse" ]; then post_event=true; fi ;;
     --client) client=$word ;;
     --config) config=$word ;;
     --state-root) state_root=$word ;;
   esac
   case "$word" in
-    --event=PostToolUse) post_event=true ;;
     --client=*) client=${word#*=} ;;
     --config=*) config=${word#*=} ;;
     --state-root=*) state_root=${word#*=} ;;
@@ -109,10 +120,6 @@ routing_mode() {
 
 # Print the decision for a check that could not run, and finish.
 launcher_failed() {
-  if [ "$post_event" = true ]; then
-    printf '%s\n' "{}"
-    exit 0
-  fi
   if ! routing_mode && ! names_protected; then
     printf '%s\n' "{}"
     exit 0

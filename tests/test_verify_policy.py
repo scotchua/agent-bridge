@@ -610,7 +610,7 @@ class VerificationDefaultsTests(unittest.TestCase):
         self.assertEqual(source, "repo")
         self.assertEqual(timeout, 600)
         modules = ["bridge_verify", "test_checkpoint", "test_codex_task", "test_execution_dispatcher",
-                   "test_localq_intake", "test_output_router", "test_system_acceptance",
+                   "test_localq_intake", "test_system_acceptance",
                    "test_verify_policy", "test_automatic_delegation_e2e", "test_local_status",
                    "test_drift", "test_onboard", "test_local_worker", "test_work_split"]
         self.assertEqual(checks, [["python3", "-m", "unittest", "discover", "-s", "tests",

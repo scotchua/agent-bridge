@@ -32,7 +32,7 @@ from agent_bridge.localq import gemma_child
 from agent_bridge.localq.intake import AutomaticIntake, IntakePolicy
 from agent_bridge.localq.spool import AdmissionError, FakeBackend, LocalQueue, QueueCaps, ResourceSnapshot
 from agent_bridge.capacity_router import StageRouter
-from agent_bridge.orchestration import autoroute, gate, localfirst, mcp
+from agent_bridge.orchestration import autoroute, gate, mcp
 
 
 FAKES = Path(__file__).resolve().parent / "fakes"
@@ -272,60 +272,6 @@ class ExtractClassifyTests(unittest.TestCase):
                                         state_root=str(self.root))
         self.assertIn("work_extract_file", enabled_tools)
         self.assertNotIn("work_classify_file", enabled_tools)
-        self.assertNotIn("extract", enabled_tools["work_digest_file"]["inputSchema"]["properties"]["task_type"]["enum"])
-        self.assertEqual(enabled_tools["work_digest_file"]["handler"]({"path": "/not-read", "task_type": "extract"}),
-                         {"ok": False, "error": "digest_task_refused:unsupported_kind"})
-        private_queue = LocalQueue(self.root / "private", sampler=Sampler(), backend=FakeBackend(),
-            backend_id="private_worker", allowed_task_types=frozenset({"summarize", "extract"}))
-        private_tools = mcp.build_tools("codex", router, private_queue, AutomaticIntake(private_queue))
-        digest_schema = private_tools["work_digest_file"]["inputSchema"]["properties"]
-        self.assertIn("extract", digest_schema["task_type"]["enum"])
-        self.assertIn("fields", digest_schema)
-
-    def test_digest_extract_refuses_backslash_field_name(self):
-        with self.assertRaisesRegex(localfirst.TemplateError, "fields_invalid"):
-            localfirst.render_instruction("extract", max_chars=100, fields=("bad\\field",))
-
-    def test_gate_selects_enabled_file_task_for_both_clients(self):
-        state, repo, queue_root = self.root / "state", self.root / "repo", self.root / "queue"
-        (state / "routing").mkdir(parents=True)
-        (repo / ".git").mkdir(parents=True)
-        queue_root.mkdir()
-        policy_path = Path(autoroute.policy_path(str(state)))
-        policy_path.write_text(json.dumps({"version": 1, "declared_available": ["local"],
-            "local_first": {"enabled": True}, "repos": {str(repo): {
-                "classification": "internal_nonclient", "allowed_routes": ["local"],
-                "mechanical_ok": True, "mechanical_globs": ["**/*.txt"],
-                "extract_globs": ["**/*.txt"], "classify_globs": ["**/*.txt"]}}}),
-            encoding="utf-8")
-        ready = SimpleNamespace(ready=True, code="ready", reason="ready", considered={})
-        for task, tool in (("extract", "work_extract_file"), ("classify", "work_classify_file")):
-            target = repo / f"{task}.txt"
-            target.write_text("x" * 9000, encoding="utf-8")
-            with mock.patch.object(gate.localfirst, "readiness", return_value=ready):
-                for client in ("claude", "codex"):
-                    with self.subTest(task=task, client=client):
-                        payload = ({"file_path": str(target)} if client == "claude"
-                                   else {"command": f"cat {target}"})
-                        decision = gate.judge(client, "Read" if client == "claude" else "Bash", payload,
-                                              str(repo), state_root=str(state), local_queue_root=str(queue_root),
-                                              worker_executable="fixture", allowed_pilot_tasks=frozenset({task}))
-                        self.assertEqual(decision.code, "local_digest_required")
-                        self.assertIn(tool, decision.reason)
-        disabled = repo / "disabled.txt"
-        disabled.write_text("x" * 9000, encoding="utf-8")
-        unmatched = repo / "unmatched.bin"
-        unmatched.write_text("x" * 9000, encoding="utf-8")
-        with mock.patch.object(gate.localfirst, "readiness", return_value=ready):
-            fallback = gate.judge("claude", "Read", {"file_path": str(disabled)}, str(repo),
-                                  state_root=str(state), local_queue_root=str(queue_root),
-                                  worker_executable="fixture")
-            self.assertIn("work_digest_file", fallback.reason)
-            untouched = gate.judge("codex", "Bash", {"command": f"cat {unmatched}"}, str(repo),
-                                   state_root=str(state), local_queue_root=str(queue_root),
-                                   worker_executable="fixture", allowed_pilot_tasks=frozenset({"extract"}))
-            self.assertEqual(untouched.code, "not_gated_shape")
-
     def test_certified_file_binds_the_preflight_file_and_policy(self):
         state, repo = self.root / "state", self.root / "repo"
         (repo / ".git").mkdir(parents=True)
@@ -365,24 +311,22 @@ class ExtractClassifyTests(unittest.TestCase):
         policy_path.write_text(json.dumps({"version": 1, "declared_available": ["local"],
             "local_first": {"enabled": True}, "repos": {str(repo): {
                 "classification": "internal_nonclient", "allowed_routes": ["local"], "mechanical_ok": True,
-                "mechanical_globs": ["**/*.txt"], "classify_globs": ["**/*.txt"]}}}), encoding="utf-8")
+                "classify_globs": ["**/*.txt"]}}}), encoding="utf-8")
         queue = LocalQueue(self.root / "levels", sampler=Sampler(), backend=FakeBackend(),
                            backend_id="gemma_certified", allowed_task_types=frozenset({"summarize", "classify"}))
         intake = AutomaticIntake(queue, policy=IntakePolicy(min_input_chars=1, min_nonblank_lines=1))
         router = StageRouter(str(self.root / "levels.sqlite3"))
 
-        def ask(level, tool, **extra):
+        def ask(level):
             queue.thinking = level
             tools = mcp.build_tools("codex", router, queue, intake, state_root=str(state))
-            reply = tools[tool]["handler"]({"path": str(target), **extra})
+            reply = tools["work_classify_file"]["handler"]({"path": str(target)})
             self.assertTrue(reply["ok"], reply)
             return reply["job_id"]
 
-        for tool, extra in (("work_classify_file", {}), ("work_digest_file", {"task_type": "summarize"})):
-            with self.subTest(tool):
-                jobs = [ask(level, tool, **extra) for level in (None, "low", "high")]
-                self.assertEqual(len(set(jobs)), 3)
-                self.assertEqual([ask(level, tool, **extra) for level in (None, "low", "high")], jobs)
+        jobs = [ask(level) for level in (None, "low", "high")]
+        self.assertEqual(len(set(jobs)), 3)
+        self.assertEqual([ask(level) for level in (None, "low", "high")], jobs)
 
     def test_certified_file_refuses_oversize_before_read_and_without_local_route(self):
         state, repo = self.root / "state", self.root / "repo"
@@ -434,18 +378,6 @@ class ExtractClassifyTests(unittest.TestCase):
             with self.assertRaisesRegex(gemma_child.GemmaRefusal, "classify_failed:fixed"):
                 gemma_child._classify("x", "job", self.delegate, Path(PYTHON), self.receipts,
                                       MODEL, 1.0, object())
-
-    def test_pilot_activation_is_empty_for_malformed_or_unrecognized_config(self):
-        missing = self.root / "missing.json"
-        self.assertEqual(gate.gemma_pilot_tasks_from_config(str(missing)), frozenset())
-        config = self.root / "activation.json"
-        for value in ([], ["unknown"], ["extract", "extract"]):
-            with self.subTest(value=value):
-                config.write_text(json.dumps({"local_backend": "gemma_certified",
-                                              "gemma_pilot_tasks": value}), encoding="utf-8")
-                self.assertEqual(gate.gemma_pilot_tasks_from_config(str(config)), frozenset())
-        config.write_text("[]", encoding="utf-8")
-        self.assertEqual(gate.gemma_pilot_tasks_from_config(str(config)), frozenset())
 
 
 if __name__ == "__main__":

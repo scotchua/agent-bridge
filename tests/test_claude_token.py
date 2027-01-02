@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import io
 import json
 import shutil
 import subprocess
@@ -12,12 +11,11 @@ from pathlib import Path
 from unittest import mock
 import sys
 from types import SimpleNamespace
-from contextlib import redirect_stdout
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from agent_bridge import admin, broker, claude_token, health, runner
+from agent_bridge import broker, claude_token, health, runner
 from agent_bridge.backends import claude_backend
 from agent_bridge.execution import claude_task, hostenv
 from agent_bridge.orchestration.harness_probe import HarnessReadinessProbe
@@ -32,20 +30,17 @@ setUpModule = building_host.available
 class ClaudeTokenTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
-        self.home = Path(self.temp.name)
         self.disable_value = os.environ.pop(claude_token.DISABLE_ENV, None)
         self.addCleanup(self._restore_disable_env)
         self.platform = mock.patch.object(claude_token.sys, "platform", "darwin")
         self.platform.start()
-        self.home_patch = mock.patch.object(claude_token, "_bridge_home", return_value=self.home / ".agent-bridge")
-        self.home_patch.start()
         # The global pytest guard disables the reader.  These adapter tests
         # deliberately exercise it only while subprocess.run is stubbed.
         self.reader_patch = mock.patch.object(claude_token, "_reader", claude_token._read_keychain)
         self.reader_patch.start()
 
     def tearDown(self) -> None:
-        self.reader_patch.stop(); self.home_patch.stop(); self.platform.stop(); self.temp.cleanup()
+        self.reader_patch.stop(); self.platform.stop(); self.temp.cleanup()
 
     def _restore_disable_env(self) -> None:
         if self.disable_value is not None:
@@ -78,14 +73,6 @@ class ClaudeTokenTests(unittest.TestCase):
             with self.subTest(value=value), self.security(value):
                 self.assertIsNone(claude_token.load())
                 self.assertEqual(claude_token.diagnostic(), "token_malformed")
-
-    def test_mark_date_never_writes_the_value(self):
-        with self.security(b"fake-token-123"):
-            self.assertEqual(claude_token.mark_set("2026-11-19"), "2026-11-19")
-        path = self.home / ".agent-bridge" / "claude-token.json"
-        self.assertEqual(path.read_text(), '{"set_on": "2026-11-19"}')
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(claude_token.days_left(claude_token.dt.date(2027, 11, 18)), 1)
 
     def test_parent_token_is_scrubbed_and_keychain_token_wins(self):
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": "parent-token"}, clear=False):
@@ -292,6 +279,18 @@ class ClaudeTokenLaunchTests(unittest.TestCase):
     def _reader(self, value):
         return mock.patch.object(claude_token, "_reader", return_value=value)
 
+    def test_optional_token_reaches_a_child_process(self):
+        sandbox = Sandbox()
+        self.addCleanup(sandbox.cleanup)
+        with self._reader("synthetic-setup-token"):
+            env = health.peer_env(sandbox.cfg, "claude")
+        child = subprocess.run(
+            [sys.executable, "-c", "import os, sys; sys.exit("
+             "os.environ.get('CLAUDE_CODE_OAUTH_TOKEN') != 'synthetic-setup-token')"],
+            cwd=self.temp.name, env=env, capture_output=True, timeout=10, check=False, shell=False,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+
     def test_launch_sites_get_only_the_reader_token_and_no_parent_token(self):
         sandbox = Sandbox()
         self.addCleanup(sandbox.cleanup)
@@ -393,55 +392,6 @@ class ClaudeTokenLaunchTests(unittest.TestCase):
             for path in root.rglob("*"):
                 if path.is_file():
                     self.assertNotIn(token, path.read_text(errors="replace"), path)
-
-
-class ClaudeTokenStatusTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.home = Path(self.temp.name) / ".agent-bridge"
-        self.disable_value = os.environ.pop(claude_token.DISABLE_ENV, None)
-        self.addCleanup(self._restore_disable_env)
-        self.bridge_home = mock.patch.object(claude_token, "_bridge_home", return_value=self.home)
-        self.bridge_home.start()
-        self.platform = mock.patch.object(claude_token.sys, "platform", "darwin")
-        self.platform.start()
-        self.addCleanup(self.bridge_home.stop); self.addCleanup(self.platform.stop)
-        self.addCleanup(self.temp.cleanup)
-
-    def _restore_disable_env(self) -> None:
-        if self.disable_value is not None:
-            os.environ[claude_token.DISABLE_ENV] = self.disable_value
-
-    def test_attention_and_admin_status_are_secret_free(self):
-        today = claude_token.dt.date.today()
-        with mock.patch.object(claude_token, "_reader", return_value=None):
-            self.assertIn("refreshable login", claude_token.attention_once_today())
-            self.assertIsNone(claude_token.attention_once_today())
-        with mock.patch.object(claude_token, "_reader", return_value="fake-secret"):
-            claude_token.mark_set((today - claude_token.dt.timedelta(days=335)).isoformat())
-            self.assertIn("expires in 30 days", claude_token.attention_line())
-            claude_token.mark_set((today - claude_token.dt.timedelta(days=365)).isoformat())
-            self.assertIn("has expired", claude_token.attention_line())
-            claude_token.clear_date()
-            self.assertIsNone(claude_token.attention_line())
-            output = io.StringIO()
-            with redirect_stdout(output):
-                self.assertEqual(admin.cmd_claude_token(None, SimpleNamespace(claude_token_command="status")), 0)
-            self.assertNotIn("fake-secret", output.getvalue())
-
-    def test_mark_set_requires_an_item_and_clear_date_only_removes_the_date(self):
-        with mock.patch.object(claude_token, "_reader", return_value=None):
-            with self.assertRaisesRegex(ValueError, "not available"):
-                claude_token.mark_set()
-        with mock.patch.object(claude_token, "_reader", return_value="fake"):
-            with self.assertRaisesRegex(ValueError, "minted-on"):
-                claude_token.mark_set("not-a-date")
-            claude_token.mark_set("2026-01-02")
-        marker = self.home / "unrelated"
-        marker.write_text("keep")
-        claude_token.clear_date()
-        self.assertFalse((self.home / "claude-token.json").exists())
-        self.assertEqual(marker.read_text(), "keep")
 
     def test_health_source_recovery_and_keychain_diagnostics(self):
         sandbox = Sandbox()

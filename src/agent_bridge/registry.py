@@ -402,7 +402,7 @@ def write_status(
         }
         for key in ("conversation_id", "peer", "caller", "worker_pid", "started_at",
                     "finished_at", "attempts", "label", "retries_exhausted",
-                    "orphaned_peers_reaped", "redaction_handoff"):
+                    "orphaned_peers_reaped"):
             if key in previous and key not in extra:
                 document[key] = previous[key]
         document.update(extra)

@@ -82,7 +82,7 @@ def _isolation_note(peer: str) -> str:
     )
 
 
-#: Consultation accountability (design section 2.8, optional Phase 4). Not
+#: Consultation accountability (design, optional Phase 4). Not
 #: enforcement: the bridge cannot verify a bypass reason is honest, only
 #: that one was given. See _validate_local_first in broker.py for when this
 #: is actually required (the operator's own config, plus this prompt's size)
@@ -92,7 +92,7 @@ _LOCAL_FIRST_DESCRIPTION = (
     "configured and this prompt is at or above its byte threshold; omit it "
     "otherwise, and the bridge tells you if that guess was wrong. Exactly "
     "one of: {'digest_receipt_id': '...'}, naming a receipt from a prior "
-    "work_digest_file or work_route_local call that actually routed this "
+    "work_route_local call that actually routed this "
     "text locally, or {'bypass': 'needs_judgment' | 'not_mechanical' | "
     "'local_unavailable'}. This is accountability, not enforcement: a "
     "bypass reason is recorded and counted, never checked for honesty."
@@ -170,20 +170,6 @@ def _start_schema(peer: str, allowed: tuple[str, ...] | None = None) -> dict[str
                 "description": (
                     "Optional id of an identifier exception the operator approved for this "
                     "exact prompt. Covers one send only."
-                ),
-            },
-            "preparation_dir": {
-                "type": "string",
-                "description": (
-                    "Optional absolute local preparation directory. Must appear together "
-                    "with clearance_sha256 and cannot be used with label."
-                ),
-            },
-            "clearance_sha256": {
-                "type": "string",
-                "description": (
-                    "Optional SHA-256 of the exact clearance.json bytes. Must appear "
-                    "together with preparation_dir and cannot be used with label."
                 ),
             },
         },

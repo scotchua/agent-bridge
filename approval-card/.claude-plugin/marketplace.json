@@ -1,0 +1,7 @@
+{
+  "name": "agent-bridge-approvals",
+  "owner": {"name": "scotchua"},
+  "plugins": [
+    {"name": "agent-bridge-approvals", "source": "./", "description": "Shows a yes or no card when Agent Bridge needs your permission."}
+  ]
+}

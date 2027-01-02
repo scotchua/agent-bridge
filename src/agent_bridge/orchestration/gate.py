@@ -71,8 +71,8 @@ from ..capacity_router import (CapacityObservation, PRESENCE_SOURCE, RoutingErro
                               capacity_fingerprint, enforced_ceiling_routes,
                               live_ceiling_suspensions, stage_superseded, drop_exposed_approvals, upsert_observation,
                               validate_observation)
-from . import (autoroute, claim_reconcile, close_publish, config as orchestration_config,
-               delegation, literal_records, localfirst, release_install)
+from . import (autoroute, claim_reconcile, config as orchestration_config,
+               delegation, literal_records)
 
 CLIENTS = ("claude", "codex", "gemini")
 RECEIPT_DIR = "routing"
@@ -102,11 +102,7 @@ SHELL_TOOLS = {
 }
 PATH_FIELDS = ("file_path", "notebook_path", "path", "Path", "TargetFile", "AbsolutePath",
                "filePath", "FilePath", "target_path")
-#: Tools whose call reads a named file whole. Claude Code's ``Read`` is
-#: deterministic: the read gate judges every call, the same way ``EDIT_TOOLS``
-#: is judged, rather than reading command text. Codex has no equivalent tool;
-#: its reads are shell commands and are recognised by ``_shell_whole_file_read``
-#: instead, so its entry here is deliberately empty (see ``classify``).
+#: Tools that only read files.
 READ_TOOLS = {
     "claude": frozenset({"Read"}),
     "codex": frozenset(),
@@ -118,21 +114,6 @@ MATCHERS = {
     "codex": "apply_patch|Bash|local_shell|shell|shell_command|exec_command",
     "gemini": "write_file|write_to_file|edit_file|replace|replace_file_content|multi_replace_file_content|run_shell_command|run_command|read_file|view_file",
 }
-#: The matcher each client's *PostToolUse* hook entry carries (Phase 5,
-#: design section 2.9). Claude only: Phase 0 (docs/verified-cli-behaviour.md)
-#: confirmed ``PostToolUse`` fires for the installed Claude Code CLI, firing
-#: after a tool call has already succeeded and unable to undo it, but no
-#: Codex CLI was available in that sandbox to confirm whether Codex exposes
-#: the event at all -- per the design's own stated fallback ("if Codex lacks
-#: the event, build the Claude side and state the Codex column is not
-#: countable"), Codex is deliberately absent here rather than installed on
-#: an unconfirmed capability. ``codex`` is not a key in this dict at all, not
-#: merely an empty one, so a caller that indexes it by client gets a clear
-#: ``KeyError`` instead of a silently-empty matcher.
-POST_MATCHERS = {
-    "claude": "Bash",
-}
-
 #: Codex accepts these lines with space in front of them.
 _PATCH_FILE = re.compile(
     r"^[^\S\n]*\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^[^\S\n]*\*\*\* Move to: (.+?)\s*$", re.M)
@@ -307,9 +288,7 @@ _BRIDGE_LAUNCHERS = tuple(re.compile(pattern) for pattern in (
     # other pattern here uses does not recognise as a command start: the
     # character right before the name is ``/``, not whitespace or a shell
     # operator. ``agent-bridge-orchestration-verify`` makes real provider
-    # calls or, with the local-first read gate, measures this machine's own
-    # latency for the calibration record the gate then trusts; blocked
-    # outright regardless of subcommand, the same posture the README already
+    # calls. Blocked outright, the same posture the README already
     # asks a human to take toward live verification. ``gate-hook install``
     # and ``onboard apply`` change the gate's own installation and are
     # refused by the protected-path rule the moment they name the
@@ -348,7 +327,7 @@ _BRIDGE_LAUNCHERS = tuple(re.compile(pattern) for pattern in (
     # none of the three patterns above at all: found live by an adversarial
     # review, which measured it allowed and unlogged (``shell_read_only_
     # heuristic``) for the full live-verification path, which makes real,
-    # cost-incurring provider calls, not merely for calibrate. Blocked here
+    # cost-incurring provider calls. Blocked here
     # by the ``-m`` invocation itself; ``onboard.py`` has no ``__main__``
     # guard, so it has no equivalent ``-m`` form to close (its only
     # subprocess path is ``python3 -c "from agent_bridge import onboard; ..."``,
@@ -372,106 +351,10 @@ def _launches_bridge(command: str) -> bool:
 _FORMATTERS = re.compile(r"(^|[\s;&|('\"])(black|isort|prettier|autopep8)(\s|$)")
 _FORMATTER_REPORT_ONLY = re.compile(r"(^|\s)(--check(-only)?|--diff|--dry-run|-l|--list-different)(\s|$)")
 #: ``git tag`` writes unless it only lists or inspects.
+_COMMAND_SEPARATORS = frozenset({";", "&", "&&", "||", "|"})
+_ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _GIT_TAG_READ_FLAGS = ("-l", "--list", "-n", "--contains", "--no-contains", "--points-at",
                        "--merged", "--no-merged", "--sort", "--format", "--verify", "-v", "--column")
-
-#: Codex whole-file readers (design section 2.1): invoking one of these
-#: reads a file's entire content, the read-gate equivalent of Claude's
-#: ``Read`` tool. ``head``, ``tail``, ``sed -n``, ``grep`` and ``rg`` are
-#: deliberately absent -- exact or bounded reads, the "exact tools first"
-#: the instruction file already asks for, and allowed on purpose. Windows'
-#: ``type`` and PowerShell's ``Get-Content`` are the same word other contexts
-#: use for something else (a POSIX shell builtin that reports what a name
-#: resolves to; a bare ``Get-Content`` invocation without a matching argument);
-#: a false match here still only widens what gets a digest offered before a
-#: read, never what gets refused outright, and an operand that turns out not
-#: to be a regular file falls straight through the fast-path allow below.
-#: Matched by resolved program name (``_program_name``, the same
-#: Windows-executable-suffix stripping this file already applies to
-#: recognize a shell by name) rather than a raw substring: a regex bounded
-#: only by whitespace/punctuation never matched an explicitly-suffixed
-#: spelling (``cat.exe``, ``type.exe``, ``more.com``), which Git-for-Windows
-#: and MSYS2 command captures use routinely, and separately matched a reader
-#: name used as a plain argument to an unrelated command (``echo cat``).
-_WHOLE_FILE_READER_NAMES = frozenset({"cat", "less", "more", "bat", "type", "get-content"})
-#: Test/build runners for Phase 5's inline output measurement (design
-#: section 2.9): matched by resolved program name, the identical
-#: command-name-position scan ``_WHOLE_FILE_READER_NAMES`` already uses
-#: above, not a raw substring search over the whole command text. Only
-#: tools that ARE a test or build runner whenever invoked by their own
-#: name, regardless of arguments, are here. A general-purpose wrapper --
-#: ``npm``, ``yarn``, ``pnpm``, ``make``, ``cargo``, ``go``, ``mvn``,
-#: ``gradle``, ``dotnet`` -- is deliberately absent: each one runs many
-#: subcommands that are not a test or build (``npm install``, ``go vet``,
-#: ``cargo new``, ``make clean``), and a name-only match would mislabel
-#: most of what it actually does as test/build output, misinforming the
-#: audit rather than narrowing it. That gap is named in ``NOT_COVERED``
-#: rather than closed by guessing at subcommands.
-_TEST_BUILD_RUNNERS = frozenset({
-    "pytest", "tox", "nose2", "rspec", "jest", "mocha", "vitest", "phpunit", "ctest", "rake",
-})
-#: ``Get-Content -TotalCount N`` / ``-Tail N`` is a bounded read, like
-#: ``head``/``tail``; checked over the whole command text rather than scoped
-#: to one invocation, the same simplification ``_formatter_writes`` already
-#: makes for report-only flags in this file. ``:`` joins the boundary
-#: alongside whitespace and ``=`` because PowerShell also colon-binds a
-#: flag's value (``-Tail:5``); missing it under-recognized the bounded form
-#: rather than over-recognizing it (the read gate still ran, exactly as it
-#: does for the same command spelled with a space), so this widens a
-#: precision gap, not a bypass.
-_BOUNDED_READ_FLAGS = re.compile(r"(^|\s)(?i:-TotalCount|-Tail)(\s|=|:|$)")
-#: Operators that separate one shell command from the next: a fresh
-#: "command name" position follows each of these (and the start of the
-#: whole command), for ``_shell_reader_words``.
-_COMMAND_SEPARATORS = frozenset({";", "&", "&&", "||", "|"})
-_REDIRECT_OPERATORS = frozenset({"<", ">", ">>"})
-#: A leading ``NAME=value`` shell-assignment prefix (``LANG=C cat a.log``)
-#: names no program; recognized so it does not consume the command-name
-#: position ``_shell_reader_words`` is looking for.
-_ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-
-
-def _shell_reader_words(command: str, names: frozenset[str] = _WHOLE_FILE_READER_NAMES) -> list[str]:
-    """Every word, in order, that occupies a command-name position and names
-    one of ``names`` (default ``_WHOLE_FILE_READER_NAMES``): the first word
-    since the start of the command or the last ``;``/``&``/``&&``/``||``/``|``
-    that is not a flag, an environment-assignment prefix, or a redirection
-    target (``< a.log cat`` names ``a.log`` first, but ``a.log`` is not the
-    command). Shared between ``_shell_whole_file_read`` (does this command
-    read a file whole at all), ``_shell_read_paths`` (which resolved path
-    is the reader's own name, to exclude it from the files actually read),
-    and, with ``names=_TEST_BUILD_RUNNERS``, Phase 5's inline-measurement
-    match over a Claude ``Bash`` command -- the same tokenizing this file
-    already trusts for a Codex shell command, rather than a second,
-    independently-written parser that could drift from it and reintroduce
-    the exact redirection/chaining bugs the first one had already found.
-    """
-    words = _shell_words(command)
-    expect_name = True
-    previous = ""
-    found = []
-    for raw in words:
-        word = raw.strip("'\"")
-        if word in _COMMAND_SEPARATORS:
-            expect_name = True
-            previous = word
-            continue
-        is_redirect_target = word[:1] in "<>" or previous in _REDIRECT_OPERATORS
-        previous = word
-        if is_redirect_target or word.startswith("-") or _ENV_ASSIGNMENT.match(word):
-            continue
-        if expect_name:
-            expect_name = False
-            if _program_name(word).lower() in names:
-                found.append(word)
-    return found
-
-
-def _shell_whole_file_read(command: str) -> bool:
-    """Whether ``command`` reads a named file whole. A heuristic, scoped to
-    Codex only (see ``classify``); Claude's Bash tool is not judged by it."""
-    return bool(_shell_reader_words(command)) and not _BOUNDED_READ_FLAGS.search(command)
-
 
 @dataclass(frozen=True)
 class Decision:
@@ -481,21 +364,8 @@ class Decision:
     repos: tuple[str, ...] = ()
     receipt: dict[str, Any] | None = None
     logged: bool = True        # False for calls the gate does not judge at all
-    #: Extra fields merged into this decision's event-ledger record: a read
-    #: gate's ``waiver_reason``, ``bytes_estimate`` and ``job_id``, present
-    #: only where the design calls for them. Automatic failures carry a
-    #: sanitized ``failure_code``, attempts, elapsed ms and repository count;
-    #: routing bindings come from ``receipt``.
     extra: dict[str, Any] = field(default_factory=dict)
-    #: Other decisions ``record_event`` must also log as their own ledger
-    #: line. A single call can name more than one gated-shape read (two
-    #: files in one Claude Read-tool batch is not possible, but Codex's
-    #: shell heuristic can match several in one command); only one
-    #: ``Decision`` is ever returned as the call's own outcome, and the rest
-    #: would otherwise leave a ``digest_intent`` audit row (written per path,
-    #: unconditionally) with no matching gate event, breaking the audit's
-    #: own adds-up invariant. Populated only by ``judge_read``; every other
-    #: constructor leaves it empty.
+    #: Additional write decisions that must each be logged.
     also_log: tuple["Decision", ...] = ()
 
     @property
@@ -1622,38 +1492,6 @@ def stage_binding(capacity_db: str, receipt: dict[str, Any], now: float) -> str 
     return None
 
 
-def _digest_job_state(local_queue_root: str, job_id: str) -> "dict[str, Any] | None":
-    """A digest job's own ``status``/``error``, read directly from the local
-    queue's database, read-only, the same way :func:`stage_binding` reads the
-    stage router's. The hook must never construct ``LocalQueue`` itself:
-    that class's constructor creates the queue's directory and tables as a
-    side effect, which a call that only judges a ``Read`` must not do.
-
-    None when the database or the job cannot be read; the read gate treats
-    that as "not yet confirmed complete" rather than as evidence either way
-    (see the read gate's own judgment), the same fail-closed posture
-    ``stage_db_unavailable`` already carries for the write gate.
-    """
-    if not job_id:
-        return None
-    database = os.path.join(local_queue_root, "localq.sqlite3")
-    uri = "file:" + _sqlite_uri_path(database) + "?mode=ro"
-    try:
-        db = sqlite3.connect(uri, uri=True, timeout=5.0)
-    except sqlite3.Error:
-        return None
-    try:
-        db.row_factory = sqlite3.Row
-        row = db.execute("SELECT status, error FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-    except sqlite3.Error:
-        return None
-    finally:
-        db.close()
-    if row is None:
-        return None
-    return {"status": row["status"], "error": row["error"]}
-
-
 #: SQLite keeps its journal beside the database; replacing one is replacing the store.
 _SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 
@@ -1669,13 +1507,7 @@ def protected_paths(state_root: str, config_path: str | None, home: str,
 
     ``local_queue_root``, when given, adds the local queue's own database
     (``localq.sqlite3``), the automatic intake's routing database
-    (``routing.sqlite3``), and the service heartbeat (``runtime-state.json``)
-    the read gate's readiness check trusts. Named as specific files, exactly
-    as ``capacity_db`` is, not the whole directory: a client that could
-    forge or age the heartbeat could force ``local_first``'s readiness check
-    to waive on demand and read a gated file without ever digesting it,
-    which is the mirror image of the escape a forged capacity row would
-    have been for the write gate.
+    (``routing.sqlite3``), and the service heartbeat (``runtime-state.json``).
     """
     paths = [state_root]
     if config_path:
@@ -2605,53 +2437,6 @@ def infer_task_type(paths: list[str]) -> str:
     return "implementation"
 
 
-def _shell_read_paths(command: str, cwd: str) -> list[str]:
-    """The files a whole-file-read command names, excluding the reader
-    program's own name. ``_command_paths`` treats a command's own name as an
-    operand too (see its docstring): harmless for the write gate's own
-    purpose (a bogus "path" that fails the regular-file check downstream and
-    changes nothing), but the read gate's event log and digest intent should
-    name only the files actually read.
-
-    A previous version excluded it by list position (dropping
-    ``_command_paths()[0]``), on the assumption that word is always first.
-    Shell redirection can place it elsewhere: ``< a.log cat`` names
-    ``a.log`` before ``cat``, so dropping the first entry silently kept the
-    program name and discarded the real read target -- a complete, silent
-    read-gate bypass for that ordinary POSIX construction. Chaining
-    (``cat a.log; cat b.log``) has the same root cause: only the first
-    command's name ever fell at position zero, so every later command in
-    the chain left its own name behind as a bogus extra "path". Found by
-    resolved VALUE at the command-name position instead
-    (``_shell_reader_words``, the same scan ``_shell_whole_file_read`` uses),
-    and removed one matching occurrence per name so a file legitimately
-    named after a reader (``cat cat``, reading a file called ``cat``) still
-    comes back."""
-    paths = _command_paths(command, cwd)
-    for word in _shell_reader_words(command):
-        resolved = _command_paths(word, cwd)
-        if resolved and resolved[0] in paths:
-            paths.remove(resolved[0])
-    return paths
-
-
-def _read_tool_paths(tool_input: Any, cwd: str) -> list[str]:
-    """The file a ``Read``-kind tool call names. ``offset``/``limit``/``pages``
-    are recorded by the caller for the event, not read here: the read gate
-    judges the file's own on-disk size, never the requested range (design
-    section 2.1)."""
-    path = None
-    if isinstance(tool_input, dict):
-        for key in PATH_FIELDS:
-            value = tool_input.get(key)
-            if isinstance(value, str) and value:
-                path = value
-                break
-    if not isinstance(path, str) or not path:
-        return []
-    return [path if os.path.isabs(path) else os.path.join(cwd, path)]
-
-
 CEILING_OVERRIDE_TOOL = "/Library/Application Support/agent-bridge/bin/ceiling-override"
 #: Any spelling that names, or a glob that could expand to, the operator tool.
 #: macOS file names ignore case, so neither does this.
@@ -2717,14 +2502,9 @@ def _only_the_operator_approves() -> Decision:
 
 
 def classify(client: str, tool_name: str, tool_input: Any, cwd: str) -> tuple[str, list[str]]:
-    """``("edit", paths)``, ``("read", paths)`` for a whole-file read,
-    ``("shell", targets)`` for a writing command, ``("shell_read",
-    [])`` for one that neither writes nor reads a file whole, or
-    ``("other", [])``."""
+    """Classify editing tools and writing commands, or distinguish non-writing shell calls."""
     if tool_name in EDIT_TOOLS[client]:
         return "edit", _edit_paths(client, tool_input, cwd)
-    if tool_name in READ_TOOLS[client]:
-        return "read", _read_tool_paths(tool_input, cwd)
     if tool_name in SHELL_TOOLS[client]:
         command = _command_text(tool_input)
         if shell_writes(command):
@@ -2732,12 +2512,6 @@ def classify(client: str, tool_name: str, tool_input: Any, cwd: str) -> tuple[st
             if targets is None:
                 return "shell", [cwd, *_command_paths(command, cwd)]
             return "shell", [path for path, _ in targets]
-        # The whole-file-read heuristic is Codex-only: Claude has its own
-        # deterministic Read tool (matched above), and design section 2.1
-        # states the two clients' read gates as separate mechanisms rather
-        # than layering the shell heuristic under Claude's Bash tool too.
-        if client == "codex" and _shell_whole_file_read(command):
-            return "read", _shell_read_paths(command, cwd)
         return "shell_read", []
     return "other", []
 
@@ -2852,242 +2626,8 @@ def receipt_overtaken(receipt: dict[str, Any], now: float,
 
 
 def _same_path(a: str, b: str) -> bool:
-    """Whether two already-resolved path strings name the same file, the
-    same ``os.path.normcase`` treatment ``_under`` applies: a no-op on
-    POSIX, and on Windows a case fold plus separator normalization. Without
-    it, a digest receipt written for a path spelled in one case (or with the
-    other slash direction) compared unequal to the identical file read back
-    in another case -- never a bypass (the mismatch reads as "no receipt
-    yet", so the strict-side outcome is only ever an extra, needless
-    digest), but avoidable churn on Windows, the platform this helps.
-    ``normcase`` is keyed on the OS family, not the actual volume, so it
-    stays a no-op on macOS's own default case-insensitive volume too, same
-    as every other POSIX one; closing that residual would need a real
-    filesystem probe this project's other case-insensitivity fixes have not
-    reached for either."""
+    """Compare resolved paths with the platform’s case and separator rules."""
     return os.path.normcase(a) == os.path.normcase(b)
-
-
-def _judge_read_path(path: str, client: str, *, policy: "autoroute.Policy",
-                     state_root: str, local_queue_root: str,
-                     worker_executable: str, protected: tuple[str, ...],
-                     clock: Any, allowed_pilot_tasks: frozenset[str],
-                     disabled_tasks: frozenset[str] | None = None) -> "Decision | None":
-    """One file named by a gated-shape read: the design's steps 1 (repository
-    membership already checked by the caller; here from step 3 on) through 9.
-    None means the fast path allowed it with nothing logged; a ``Decision``
-    means it was judged and must be logged, allow or deny.
-    """
-    real_path = os.path.realpath(path)
-    # A protected path can never be a valid work_digest_file target (it
-    # refuses one by the same rule), so compelling a digest for one here
-    # would be a deny nothing could ever satisfy. Checked before repo_key,
-    # not after: state_root itself may sit inside a repository (the write
-    # gate's own protected-path tests construct exactly that layout).
-    if any(_under(real_path, root) for root in protected) or _under(real_path, state_root):
-        return None
-    repo_root = repo_key(real_path)
-    if repo_root is None:
-        return None
-    if not policy.local_first.enabled:
-        return None
-    repo_policy = policy.for_repo(repo_root)
-    if not repo_policy.mechanical_ok or repo_policy.classification not in autoroute.LOCAL_CLASSIFICATIONS:
-        return None
-    if disabled_tasks is None:
-        from ..localq import quality
-        disabled_tasks = quality.disabled_types(state_root, "private_worker")
-    selected = localfirst.file_task_for_path(
-        real_path, repo_root, repo_policy, policy.local_first,
-        allowed_pilot_tasks=allowed_pilot_tasks, disabled_tasks=disabled_tasks)
-    if selected is None:
-        return None
-    task_type, next_call, globs = selected
-    try:
-        info = os.stat(real_path)
-    except OSError:
-        return None
-    if not stat.S_ISREG(info.st_mode) or info.st_size < policy.local_first.read_gate_min_bytes:
-        return None
-
-    # Gated-shape from here on: every branch below is logged.
-    size, mtime_ns = info.st_size, info.st_mtime_ns
-    now = float(clock())
-    if task_type in disabled_tasks:
-        return Decision(
-            "allow", "local_first_waived",
-            f"Local {task_type} jobs are below the quality bar; read allowed uncompelled",
-            (repo_root,), logged=True,
-            extra={"waiver_reason": f"quality_disabled:{task_type}", "bytes_estimate": size})
-    readiness = localfirst.readiness(
-        policy=policy, state_root=state_root, local_queue_root=local_queue_root,
-        worker_executable=worker_executable, window_bytes=size, clock=clock,
-        classification=repo_policy.classification)
-    if not readiness.ready:
-        return Decision(
-            "allow", "local_first_waived",
-            f"delegation-first gate: {real_path} is a mechanical artifact but the local lane "
-            f"is not ready ({readiness.reason}); read allowed uncompelled",
-            (repo_root,), logged=True,
-            extra={"waiver_reason": readiness.code, "bytes_estimate": size})
-
-    receipt = localfirst.read_digest_receipt(state_root, real_path)
-    matches_current = (receipt is not None and isinstance(receipt.get("path"), str)
-                       and _same_path(receipt["path"], real_path)
-                       and receipt.get("size") == size and receipt.get("mtime_ns") == mtime_ns)
-    if matches_current:
-        job_id = str(receipt.get("job_id") or "")
-        state = _digest_job_state(local_queue_root, job_id)
-        if state is None:
-            return Decision(
-                "deny", "local_digest_pending",
-                f"delegation-first gate: {real_path} was submitted for a local digest "
-                f"(job {job_id}) but its outcome could not be confirmed. Call work_result "
-                f"with job_id={job_id!r} and retry the read once it completes.",
-                (repo_root,), logged=True, extra={"job_id": job_id, "bytes_estimate": size})
-        job_status = str(state.get("status") or "")
-        if job_status == "complete":
-            return Decision(
-                "allow", "local_digest_present",
-                f"a local digest of {real_path} has already completed (job {job_id})",
-                (repo_root,), logged=True, extra={"job_id": job_id, "bytes_estimate": size})
-        if job_status in ("failed", "unknown", "cancelled", "expired"):
-            return Decision(
-                "allow", "local_first_waived",
-                f"delegation-first gate: the local digest of {real_path} ended {job_status} "
-                f"(job {job_id}); read allowed uncompelled", (repo_root,), logged=True,
-                extra={"waiver_reason": f"digest_{job_status}", "job_id": job_id,
-                       "bytes_estimate": size})
-        error = str(state.get("error") or "")
-        if job_status == "queued" and error.startswith("deferred:"):
-            deferred_reason = error[len("deferred:"):]
-            return Decision(
-                "allow", "local_first_waived",
-                f"delegation-first gate: the local digest of {real_path} is deferred "
-                f"({deferred_reason}); read allowed uncompelled", (repo_root,), logged=True,
-                extra={"waiver_reason": f"digest_deferred:{deferred_reason}", "job_id": job_id,
-                       "bytes_estimate": size})
-        if job_status == "queued" and error.startswith("waiting_on_dependency:"):
-            dependency = error[len("waiting_on_dependency:"):]
-            return Decision(
-                "allow", "local_first_waived",
-                f"delegation-first gate: the local digest of {real_path} waits for a check "
-                f"({dependency}); read allowed uncompelled", (repo_root,), logged=True,
-                extra={"waiver_reason": f"digest_held:{dependency}", "job_id": job_id,
-                       "bytes_estimate": size})
-        # queued (not deferred or held) or running: the digest is in flight.
-        return Decision(
-            "deny", "local_digest_pending",
-            f"delegation-first gate: {real_path} is being digested (job {job_id}, "
-            f"{job_status}). Call work_result with job_id={job_id!r} and retry the read "
-            f"once it completes. Exact tools (grep, rg, tail -n) are allowed now.",
-            (repo_root,), logged=True, extra={"job_id": job_id, "bytes_estimate": size})
-
-    if (receipt is not None and isinstance(receipt.get("path"), str)
-            and _same_path(receipt["path"], real_path)
-            and isinstance(receipt.get("created_at"), (int, float))
-            and not isinstance(receipt.get("created_at"), bool)
-            and now - receipt["created_at"] <= policy.local_first.digest_grace_seconds):
-        return Decision(
-            "allow", "local_first_waived",
-            f"delegation-first gate: {real_path} changed since its last digest, within the "
-            f"{policy.local_first.digest_grace_seconds}s grace window; read allowed uncompelled",
-            (repo_root,), logged=True,
-            extra={"waiver_reason": "recent_digest_changed_file", "bytes_estimate": size})
-
-    matched_glob = next((glob for glob in globs if localfirst.matches_any(real_path, repo_root, (glob,))),
-                        globs[0])
-    readiness_info = {"ready": readiness.ready,
-                      "calibrated_median_s": readiness.considered.get("calibrated_median_s"),
-                      "budget_s": readiness.considered.get("budget_s")}
-    localfirst.write_digest_intent(
-        state_root, path=real_path, repo=repo_root, size=size, mtime_ns=mtime_ns,
-        matched_glob=matched_glob, classification=repo_policy.classification, client=client,
-        readiness_info=readiness_info, digest_grace_seconds=policy.local_first.digest_grace_seconds,
-        clock=clock)
-    task_offer = ""
-    if (task_type == "summarize" and "log_triage" in allowed_pilot_tasks
-            and "log_triage" not in disabled_tasks
-            and repo_policy.classification in {"synthetic", "public", "internal_nonclient"}):
-        task_offer = (", task_type one of summarize|log_triage (log_triage requires unique leading [ID] records: "
-                      "1-6 ASCII letters then 1-4 digits, e.g. [L1], with nonblank text and no second ID per line)")
-    return Decision(
-        "deny", "local_digest_required",
-        f"delegation-first gate: {real_path} is a mechanical artifact ({size:,} bytes, "
-        f"matches {matched_glob}) in a repository the operator marked mechanical_ok, and "
-        f"the local lane is ready ({readiness.reason}). Call {next_call} with "
-        f"path={real_path!r}{task_offer}, then "
-        f"work_result on the returned job_id; this read is allowed once the digest completes. "
-        f"Exact tools (grep, rg, tail -n) are allowed now.",
-        (repo_root,), logged=True, extra={"bytes_estimate": size, "matched_glob": matched_glob,
-                                          "task_type": task_type, "next_call": next_call})
-
-
-def judge_read(client: str, paths: list[str], cwd: str, *, state_root: str,
-              local_queue_root: str, worker_executable: str,
-              protected: tuple[str, ...] = (), clock: Any = time.time,
-              allowed_pilot_tasks: frozenset[str] = frozenset(),
-              disabled_tasks: frozenset[str] | None = None) -> Decision:
-    """Allow or deny one whole-file read across every path it names.
-
-    Each path is judged independently (design section 2.1); the first that
-    denies wins the call, since the tool call as given would otherwise
-    surface content from a file that has not cleared the gate. A path the
-    fast path allows contributes nothing (``None``); when every path does,
-    the whole call is fast-path allowed and unlogged, matching the design's
-    "no ledger write" rule for the ordinary case.
-
-    When more than one path is judged (not fast-path-allowed), only one
-    ``Decision`` is returned as the call's own outcome, but every one of them
-    is logged: the rest ride along on the returned decision's ``also_log``,
-    which ``record_event`` also writes a ledger line for. Each judged path
-    already left its own ``digest_intent`` audit-ledger row regardless (a
-    per-path side effect inside ``_judge_read_path``, written independent of
-    which Decision this function returns); before ``also_log`` existed, only
-    the first path's outcome ever became a gate event, so a call naming two
-    files that both required a digest wrote two intents but only one event,
-    and the audit's own adds-up invariant broke the moment the second file's
-    intent expired with nothing to count it against.
-
-    An unreadable or malformed routing policy is a deny, the same as an
-    edit -- but only once at least one path is inside a repository: outside
-    every repository a read is unconditionally allowed (step 1), whatever
-    state the policy is in.
-    """
-    in_repo = [(path, repo_key(os.path.realpath(path))) for path in paths]
-    in_repo = [(path, repo) for path, repo in in_repo if repo is not None]
-    if not in_repo:
-        return Decision("allow", "outside_repository",
-                        "no repository holds any target this read names", logged=False)
-    started = time.monotonic()
-    try:
-        policy = autoroute.load_policy(state_root)
-    except autoroute.PolicyError as exc:
-        repos = tuple(sorted({repo for _, repo in in_repo}))
-        return Decision(
-            "deny", "gate_auto_decision_failed",
-            f"delegation-first gate: the routing policy could not be read "
-            f"({type(exc).__name__}); a gated-shape read cannot be judged until it can "
-            f"[policy_unreadable]", repos, logged=True,
-            extra={"failure_code": type(exc).__name__, "attempts": 1,
-                   "elapsed_ms": int((time.monotonic() - started) * 1000),
-                   "repo_count": len(repos)})
-    decisions = []
-    for path, _repo in in_repo:
-        outcome = _judge_read_path(
-            path, client, policy=policy, state_root=state_root,
-            local_queue_root=local_queue_root, worker_executable=worker_executable,
-            protected=protected, clock=clock, allowed_pilot_tasks=allowed_pilot_tasks,
-            disabled_tasks=disabled_tasks)
-        if outcome is not None:
-            decisions.append(outcome)
-    if not decisions:
-        return Decision("allow", "not_gated_shape",
-                        "no read target matched the mechanical-artifact shape", logged=False)
-    primary_index = next((i for i, decision in enumerate(decisions) if not decision.allowed), 0)
-    primary = decisions[primary_index]
-    others = tuple(decisions[:primary_index] + decisions[primary_index + 1:])
-    return replace(primary, also_log=primary.also_log + others) if others else primary
 
 
 def _worktree_prune_decision(command: str, cwd: str, config_path: str | None,
@@ -3274,275 +2814,6 @@ def _task_record_owner_id(client: str, session_id: Any) -> str | None:
 
 def _tasks_root() -> str:
     return os.path.realpath(os.path.expanduser("~/Claude/team-state/tasks"))
-
-
-_RELEASE_INSTALLER = os.path.realpath(release_install.__file__)
-
-
-def _release_install_attempt(command: str, stem: str = "release_install",
-                             module_name: str = "agent_bridge.orchestration.release_install"
-                             ) -> bool:
-    """Recognise literal launch positions, never prose inside another command.
-
-    This is a routing aid, not the approval boundary. Opaque interpreters,
-    substitutions and renamed copies keep ordinary routing; the installer
-    independently requires privileged authorization even through those paths.
-    """
-    commands: list[list[str]] = [[]]
-    redirect = False
-    end = 0
-    for match in _SHELL_TOKEN.finditer(command):
-        if command[end:match.start()].strip():
-            return False
-        end = match.end()
-        raw = match.group()
-        if raw in {"<", ">", ">>", "<>", ">|", "&>", "&>>", ">&", "<&"}:
-            redirect = True
-        elif raw == "\n" or all(char in ";&|()" for char in raw):
-            if redirect:
-                return False
-            commands.append([])
-        elif all(char in ";&|()<>" for char in raw):
-            return False  # here-docs and other opaque syntax use ordinary routing
-        else:
-            try:
-                words = shlex.split(raw, posix=True)
-            except ValueError:
-                return False
-            if len(words) != 1:
-                return False
-            if redirect:
-                redirect = False
-            else:
-                commands[-1].append(words[0])
-    if command[end:].strip() or redirect:
-        return False
-    for words in commands:
-        # Skip known launch wrappers and environment assignments. Only inspect
-        # the executable and Python's script/module slot, not arbitrary args.
-        while words:
-            if _ENV_ASSIGNMENT.match(words[0]):
-                words = words[1:]
-                continue
-            wrapper = _program_name(words[0]).lower()
-            value_options = {
-                "env": {"-u", "--unset", "-C", "--chdir"},
-                "sudo": {"-u", "--user", "-g", "--group", "-h", "--host",
-                         "-p", "--prompt", "-C", "--close-from", "-T", "--command-timeout",
-                         "-R", "--chroot", "-D", "--chdir"},
-                "nice": {"-n", "--adjustment"},
-                "time": {"-f", "--format", "-o", "--output"},
-                "timeout": {"-k", "--kill-after", "-s", "--signal"},
-                "nohup": set(), "exec": {"-a"}, "command": set(),
-            }.get(wrapper)
-            if value_options is None:
-                break
-            words = words[1:]
-            while words and words[0].startswith("-"):
-                option = words[0]
-                words = words[1:]
-                if option == "--":
-                    break
-                if option in value_options:
-                    words = words[1:]  # the option's value is not the executable
-            if wrapper == "timeout":
-                words = words[1:]  # duration precedes the wrapped executable
-        if not words:
-            continue
-        name = _program_name(words[0]).lower()
-        if re.fullmatch(re.escape(stem) + r"(?:\.pyc?)?", name):
-            return True
-        if not re.fullmatch(r"python(?:[0-9.]+)?[tw]?(?:\.exe)?", name):
-            continue
-        args = words[1:]
-        while args and args[0].startswith("-"):
-            flag = args.pop(0)
-            if flag == "-c" or (flag.startswith("-c") and len(flag) > 2):
-                break
-            if "m" in flag:
-                module = flag.partition("m")[2] or (args[0] if args else "")
-                if module == module_name:
-                    return True
-                break
-            if flag in {"-W", "-X"} and args:
-                args.pop(0)
-        else:
-            if args and re.fullmatch(re.escape(stem) + r"(?:\.pyc?)?",
-                                     _program_name(args[0]).lower()):
-                return True
-    return False
-
-
-def _judge_release_install(client: str, command: str, *, state_root: str,
-                           protected: tuple[str, ...], capacity_db: str | None,
-                           clock: Any = time.time) -> Decision | None:
-    """The one canonical, manifest-bound release install, or None.
-
-    Unrecognised commands keep ordinary shell routing. Recognised literal
-    launches need the canonical form. Approval is independently checked by
-    the gate and installer against the privileged system authority.
-    The canonical form is allowed only when the gate itself loads the
-    operator-pinned manifest by digest (the same ``release_install.plan`` the
-    installer runs), every path in its write set (payloads, their
-    manifest-scoped temporaries, folders it may create, ``task.json`` and its
-    temporary) is confined to the named existing task, free of links,
-    protected paths and repositories, and the task's live claim and ledger row
-    name the manifest's owner and stage on this route. The installer re-checks
-    all of it, and takes the task's locks, at run time.
-    """
-    argv = literal_records.canonical_argv(command)
-    parsed = None if argv is None else release_install.parse_command_words(argv)
-    if parsed is None:
-        if _release_install_attempt(command):
-            return Decision("deny", "release_install_unresolved",
-                            "delegation-first gate: the release installer runs only in its exact "
-                            "canonical form (see docs/RELEASE-INSTALL.md); operator acceptance "
-                            "runs outside hooked clients")
-        return None
-
-    def refuse(code: str, text: str) -> Decision:
-        return Decision("deny", code, f"delegation-first gate: release install refused: {text}")
-
-    if not literal_records._interpreter_path_is_clean(parsed["python"]) \
-            or parsed["installer"] != _RELEASE_INSTALLER:
-        return refuse("release_install_unresolved",
-                      "interpreter or installer is not the gate's own pinned file")
-    tasks_root = _tasks_root()
-    if (capacity_db is None or parsed["state_root"] != os.path.realpath(state_root)
-            or parsed["tasks_root"] != tasks_root
-            or parsed["capacity_db"] != os.path.realpath(capacity_db)):
-        return refuse("release_install_unresolved",
-                      "state root, task root or ledger differs from this gate's own")
-    item = parsed["task"]
-    now = float(clock())
-    try:
-        manifest, targets = release_install.plan(
-            parsed["state_root"], tasks_root, item, parsed["manifest_sha256"])
-    except release_install.InstallError as exc:
-        return refuse("release_install_not_approved", f"manifest is not usable ({exc.code})")
-    task_dir = os.path.join(tasks_root, item)
-    if os.path.islink(task_dir) or not os.path.isdir(task_dir):
-        return refuse("release_install_task_missing", f"task {item!r} is not an existing folder")
-    matched = [(path, root) for path in targets for root in protected if _under(path, root)]
-    if matched:
-        return Decision("deny", "gate_state_protected",
-                        "delegation-first gate: the target is the gate's own state or a hook file; "
-                        "nothing may write them through this client" + _explain_protected(matched),
-                        tuple(sorted({root for _, root in matched})))
-    if any(os.path.realpath(path) != path or not _under(path, task_dir)
-           or _same_path(path, task_dir) for path in targets):
-        return refuse("release_install_link", "a target leaves the task or crosses a link")
-    repos = tuple(sorted({repo for path in targets for repo in enclosing_repos(path)}))
-    if repos:
-        return Decision("deny", "release_install_repository",
-                        "delegation-first gate: release install refused: a target is inside "
-                        "a repository; repositories keep their ordinary receipts", repos)
-    ownership = _judge_task_records(client, targets, capacity_db, now)
-    if ownership is None or not ownership.allowed:
-        return ownership or refuse("task_claim_unavailable", "task ownership is unresolved")
-    claim = _task_claim(tasks_root, item).get("claim")
-    expected = manifest["claim"]
-    if (not claim or not claim["active"] or claim["lease_expires_at"] <= now
-            or claim["owner"] != expected["owner"] or claim["stage"] != expected["stage"]):
-        return refuse("release_install_claim", f"task {item!r} has no live claim for the "
-                      "manifest's owner and stage")
-    try:
-        rows = _task_ledger_rows(capacity_db)
-    except (OSError, ValueError, sqlite3.Error) as exc:
-        return refuse("stage_db_unavailable", f"ownership ledger unreadable ({type(exc).__name__})")
-    if not any(row["item_id"] == item and row["stage"] == expected["stage"]
-               and row["owner_id"] == expected["owner"] and row["owner_route"] == client
-               and _live_owned_task_row(row, now) for row in rows):
-        return refuse("release_install_claim", f"task {item!r} stage {expected['stage']!r} is not "
-                      "live-owned by the manifest's owner on this route")
-    return Decision("allow", "release_install",
-                    f"operator-approved release {parsed['manifest_sha256'][:12]} for task {item!r}",
-                    extra={"task": item, "manifest_sha256": parsed["manifest_sha256"]})
-
-
-_CLOSE_PUBLISHER = os.path.realpath(close_publish.__file__)
-
-
-def _judge_close_publish(client: str, command: str, *, protected: tuple[str, ...],
-                         capacity_db: str | None, clock: Any = time.time) -> Decision | None:
-    """The one canonical nightly close publisher for its one granted task, or None.
-
-    Unrecognised commands keep ordinary routing. A recognised launch needs the
-    exact canonical form, the gate's own pinned publisher beside its own
-    pinned installer, this gate's task root and ledger, and the root-owned
-    standing grant (checked inside ``close_publish.plan``, the same planner
-    the publisher runs). Both destinations, ``task.json`` and its one
-    temporary, must stay in the task, free of links, protected paths and
-    repositories, and the task's live claim, workload revision and ledger
-    row must name this route. The publisher re-verifies everything, and all
-    evidence, under the task's locks at run time.
-    """
-    argv = literal_records.canonical_argv(command)
-    parsed = None if argv is None else close_publish.parse_command_words(argv)
-    if parsed is None:
-        if _release_install_attempt(command, "close_publish",
-                                    "agent_bridge.orchestration.close_publish"):
-            return Decision("deny", "close_publish_unresolved",
-                            "delegation-first gate: the close publisher runs only in its exact "
-                            "canonical form (see docs/CLOSE-PUBLISH.md)")
-        return None
-
-    def refuse(code: str, text: str) -> Decision:
-        return Decision("deny", code, f"delegation-first gate: close publish refused: {text}")
-
-    if not literal_records._interpreter_path_is_clean(parsed["python"]) \
-            or parsed["publisher"] != _CLOSE_PUBLISHER \
-            or os.path.dirname(_CLOSE_PUBLISHER) != os.path.dirname(_RELEASE_INSTALLER):
-        return refuse("close_publish_unresolved",
-                      "interpreter or publisher is not the gate's own pinned file")
-    tasks_root = _tasks_root()
-    if capacity_db is None or parsed["tasks_root"] != tasks_root \
-            or parsed["capacity_db"] != os.path.realpath(capacity_db):
-        return refuse("close_publish_unresolved", "task root or ledger differs from this gate's own")
-    item = parsed["task"]
-    now = float(clock())
-    try:
-        targets = close_publish.plan(tasks_root, item, parsed["date"])
-    except close_publish.CloseError as exc:
-        return refuse("close_publish_not_authorized", f"no usable standing grant ({exc.code})")
-    task_dir = os.path.join(tasks_root, item)
-    if os.path.islink(task_dir) or not os.path.isdir(task_dir):
-        return refuse("close_publish_task_missing", f"task {item!r} is not an existing folder")
-    matched = [(path, root) for path in targets for root in protected if _under(path, root)]
-    if matched:
-        return Decision("deny", "gate_state_protected",
-                        "delegation-first gate: the target is the gate's own state or a hook file; "
-                        "nothing may write them through this client" + _explain_protected(matched),
-                        tuple(sorted({root for _, root in matched})))
-    if any(os.path.realpath(path) != path or not _under(path, task_dir)
-           or _same_path(path, task_dir) for path in targets):
-        return refuse("close_publish_link", "a target leaves the task or crosses a link")
-    repos = tuple(sorted({repo for path in targets for repo in enclosing_repos(path)}))
-    if repos:
-        return Decision("deny", "close_publish_repository",
-                        "delegation-first gate: close publish refused: a target is inside "
-                        "a repository", repos)
-    ownership = _judge_task_records(client, targets, capacity_db, now)
-    if ownership is None or not ownership.allowed:
-        return ownership or refuse("task_claim_unavailable", "task ownership is unresolved")
-    task = _task_claim(tasks_root, item)
-    claim = task.get("claim")
-    if (not claim or not claim["active"] or claim["lease_expires_at"] <= now
-            or task.get("revision") != parsed["revision"]):
-        return refuse("close_publish_claim", f"task {item!r} has no live claim at revision "
-                      f"{parsed['revision']}")
-    try:
-        rows = _task_ledger_rows(capacity_db)
-    except (OSError, ValueError, sqlite3.Error) as exc:
-        return refuse("stage_db_unavailable", f"ownership ledger unreadable ({type(exc).__name__})")
-    if not any(row["item_id"] == item and row["stage"] == claim["stage"]
-               and row["owner_id"] == claim["owner"] and row["owner_route"] == client
-               and _live_owned_task_row(row, now) for row in rows):
-        return refuse("close_publish_claim", f"task {item!r} stage {claim['stage']!r} is not "
-                      "live-owned by its claim owner on this route")
-    code = "close_publish" if parsed["subcommand"] == "publish" else "close_publish_inspect"
-    return Decision("allow", code, f"granted nightly close {parsed['date']} for task {item!r}",
-                    extra={"task": item, "date": parsed["date"], "revision": parsed["revision"]})
 
 
 def _judge_task_records(client: str, paths: list[str], capacity_db: str | None,
@@ -3859,12 +3130,7 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
                  capacity_db: str | None, decide: Any,
                  config_path: str | None = None, monotonic: Any = time.monotonic,
                  session_id: Any = None, local_queue_root: str = "") -> Decision:
-    """The write/edit-side judgment for an ``"edit"`` or ``"shell"``
-    classification: protected paths, then routing receipts. Split out of
-    ``judge`` so a Codex shell command that both writes and reads a file
-    whole (``cat a.log > b.log``) can be judged on both counts -- see
-    ``judge``'s own overlay of ``judge_read`` for a whole-file read hiding
-    behind a write-shaped command."""
+    """Check protected paths and routing receipts for writes."""
     targets = None
     if kind == "edit":
         matched = [(path, root) for path in paths for root in protected if _under(path, root)]
@@ -4393,8 +3659,8 @@ def _judge_write(client: str, kind: str, paths: list[str], tool_input: Any, cwd:
 def judge(client: str, tool_name: str, tool_input: Any, cwd: str, *,
           state_root: str, clock: Any = time.time, protected: tuple[str, ...] = (),
           capacity_db: str | None = None,
-          local_queue_root: str = "", worker_executable: str = "",
-          decide: Any = None, allowed_pilot_tasks: frozenset[str] = frozenset(),
+          local_queue_root: str = "",
+          decide: Any = None,
           config_path: str | None = None, session_id: Any = None) -> Decision:
     """Allow or deny one tool call. Fails closed when the gate's own state
     cannot be read. ``protected`` paths refuse the editing tools outright;
@@ -4413,12 +3679,6 @@ def judge(client: str, tool_name: str, tool_input: Any, cwd: str, *,
     elsewhere is refused here and owed to the route the receipt names.
     Without ``decide`` the gate behaves as it did: a missing receipt is a
     deny telling the agent which calls to make.
-
-    ``local_queue_root``/``worker_executable`` are needed only for a
-    ``kind == "read"`` call, or a Codex ``"shell"`` call that also reads a
-    file whole (:func:`judge_read` either way); every other kind ignores
-    them, so a caller that never enables local-first can leave them at their
-    empty-string default.
     """
     if client not in CLIENTS:
         return Decision("deny", "client_invalid", "gate configured with an unknown client")
@@ -4444,16 +3704,6 @@ def judge(client: str, tool_name: str, tool_input: Any, cwd: str, *,
                     "delegation-first gate: the target is the gate's own state or a hook file; "
                     "nothing may write them through this client" + _explain_protected(matched),
                     tuple(sorted({root for _, root in matched})))
-        # Before the isolated-receipt check, which would refuse this envelope.
-        release = _judge_release_install(client, _command_text(tool_input), state_root=state_root,
-                                         protected=protected, capacity_db=capacity_db,
-                                         clock=clock)
-        if release is not None:
-            return release
-        closing = _judge_close_publish(client, _command_text(tool_input), protected=protected,
-                                       capacity_db=capacity_db, clock=clock)
-        if closing is not None:
-            return closing
     kind, paths = classify(client, tool_name, tool_input, cwd)
     if kind == "other":
         return Decision("allow", "not_gated", "tool is not an implementation write", logged=False)
@@ -4466,13 +3716,6 @@ def judge(client: str, tool_name: str, tool_input: Any, cwd: str, *,
             return Decision("deny", "literal_receipt_unresolved",
                             "delegation-first gate: isolated receipt command is not fully literal "
                             "and canonically quoted; no write is authorized")
-    disabled_tasks = quality_disabled_tasks_from_config(config_path) if config_path else None
-    if kind == "read":
-        return judge_read(client, paths, cwd, state_root=state_root,
-                          local_queue_root=local_queue_root,
-                          worker_executable=worker_executable,
-                          protected=protected, clock=clock,
-                          allowed_pilot_tasks=allowed_pilot_tasks, disabled_tasks=disabled_tasks)
     write_decision = _judge_write(client, kind, paths, tool_input, cwd, state_root=state_root,
                                   clock=clock, protected=protected, capacity_db=capacity_db,
                                   decide=decide, config_path=config_path, session_id=session_id,
@@ -4499,38 +3742,6 @@ def judge(client: str, tool_name: str, tool_input: Any, cwd: str, *,
                 return Decision("deny", "shell_targets_unresolved",
                                 "delegation-first gate: dynamic shell write targets cannot be resolved; "
                                 "use explicit commands and paths", write_decision.repos)
-    # classify's own contract (tested, unchanged) picks a command's write
-    # shape over its read shape: shell_writes is checked before
-    # _shell_whole_file_read, so a Codex command that both writes and reads
-    # a file whole (``cat a.log > b.log``, ``cat a.log | tee b.log``) never
-    # reached judge_read at all -- the read gate's entire purpose defeated
-    # for any ordinary command whose text happens to also carry a
-    # write-shaped suffix. Checked independently here, only once the write
-    # side would otherwise allow: a command already blocked for a write
-    # reason gains nothing from also being judged as a read, and judge_read
-    # has the side effect of recording a fresh digest intent, which a call
-    # going nowhere should not trigger.
-    if kind == "shell" and client == "codex" and write_decision.allowed:
-        command = _command_text(tool_input)
-        if literal_records.targets(command) is None and _shell_whole_file_read(command):
-            read_decision = judge_read(
-                client, _shell_read_paths(command, cwd), cwd, state_root=state_root,
-                local_queue_root=local_queue_root, worker_executable=worker_executable,
-                protected=protected, clock=clock, allowed_pilot_tasks=allowed_pilot_tasks,
-                disabled_tasks=disabled_tasks)
-            # A deny always wins over the write-side allow. An allow only
-            # replaces it when there is something worth logging (a
-            # gated-shape outcome): an unlogged fast-path allow (outside any
-            # repository, not gated-shape) has nothing the audit needs, and
-            # returning it here would discard routing_receipt_valid's own
-            # receipt-bearing record for no reason.
-            if not read_decision.allowed:
-                return read_decision
-            if read_decision.logged:
-                if write_decision.code == "own_ceiling_override_attended":
-                    return replace(read_decision, also_log=(*read_decision.also_log, write_decision,
-                                                            *write_decision.also_log))
-                return read_decision
     return write_decision
 
 
@@ -4538,7 +3749,7 @@ def judge_protected_files(client: str, tool_name: str, tool_input: Any, cwd: str
                           protected: tuple[str, ...]) -> Decision:
     """The ``protected_files`` mode: refuse an edit to a protected file, allow the rest.
 
-    No routing, receipts, ownership or read digests. The one command refused is
+    Only protected files and operator approvals are checked. The one command refused is
     the operator's own approval. An allowed edit is still logged, so :func:`overlapping_writes` can
     show work two sessions touched.
     """
@@ -4642,14 +3853,9 @@ def overlapping_writes(state_root: str, *, since_hours: float = 168.0, within_mi
     return sorted(found.values(), key=lambda entry: -entry["last_at"])
 
 
-def hook_output(decision: Decision, updated_input: dict[str, Any] | None = None) -> dict[str, Any]:
+def hook_output(decision: Decision) -> dict[str, Any]:
     """The PreToolUse wire shape both hosts read (``hookSpecificOutput``)."""
     if decision.allowed:
-        if updated_input is not None:
-            return {"hookSpecificOutput": {
-                "hookEventName": "PreToolUse", "permissionDecision": "allow",
-                "updatedInput": updated_input,
-            }}
         return {}
     return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
@@ -4658,8 +3864,7 @@ def hook_output(decision: Decision, updated_input: dict[str, Any] | None = None)
     }}
 
 
-def client_hook_output(client: str, decision: Decision,
-                       updated_input: dict[str, Any] | None = None) -> dict[str, Any]:
+def client_hook_output(client: str, decision: Decision) -> dict[str, Any]:
     """Return the wire response expected by the client that ran this hook."""
     if client == "gemini":
         # agy's Antigravity hook contract is intentionally smaller than the
@@ -4668,69 +3873,9 @@ def client_hook_output(client: str, decision: Decision,
         # response as a deny, so preserve the explicit reason here.
         return ({"decision": "allow"} if decision.allowed else
                 {"decision": "deny", "reason": decision.reason})
-    return hook_output(decision, updated_input)
+    return hook_output(decision)
 
 
-def inline_output_update(client: str, payload: dict[str, Any], decision: Decision, *,
-                         state_root: str, config_path: str) -> dict[str, Any] | None:
-    """Return either host's ``updatedInput`` for one eligible original Bash call.
-
-    This runs after :func:`run_hook`: the write/protected-path gate judges
-    the original command and remains the only authority on allow or deny.
-    The returned mapping changes only the command field.
-    """
-    if client not in CLIENTS or not decision.allowed or payload.get("tool_name") != "Bash":
-        return None
-    tool_input = payload.get("tool_input")
-    if not isinstance(tool_input, dict):
-        return None
-    command = _command_text(tool_input)
-    if not command:
-        return None
-    try:
-        from . import output_router
-
-        cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
-        repo = repo_key(cwd)
-        if repo is None:
-            return None
-        # The settings first: reading a very long command takes seconds.
-        policy = autoroute.load_policy(state_root)
-        if not policy.local_first.inline_output_router:
-            return None
-        repo_policy = policy.for_repo(repo)
-        if (not repo_policy.mechanical_ok or "local" not in repo_policy.allowed_routes
-                or repo_policy.classification not in autoroute.LOCAL_CLASSIFICATIONS
-                or not output_router.is_routable_command(command, cwd=cwd)):
-            return None
-        if "summarize" in quality_disabled_tasks_from_config(config_path):
-            return None
-        updated = dict(tool_input)
-        # Codex's PreToolUse contract requires a string command field, even
-        # if a compatibility payload supplied cmd. Claude retains its key.
-        key = "command" if client == "codex" or "command" in tool_input else "cmd"
-        # The host shell has no agent_bridge on its path: name this checkout's
-        # src explicitly, or the wrapper fails to import and the original
-        # command never runs at all.
-        src_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        updated[key] = (f"/usr/bin/env PYTHONPATH={shlex.quote(src_root)} PYTHONDONTWRITEBYTECODE=1 "
-                        f"{shlex.quote(sys.executable)} -P -m agent_bridge.orchestration.output_router run "
-                        f"--config {shlex.quote(os.path.realpath(config_path))} --caller {client} -- /bin/sh -c "
-                        f"{shlex.quote(command)}")
-        return updated
-    except Exception:
-        # An unreadable policy is not an opportunity to run a wrapper. The
-        # original gate judgment remains untouched.
-        return None
-
-
-#: Fields this function sets itself; a ``Decision.extra`` value under one of
-#: these keys is dropped rather than silently overwriting it. Nothing in
-#: this codebase populates a colliding key today (a read decision's own
-#: ``extra`` keys -- ``waiver_reason``, ``bytes_estimate``, ``job_id``,
-#: ``matched_glob`` -- are all distinct from these), but ``extra`` is a
-#: plain dict a future ``Decision`` construction could populate with
-#: anything, and this ledger is the audit's own source of truth.
 _RESERVED_EVENT_FIELDS = frozenset({
     "at", "client", "tool", "permission", "code", "repos",
     "item_id", "stage", "owner_route",
@@ -4739,10 +3884,6 @@ _RESERVED_EVENT_FIELDS = frozenset({
 
 def record_event(state_root: str, client: str, tool_name: str, decision: Decision,
                  clock: Any = time.time) -> None:
-    """Append one ledger line for ``decision``, then one more for each entry
-    in its ``also_log`` -- every path a single gated-shape read judged, not
-    just the one call site treats as its overall outcome (``judge_read``'s
-    own docstring)."""
     for entry in (decision, *decision.also_log):
         if entry.code == "own_ceiling_override_attended":
             receipt = entry.receipt or {}
@@ -4782,16 +3923,7 @@ def automatic_decider(client: str, state_root: str, capacity_db: str,
     return decide
 
 
-#: Phase 5's own ledger (design section 2.9): separate from ``EVENT_LEDGER``
-#: because these rows are not permission decisions -- there is no
-#: ``permission``/``code`` here, only a measurement -- and mixing the two
-#: shapes into one file would make every existing ``EVENT_LEDGER`` reader
-#: (``audit.py``'s bypass and local_first accounting) responsible for
-#: skipping rows it was never written to expect.
-INLINE_LEDGER = "inline-measurement.jsonl"
-
-#: Failed presence writes, kept out of ``EVENT_LEDGER`` for the same reason
-#: as ``INLINE_LEDGER``: they are not permission decisions. A persistent
+#: Failed presence writes are separate from permission decisions. A persistent
 #: failure here is exactly the stale-presence lock-out this write exists to
 #: prevent, so it has to be visible rather than swallowed.
 PRESENCE_FAILURE_LEDGER = "presence-failures.jsonl"
@@ -4880,90 +4012,11 @@ def _last_presence_failure(path: str, client: str) -> float:
     return 0.0
 
 
-def _response_byte_length(tool_response: Any) -> int:
-    """Bytes of a Bash call's ``stdout``/``stderr`` combined -- both reach the
-    caller's context, so both count toward what "the largest mechanical
-    stream" (design section 2.9) actually put there. Never raises: a
-    response shape this project has not seen (a future host version, a
-    malformed payload) yields 0 rather than crashing a hook that must
-    still print `{}` and exit 0 either way."""
-    if not isinstance(tool_response, dict):
-        return 0
-    total = 0
-    for key in ("stdout", "stderr"):
-        value = tool_response.get(key)
-        if isinstance(value, str):
-            total += len(value.encode("utf-8", "replace"))
-    return total
-
-
-def record_inline_measurement(state_root: str, client: str, tool_name: str, tool_input: Any,
-                              tool_response: Any, clock: Any = time.time) -> None:
-    """Append one :data:`INLINE_LEDGER` line when this call's command looks
-    like a test or build runner (``_TEST_BUILD_RUNNERS``), Phase 5's own
-    measurement: never a decision, and this function has no way to express
-    one -- ``run_post_hook`` calls it after the tool has already run and
-    always answers the host with ``{}`` regardless of what happens here.
-
-    Claude only, matching :data:`POST_MATCHERS`: a Codex call would never
-    reach this (Phase 5 installs no PostToolUse entry for it), but the
-    client check stays explicit here too rather than trusting the
-    installer alone to keep it out.
-    """
-    if client != "claude" or tool_name != "Bash":
-        return
-    command = _command_text(tool_input)
-    matched = _shell_reader_words(command, _TEST_BUILD_RUNNERS)
-    if not matched:
-        return
-    record = {"at": float(clock()), "client": client, "matched_runner": _program_name(matched[0]).lower(),
-              "bytes": _response_byte_length(tool_response)}
-    store.append_ledger(os.path.join(receipt_dir(state_root), INLINE_LEDGER), record)
-
-
-def run_post_hook(client: str, state_root: str, payload: dict[str, Any],
-                  clock: Any = time.time) -> None:
-    """The whole of Phase 5's PostToolUse handling: measure, never decide.
-
-    Never raises. A PostToolUse hook fires after the tool call already
-    succeeded and cannot undo it (docs/verified-cli-behaviour.md); there is
-    nothing for an exception here to protect against, and the only wrong
-    move is to let one reach the host as an unhandled error for a call the
-    host itself already completed. ``main`` always prints ``{}`` after
-    calling this, whether it returns normally or this catches something.
-    """
-    try:
-        tool_name = payload.get("tool_name")
-        if not isinstance(tool_name, str):
-            return
-        record_inline_measurement(state_root, client, tool_name, payload.get("tool_input"),
-                                  payload.get("tool_response"), clock)
-    except Exception:  # noqa: BLE001  measurement only; never surfaces an error
-        pass
-
-
 def state_root_from_config(config_path: str) -> str:
     return gate_paths_from_config(config_path)[0]
 
 
-def gate_paths_from_config(config_path: str) -> tuple[str, str, str, str]:
-    """``(state_root, capacity_db, local_queue_root, worker_executable)`` from
-    the private orchestration configuration. ``local_queue_root`` defaults to
-    ``<state_root>/local-queue`` when the config omits it, matching
-    ``config/orchestration.example.json``, so an existing config written
-    before the local-first read gate existed keeps working.
-    The returned executable is the productive backend calibration actually
-    measures: ``gemma_delegate_executable`` for ``gemma_certified`` and the
-    existing ``worker_executable`` otherwise. Keeping this selection here is
-    load-bearing: calibration pins the Gemma delegate, so comparing that
-    record with the legacy private-worker path would make every post-activation
-    readiness check report ``calibration_worker_changed`` and silently waive
-    the local-first read gate. ``worker_executable`` defaults to the empty
-    string when absent, the same reasoning: a config predating this feature
-    (or a test's minimal one) has no worker to name, and an empty string is exactly what
-    ``localfirst.readiness`` already reads as "no local worker configured"
-    (``worker_not_configured``), never a crash.
-    """
+def gate_paths_from_config(config_path: str) -> tuple[str, str, str]:
     loaded = store.read_json(config_path)
     if not isinstance(loaded, dict) or not isinstance(loaded.get("state_root"), str):
         raise ValueError("orchestration config has no state_root")
@@ -4978,50 +4031,9 @@ def gate_paths_from_config(config_path: str) -> tuple[str, str, str, str]:
                     if loaded.get("local_backend") == "gemma_certified"
                     else "worker_executable")
     worker_executable = loaded.get(worker_field)
-    if worker_executable is None:
-        worker_executable = ""
-    elif not isinstance(worker_executable, str):
+    if worker_executable is not None and not isinstance(worker_executable, str):
         raise ValueError(f"orchestration config {worker_field} must be a string")
-    return loaded["state_root"], loaded["capacity_db"], local_queue_root, worker_executable
-
-
-def quality_disabled_tasks_from_config(config_path: str) -> frozenset[str]:
-    """Hook-side reader: re-read quality state for the configured backend."""
-    from ..localq import quality
-    from ..localq.spool import MECHANICAL_TASKS
-    try:
-        loaded = store.read_json(config_path)
-        if not isinstance(loaded, dict) or not isinstance(loaded.get("state_root"), str):
-            return MECHANICAL_TASKS
-        backend = loaded.get("local_backend", "private_worker")
-        if backend not in {"private_worker", "gemma_certified"}:
-            return MECHANICAL_TASKS
-        return quality.disabled_types(loaded["state_root"], backend)
-    except (OSError, ValueError, TypeError):
-        return MECHANICAL_TASKS
-
-
-def gemma_pilot_tasks_from_config(config_path: str) -> frozenset[str]:
-    """Return only explicitly enabled certified pilot tasks.
-
-    The hook deliberately treats an unreadable or malformed activation as no
-    pilot, rather than compelling a file read into a task the operator has
-    not clearly enabled.  ``orchestration.config.load`` remains the strict
-    configuration boundary used to construct the service.
-    """
-    try:
-        loaded = store.read_json(config_path)
-    except (OSError, ValueError):
-        return frozenset()
-    if not isinstance(loaded, dict):
-        return frozenset()
-    tasks = loaded.get("gemma_pilot_tasks", [])
-    if (loaded.get("local_backend") != "gemma_certified" or not isinstance(tasks, list)
-            or any(not isinstance(task, str) or task not in {"extract", "classify", "log_triage"}
-                   for task in tasks)
-            or len(set(tasks)) != len(tasks)):
-        return frozenset()
-    return frozenset(tasks)
+    return loaded["state_root"], loaded["capacity_db"], local_queue_root
 
 
 def gate_mode_from_config(config_path: str | None) -> str:
@@ -5084,8 +4096,8 @@ def _hook_input(errors: str = "strict") -> str:
 def run_hook(client: str, state_root: str, payload: dict[str, Any], *,
              clock: Any = time.time, capacity_db: str | None = None,
              protected: tuple[str, ...] = (),
-             local_queue_root: str = "", worker_executable: str = "",
-             decide: Any = None, allowed_pilot_tasks: frozenset[str] = frozenset(),
+             local_queue_root: str = "",
+             decide: Any = None,
              config_path: str | None = None, mode: str = "routing") -> Decision:
     tool_name = payload.get("tool_name")
     tool_input = payload.get("tool_input")
@@ -5131,8 +4143,7 @@ def run_hook(client: str, state_root: str, payload: dict[str, Any], *,
         decision = judge(client, tool_name, tool_input, cwd,
                          state_root=state_root, clock=clock, protected=protected,
                          capacity_db=capacity_db, local_queue_root=local_queue_root,
-                         worker_executable=worker_executable, decide=decide,
-                         allowed_pilot_tasks=allowed_pilot_tasks,
+                         decide=decide,
                          config_path=config_path, session_id=payload.get("session_id"))
     if decision.logged:
         try:
@@ -5185,18 +4196,17 @@ def quote_for_host_shell(value: str) -> str:
     return '"' + value.replace('"', "") + '"'
 
 
-def hook_command(root: str, client: str, config_path: str, *, event: str = "PreToolUse") -> str:
+def hook_command(root: str, client: str, config_path: str) -> str:
     launcher = os.path.join(os.path.realpath(root), "bin", HOOK_NAME)
     if os.name == "nt":
         launcher += ".cmd"
     return (f"{quote_for_host_shell(launcher)} --client {client} "
-            f"--config {quote_for_host_shell(os.path.realpath(config_path))} --event {event}")
+            f"--config {quote_for_host_shell(os.path.realpath(config_path))} --event PreToolUse")
 
 
-def hook_entry(root: str, client: str, config_path: str, *, event: str = "PreToolUse") -> dict[str, Any]:
-    matcher = MATCHERS[client] if event == "PreToolUse" else POST_MATCHERS[client]
-    return {"matcher": matcher,
-            "hooks": [{"type": "command", "command": hook_command(root, client, config_path, event=event),
+def hook_entry(root: str, client: str, config_path: str) -> dict[str, Any]:
+    return {"matcher": MATCHERS[client],
+            "hooks": [{"type": "command", "command": hook_command(root, client, config_path),
                        "timeout": 10}]}
 
 
@@ -5206,36 +4216,21 @@ def _is_ours(entry: Any) -> bool:
         for hook in entry.get("hooks", []) or [])
 
 
+def _is_retired_post_hook(hook: Any) -> bool:
+    # Match the old installer's command, even if its checkout has moved.
+    command = hook.get("command") if isinstance(hook, dict) else None
+    return isinstance(command, str) and re.fullmatch(
+        rf"""["']?(?:[A-Za-z]:)?[/\\].*[/\\]{HOOK_NAME}(?:\.cmd)?["']?"""
+        r" --client (?:claude|codex) --config .+ --event PostToolUse", command) is not None
+
+
 def hooks_file_update(path: str, entry: dict[str, Any], previous: dict[str, Any] | None,
-                      *, event: str = "PreToolUse", remove: bool = False,
-                      base: bytes | None = None) -> bytes | None:
-    """The bytes ``path`` (a Claude ``settings.json`` or Codex ``hooks.json``)
-    should hold with our ``event`` entry present (or, with ``remove``,
-    absent). None when nothing changes. Refuses to touch an entry of ours
-    that someone edited, and never touches anyone else's entry.
-
-    ``event`` generalizes this beyond ``PreToolUse``: Phase 5 (design
-    section 2.9) adds a ``PostToolUse`` entry to the same file, tracked
-    entirely independently of the ``PreToolUse`` one under its own key.
-
-    ``base``, when given, is used as this file's current bytes instead of
-    reading ``path`` from disk. ``plan_install`` passes the first call's
-    returned bytes as the second call's ``base`` when one install pass
-    changes both a Pre and a Post entry in the same file, so the second
-    call builds on the first call's in-memory result; without this, the
-    second call would re-read the untouched file from disk and its
-    returned bytes would silently drop the first call's change when both
-    land in the same ``updates`` dict entry. ``None`` (every existing call
-    site) keeps today's read-from-disk behaviour exactly.
-    """
-    if base is not None:
-        loaded = json.loads(base.decode("utf-8")) if base.strip() else {}
-    elif os.path.exists(path):
-        loaded = store.read_json(path)
-    else:
-        loaded = {}
+                      *, remove: bool = False) -> bytes | None:
+    """Update the guard entry and remove any retired command hooks."""
+    loaded = store.read_json(path) if os.path.exists(path) else {}
     if not isinstance(loaded, dict):
         raise ValueError(f"{path} must be a JSON object")
+    event = "PreToolUse"
     raw = loaded
     hooks = raw.get("hooks", {})
     if not isinstance(hooks, dict):
@@ -5247,21 +4242,39 @@ def hooks_file_update(path: str, entry: dict[str, Any], previous: dict[str, Any]
     if len(ours) > 1:
         raise ValueError(f"{path} holds more than one {HOOK_NAME} {event} entry; resolve by hand")
     current = ours[0] if ours else None
-    if remove:
-        if current is None:
-            return None
-        if current != previous and current != entry:
-            raise ValueError(f"{path} {HOOK_NAME} {event} entry was edited; preserve it for review")
+    if current is not None and current != previous and current != entry:
+        raise ValueError(f"{path} {HOOK_NAME} {event} entry was edited; preserve it for review")
+    new_list = ours_list
+    if remove or current != entry:
         new_list = [item for item in ours_list if not _is_ours(item)]
-    else:
-        if current == entry:
-            return None
-        if current is not None and current != previous:
-            raise ValueError(f"{path} {HOOK_NAME} {event} entry was edited; preserve it for review")
-        new_list = [item for item in ours_list if not _is_ours(item)] + [entry]
-    new_hooks = {**hooks, event: new_list}
-    if not new_list:
-        new_hooks.pop(event)
+        if not remove:
+            new_list.append(entry)
+    new_hooks = {**hooks}
+    if new_list != ours_list:
+        if new_list:
+            new_hooks[event] = new_list
+        else:
+            new_hooks.pop(event)
+    post = hooks.get("PostToolUse")
+    if isinstance(post, list):
+        kept = []
+        for item in post:
+            commands = item.get("hooks") if isinstance(item, dict) else None
+            if not isinstance(commands, list):
+                kept.append(item)
+                continue
+            remaining = [hook for hook in commands if not _is_retired_post_hook(hook)]
+            if remaining == commands:
+                kept.append(item)
+            elif remaining:
+                kept.append({**item, "hooks": remaining})
+        if kept != post:
+            if kept:
+                new_hooks["PostToolUse"] = kept
+            else:
+                new_hooks.pop("PostToolUse")
+    if new_hooks == hooks:
+        return None
     updated = {**raw, "hooks": new_hooks}
     if not new_hooks:
         updated.pop("hooks")
@@ -5366,18 +4379,8 @@ def install_paths(home: str) -> dict[str, str]:
 
 
 def plan_install(home: str, root: str, config_path: str, clients: tuple[str, ...],
-                 *, remove: bool = False, include_post: bool = False
+                 *, remove: bool = False
                  ) -> tuple[dict[str, bytes], dict[str, bytes | None], dict[str, Any]]:
-    """``include_post`` additionally installs Phase 5's PostToolUse entry
-    (design section 2.9) for every client in ``clients`` that
-    :data:`POST_MATCHERS` covers (``claude`` only today). It is otherwise
-    left alone -- a plain re-install run without ``include_post`` neither
-    adds nor silently removes an already-opted-in Post entry, since that
-    flag means "install/enable", not "this is the complete desired state".
-    ``remove`` removes whatever is actually recorded for each client,
-    Post entry included, regardless of ``include_post``: uninstalling the
-    gate means taking out everything this tool put there.
-    """
     from ..onboard import _bytes
     paths = install_paths(home)
     originals = {path: _bytes(path) for path in paths.values()}
@@ -5387,7 +4390,6 @@ def plan_install(home: str, root: str, config_path: str, clients: tuple[str, ...
         raise ValueError("unrecognized gate installation receipt; preserve it for review")
     previous = receipt.get("entries", {}) if isinstance(receipt.get("entries"), dict) else {}
     post_previous = receipt.get("post_entries", {}) if isinstance(receipt.get("post_entries"), dict) else {}
-    post_clients = tuple(client for client in clients if include_post and client in POST_MATCHERS)
     updates: dict[str, bytes] = {}
     for client in clients:
         if client not in CLIENTS:
@@ -5400,21 +4402,6 @@ def plan_install(home: str, root: str, config_path: str, clients: tuple[str, ...
             continue
         target = paths["claude_settings"] if client == "claude" else paths["codex_hooks"]
         content = hooks_file_update(target, entry, previous.get(client), remove=remove)
-        touches_post = (remove and client in post_previous) or (not remove and client in post_clients)
-        if touches_post:
-            post_entry = hook_entry(root, client, config_path, event="PostToolUse")
-            # Reassign only when the Post-side call itself found something to
-            # change. A confirmed bug here (adversarial review): unconditionally
-            # overwriting `content` let a real Pre-side change vanish whenever
-            # the Post-side call was itself a no-op (its own current state,
-            # inside `base`, already matched what this run wants) -- `install`
-            # then reported nothing to write while the Pre-side change never
-            # reached disk, and on a `--remove` run the receipt was still
-            # deleted as if the removal had succeeded.
-            post_content = hooks_file_update(target, post_entry, post_previous.get(client),
-                                             event="PostToolUse", remove=remove, base=content)
-            if post_content is not None:
-                content = post_content
         if content is not None:
             updates[target] = content
         if client == "codex":
@@ -5426,19 +4413,8 @@ def plan_install(home: str, root: str, config_path: str, clients: tuple[str, ...
     entries = {client: value for client, value in previous.items() if client not in clients}
     if not remove:
         entries.update({client: hook_entry(root, client, config_path) for client in clients})
-    # post_entries starts from every recorded entry, not just the ones this
-    # run leaves alone: a client this run targets but does not touch Post
-    # for (a plain re-install without include_post) must keep its recorded
-    # Post entry exactly as-is, matching the file on disk, which this run
-    # never changed either.
-    post_entries = dict(post_previous)
-    for client in clients:
-        if not ((remove and client in post_previous) or (not remove and client in post_clients)):
-            continue
-        if remove:
-            post_entries.pop(client, None)
-        else:
-            post_entries[client] = hook_entry(root, client, config_path, event="PostToolUse")
+    # Preserve legacy receipt entries for clients outside this install pass.
+    post_entries = {client: value for client, value in post_previous.items() if client not in clients}
     if entries or post_entries:
         receipt_body: dict[str, Any] = {"version": 1, "entries": entries,
                                         "config": os.path.realpath(config_path)}
@@ -5469,14 +4445,12 @@ def _entries_remaining(receipt_raw: bytes | None, removed: tuple[str, ...]) -> b
 
 
 def install(home: str, root: str, config_path: str, clients: tuple[str, ...], *,
-            apply: bool, remove: bool = False, include_post: bool = False) -> dict[str, Any]:
+            apply: bool, remove: bool = False) -> dict[str, Any]:
     from ..onboard import _commit_updates
     updates, originals, paths = plan_install(home, root, config_path, clients,
-                                             remove=remove, include_post=include_post)
-    post_clients = tuple(client for client in clients if include_post and client in POST_MATCHERS)
+                                             remove=remove)
     report: dict[str, Any] = {"planned_files": sorted(updates), "applied": False,
-                              "remove": remove, "clients": list(clients),
-                              "post_clients": list(post_clients)}
+                              "remove": remove, "clients": list(clients)}
     if apply:
         # claude_settings, codex_hooks and codex_toml are pre-existing files
         # Claude Code/Codex own and already had inherited access (e.g. SYSTEM,
@@ -5517,31 +4491,6 @@ NOT_COVERED = [
     "covers work an assistant sends it, not work it never sends",
     "the brief itself: a PreToolUse payload names a tool and some paths, not the task, so "
     "automatic routing compels the dispatch but the brief's words are the assistant's",
-    "mechanical text already in the assistant's own context: no Read or shell call names a "
-    "file, so the read gate never sees it, the same limit infer_task_type already states "
-    "for the write gate",
-    "inline test and build output the assistant never captures to a file: the largest "
-    "mechanical stream, and nothing here can compel a digest of text that was never read "
-    "from disk",
-    "files under read_gate_min_bytes, and shell reads through a spelling the whole-file-read "
-    "heuristic does not recognise (Codex only; Claude's Read tool is matched by name, not text)",
-    "on Codex the read gate is a text heuristic over the shell command, the same strength "
-    "limit the write gate's own heuristic states; on Claude it is the Read tool, "
-    "deterministic (see read_gate in this report)",
-    "inline output measurement (Phase 5) on Codex: Phase 0 found no codex CLI available to "
-    "confirm whether Codex exposes a PostToolUse hook at all, so nothing is installed there "
-    "and the column stays not countable rather than assumed either way",
-    "inline output measurement (Phase 5) for a test or build runner invoked through a "
-    "general-purpose wrapper (npm, yarn, pnpm, make, cargo, go, mvn, gradle, dotnet): only a "
-    "runner matched by its own program name is counted, the same narrow by-name matching the "
-    "read gate's own whole-file-read heuristic already uses, because a wrapper's name alone "
-    "does not say whether this particular call was a test, a build, or something else entirely",
-    "inline output measurement (Phase 5) if a future Claude Code version's PostToolUse "
-    "tool_response for a Bash call ever uses field names other than stdout/stderr: this was "
-    "not traced to its exact call site in the installed CLI's bundle (docs/"
-    "verified-cli-behaviour.md), only strongly corroborated; _response_byte_length degrades "
-    "to 0 for any field it does not find rather than raising, so the practical failure mode "
-    "is undercounting, never a crash or a wrong block",
 ]
 
 
@@ -5670,21 +4619,16 @@ def report(home: str, state_root: str, *, events: int = 20, clock: Any = time.ti
             except ValueError:
                 recent.append({"error": "unreadable event"})
     installed = {}
-    installed_post = {}
     for client, path in (("claude", paths["claude_settings"]), ("codex", paths["codex_hooks"])):
         present = False
-        post_present = False
         if os.path.exists(path):
             try:
                 loaded = store.read_json(path)
                 hooks = loaded.get("hooks", {})
                 present = any(_is_ours(item) for item in hooks.get("PreToolUse", []))
-                post_present = any(_is_ours(item) for item in hooks.get("PostToolUse", []))
             except (OSError, ValueError, AttributeError):
                 present = False
-                post_present = False
         installed[client] = present
-        installed_post[client] = post_present
     try:
         group = store.read_json(paths["gemini_hooks"]).get(GEMINI_HOOK_GROUP) or {}
         installed["gemini"] = bool(group.get("PreToolUse")) and group.get("enabled") is not False
@@ -5704,22 +4648,6 @@ def report(home: str, state_root: str, *, events: int = 20, clock: Any = time.ti
         "receipts": receipts,
         "recent_events": recent,
         "denials_in_window": sum(1 for event in recent if event.get("permission") == "deny"),
-        # Claude's read gate is its Read tool, matched by name: deterministic,
-        # the same strength its editing tools already have. Codex has no
-        # such tool; its read gate is the whole-file-read shell heuristic
-        # (design section 2.1), the same strength its write heuristic
-        # already is. Static, not read from installation state: it is a
-        # fact about the mechanism, not about whether this host has it
-        # installed (``installed`` above already answers that).
-        "read_gate": {"claude": "deterministic", "codex": "heuristic"},
-        # Phase 5 (design section 2.9), the same static-vs-installed split
-        # as read_gate above: whether this host has the PostToolUse entry
-        # is installed_post, not this. Codex is "not_countable" -- not
-        # "heuristic" -- because Phase 0 could not confirm the event
-        # exists there at all, unlike the read gate's Codex heuristic,
-        # which is a real, if imprecise, mechanism.
-        "inline_measurement": {"claude": "counted", "codex": "not_countable"},
-        "installed_post": installed_post,
         "not_covered": NOT_COVERED,
     }
 
@@ -5737,22 +4665,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="do not create the routing decision; refuse a call that has no "
                              "receipt instead. The pre-automatic behaviour, kept for an "
                              "operator who wants every route claimed explicitly.")
-    parser.add_argument("--event", choices=("PreToolUse", "PostToolUse"), default="PreToolUse",
-                        help="which hook event this invocation answers. PostToolUse (Phase 5, "
-                             "inline output measurement) only measures a matched Bash call's "
-                             "response and never denies; absent, as on every hook installed "
-                             "before Phase 5 existed, this defaults to PreToolUse.")
+    parser.add_argument("--event", choices=("PreToolUse", "PostToolUse"), help=argparse.SUPPRESS)
     ins = sub.add_parser("install", help="register the PreToolUse hook in Claude Code and/or Codex")
     ins.add_argument("--home"); ins.add_argument("--root", required=True); ins.add_argument("--config", required=True)
     ins.add_argument("--clients", default="claude,codex"); ins.add_argument("--apply", action="store_true")
     ins.add_argument("--remove", action="store_true")
-    ins.add_argument("--include-post", action="store_true",
-                     help="also register Phase 5's PostToolUse inline-measurement entry for "
-                          "every listed client that supports it (claude only; see "
-                          "POST_MATCHERS). Off by default, matching this feature's own "
-                          "off-by-default design; a plain re-install without this flag leaves "
-                          "an already-registered Post entry exactly as it is rather than "
-                          "removing it.")
     rep = sub.add_parser("report", help="receipts, recent gate events, installation and trust state")
     rep.add_argument("--home"); rep.add_argument("--config"); rep.add_argument("--state-root")
     rep.add_argument("--events", type=int, default=20)
@@ -5772,19 +4689,11 @@ def main(argv: list[str] | None = None) -> int:
         if exc.code in (0, None) or any(word in ("install", "report", "audit", "overlaps", "-h", "--help") for word in words):
             raise
         # Hook mode with unusable arguments: the host must still read a
-        # decision -- but argparse itself failed, so there is no parsed
-        # args.event to consult. Each option is read from the words
-        # themselves (never a substring search over the joined words, which
-        # a --config path could spuriously contain). PostToolUse never denies
-        # (an adversarial review found this branch printing a
-        # PreToolUse-shaped deny regardless of --event, which this fixes).
+        # decision even when argparse fails.
         given = {}
         for word, following in zip(words, [*words[1:], ""]):
             name, equals, value = word.partition("=")
             given[name] = value if equals else following
-        if given.get("--event") == "PostToolUse":
-            sys.stdout.write(json.dumps({}) + "\n")
-            return 0
         decision = Decision(
             "deny", "gate_error", "delegation-first gate: the hook was started with arguments it "
             "cannot use; nothing is implemented until the installation is repaired")
@@ -5792,14 +4701,17 @@ def main(argv: list[str] | None = None) -> int:
         if (config or not given.get("--state-root")) and gate_mode_from_config(config) == "protected_files":
             decision = unjudged_decision(_hook_input(errors="replace"), _paths_without_config(
                 os.path.expanduser("~"), config), "gate_error")
-        sys.stdout.write(json.dumps(client_hook_output(given.get("--client", "unknown"), decision, None),
+        sys.stdout.write(json.dumps(client_hook_output(given.get("--client", "unknown"), decision),
                                     sort_keys=True) + "\n")
+        return 0
+    # Existing installations can still invoke the retired hook.
+    if args.event == "PostToolUse":
         return 0
     home = os.path.expanduser("~")
     if args.command == "install":
         clients = tuple(part.strip() for part in args.clients.split(",") if part.strip())
         result = install(args.home or home, args.root, args.config, clients,
-                         apply=args.apply, remove=args.remove, include_post=args.include_post)
+                         apply=args.apply, remove=args.remove)
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
     if args.command == "report":
@@ -5823,33 +4735,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(overlapping_writes(state_root, since_hours=args.since_hours,
                                             within_minutes=args.within_minutes), indent=2))
         return 0
-    if args.event == "PostToolUse":
-        # Phase 5 (design section 2.9): measurement only, never a decision.
-        # A wholly separate branch from Pre's hook mode below rather than a
-        # shared path with an early return, because none of Pre's setup
-        # (capacity_db, protected_paths, the automatic decider) is a Post
-        # concern, and Pre's own except clause below builds a
-        # PreToolUse-shaped deny that would be meaningless here. Always
-        # prints {} and exits 0: a PostToolUse hook fires after the tool
-        # call already succeeded and cannot undo it, so there is nothing
-        # an error here should ever turn into for the host to act on.
-        try:
-            if not args.client:
-                raise ValueError("--client is required in hook mode")
-            state_root = args.state_root or state_root_from_config(args.config or "")
-            payload = json.loads(_hook_input() or "{}")
-            if isinstance(payload, dict):
-                run_post_hook(args.client, state_root, payload)
-        except Exception:  # noqa: BLE001  measurement only; never surfaces an error
-            pass
-        sys.stdout.write(json.dumps({}) + "\n")
-        return 0
     # Hook mode: judge the call described on stdin. Always exit 0; the
     # decision travels in the JSON so the host applies it, and a deny is
     # a deny whatever went wrong on the way to it.
     state_root = None
-    updated_input = None
-    allowed_pilot_tasks = frozenset()
     out = _SingleDecision()
     payload = {}
     raw = ""
@@ -5877,11 +4766,8 @@ def main(argv: list[str] | None = None) -> int:
             state_root = args.state_root
             capacity_db = os.path.join(args.state_root, "capacity.sqlite3")
             local_queue_root = os.path.join(args.state_root, "local-queue")
-            worker_executable = ""
         else:
-            state_root, capacity_db, local_queue_root, worker_executable = \
-                gate_paths_from_config(args.config or "")
-            allowed_pilot_tasks = gemma_pilot_tasks_from_config(args.config or "")
+            state_root, capacity_db, local_queue_root = gate_paths_from_config(args.config or "")
         protected = protected_paths(state_root, args.config, home, capacity_db,
                                     local_queue_root)
         payload = json.loads((raw if mode == "protected_files" else _hook_input()) or "{}")
@@ -5895,14 +4781,10 @@ def main(argv: list[str] | None = None) -> int:
             observe_presence_best_effort(args.client, state_root, capacity_db)
         decision = run_hook(args.client, state_root, payload, capacity_db=capacity_db,
                             protected=protected, local_queue_root=local_queue_root,
-                            worker_executable=worker_executable,
-                            allowed_pilot_tasks=allowed_pilot_tasks,
                             config_path=args.config, mode=mode,
                             decide=None if args.no_automatic_routing else
                             automatic_decider(args.client, state_root, capacity_db,
                                               local_queue_root))
-        updated_input = inline_output_update(args.client, payload, decision,
-                                             state_root=state_root, config_path=args.config or "")
     except Exception as exc:  # noqa: BLE001  fail closed, name only the class
         decision = Decision("deny", "gate_error",
                             f"delegation-first gate: could not judge this call ({type(exc).__name__}); "
@@ -5914,7 +4796,7 @@ def main(argv: list[str] | None = None) -> int:
                 record_event(state_root, args.client or "unknown", "unknown", decision)
             except Exception:  # noqa: BLE001  the deny stands whether or not it could be logged
                 pass
-    if out.emit(json.dumps(client_hook_output(args.client or "unknown", decision, updated_input),
+    if out.emit(json.dumps(client_hook_output(args.client or "unknown", decision),
                      sort_keys=True) + "\n"):
         watchdog.cancel()
         # Let the cancelled timer thread finish before the interpreter shuts

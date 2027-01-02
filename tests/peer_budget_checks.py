@@ -41,24 +41,13 @@ def test_tool_exposure() -> None:
                 schema = advertised[f"{peer}_{verb}"]
                 required = (["conversation_id"] if verb == "continue" else []) + [
                     "prompt", "source_classification"]
-                check(f"{peer}_{verb}: handoff fields are optional and required fields unchanged",
-                      schema["required"] == required and schema["additionalProperties"] is False
-                      and all(schema["properties"].get(field, {}).get("type") == "string"
-                              for field in ("preparation_dir", "clearance_sha256")))
-                for field, companion in (("preparation_dir", "clearance_sha256"),
-                                         ("clearance_sha256", "preparation_dir")):
-                    description = schema["properties"].get(field, {}).get("description", "")
-                    check(f"{peer}_{verb}: {field} describes the pair and label exclusion",
-                          "together" in description and companion in description
-                          and "cannot be used with label" in description)
+                check(f"{peer}_{verb}: required fields and closed schema",
+                      schema["required"] == required and schema["additionalProperties"] is False)
                 args = {"prompt": "Synthetic question", "source_classification": "synthetic"}
                 if verb == "continue":
                     args["conversation_id"] = "synthetic-conversation"
                 check(f"{peer}_{verb}: advertised schema still accepts legacy labels",
                       not schema_validate.validate({**args, "label": "Synthetic label"}, schema))
-                check(f"{peer}_{verb}: advertised schema accepts the handoff pair",
-                      not schema_validate.validate({**args, "preparation_dir": sb.root,
-                                                    "clearance_sha256": "0" * 64}, schema))
         out = sb.mcp("codex", [{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                 "params": {"name": "codex_start", "arguments": {}}}])
         wrong_mode = out[0]["result"]

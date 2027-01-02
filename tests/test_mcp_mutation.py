@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-import operator_isolation  # noqa: E402,F401
 
 from agent_bridge.capacity_router import StageRouter
 from agent_bridge.localq.intake import AutomaticIntake, IntakePolicy
@@ -92,18 +91,6 @@ class MCPMutationTests(unittest.TestCase):
             "priority": "interactive", "classification": "synthetic",
             "checkpoint_id": "checkpoint-1", "idempotency_key": "request-1"})
         self.assertEqual(result, {"ok": False, "error": "checkpoint_idempotency_conflict"})
-
-    def test_digest_file_rejects_symlink_before_policy_lookup(self):
-        target = self.root / "invented.log"
-        target.write_text("Invented ledger line\n", encoding="utf-8")
-        link = self.root / "linked.log"
-        try:
-            link.symlink_to(target)
-        except (OSError, NotImplementedError):
-            self.skipTest("symlinks are unavailable")
-        result = self.tools(state_root=str(self.root / "state"))["work_digest_file"]["handler"](
-            {"path": str(link), "task_type": "summarize"})
-        self.assertEqual(result, {"ok": False, "error": "digest_path_refused:symlink"})
 
     def test_certified_file_accepts_exact_input_cap(self):
         repo = self.root / "invented-repo"

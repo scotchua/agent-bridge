@@ -53,6 +53,7 @@ def _intake_refusals(db: sqlite3.Connection, start: float, now: float) -> list[d
 
 
 def _inline_output_counts(state_root: Path, start: float, now: float) -> tuple[list[dict[str, Any]], int]:
+    """Count records written by earlier installations."""
     counts: Counter = Counter()
     undated = 0
     path = state_root / "routing" / "inline-output-routing.jsonl"
@@ -298,9 +299,10 @@ def main(argv: list[str] | None = None) -> int:
         print("Cloud-done chores (explicit waivers, by recording time):")
         for row in split["chore_waivers"]:
             print("{caller}\t{task_type}\t{reason}\t{count}".format(**row))
-        print("Inline output waivers (output returned; cloud completion not observed):")
-        for row in split["inline_output_waivers"]:
-            print("{caller}\t{waiver_reason}\t{count}".format(**row))
+        if split["inline_output_waivers"]:
+            print("Inline output waivers (output returned; cloud completion not observed):")
+            for row in split["inline_output_waivers"]:
+                print("{caller}\t{waiver_reason}\t{count}".format(**row))
         print("Unaccounted chores (pending or skipped; no local job or waiver):")
         for row in split["unaccounted_chores"]:
             print("{caller}\t{task_type}\t{status}\t{count}".format(**row))
@@ -326,11 +328,12 @@ def main(argv: list[str] | None = None) -> int:
         print("Checkpoints by caller and status:")
         for row in result["checkpoints"]:
             print("{caller}\t{status}\t{count}".format(**row))
-        print("Inline output routing by caller and waiver reason:")
-        for row in result["inline_output_routing"]:
-            outcome = "routed" if row["routed"] else "waived"
-            reason = row["waiver_reason"] or "-"
-            print(f"{row['caller']}\t{outcome}\t{reason}\t{row['count']}")
+        if result["inline_output_routing"]:
+            print("Inline output routing by caller and waiver reason:")
+            for row in result["inline_output_routing"]:
+                outcome = "routed" if row["routed"] else "waived"
+                reason = row["waiver_reason"] or "-"
+                print(f"{row['caller']}\t{outcome}\t{reason}\t{row['count']}")
         if result["inline_output_undated_records"]:
             print(f"Undated inline output records excluded from window: {result['inline_output_undated_records']}")
         split = result["work_split"]
