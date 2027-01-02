@@ -159,7 +159,7 @@ def write_agent_definition(peer_workspace: str, agent_name: str) -> str:
     return path
 
 
-#: Review GP2-C1 (new approach, approved by Scott 2026-12-18): agy keeps
+#: Review GP2-C1 (new approach, approved by the owner 2026-12-18): agy keeps
 #: manage_task declared even under ``tools: [finish]``, so a workspace
 #: PreToolUse hook denies every tool except finish before it runs. Measured on
 #: agy 1.6.0: a forced manage_task call came back as TOOL_ERROR "tool call

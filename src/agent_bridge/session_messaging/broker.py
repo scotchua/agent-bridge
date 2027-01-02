@@ -333,7 +333,7 @@ class Asked:
 
 
 def bind_permissions_plan(path, socket_group=None):
-    # S1R-1 (Scott, 2026-12-19, narrowed scope): S1 runs the broker as the
+    # S1R-1 (owner, 2026-12-19, narrowed scope): S1 runs the broker as the
     # same account as the sessions it serves (macOS). A separate service
     # account needs a privileged identity helper to read another account's
     # process data, so that mode is refused rather than half-working.

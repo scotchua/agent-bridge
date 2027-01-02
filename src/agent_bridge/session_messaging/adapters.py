@@ -71,7 +71,7 @@ class CodexAdapter:
 CLAUDE_ENV = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'en_US.UTF-8', 'SHELL': '/bin/sh'}
 
 
-# Spec r11 R11-1 (Scott 2026-12-17): Claude wakes run on the real Claude
+# Spec r11 R11-1 (owner 2026-12-17): Claude wakes run on the real Claude
 # configuration and login. No CLAUDE_CONFIG_DIR override, no copied or second
 # login. Files the wake profile must deny reading; the build adds any other
 # file it measures as holding login state.

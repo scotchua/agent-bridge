@@ -1842,7 +1842,7 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
         attention.append("Gemma model changed. Local work continues, but client-derived jobs wait until the Gemma check passes.")
         _log_local_model_change(home, baseline, current)
     # Ollama itself never holds local work: neither a runtime update nor the
-    # runtime being down (Scott, 2026-12-13). A job sent while Ollama is down
+    # runtime being down (owner, 2026-12-13). A job sent while Ollama is down
     # fails at the worker with its own error instead of waiting here.
     ollama = current.get("ollama", {})
     updates = []
