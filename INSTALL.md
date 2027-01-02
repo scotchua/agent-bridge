@@ -328,9 +328,15 @@ service:
 
 The bridge goes by the label, with one addition: text labelled as client data is
 also refused when it holds an ID, account or phone number or an email address.
-Text labelled secret or credential stays refused whatever you choose. The local worker has its own conditions for
-client-derived text; see
-[Orchestration and local-worker MCP](docs/orchestration-mcp.md#client-derived-text-and-the-local-lane).
+Text labelled secret or credential stays refused whatever you choose.
+
+The direct Ollama worker has a separate choice. The questionnaire asks whether
+it may receive private material, including your clients’ information. Yes sets
+both `local_ollama.allow_internal` and `local_ollama.allow_client_data`. Older
+answers without `allow_client_data` keep client work off. For client work, turn
+Cloud off in Ollama’s settings and restart Ollama, or start a server without the
+app with `OLLAMA_NO_CLOUD=1`. The text and draft stay visible to the AI chat
+that sent them. [Direct Ollama worker](docs/orchestration-mcp.md#direct-ollama-worker)
 
 ## 4c. Decide how hard each side should think
 

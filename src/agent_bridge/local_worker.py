@@ -37,9 +37,16 @@ METADATA_TIMEOUT_SECONDS = 30.0
 GENERATE_TIMEOUT_SECONDS = 600.0
 STOP_CHECK_SECONDS = 0.25  # how soon a cancelled request is noticed
 TASKS = ("summary", "extract", "classify", "checklist", "log_triage")
-CLASSIFICATIONS = ("synthetic", "public", "internal")
+CALLERS = ("codex", "claude", "gemini")
+PROHIBITED_RISK_FLAGS = {
+    "confidential", "exact_sensitive_identifiers", "external_side_effects",
+    "licensed_review", "professional_judgment",
+}
+KNOWN_RISK_FLAGS = PROHIBITED_RISK_FLAGS | {"client_derived"}
 LOCAL_FORMATS = ("gguf", "safetensors")  # how Ollama stores a model on this computer
 THINKING_LEVELS = ("low", "medium", "high")
+CLOUD_OFF_ADVICE = ("The worker could not confirm that Ollama's cloud models are off. Open Ollama's settings, "
+                    "turn Cloud off, restart Ollama and try again.")
 
 
 class EndpointError(ValueError):
@@ -103,8 +110,24 @@ def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
             "required": required, "properties": properties}
 
 
-def build_tools(allow_internal: bool) -> dict[str, dict[str, Any]]:
-    admitted = list(CLASSIFICATIONS if allow_internal else CLASSIFICATIONS[:2])
+def _model_with_tag(name: str) -> str:
+    return name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
+
+
+def admitted_classifications(allow_internal: bool, allow_client_data: bool) -> list[str]:
+    admitted = ["synthetic", "public"]
+    if allow_internal:
+        admitted.extend(("internal", "internal_nonclient"))
+    if allow_client_data:
+        admitted.append("client_derived")
+    return admitted
+
+
+def build_tools(allow_internal: bool, allow_client_data: bool = False) -> dict[str, dict[str, Any]]:
+    admitted = admitted_classifications(allow_internal, allow_client_data)
+    client_policy = ("Label anything with client information client_derived. Ollama's Cloud setting must be off."
+                     if allow_client_data else
+                     "This worker refuses client work.")
     return {
         "local_worker_info": {
             "description": (
@@ -116,9 +139,9 @@ def build_tools(allow_internal: bool) -> dict[str, dict[str, Any]]:
         "local_worker_process": {
             "description": (
                 "Run a bounded inline text task on the configured local Ollama model. "
-                "Input and returned draft are visible to this cloud conversation, so "
-                "this is compute offload, not a privacy firewall. Do not send client "
-                "data, secrets, files, or credentials. It cannot read files, execute "
+                "This saves work in the cloud. It does not hide the text or the draft from the AI chat "
+                "that sent them. " + client_policy + " "
+                "Secret and credential labels are refused. It cannot read files, execute "
                 "commands, use remote endpoints, download models, or fall back to cloud. "
                 "It only connects to its configured loopback endpoint and cannot verify "
                 "downstream relay or network behavior. Drafts are capped at 8,000 characters; "
@@ -128,9 +151,11 @@ def build_tools(allow_internal: bool) -> dict[str, dict[str, Any]]:
                 "text": {"type": "string", "description": "Inline source text, at most 24,000 UTF-8 bytes."},
                 "instructions": {"type": "string", "description": "Settled mechanical instructions for the task."},
                 "source_classification": {"type": "string", "enum": admitted,
-                                          "description": "Synthetic or public; internal non-client only with --allow-internal. Client-derived material is refused."},
+                                          "description": "Admitted labels are " + ", ".join(admitted) + "."},
                 "purpose": {"type": "string", "enum": ["work", "test"]},
-                "caller": {"type": "string", "enum": ["codex", "claude"]},
+                "caller": {"type": "string", "enum": list(CALLERS)},
+                "risk_flags": {"type": "array", "items": {"type": "string"},
+                               "description": "Optional risk warnings. Prohibited risks cause refusal."},
                 "thinking": {"type": "string", "enum": list(THINKING_LEVELS),
                              "description": "Optional. How much the model reasons first: slower, often more "
                                             "accurate. Refused if the model has no such level."},
@@ -140,7 +165,7 @@ def build_tools(allow_internal: bool) -> dict[str, dict[str, Any]]:
 
 
 class LocalWorkerServer:
-    def __init__(self, endpoint: str, model: str, *, allow_internal: bool = False,
+    def __init__(self, endpoint: str, model: str, *, allow_internal: bool = False, allow_client_data: bool = False,
                  timeout_seconds: float = GENERATE_TIMEOUT_SECONDS):
         self.endpoint = validate_endpoint(endpoint)
         if not isinstance(model, str) or not model.strip():
@@ -153,9 +178,9 @@ class LocalWorkerServer:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@/+\-]*", model):
             raise ValueError("model name must be an ASCII Ollama identifier")
         self.model = model.strip()
-        self.allow_internal = allow_internal
+        self.classifications = admitted_classifications(allow_internal, allow_client_data)
         self.timeout_seconds = timeout_seconds
-        self.tools = build_tools(allow_internal)
+        self.tools = build_tools(allow_internal, allow_client_data)
         self._can_think = False  # set from the model's own metadata
         self._levels: list[str] = []  # the thinking levels it lists, likewise
         self._lock = threading.Lock()
@@ -176,24 +201,31 @@ class LocalWorkerServer:
 
     def _post_json(self, path: str, payload: dict[str, Any],
                    timeout: float = METADATA_TIMEOUT_SECONDS) -> dict[str, Any]:
+        return self._request_json("POST", path, timeout, payload)
+
+    def _request_json(self, method: str, path: str, timeout: float,
+                      payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """Make one bounded request. It follows no redirect and uses no proxy."""
-        body = json.dumps(payload).encode("utf-8")
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if body is not None else {}
         target = urlsplit(self.endpoint)
         connection = HTTPConnection(target.hostname or "", target.port, timeout=timeout)
         try:
             connection.connect()
             if self._stopped:
                 raise ConnectionAbortedError("cancelled")
-            connection.request("POST", path, body, {"Content-Type": "application/json"})
+            connection.request(method, path, body, headers)
             self._wait_for_answer(connection.sock, timeout)
             response = connection.getresponse()
             if response.status != 200:
                 raise _Status(response.status)
             raw = response.read(1_048_577)
+            if len(raw) > 1_048_576:
+                raise ValueError("local response exceeded 1 MiB")
+            if response.length not in (None, 0):
+                raise ValueError("local response was incomplete")
         finally:
             connection.close()  # Ollama stops working when its caller hangs up
-        if len(raw) > 1_048_576:
-            raise ValueError("local response exceeded 1 MiB")
         result = json.loads(raw.decode("utf-8"))
         if not isinstance(result, dict):
             raise ValueError("local response was not an object")
@@ -247,7 +279,7 @@ class LocalWorkerServer:
         self._can_think = isinstance(capabilities, list) and "thinking" in capabilities
         thinking = shown.get("thinking")
         values = thinking.get("values") if isinstance(thinking, dict) else None
-        self._levels = [value for value in values if isinstance(value, str)] if isinstance(values, list) else []
+        self._levels = [level for level in THINKING_LEVELS if level in values] if isinstance(values, list) else []
         details = shown.get("details")
         if not isinstance(details, dict) or str(details.get("format", "")).lower() not in LOCAL_FORMATS:
             return False, "model metadata lacks evidence of a local model (GGUF or safetensors)"
@@ -255,20 +287,47 @@ class LocalWorkerServer:
             return False, "model metadata indicates cloud/remote execution or exceeds inspection depth"
         return True, "local model metadata checked; this is not proof of execution behavior"
 
+    def _cloud_preflight(self) -> str | None:
+        """Require a fresh answer that Ollama's cloud features are off."""
+        timeout = min(METADATA_TIMEOUT_SECONDS, self.timeout_seconds)
+        try:
+            status = self._request_json("GET", "/api/status", timeout)
+        except _Status as exc:
+            return "Update Ollama first. " + CLOUD_OFF_ADVICE if exc.code == 404 else CLOUD_OFF_ADVICE
+        except _REQUEST_ERRORS:
+            return CLOUD_OFF_ADVICE
+        cloud = status.get("cloud")
+        if not isinstance(cloud, dict) or "disabled" not in cloud:
+            return "Update Ollama first. " + CLOUD_OFF_ADVICE
+        return None if cloud["disabled"] is True else CLOUD_OFF_ADVICE
+
     def _process(self, args: Any) -> dict[str, Any]:
         required = {"task", "text", "instructions", "source_classification", "purpose", "caller"}
-        if not isinstance(args, dict) or not required <= set(args) <= required | {"thinking"}:
+        if not isinstance(args, dict) or not required <= set(args) <= required | {"thinking", "risk_flags"}:
             return self._failure("input_invalid", "provide exactly task, text, instructions, source_classification, "
-                                                  "purpose, and caller; thinking is optional")
+                                                  "purpose, and caller. Thinking and risk_flags are optional.")
         task, text, instructions = args["task"], args["text"], args["instructions"]
         classification, purpose, caller = (args["source_classification"], args["purpose"], args["caller"])
-        if task not in TASKS or purpose not in ("work", "test") or caller not in ("codex", "claude"):
+        if task not in TASKS or purpose not in ("work", "test") or caller not in CALLERS:
             return self._failure("input_invalid", "task, purpose, or caller is invalid")
         level = args.get("thinking")
         if "thinking" in args and level not in THINKING_LEVELS:
             return self._failure("input_invalid", "thinking must be low, medium, or high")
-        if classification not in CLASSIFICATIONS or (classification == "internal" and not self.allow_internal):
-            return self._failure("classification_refused", "only synthetic and public are admitted; internal requires --allow-internal")
+        if classification not in self.classifications:
+            return self._failure("classification_refused", "This worker admits " + ", ".join(self.classifications) + ".")
+        if classification == "internal_nonclient":
+            classification = "internal"
+        client_work = classification == "client_derived"
+        # Once client work is allowed, check every request: a label can be wrong.
+        guarded = "client_derived" in self.classifications
+        risk_flags = args.get("risk_flags", [])
+        if not isinstance(risk_flags, list) or any(
+                not isinstance(flag, str) or flag not in KNOWN_RISK_FLAGS for flag in risk_flags):
+            return self._failure("risk_flags_invalid", "Risk flags must be a list of recognized warnings.")
+        if PROHIBITED_RISK_FLAGS.intersection(risk_flags):
+            return self._failure("prohibited_risk_flags", "This worker refuses tasks with prohibited risks.")
+        if "client_derived" in risk_flags and not client_work:
+            return self._failure("risk_flags_invalid", "The client_derived warning requires the client_derived label.")
         if not isinstance(text, str) or not isinstance(instructions, str):
             return self._failure("input_invalid", "text and instructions must be strings")
         try:
@@ -294,17 +353,28 @@ class LocalWorkerServer:
             # returned, so asking for less of it only saves time.
             request["think"] = False
         try:
-            try:
-                result = self._post_json("/api/generate", request, self.timeout_seconds)
-            except _Status as exc:
-                if exc.code != 400 or request.get("think") is not False:
-                    raise
-                # Some models cannot turn their reasoning off.
-                del request["think"]
-                result = self._post_json("/api/generate", request, self.timeout_seconds)
+            while True:
+                if guarded and (detail := self._cloud_preflight()) is not None:
+                    return self._failure("cloud_not_off", detail)
+                try:
+                    result = self._post_json("/api/generate", request, self.timeout_seconds)
+                except _Status as exc:
+                    if exc.code != 400 or request.get("think") is not False:
+                        raise
+                    # Some models cannot turn their reasoning off. Check cloud again before retrying.
+                    del request["think"]
+                else:
+                    break
         except _REQUEST_ERRORS as exc:
             return self._failure("local_model_unavailable", _explain(
                 exc, self.timeout_seconds, "try again, or send less text"))
+        actual_model = result.get("model")
+        if guarded:
+            if (not isinstance(actual_model, str) or self._has_cloud_marker(result) or
+                    _model_with_tag(actual_model) != _model_with_tag(self.model)):
+                return self._failure("local_model_error", "Ollama's answer did not come from the configured local model.")
+        elif not isinstance(actual_model, str) or len(actual_model) > MAX_MODEL_BYTES:
+            actual_model = "unknown"
         output = result.get("response") if isinstance(result, dict) else None
         if not isinstance(output, str):
             return self._failure("local_model_error", "Ollama response did not contain text")
@@ -318,9 +388,6 @@ class LocalWorkerServer:
             if not isinstance(thinking, str) or not thinking.strip():
                 return self._failure("thinking_ignored", "the model answered without thinking, so the level had no "
                                                          "effect; update Ollama, or leave thinking out")
-        actual_model = result.get("model")
-        if not isinstance(actual_model, str) or len(actual_model) > MAX_MODEL_BYTES:
-            actual_model = "unknown"
         output_char_count = len(output)
         output_truncated = output_char_count > MAX_OUTPUT_CHARS
         if output_truncated:
@@ -479,9 +546,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--endpoint", default="http://127.0.0.1:11434")
     parser.add_argument("--model", required=True)
     parser.add_argument("--allow-internal", action="store_true")
+    parser.add_argument("--allow-client-data", action="store_true")
     args = parser.parse_args(argv)
     try:
-        server = LocalWorkerServer(args.endpoint, args.model, allow_internal=args.allow_internal)
+        server = LocalWorkerServer(args.endpoint, args.model, allow_internal=args.allow_internal,
+                                   allow_client_data=args.allow_client_data)
     except (EndpointError, ValueError) as exc:
         parser.error(str(exc))
     for stream in (sys.stdin, sys.stdout):

@@ -229,6 +229,53 @@ class OnboardingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "loopback"):
             onboard.validate_answers(data)
 
+    def test_questionnaire_asks_once_about_private_local_material(self):
+        for response in ("yes", "no"):
+            with self.subTest(response=response):
+                replies = mock.Mock(side_effect=["both", "baseline", "yes", "yes", "no", "n", "yes",
+                                                 "http://localhost:11434", "chosen", response])
+                with mock.patch.object(onboard, "delegation_platform_blocker", return_value="unavailable"):
+                    choices = onboard.questionnaire(replies)
+                questions = [call.args[0] for call in replies.call_args_list]
+                self.assertEqual([question for question in questions if "material" in question], [
+                    "May this local worker receive private material, including your clients' information? [yes/no]: "])
+                allowed = response == "yes"
+                self.assertIs(choices["local_ollama"]["allow_internal"], allowed)
+                self.assertIs(choices["local_ollama"]["allow_client_data"], allowed)
+                argv = onboard.plan(choices, str(ROOT))["local_worker"]
+                self.assertEqual("--allow-internal" in argv, allowed)
+                self.assertEqual("--allow-client-data" in argv, allowed)
+                instructions = onboard._shared_instructions(choices)
+                self.assertIn("local_worker_process", instructions)
+                self.assertIn("visible to the AI chat", instructions)
+                self.assertNotIn("Use local_worker_process for", instructions)
+                self.assertEqual("through the bridge, except client_derived text through local_worker_process."
+                                 in instructions, allowed)
+                self.assertEqual("Label anything with client information client_derived." in instructions, allowed)
+                self.assertEqual("The direct worker refuses client work." in instructions, not allowed)
+                self.assertEqual("The direct worker admits synthetic, public, internal, internal_nonclient, client_derived."
+                                 in instructions, allowed)
+
+    def test_old_local_answers_keep_internal_access_and_default_client_access_off(self):
+        old = {"enabled": True, "endpoint": "http://127.0.0.1:11434", "model": "chosen", "allow_internal": True}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "answers.json")
+            store.atomic_write_json(path, answers(local_ollama=old))
+            loaded = onboard.load_answers(path)
+        self.assertEqual(loaded["local_ollama"], old)  # Preserve the staged answer hash.
+        self.assertEqual(onboard._local_command(loaded["local_ollama"], str(ROOT))["args"][-1], "--allow-internal")
+        self.assertIn("The direct worker refuses client work.", onboard._shared_instructions(loaded))
+
+    def test_local_answers_require_a_boolean_opt_in_for_client_access(self):
+        local = {"enabled": True, "endpoint": "http://127.0.0.1:11434", "model": "chosen", "allow_internal": False}
+        for invalid in (None, "true", 1, []):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "allow_client_data"):
+                onboard.validate_answers(answers(local_ollama={**local, "allow_client_data": invalid}))
+        loaded = onboard.validate_answers(answers(local_ollama={**local, "allow_client_data": True}))
+        argv = onboard._local_command(loaded["local_ollama"], str(ROOT))["args"]
+        self.assertIn("--allow-client-data", argv)
+        self.assertNotIn("--allow-internal", argv)
+
 
 class HardeningTests(unittest.TestCase):
     def test_unknown_or_bad_privacy_is_not_guessed(self):
@@ -491,12 +538,15 @@ class LauncherTests(unittest.TestCase):
                 names = {t["name"] for m in messages if m.get("id") == 2 for t in m["result"]["tools"]}
                 self.assertEqual(names, {peer + "_" + verb for verb in ("start", "continue", "poll", "cancel", "read", "close")})
             proc = subprocess.run([sys.executable, str(ROOT / "setup_bridge.py"), "serve-local",
-                                   "--endpoint", "http://127.0.0.1:11434", "--model", "synthetic-fixture"],
+                                   "--endpoint", "http://127.0.0.1:11434", "--model", "synthetic-fixture",
+                                   "--allow-client-data"],
                                   input=requests, capture_output=True, text=True, encoding="utf-8", cwd=tmp, env=env, timeout=15)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             messages = [json.loads(line) for line in proc.stdout.splitlines()]
-            names = {t["name"] for m in messages if m.get("id") == 2 for t in m["result"]["tools"]}
-            self.assertEqual(names, {"local_worker_info", "local_worker_process"})
+            tools = {t["name"]: t for m in messages if m.get("id") == 2 for t in m["result"]["tools"]}
+            self.assertEqual(set(tools), {"local_worker_info", "local_worker_process"})
+            labels = tools["local_worker_process"]["inputSchema"]["properties"]["source_classification"]["enum"]
+            self.assertEqual(labels, ["synthetic", "public", "client_derived"])
 
 
 class GeminiAnswerTests(unittest.TestCase):
