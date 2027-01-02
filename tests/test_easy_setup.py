@@ -300,7 +300,7 @@ class BackgroundTests(unittest.TestCase):
             self.events.append("stop")
             self.assertTrue(self.restart_request.is_file() or not self.reloading)  # It takes no more jobs by now.
             self.active = False
-        return mock.Mock(returncode=int(args[0] == "print" and not self.active))
+        return mock.Mock(returncode=113 if args[0] == "print" and not self.active else 0)
 
     @property
     def restart_request(self):
@@ -549,6 +549,46 @@ class BackgroundTests(unittest.TestCase):
         self.assertIsNone(health.peer_env(config.load(self.pc.local), "claude").get("CLAUDE_CONFIG_DIR"))
         self.assertTrue(self.claude_login)
         self.assertNotIn("accept the Agent Bridge hook", shown)
+
+    def test_a_no_waits_while_the_service_closes(self):
+        """launchd answers, or even refuses, before a service it is closing has gone."""
+        for answer in (0, 36):
+            self.pc.signed.add("claude")
+            self.pc.background_reply = "y"
+            self.pc.go()
+            closing = []
+
+            def launchctl(args):
+                if args[0] == "bootout":
+                    self.launchctl(args)
+                    closing.append(self.clock + 20)
+                    return mock.Mock(returncode=answer, stderr=b"")
+                if args[0] == "print" and closing and self.clock < closing[0]:
+                    return mock.Mock(returncode=0)
+                return self.launchctl(args)
+            self.pc.background_reply = "n"
+            with self.subTest(answer=answer), mock.patch.object(delegation, "_launchctl", side_effect=launchctl):
+                self.assertIn("Done.", self.pc.go())
+                self.assertFalse(Path(self.paths["launch_agent"]).exists())
+
+    def test_a_service_that_never_closes_is_not_called_off(self):
+        self.pc.go()
+        self.pc.background_reply = "n"
+        for unclear in (None, -15, 125):  # A status check that is cut off or refused says nothing about the service.
+            refused = []
+
+            def launchctl(args):
+                if args[0] == "bootout":
+                    refused.append(args)
+                    return mock.Mock(returncode=5, stderr=b"")
+                if unclear and len(refused) == 1:
+                    refused.append(args)
+                    return mock.Mock(returncode=unclear)
+                return self.launchctl(args)
+            with self.subTest(unclear=unclear), mock.patch.object(delegation, "_launchctl", side_effect=launchctl), \
+                    self.assertRaisesRegex(easy_setup.Stop, "couldn't stop"):
+                self.pc.go()
+            self.assertTrue(Path(self.paths["launch_agent"]).exists())
 
     def test_a_closed_window_before_and_after_apply_can_continue(self):
         apply = onboard.apply
