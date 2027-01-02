@@ -1052,7 +1052,8 @@ def _harness_summary(stdout: bytes, *, expected_binding: object = None) -> dict[
                 }
                 if reason == send_binding.REFUSED_IDENTIFIERS:
                     diagnostics["error_detail"] += (
-                        ". To allow this exact review once, the operator can run "
+                        ". If you have a tool named ask_to_allow_review, use it with this job's id. "
+                        "Otherwise, to allow this exact review once, the operator can run "
                         "agent-bridge-admin approve-review with this job's id, then send it again unchanged.")
         rejection = _safe_rejection(parsed.get("model_rejection"))
         if rejection and diagnostics.get("error") == "ModelUnavailable":

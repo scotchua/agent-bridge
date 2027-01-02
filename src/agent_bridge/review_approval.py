@@ -15,6 +15,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from . import operator_settings, send_binding, store
@@ -115,6 +116,33 @@ def describe(receipt: dict) -> str:
              "Possible identifiers:"]
     lines += [f"  {place['class']}: {where(place)}" for place in receipt["identifier_locations"]]
     return "\n".join(lines)
+
+
+def seen(receipt: dict, *, home=None, environ=None) -> str:
+    """What a card showed: this exact review, and how many yeses it already had."""
+    folder = os.path.join(operator_settings.state_home(home, environ), send_binding.EXCEPTIONS_DIR)
+    prefix = send_binding.review_exception_prefix(receipt["review_sha256"])
+    try:
+        given = sum(name.startswith(prefix) and name.endswith(".json") for name in os.listdir(folder))
+    except FileNotFoundError:
+        given = 0
+    except OSError:
+        raise ApprovalError("The saved approvals could not be read.") from None
+    return f"{receipt['review_sha256']}:{given}"
+
+
+def grant_shown(receipt: dict, shown: str, *, approval_ref: str, record: Callable[[], None],
+                home=None, environ=None) -> str:
+    """One yes from a card. Two open cards for the same review can't both count."""
+    folder = os.path.join(operator_settings.state_home(home, environ), send_binding.EXCEPTIONS_DIR)
+    try:
+        with store.file_lock(os.path.join(folder, "card.lock")):
+            if seen(receipt, home=home, environ=environ) != shown:
+                raise ApprovalError("That review changed or was approved after it was shown. This answer was not used.")
+            record()
+            return grant(receipt, approval_ref=approval_ref, home=home, environ=environ)
+    except OSError:
+        raise ApprovalError("The approval could not be saved.") from None
 
 
 def grant(receipt: dict, *, approval_ref: str, now: float | None = None, home=None, environ=None) -> str:

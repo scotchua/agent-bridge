@@ -252,7 +252,8 @@ def _parse_local_first(document: object) -> LocalFirstConfig:
 _ADMIN = r".\bin\agent-bridge-admin.cmd" if os.name == "nt" else "./bin/agent-bridge-admin"
 
 PROJECT_ACCESS_HINTS = {
-    "project_not_listed": "Nobody has allowed this project yet. Ask the operator. They can say yes in their own "
+    "project_not_listed": "Nobody has allowed this project yet. If you have a tool named ask_to_allow_project, "
+                          "use it. Otherwise ask the operator. They can say yes in their own "
                           f"terminal: in the folder {Path(__file__).resolve().parents[3]} they run "
                           f"{_ADMIN} approve-project and then this project's folder. "
                           "Or they can add it to the routing policy.",

@@ -14,6 +14,7 @@ import io
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,8 @@ from .orchestration import config as orchestration_config, delegation, delegatio
 NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini"}
 #: Settings like these could make a sign-in use a paid key, or save it where the
 #: bridge does not look. The rest stays, because the web browser may need it.
+#: The first version whose release notes name the hook the card answers through.
+CARD_NEEDS_CLAUDE = (2, 1, 333)
 NOT_FOR_SIGN_IN = ("ANTHROPIC_", "CLAUDE", "OPENAI_", "CODEX_", "AWS_", "GOOGLE_", "GEMINI_", "AGY_", "GCLOUD_",
                    "CLOUDSDK_", "AZURE_", "CLOUD_ML_", "VERTEX_")
 RESTARTED = "AGENT_BRIDGE_SETUP_RESTARTED"
@@ -433,6 +436,53 @@ def stop_background(home: str, answers: dict[str, Any]) -> None:
                 print(f"Setup kept a {client.title()} hook that it couldn't match to the earlier setup.")
     if report["preserved_conflicts"]:
         print("Setup kept background building settings that had been changed.")
+
+
+def approval_card(on: bool, run: Callable[..., Any], folders: list[str] | None = None) -> bool:
+    """Add or remove the yes or no card in the person's own Claude app. Setup never depends on it.
+
+    ``folders`` are the bridge folders setup added a card from. False means one may still be there.
+    """
+    name, ours = "agent-bridge-approvals", False
+    cards = {os.path.realpath(os.path.join(folder, "approval-card")) for folder in folders or []}
+
+    def claude(*args: str) -> str:
+        return run([program, *args], check=True, timeout=120, stdin=subprocess.DEVNULL, text=True,
+                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                   env=runner.env_with_script_runtime(program, env)).stdout
+
+    def whose() -> bool | None:
+        """True when the list with the card's name is setup's own, False for someone else's, None for no such list."""
+        for one in json.loads(claude("plugin", "marketplace", "list", "--json")):
+            if one.get("name") == name:
+                return one.get("source") == "directory" and os.path.realpath(str(one.get("path"))) in cards
+        return None
+
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith(NOT_FOR_SIGN_IN)}
+    try:
+        program = installed("claude")[0]
+        if on:
+            version = re.match(r"(\d+)\.(\d+)\.(\d+)", claude("--version"))
+            if not version or tuple(map(int, version.groups())) < CARD_NEEDS_CLAUDE:
+                raise ValueError("this Claude can't run the card")
+            # Adding a name twice would take it from whoever has it now.
+            if whose() is False:
+                raise ValueError("another list has this name")
+            claude("plugin", "marketplace", "add", os.path.join(config.REPO_ROOT, "approval-card"))
+            claude("plugin", "install", f"{name}@{name}")
+            return True
+        # Someone else's list may have the same name. Remove only the one setup added.
+        ours = whose() is True
+        if ours:
+            claude("plugin", "marketplace", "remove", name)  # This removes the card too.
+        return True
+    except (AttributeError, IndexError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+        if on:
+            print("\nClaude couldn't add the card that asks for your permission, so you'll be given a command "
+                  "to run instead. Update Claude and run setup again to add the card.")
+        elif ours:
+            print("\nClaude couldn't remove the card that asks for your permission. Run setup again to remove it.")
+        return False
 
 
 def refuse_other_gemini_entry(home: str, first_time: bool, earlier: onboard.Earlier | None = None) -> None:
@@ -858,7 +908,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     planned = onboard.settings_bytes(setup_cmd.candidate_overlay(
         config.load_effective(candidate_path), preserve=saved_settings))
     notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
-    for key in ("manual_answers_sha256", "daily_check_offered"):
+    for key in ("manual_answers_sha256", "daily_check_offered", "approval_card"):
         if key in record:
             notes[key] = record[key]
     if client_file(home) != client_saved:
@@ -906,6 +956,13 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
             drift.scheduled_baseline(settings, home=home)
         if not start_background(home):
             raise Stop("The background service couldn't start, so run setup again to retry.")
+        # Noted first and until it is gone, so a later run can still remove it.
+        final_notes["approval_card"] = sorted({*final_notes.get("approval_card", []), config.REPO_ROOT})
+        save_record(home, final_notes)
+        approval_card(True, run, final_notes["approval_card"])
+    elif final_notes.get("approval_card") and approval_card(False, run, final_notes["approval_card"]):
+        del final_notes["approval_card"]
+        save_record(home, final_notes)
     daily_finished = sys.platform != "darwin" or offer_daily_check(home, ask, final_notes, moved)
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""

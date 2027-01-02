@@ -208,6 +208,9 @@ class BackgroundTests(unittest.TestCase):
         self.tools = Path("/Library/Developer/CommandLineTools")
         self.failed_directions = set()
         self.events, self.consultation_homes = [], []
+        self.card, self.card_error = [], None
+        self.claude_version = "2.1.333 (Claude Code)"
+        self.card_list = [{"name": "agent-bridge-approvals", "source": "directory", "path": os.path.join(config.REPO_ROOT, "approval-card")}]
         self.paths = onboard._paths(pc.home)
         pc.background_reply = "y"
         easy_setup.sys.platform = "darwin"
@@ -250,6 +253,14 @@ class BackgroundTests(unittest.TestCase):
         return {"authMethod": "chatgpt"} if peer in self.pc.signed else {}
 
     def run_program(self, command, **kwargs):
+        if command[1:2] == ["plugin"]:
+            self.assertNotIn("CLAUDE_CONFIG_DIR", kwargs["env"])  # The person's own app, not the bridge's sign-in.
+            self.card.append(command[2:])
+            if self.card_error:
+                raise self.card_error
+            return mock.Mock(returncode=0, stdout=json.dumps(self.card_list) if "list" in command else "")
+        if command[1:] == ["--version"] and command[0].endswith("/claude"):
+            return mock.Mock(returncode=0, stdout=self.claude_version)
         if "login" in command and command[0].endswith("/claude"):
             env = kwargs["env"]
             self.assertFalse({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"} & set(env))
@@ -315,6 +326,94 @@ class BackgroundTests(unittest.TestCase):
         self.assertFalse(Path(self.paths["delegation_config"]).exists())
         self.assertFalse(Path(self.paths["launch_agent"]).exists())
         self.assertNotIn("agent-bridge-orchestration", self.pc.codex_settings().get("mcp_servers", {}))
+
+    def test_the_approval_card_comes_and_goes_with_background_building(self):
+        card = os.path.join(config.REPO_ROOT, "approval-card")
+        name, look = "agent-bridge-approvals", ["marketplace", "list", "--json"]
+        listed = json.loads(Path(card, ".claude-plugin", "marketplace.json").read_text(encoding="utf-8"))
+        self.assertEqual((listed["name"], listed["plugins"][0]["name"]), (name, name))
+        self.pc.background_reply = "n"
+        self.pc.go()
+        self.assertEqual(self.card, [])
+        self.pc.background_reply = "y"
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/elsewhere"}):
+            self.pc.go()
+        self.assertEqual(self.card, [look, ["marketplace", "add", card], ["install", f"{name}@{name}"]])
+        self.pc.background_reply = "n"
+        for error, steps in ((subprocess.TimeoutExpired("claude", 1), [look]), (None, [look, ["marketplace", "remove", name]]),
+                             (None, [])):  # A removal that failed is tried again, and only until it works.
+            self.card.clear()
+            self.card_error = error
+            self.assertIn("Done.", self.pc.go())
+            self.assertEqual(self.card, steps)
+
+    def test_a_card_left_in_an_earlier_folder_is_still_known_after_a_move(self):
+        self.pc.go()
+        notes = easy_setup.load_record(self.pc.home)
+        self.assertEqual(notes["approval_card"], [config.REPO_ROOT])
+        easy_setup.save_record(self.pc.home, {**notes, "approval_card": ["/earlier"]})
+        self.card_error = subprocess.TimeoutExpired("claude", 1)
+        self.pc.go()
+        self.assertEqual(easy_setup.load_record(self.pc.home)["approval_card"], sorted(["/earlier", config.REPO_ROOT]))
+
+    def test_someone_elses_list_with_the_same_name_is_kept(self):
+        name, look = "agent-bridge-approvals", ["marketplace", "list", "--json"]
+        for listed in ([{"name": name, "source": "github", "repo": "team/tools"}],
+                       [{"name": name, "source": "directory", "path": "/team/approval-card"}],
+                       [{"name": "other", "source": "directory", "path": "/x/approval-card"}], []):
+            with self.subTest(listed=listed):
+                self.card_list = []
+                self.pc.background_reply = "y"
+                self.pc.go()
+                self.card.clear()
+                self.card_list = listed
+                self.pc.background_reply = "n"
+                self.assertIn("Done.", self.pc.go())
+                self.assertEqual(self.card, [look])
+
+    def test_a_name_someone_else_already_uses_is_not_taken(self):
+        for listed in ({"source": "github", "repo": "team/tools"}, {"source": "directory", "path": "/team/approval-card"}):
+            with self.subTest(listed=listed):
+                self.card.clear()
+                self.card_list = [{"name": "agent-bridge-approvals", **listed}]
+                self.assertIn("Claude couldn't add the card", self.pc.go())
+                self.assertEqual(self.card, [["marketplace", "list", "--json"]])
+
+    def test_only_the_card_setup_added_is_removed_and_a_failure_is_told(self):
+        name = "agent-bridge-approvals"
+        self.card_list = [{"name": name, "source": "directory", "path": "/earlier/approval-card"}]
+        with mock.patch.object(easy_setup, "installed", return_value=["/bin/claude"]):
+            for folder, steps in ((None, 1), (["/other"], 1), (["/other", "/earlier"], 2)):
+                with self.subTest(folder=folder):
+                    self.card.clear()
+                    self.assertTrue(easy_setup.approval_card(False, self.run_program, folder))
+                    self.assertEqual(len(self.card), steps)
+            for listed in ({"a": 1}, None):  # Not understood, so nothing is known to be gone.
+                self.card_list = listed
+                self.assertFalse(easy_setup.approval_card(False, self.run_program, ["/earlier"]))
+
+            def stuck(command, **kwargs):
+                if "remove" in command:
+                    raise subprocess.TimeoutExpired("claude", 1)
+                return mock.Mock(stdout=json.dumps([{"name": name, "source": "directory", "path": "/earlier/approval-card"}]))
+            with contextlib.redirect_stdout(io.StringIO()) as shown:
+                self.assertFalse(easy_setup.approval_card(False, stuck, ["/earlier"]))
+            self.assertIn("Run setup again to remove it", shown.getvalue())
+
+    def test_setup_finishes_without_the_approval_card(self):
+        for error in (subprocess.CalledProcessError(1, "claude"), subprocess.TimeoutExpired("claude", 1), OSError()):
+            self.card_error = error
+            shown = self.pc.go()
+            self.assertIn("Claude couldn't add the card", shown)
+            self.assertIn("Done.", shown)
+            self.assertTrue(self.active)
+
+    def test_a_claude_too_old_for_the_card_is_told_to_update(self):
+        for version in ("2.1.332 (Claude Code)", "1.9.999 (Claude Code)", "unknown", ""):
+            with self.subTest(version=version):
+                self.claude_version = version
+                self.assertIn("Update Claude and run setup again", self.pc.go())
+                self.assertEqual(self.card, [])
 
     def test_first_yes_uses_one_sign_in_per_service_and_checks_before_loading(self):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/elsewhere",
