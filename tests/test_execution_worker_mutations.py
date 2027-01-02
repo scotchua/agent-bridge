@@ -114,9 +114,12 @@ class SelectExecutorMutationTests(unittest.TestCase):
 
     def test_posix_review_script_comes_from_the_package(self):
         executor = worker.select_executor(self._config(), os_name="posix")
-        expected = Path(worker.__file__).resolve().parents[1] / "execution" / "codex_review.py"
-        self.assertEqual(executor.harnesses.codex_review, expected)
-        self.assertTrue(expected.is_file())
+        execution = Path(worker.__file__).resolve().parents[1] / "execution"
+        for provider in ("codex", "claude", "gemini"):
+            with self.subTest(provider=provider):
+                expected = execution / f"{provider}_review.py"
+                self.assertEqual(getattr(executor.harnesses, f"{provider}_review"), expected)
+                self.assertTrue(expected.is_file())
 
 
 class ConfiguredQueueMutationTests(unittest.TestCase):
