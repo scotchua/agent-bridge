@@ -54,7 +54,7 @@ export function projectCard(shown: ProjectShown): Drawn {
       `Project: \`${shown.project.split('/').at(-1)}\``,
       `Folder: \`${shown.project}\``,
       'A yes lets them read its files and work on copies of it. It covers only this project, until you take it back.',
-      ...(shown.client_work_allowed ? [] : ['If it has client files, choose No. Agent Bridge is set to keep those private.']),
+      ...(shown.client_work_allowed ? [] : ['If it has client files, choose No. Background work on client files is off.']),
     ].join('\n'),
     options: [no, ...Object.keys(projectAnswers).filter(one => shown.client_work_allowed || projectAnswers[one] === 'own')],
   }
