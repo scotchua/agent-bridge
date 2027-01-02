@@ -1514,6 +1514,29 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
             launch_agent_action = delegation.deactivate_launch_agent(paths["launch_agent"], apply=False)
         else:
             conflicts.append(f"{paths['launch_agent']}: LaunchAgent file was edited or is unrecognized")
+    def nightly_check() -> list[str]:
+        from . import drift, easy_setup
+        path = drift.schedule_path(home)
+        if delegation_only or sys.platform != "darwin":
+            return []
+        try:
+            original = _bytes(path)
+            if original is not None:
+                easy_setup.existing_schedule(original)
+        except Exception:  # Anything that doesn't read as a schedule is someone's own.
+            conflicts.append(f"{path}: the nightly check was edited or is unrecognized")
+            return []
+        try:
+            if apply_changes:  # It can still be loaded after its file is gone.
+                drift.remove_schedule(home=home)
+            return [path] if original is not None else []
+        except drift.ScheduleBusy as busy:
+            conflicts.append(str(busy))
+            return []
+        except (OSError, ValueError):
+            conflicts.append(f"{path}: the nightly check couldn't be turned off")
+            return []
+
     if apply_changes:
         lock = os.path.join(home, ".agent-bridge", "onboarding", "install.lock")
         with store.file_lock(lock):
@@ -1523,6 +1546,9 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
                     os.unlink(paths["launch_agent"])
                 except OSError:
                     pass
+            extras = nightly_check()
+    else:
+        extras = nightly_check()
     if not delegation_only:
         # Read last, so it is what is there now, whatever was removed or reported above.
         for name, value in gemini_servers(home).items():
@@ -1531,7 +1557,7 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
             if not leaving and not reported and (looks_like_a_bridge(value) or _paths_in(value, root)):
                 conflicts.append(f"{paths['gemini_json']}: {name} mentions Agent Bridge or its folder; "
                                  "remove it if it starts Agent Bridge")
-    return {"would_change": sorted(updates) + ([paths["launch_agent"]] if remove_launch_agent else []),
+    return {"would_change": sorted(updates) + ([paths["launch_agent"]] if remove_launch_agent else []) + extras,
             "applied": apply_changes,
             "preserved_conflicts": conflicts,
             "launch_agent_deactivation": launch_agent_action,

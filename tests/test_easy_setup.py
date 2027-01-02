@@ -9,10 +9,12 @@ import contextlib
 import io
 import json
 import os
+import plistlib
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -23,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge.errors import BrokerError, ErrorCategory  # noqa: E402
-from agent_bridge import (broker, config, easy_setup, health, mcp_server, onboard, operator_settings, packaged,  # noqa: E402
+from agent_bridge import (broker, config, drift, easy_setup, health, mcp_server, onboard, operator_settings, packaged,  # noqa: E402
                           preflight, python_runtime, restart_worker, send_binding, setup_cmd, store)
 from agent_bridge.backends import claude_backend, gemini_backend  # noqa: E402
 from agent_bridge.execution import claude_config, claude_task, codex_task, verify_policy  # noqa: E402
@@ -33,6 +35,7 @@ from agent_bridge.orchestration import server as orchestration_server  # noqa: E
 QUESTION = "Do you also want to use Google's Gemini?"
 BACKGROUND_QUESTION = "Do you also want Claude and Codex to do work for each other in the background?"
 USES_PLAN = setup_cmd.uses_plan
+SCHEDULE_LAUNCHCTL = drift._schedule_launchctl
 
 
 def evidence(candidate, profile=setup_cmd.SHORT_CANARY_PROFILE):
@@ -75,6 +78,7 @@ class Computer:
         # The Gemini question is answered and recorded apart, so other replies keep their order.
         self.gemini_reply, self.gemini_asked = "", []
         self.background_reply, self.background_asked = "", []
+        self.daily_reply, self.daily_asked = "n", []
         env = {"HOME": self.home, "USERPROFILE": self.home, "APPDATA": os.path.join(self.home, "roaming"),
                "OPENAI_API_KEY": "made-up", "ANTHROPIC_API_KEY": "made-up",
                **{name: "made-up" for name in gemini_backend.BANNED_GEMINI_ENV_KEYS}}
@@ -93,6 +97,8 @@ class Computer:
                               side_effect=lambda path, cfg: "gemini" in self.signed),
             mock.patch.object(setup_cmd, "uses_plan", side_effect=lambda peer, *_: peer not in self.paid),
             mock.patch.object(config, "local_config_path", return_value=self.local),
+            mock.patch.object(drift, "_schedule_launchctl"),
+            mock.patch.object(drift, "scheduled_baseline"),
         ):
             patch.start()
             test.addCleanup(patch.stop)
@@ -122,6 +128,7 @@ class Computer:
 
         self.gemini_asked.clear()
         self.background_asked.clear()
+        self.daily_asked.clear()
 
         def ask(question):
             if question.startswith(QUESTION):
@@ -130,6 +137,9 @@ class Computer:
             if question.startswith(BACKGROUND_QUESTION):
                 self.background_asked.append(question)
                 return self.background_reply
+            if question.startswith("Check every night"):
+                self.daily_asked.append(question)
+                return self.daily_reply
             self.asked.append(question)
             return waiting.pop(0) if waiting else ""
 
@@ -194,13 +204,17 @@ class BackgroundTests(unittest.TestCase):
         self.codex_home = Path(pc.home, ".agent-bridge", "codex-home")
         self.claude_login = self.token = self.active = False
         self.load_works = True
+        self.reloading = False
         self.tools = Path("/Library/Developer/CommandLineTools")
         self.failed_directions = set()
         self.events, self.consultation_homes = [], []
         self.paths = onboard._paths(pc.home)
         pc.background_reply = "y"
         easy_setup.sys.platform = "darwin"
+        self.clock = 0.0
         for patch in (
+            mock.patch.object(easy_setup, "time", SimpleNamespace(
+                **{**vars(time), "monotonic": lambda: self.clock, "sleep": self.sleep})),
             mock.patch.object(onboard, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)),
             mock.patch.object(delegation, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)),
             mock.patch.object(delegation, "os", SimpleNamespace(**{**vars(os), "getuid": lambda: 1000})),
@@ -273,14 +287,28 @@ class BackgroundTests(unittest.TestCase):
     def launchctl(self, args):
         if args[0] == "bootstrap":
             self.events.append("start")
+            # The service looks for this at once, and would alert without it.
+            drift.scheduled_baseline.assert_called_with(self.paths["delegation_config"], home=self.pc.home)
+            settings = json.loads(Path(self.paths["delegation_config"]).read_text())
+            self.assertTrue(Path(settings["capacity_db"]).is_file())
+            self.loaded = Path(self.paths["launch_agent"]).read_bytes()
             self.assertTrue(Path(self.pc.local).is_file())
             self.assertTrue(Path(self.paths["delegation_config"]).is_file())
             self.assertTrue(Path(gate.install_paths(self.pc.home)["receipt"]).is_file())
             self.active = self.load_works
         if args[0] == "bootout":
             self.events.append("stop")
+            self.assertTrue(self.restart_request.is_file() or not self.reloading)  # It takes no more jobs by now.
             self.active = False
-        return mock.Mock(returncode=int(args[0] == "print" and not self.active))
+        return mock.Mock(returncode=113 if args[0] == "print" and not self.active else 0)
+
+    @property
+    def restart_request(self):
+        queue = delegation.paths_for(self.pc.home, config.REPO_ROOT)["execution_queue_root"]
+        return Path(queue, ".execution-restart-request.json")
+
+    def sleep(self, seconds):
+        self.clock += seconds
 
     def assert_not_installed(self):
         self.assertFalse(self.active)
@@ -399,6 +427,74 @@ class BackgroundTests(unittest.TestCase):
         self.assertIn("test for Claude didn't pass", self.pc.asked[-1])
         self.assert_not_installed()
 
+    def test_setup_again_loads_the_service_again_so_an_update_takes_effect(self):
+        self.pc.go()
+        self.assertNotIn("stop", self.events)
+        self.pc.background_reply = ""
+        self.events.clear()
+        before = self.loaded
+        with mock.patch.dict(os.environ, {"USER": "renamed"}):  # Any change to the service's own settings.
+            shown = self.pc.go()
+        self.assertNotEqual(self.loaded, before)
+        self.assertIn("Done.", shown)
+        self.assertEqual([event for event in self.events if event in {"stop", "start"}], ["stop", "start"])
+        self.assertEqual(self.loaded, Path(self.paths["launch_agent"]).read_bytes())
+        self.assertTrue(self.active)
+        for running in (1, None):
+            self.events.clear()
+            with mock.patch.object(easy_setup.restart_worker, "_running_jobs", return_value=running):
+                shown = self.pc.go()
+            self.assertIn("Run setup again when that job has finished.", shown)
+            self.assertIn("Done.", shown)
+            self.assertNotIn("stop", self.events)
+
+    def test_a_service_that_cannot_be_unloaded_keeps_running(self):
+        self.pc.go()
+        self.pc.background_reply = ""
+        real = self.launchctl
+        for slow_status in (False, True):
+            tried = []
+
+            def refused(args):
+                if args[0] == "bootout":
+                    tried.append(args)
+                    return mock.Mock(returncode=5, stderr=b"")
+                if slow_status and len(tried) == 1:  # The first look after the refusal tells nothing.
+                    tried.append(args)
+                    raise subprocess.TimeoutExpired(["launchctl"], 20)
+                return real(args)
+            with self.subTest(slow_status=slow_status), \
+                    mock.patch.object(delegation, "_launchctl", side_effect=refused):
+                shown = self.pc.go()
+                self.assertIn("Restart this Mac to finish the update.", shown)
+                self.assertIn("Done.", shown)
+                self.assertEqual(self.events.count("start"), 1)
+                self.assertTrue(self.restart_request.is_file())  # The service takes no job, and starts again.
+
+    def test_a_slow_command_that_worked_is_not_called_a_failure(self):
+        for slow in ("first bootstrap", "bootout", "bootstrap"):
+            def launchctl(args):
+                result = self.launchctl(args)
+                if args[0] == slow.split()[-1]:
+                    raise subprocess.TimeoutExpired(["launchctl"], 20)
+                return result
+            self.events.clear()
+            with self.subTest(slow=slow), mock.patch.object(delegation, "_launchctl", side_effect=launchctl):
+                shown = self.pc.go()
+                self.assertIn("Done.", shown)
+                self.assertNotIn("Restart this Mac", shown)
+                self.assertEqual([event for event in self.events if event in {"stop", "start"}],
+                                 ["stop", "start"] if self.reloading else ["start"])
+                self.assertTrue(self.active)
+                self.assertFalse(self.restart_request.exists())
+            self.pc.background_reply = ""
+            self.reloading = True
+
+    def test_a_failed_first_check_does_not_stop_setup(self):
+        drift.scheduled_baseline.side_effect = TypeError
+        self.assertIn("Done.", self.pc.go())
+        self.assertTrue(self.active)
+
     def test_loading_requires_a_read_back(self):
         self.load_works = False
         with self.assertRaisesRegex(easy_setup.Stop, "service couldn't start"):
@@ -408,15 +504,15 @@ class BackgroundTests(unittest.TestCase):
         self.load_works = True
         self.pc.background_reply = ""
         self.assertIn("Done.", self.pc.go())
-        self.assertEqual(self.events, ["questions", "jobs", "start", "start"])
+        self.assertEqual(set(self.events[2:]), {"start"})
 
-    def test_repeat_keeps_a_running_service_and_reuses_the_pass(self):
+    def test_repeat_reuses_the_pass(self):
         self.pc.go()
         self.pc.background_reply = ""
         self.assertIn("The live check already passed", self.pc.go())
         self.assertIn("[Y/n]", self.pc.background_asked[0])
         self.assertEqual(self.pc.ran, [])
-        self.assertEqual(self.events, ["questions", "jobs", "start"])
+        self.assertEqual(self.events, ["questions", "jobs", "start", "stop", "start"])
         self.assertTrue(self.active)
 
     def test_building_uses_an_existing_custom_codex_sign_in(self):
@@ -453,6 +549,46 @@ class BackgroundTests(unittest.TestCase):
         self.assertIsNone(health.peer_env(config.load(self.pc.local), "claude").get("CLAUDE_CONFIG_DIR"))
         self.assertTrue(self.claude_login)
         self.assertNotIn("accept the Agent Bridge hook", shown)
+
+    def test_a_no_waits_while_the_service_closes(self):
+        """launchd answers, or even refuses, before a service it is closing has gone."""
+        for answer in (0, 36):
+            self.pc.signed.add("claude")
+            self.pc.background_reply = "y"
+            self.pc.go()
+            closing = []
+
+            def launchctl(args):
+                if args[0] == "bootout":
+                    self.launchctl(args)
+                    closing.append(self.clock + 20)
+                    return mock.Mock(returncode=answer, stderr=b"")
+                if args[0] == "print" and closing and self.clock < closing[0]:
+                    return mock.Mock(returncode=0)
+                return self.launchctl(args)
+            self.pc.background_reply = "n"
+            with self.subTest(answer=answer), mock.patch.object(delegation, "_launchctl", side_effect=launchctl):
+                self.assertIn("Done.", self.pc.go())
+                self.assertFalse(Path(self.paths["launch_agent"]).exists())
+
+    def test_a_service_that_never_closes_is_not_called_off(self):
+        self.pc.go()
+        self.pc.background_reply = "n"
+        for unclear in (None, -15, 125):  # A status check that is cut off or refused says nothing about the service.
+            refused = []
+
+            def launchctl(args):
+                if args[0] == "bootout":
+                    refused.append(args)
+                    return mock.Mock(returncode=5, stderr=b"")
+                if unclear and len(refused) == 1:
+                    refused.append(args)
+                    return mock.Mock(returncode=unclear)
+                return self.launchctl(args)
+            with self.subTest(unclear=unclear), mock.patch.object(delegation, "_launchctl", side_effect=launchctl), \
+                    self.assertRaisesRegex(easy_setup.Stop, "couldn't stop"):
+                self.pc.go()
+            self.assertTrue(Path(self.paths["launch_agent"]).exists())
 
     def test_a_closed_window_before_and_after_apply_can_continue(self):
         apply = onboard.apply
@@ -522,6 +658,328 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(remaining["agent-bridge-orchestration"], entry)
         self.assertIn("codex-peer", remaining)
         self.assertNotIn("agent-bridge-orchestration", self.pc.codex_settings()["mcp_servers"])
+
+
+class OptionalSetupTests(unittest.TestCase):
+    def mac(self):
+        pc = Computer(self)
+        easy_setup.sys.platform = "darwin"
+        patch = mock.patch.object(onboard, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return pc
+
+    def test_only_a_mac_gets_the_offer(self):
+        for windows in (False, True):
+            pc = Computer(self, windows=windows)
+            pc.go()
+            self.assertEqual(pc.daily_asked, [])
+            drift._schedule_launchctl.assert_not_called()
+
+    def test_daily_check_defaults_on_then_uses_the_current_choice(self):
+        pc = self.mac()
+        pc.daily_reply = ""
+        pc.go()
+        path = Path(drift.schedule_path(pc.home))
+        data = plistlib.loads(path.read_bytes())
+        self.assertIn("[Y/n]", pc.daily_asked[0])
+        self.assertEqual(data["StartCalendarInterval"], {"Hour": 3, "Minute": 30})
+        self.assertIn("--requalify-only", data["ProgramArguments"])
+        pc.daily_reply = "n"
+        pc.go()
+        self.assertIn("[Y/n]", pc.daily_asked[0])
+        self.assertFalse(path.exists())
+        pc.daily_reply = ""
+        pc.go()
+        self.assertIn("[y/N]", pc.daily_asked[0])
+        self.assertFalse(path.exists())
+
+    def test_the_nightly_check_never_asks_for_background_work_that_is_off(self):
+        pc = self.mac()
+        pc.daily_reply = "y"
+        pc.go()
+        asked = "orchestration|gate hook|Configured path"
+
+        def needs():
+            with mock.patch.object(drift, "_run", return_value=subprocess.CompletedProcess([], 1, b"", b"")), \
+                    mock.patch.object(drift, "_model_check", return_value={"ok": True}), \
+                    mock.patch.object(drift, "run_cli_check", return_value={"ok": True}):
+                program = plistlib.loads(Path(drift.schedule_path(pc.home)).read_bytes())["ProgramArguments"]
+                named = program[program.index("--config") + 1] if "--config" in program else None
+                return " ".join(drift.doctor(named, home=pc.home)["needs_you"])
+
+        self.assertNotRegex(needs(), asked)
+        # An earlier yes leaves its settings file behind.
+        path = gate.install_paths(pc.home)["claude_settings"]
+        config_path = Path(pc.home, ".agent-bridge", "orchestration", "orchestration.json")
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps({"state_root": str(Path(pc.home, "gone"))}))
+        self.assertNotRegex(needs(), asked)
+        pc.go()  # The schedule names that file from now on.
+        self.assertIn(b"--config", Path(drift.schedule_path(pc.home)).read_bytes())
+        self.assertNotRegex(needs(), asked)
+        old_worker = mock.patch.object(drift, "runtime_revision_status", return_value={"worker": {"code_stale": True}})
+        with old_worker:
+            self.assertNotIn("stale code", needs())
+        notes = easy_setup.load_record(pc.home)
+        notes["answers"]["automatic_delegation"] = {**notes["answers"].get("automatic_delegation", {}), "enabled": True}
+        easy_setup.save_record(pc.home, notes)
+        self.assertRegex(needs(), "Claude gate hook is missing")
+        self.assertRegex(needs(), "Codex gate hook is missing")
+        with old_worker:
+            self.assertIn("stale code", needs())
+        self.assertFalse(os.path.exists(path))
+
+    def test_the_answer_decides_when_settings_turn_automatic_checks_off(self):
+        pc = self.mac()
+        pc.daily_reply = "y"
+        pc.go()
+        path = Path(drift.schedule_path(pc.home))
+        original = path.read_bytes()
+        store.atomic_write_json(str(Path(pc.home, ".agent-bridge", "drift", "settings.json")), {"auto_requalify": False})
+        pc.go()
+        self.assertEqual(path.read_bytes(), original)
+        pc.daily_reply = ""
+        pc.go()
+        self.assertIn("[y/N]", pc.daily_asked[0])
+        self.assertFalse(path.exists())
+        pc.daily_reply = "y"
+        pc.go()
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_a_kept_schedule_keeps_the_settings_file_it_names(self):
+        pc = self.mac()
+        path = Path(drift.schedule_path(pc.home))
+        path.parent.mkdir(parents=True)
+        own = Path(pc.home, "my-settings.json")
+        own.write_text("{}")
+        old_script = str(Path(pc.home, "gone", "setup_bridge.py"))
+        path.write_bytes(drift.schedule_contents(sys.executable, old_script, str(own), update=False))
+        pc.daily_reply = ""
+        pc.go()
+        program = plistlib.loads(path.read_bytes())["ProgramArguments"]
+        self.assertEqual(program[program.index("--config") + 1], str(own))
+        self.assertNotIn(old_script, program)
+        before = path.read_bytes()
+        own.unlink()
+        drift._schedule_launchctl.reset_mock()
+        with newer_copy(pc):
+            shown = pc.go()
+        self.assertIn(f"its settings file can't be found: {own}", shown)
+        self.assertIn("Done.", shown)
+        self.assertNotIn("the earlier folder is no longer needed", shown)
+        self.assertEqual(path.read_bytes(), before)
+        drift._schedule_launchctl.assert_not_called()
+        for pc.daily_reply in ("n", "y"):  # What the message says to do.
+            pc.go()
+        self.assertNotIn(str(own), plistlib.loads(path.read_bytes())["ProgramArguments"])
+
+    def test_daily_check_uses_its_own_launchctl_service(self):
+        pc = self.mac()
+        target = f"gui/1000/{drift.SCHEDULE_LABEL}"
+        launchctl = mock.Mock(side_effect=[SimpleNamespace(returncode=code, stdout=b"") for code in (0, 0, 1, 0, 0, 0)])
+        commands = SimpleNamespace(**{**vars(os), "getuid": lambda: 1000})
+        with mock.patch.object(drift, "_schedule_launchctl", SCHEDULE_LAUNCHCTL), \
+                mock.patch.object(drift, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)), \
+                mock.patch.object(delegation, "sys", mock.Mock(wraps=sys, platform="darwin")), \
+                mock.patch.object(delegation, "os", commands), mock.patch.object(delegation, "_launchctl", launchctl):
+            pc.daily_reply = "y"
+            pc.go()
+            pc.daily_reply = "n"
+            pc.go()
+        # One left over from before is unloaded first, so an old choice to install updates can't live on.
+        self.assertEqual(launchctl.call_args_list, [mock.call(["print", target]), mock.call(["bootout", target]),
+                         mock.call(["print", target]),
+                         mock.call(["bootstrap", target.rsplit("/", 1)[0], drift.schedule_path(pc.home)]),
+                         mock.call(["print", target]), mock.call(["bootout", target])])
+
+    def test_a_nightly_check_that_is_updating_codex_is_left_to_finish(self):
+        pc = self.mac()
+        path = Path(drift.schedule_path(pc.home))
+        path.parent.mkdir(parents=True)
+        printed = b"x = {\n\tstate = running\n\n\targuments = {\n\t\tdoctor\n\t\t%s\n\t}\n\tpid = 123\n}\n"
+        commands = SimpleNamespace(**{**vars(os), "getuid": lambda: 1000})
+        loaded = mock.Mock(return_value=SimpleNamespace(returncode=0, stdout=printed % b"--update"))
+        busy = str(drift.ScheduleBusy())
+        with mock.patch.object(drift, "_schedule_launchctl", SCHEDULE_LAUNCHCTL), \
+                mock.patch.object(drift, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)), \
+                mock.patch.object(delegation, "sys", mock.Mock(wraps=sys, platform="darwin")), \
+                mock.patch.object(delegation, "os", commands), mock.patch.object(delegation, "_launchctl", loaded):
+            old = drift.schedule_contents(sys.executable, str(Path(pc.home, "old", "setup_bridge.py")), None, update=True)
+            path.write_bytes(old)
+            for pc.daily_reply in ("y", "n"):
+                shown = pc.go()
+                self.assertIn(busy, shown)
+                self.assertIn("Done.", shown)
+            answers = easy_setup.load_record(pc.home)["answers"]
+            report = onboard.uninstall(answers, config.REPO_ROOT, home=pc.home, apply_changes=True)
+            self.assertIn(busy, report["preserved_conflicts"])
+            self.assertEqual(path.read_bytes(), old)
+            self.assertNotIn("bootout", [call.args[0][0] for call in loaded.call_args_list])
+            loaded.return_value.stdout = printed % b"--requalify-only"  # Nothing is being installed, so it can stop.
+            drift.remove_schedule(home=pc.home)
+            self.assertFalse(path.exists())
+            self.assertEqual(loaded.call_args.args[0][0], "bootout")
+
+    def test_daily_check_moves_old_schedule_and_keeps_its_update_choice(self):
+        for update, reply in ((False, "y"), (True, "y"), (True, "n")):
+            with self.subTest(update=update, reply=reply):
+                pc = self.mac()
+                pc.go()
+                path = Path(drift.schedule_path(pc.home))
+                old_script = os.path.join(config.REPO_ROOT, "setup_bridge.py")
+                old_python = str(Path(pc.home, "gone Python"))
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(drift.schedule_contents(old_python, old_script, None, update=update, legacy=True))
+                drift._schedule_launchctl.reset_mock()
+                pc.daily_reply = reply
+                with newer_copy(pc) as root:
+                    pc.go()
+                    expected = [mock.call(str(path), remove=True)]
+                    if reply == "y":
+                        expected.append(mock.call(str(path)))
+                        args = plistlib.loads(path.read_bytes())["ProgramArguments"]
+                        self.assertEqual(args[:2], [onboard._portable_python(), os.path.join(root, "setup_bridge.py")])
+                        self.assertEqual(args[3], "--update" if update else "--requalify-only")
+                    else:
+                        self.assertFalse(path.exists())
+                self.assertEqual(drift._schedule_launchctl.call_args_list, expected)
+
+    def test_daily_check_leaves_an_edited_schedule_and_defaults_to_no_after_an_opt_out(self):
+        pc = self.mac()
+        path = Path(drift.schedule_path(pc.home))
+        path.parent.mkdir(parents=True)
+        edited = drift.schedule_contents(sys.executable, os.path.join(config.REPO_ROOT, "setup_bridge.py"),
+                                        None, update=False).replace(b"--requalify-only", b"--update")
+        path.write_bytes(edited)
+        for pc.daily_reply in ("y", "n"):
+            self.assertIn("schedule was left alone", pc.go())
+            self.assertEqual(path.read_bytes(), edited)
+        path.unlink()
+        settings = Path(pc.home, ".agent-bridge", "drift", "settings.json")
+        store.atomic_write_json(str(settings), {"auto_requalify": False})
+        original = settings.read_bytes()
+        pc.daily_reply = ""
+        pc.go()
+        self.assertIn("[y/N]", pc.daily_asked[0])
+        self.assertFalse(path.exists())
+        self.assertEqual(settings.read_bytes(), original)
+        drift._schedule_launchctl.assert_called_once_with(str(path), remove=True)
+
+    def test_a_failed_nightly_check_leaves_setup_done(self):
+        pc = self.mac()
+        pc.daily_reply = "y"
+        drift._schedule_launchctl.side_effect = OSError("made-up launch failure")
+        shown = pc.go()
+        self.assertIn("couldn't change the nightly check", shown)
+        self.assertIn("Done.", shown)
+        self.assertEqual(pc.code, 0)
+        self.assertFalse(Path(drift.schedule_path(pc.home)).exists())
+        self.assertIn("claude-peer", pc.codex_settings()["mcp_servers"])
+
+    def test_failed_schedule_move_restores_old_file(self):
+        pc = self.mac()
+        pc.daily_reply = "y"
+        pc.go()
+        path = Path(drift.schedule_path(pc.home))
+        original = path.read_bytes()
+        drift._schedule_launchctl.side_effect = [None, OSError("made-up launch failure"), None]
+        with newer_copy(pc):
+            shown = pc.go()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertIn("Setup couldn't change the nightly check.", shown)
+        self.assertIn("Done.", shown)
+        self.assertNotIn("the earlier folder is no longer needed", shown)
+
+    def move_with_a_schedule_naming(self, settings):
+        pc = self.mac()
+        pc.daily_reply = "y"
+        pc.go()
+        path = Path(drift.schedule_path(pc.home))
+        path.write_bytes(drift.schedule_contents(sys.executable, os.path.join(config.REPO_ROOT, "setup_bridge.py"),
+                                                settings, update=False))
+        with newer_copy(pc):
+            shown = pc.go()
+        self.assertIn(settings.encode(), path.read_bytes())
+        return shown
+
+    def test_the_earlier_folder_stays_while_the_nightly_check_uses_a_file_in_it(self):
+        shown = self.move_with_a_schedule_naming(os.path.join(config.REPO_ROOT, "README.md"))
+        self.assertIn("Keep the earlier folder too.", shown)
+        self.assertNotIn("the earlier folder is no longer needed", shown)
+
+    def test_a_loaded_nightly_check_without_its_file_is_turned_off(self):
+        pc = self.mac()
+        pc.go()
+        answers = easy_setup.load_record(pc.home)["answers"]
+        path = drift.schedule_path(pc.home)
+        turned_off = [mock.call(path, remove=True)]
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(drift._schedule_launchctl.call_args_list, turned_off)
+        drift._schedule_launchctl.reset_mock()
+        onboard.uninstall(answers, config.REPO_ROOT, home=pc.home)
+        drift._schedule_launchctl.assert_not_called()
+        self.assertNotIn(path, onboard.uninstall(answers, config.REPO_ROOT, home=pc.home, apply_changes=True)["would_change"])
+        self.assertEqual(drift._schedule_launchctl.call_args_list, turned_off)
+
+    def test_uninstall_turns_off_the_nightly_check_and_leaves_an_edited_one(self):
+        pc = self.mac()
+        pc.daily_reply = "y"
+        pc.go()
+        path = Path(drift.schedule_path(pc.home))
+        ours = path.read_bytes()
+        answers = easy_setup.load_record(pc.home)["answers"]
+
+        def remove(**kwargs):
+            return onboard.uninstall(answers, config.REPO_ROOT, home=pc.home, **kwargs)
+        drift._schedule_launchctl.reset_mock()
+        self.assertIn(str(path), remove()["would_change"])
+        self.assertNotIn(str(path), remove(delegation_only=True)["would_change"])
+        path.write_bytes(ours.replace(b"--requalify-only", b"--update"))
+        self.assertIn(f"{path}: the nightly check was edited or is unrecognized",
+                      remove(apply_changes=True)["preserved_conflicts"])
+        self.assertTrue(path.exists())
+        drift._schedule_launchctl.assert_not_called()
+        path.write_bytes(ours)
+        self.assertIn(str(path), remove(apply_changes=True)["would_change"])
+        self.assertFalse(path.exists())
+        drift._schedule_launchctl.assert_called_once_with(str(path), remove=True)
+
+    def test_the_earlier_folder_stays_for_a_settings_file_the_new_schedule_finds(self):
+        found = os.path.join(config.REPO_ROOT, "README.md")
+        with mock.patch.object(drift, "_config_candidates", return_value=[found]):
+            pc = self.mac()
+            pc.daily_reply = "y"
+            pc.go()
+            path = Path(drift.schedule_path(pc.home))
+            path.write_bytes(drift.schedule_contents(sys.executable, os.path.join(config.REPO_ROOT, "setup_bridge.py"),
+                                                    None, update=False))
+            with newer_copy(pc):
+                shown = pc.go()
+        self.assertIn("Keep the earlier folder too.", shown)
+        self.assertNotIn("the earlier folder is no longer needed", shown)
+
+    def test_a_file_is_inside_a_folder_by_any_spelling_or_link(self):
+        with tempfile.TemporaryDirectory() as root:
+            old, elsewhere = Path(root, "Old"), Path(root, "elsewhere.json")
+            old.mkdir()
+            elsewhere.write_text("{}")
+            (old / "settings.json").write_text("{}")
+            (old / "link.json").symlink_to(elsewhere)
+            Path(root, "alias").symlink_to(old)
+            paths = [old / "settings.json", old / "link.json", Path(root, "alias", "settings.json")]
+            if Path(root, "OLD").exists():
+                paths.append(Path(root, "OLD", "settings.json"))
+            for path in paths:
+                self.assertTrue(easy_setup.is_inside(str(path), str(old)), path)
+            self.assertFalse(easy_setup.is_inside(str(elsewhere), str(old)))
+            self.assertFalse(easy_setup.is_inside(str(elsewhere), str(Path(root, "gone"))))
+
+    def test_the_earlier_folder_can_go_when_the_nightly_check_uses_a_file_elsewhere(self):
+        with tempfile.NamedTemporaryFile(suffix=".json") as own:
+            shown = self.move_with_a_schedule_naming(own.name)
+        self.assertNotIn("Keep the earlier folder too.", shown)
+        self.assertIn("the earlier folder is no longer needed", shown)
 
 
 class FirstRunTests(unittest.TestCase):

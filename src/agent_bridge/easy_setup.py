@@ -13,19 +13,23 @@ import hashlib
 import io
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
 import time
 import tomllib
+from pathlib import Path
 from typing import Any, Callable, Iterator
+from xml.parsers.expat import ExpatError
 
-from . import (config, onboard, operator_settings, packaged, packaged_setup, preflight, python_runtime,
-               restart_worker, runner, setup_cmd, store)
+from . import (config, drift, onboard, operator_settings, packaged, packaged_setup, preflight, python_runtime,
+               qualification, restart_worker, runner, setup_cmd, store)
+from .capacity_router import StageRouter
 from .errors import BrokerError
 from .execution import claude_config, verify_policy
 from .onboard import together
-from .orchestration import delegation, delegation_verify, gate
+from .orchestration import config as orchestration_config, delegation, delegation_verify, gate
 
 NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini"}
 #: Settings like these could make a sign-in use a paid key, or save it where the
@@ -33,6 +37,8 @@ NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini"}
 NOT_FOR_SIGN_IN = ("ANTHROPIC_", "CLAUDE", "OPENAI_", "CODEX_", "AWS_", "GOOGLE_", "GEMINI_", "AGY_", "GCLOUD_",
                    "CLOUDSDK_", "AZURE_", "CLOUD_ML_", "VERTEX_")
 RESTARTED = "AGENT_BRIDGE_SETUP_RESTARTED"
+DAILY_QUESTION = ("Check every night that your assistants still work together after they update? "
+                  "A changed app gets a few small test questions.")
 
 
 class Stop(Exception):
@@ -343,6 +349,50 @@ def background_claude(active: config.Config, home: str, building: bool, was_buil
         spec.pop("extra_env", None)
 
 
+def start_background(home: str) -> bool:
+    """Start the service, or load it again: a running one keeps the version and the Python it started with.
+
+    launchd's own state decides each step. Its commands can time out and still have worked.
+    """
+    plist = delegation.launch_agent_path(home)
+
+    def becomes(*wanted: str, start: bool = False) -> str:
+        deadline = time.monotonic() + 10
+        while True:
+            if start:
+                delegation.activate_launch_agent(plist, apply=True)
+            status = str(delegation.launch_agent_status(home).get("status"))
+            if status in wanted or time.monotonic() >= deadline:
+                return status
+            time.sleep(0.2)
+
+    status = becomes("active", "inactive")
+    if status == "active":
+        queue = Path(delegation.paths_for(home, config.REPO_ROOT)["execution_queue_root"])
+        # After this request the service takes no more jobs, so a slow unload can't cut one off. A service
+        # that can't be unloaded acts on it too: it closes, and launchd starts it again with the new version.
+        request = queue / ".execution-restart-request.json"
+        try:
+            with store.file_lock(str(queue / ".execution-restart.lock"), timeout=10):
+                idle = restart_worker._running_jobs(str(queue)) == 0
+                if idle:
+                    store.atomic_write_json(str(request), {"restart": True})
+        except OSError:
+            idle = False
+        if not idle:
+            print("\nA background job may still be running, so the background service wasn't updated. "
+                  "Run setup again when that job has finished.")
+            return True
+        delegation.deactivate_launch_agent(plist, apply=True)
+        status = becomes("inactive")
+        if status != "inactive":
+            print("\nThe background service may still be the earlier version. Restart this Mac to finish the update.")
+            return True
+        with contextlib.suppress(OSError):  # If it stays, the new service only starts once more.
+            request.unlink(missing_ok=True)
+    return status == "inactive" and becomes("active", start=True) == "active"
+
+
 def stop_background(home: str, answers: dict[str, Any]) -> None:
     root = config.REPO_ROOT
     paths = onboard._paths(home, root=root)
@@ -354,7 +404,7 @@ def stop_background(home: str, answers: dict[str, Any]) -> None:
                     and installed_config is not None
                     and receipt.get("config_sha256") == store.sha256_bytes(installed_config))
     if report["launch_agent_deactivation"] is not None or owns_service:
-        if delegation.launch_agent_status(home)["status"] == "active":
+        if delegation.launch_agent_status(home)["status"] != "inactive":
             running = restart_worker._running_jobs(delegation.paths_for(home, root)["execution_queue_root"])
             if running is None:
                 raise Stop("Setup couldn't tell whether a background job is running, so background work is still on. "
@@ -362,9 +412,12 @@ def stop_background(home: str, answers: dict[str, Any]) -> None:
             if running:
                 raise Stop("A background job is still running, so background work is still on. "
                            "Run setup again when that job has finished.")
-        status = delegation.deactivate_launch_agent(paths["launch_agent"], apply=True)["status"]
-        if (status not in {"already_inactive", "deactivated"}
-                or delegation.launch_agent_status(home)["status"] != "inactive"):
+        # launchd answers before the service has closed, and allows it 20 seconds. Its state decides.
+        delegation.deactivate_launch_agent(paths["launch_agent"], apply=True)
+        deadline = time.monotonic() + 30
+        while (left := delegation.launch_agent_status(home)["status"]) != "inactive" and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if left != "inactive":
             raise Stop("The background service couldn't stop. Ask Claude or Codex to check Agent Bridge.")
     elif delegation.launch_agent_status(home)["status"] not in {"inactive", "unsupported_platform"}:
         raise Stop("Setup couldn't confirm it owns the background service. Ask Claude or Codex to check Agent Bridge.")
@@ -590,6 +643,66 @@ def building_check(path: str, staged: dict[str, Any], callers: tuple[str, ...],
     return f"The small background test for {names} didn't pass."
 
 
+def existing_schedule(content: bytes) -> tuple[bool, str | None]:
+    """The update choice and settings file of a schedule doctor wrote, including one from a gone folder."""
+    data = plistlib.loads(content)
+    program = data.get("ProgramArguments") if isinstance(data, dict) else None
+    if isinstance(program, list) and len(program) in {6, 8} and all(isinstance(arg, str) for arg in program):
+        python, script = program[:2]
+        update = program[3] == "--update"
+        settings = program[7] if len(program) == 8 else None
+        if (os.path.isabs(python) and os.path.isabs(script) and os.path.basename(script) == "setup_bridge.py"
+                and (settings is None or os.path.isabs(settings))
+                and any(content == drift.schedule_contents(python, script, settings, update=update, legacy=legacy)
+                        for legacy in (False, True))):
+            return update, settings
+    raise ValueError("Unrecognized nightly check schedule")
+
+
+def is_inside(path: str, folder: str) -> bool:
+    """Whether reaching ``path`` needs ``folder``, by any spelling and before or after links."""
+    return os.path.isdir(folder) and any(
+        os.path.isdir(parent) and os.path.samefile(parent, folder)
+        for start in (os.path.abspath(path), os.path.realpath(path)) for parent in Path(start).parents)
+
+
+def offer_daily_check(home: str, ask: Callable[[str], str], notes: dict[str, Any], moved: str | None = None) -> bool:
+    """Whether the nightly check matches the answer and needs nothing from ``moved``, the earlier folder."""
+    try:
+        path = drift.schedule_path(home)
+        present = os.path.lexists(path)
+        opted_out = qualification._settings(home).get("auto_requalify") is False
+        enabled = yes(DAILY_QUESTION, ask, not opted_out and (present or not notes.get("daily_check_offered")))
+        notes["daily_check_offered"] = True
+        save_record(home, notes)
+        try:
+            original = onboard._bytes(path)
+            update, settings = existing_schedule(original) if original is not None else (False, None)
+        except (IsADirectoryError, ValueError, plistlib.InvalidFileException, ExpatError, OverflowError, TypeError):
+            print("The nightly check schedule was left alone because it was edited.")
+            return False
+        if enabled:
+            if settings and not os.path.isfile(settings):
+                print(f"The nightly check was left as it is because its settings file can't be found: {settings}\n"
+                      "Put the file back and run setup again. To use the usual settings instead, run setup and say no "
+                      "to the nightly check, then run it again and say yes.")
+                return False
+            drift.install_schedule(settings, home=home, update=update)
+            settings = existing_schedule(onboard._bytes(path))[1]
+            if settings and moved and is_inside(settings, moved):
+                print(f"Keep the earlier folder too. The nightly check uses a settings file in it: {settings}")
+                return False
+        else:  # It can still be loaded after its file is gone.
+            drift.remove_schedule(home=home)
+    except drift.ScheduleBusy as busy:
+        print(busy)
+        return False
+    except (Exception, KeyboardInterrupt):
+        print("Setup couldn't change the nightly check.")
+        return False
+    return True
+
+
 def setup(home: str, ask: Callable[[str], str] = input, run: Callable[..., Any] = subprocess.run) -> int:
     if not setup_cmd.is_durable(config.REPO_ROOT):
         raise Stop("This folder is in a temporary place. Move it to your home folder, then run this again.")
@@ -745,8 +858,9 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     planned = onboard.settings_bytes(setup_cmd.candidate_overlay(
         config.load_effective(candidate_path), preserve=saved_settings))
     notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
-    if "manual_answers_sha256" in record:
-        notes["manual_answers_sha256"] = record["manual_answers_sha256"]
+    for key in ("manual_answers_sha256", "daily_check_offered"):
+        if key in record:
+            notes[key] = record[key]
     if client_file(home) != client_saved:
         raise Stop(CLIENT_DATA_CHANGED)
     if settings_now() != before or settings_now(moved) != source_before:
@@ -771,7 +885,8 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
             raise Stop("Setup couldn't save the settings for background building. "
                        "Ask Claude or Codex to check the Agent Bridge settings.") from None
         raise
-    save_record(home, {**notes, "settings": [settings_now()]})
+    final_notes = {**notes, "settings": [settings_now()]}
+    save_record(home, final_notes)
     python_runtime.record(home=home)
     # The last look, so Done is never said over a different answer, however late it was changed. The answer
     # must be in the file itself: without it, an older setup's own setting counts again.
@@ -783,16 +898,21 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         hook = (background or {}).get("gate") or {}
         if not hook.get("installed") or hook.get("policy_error"):
             raise Stop("Setup couldn't finish installing the background building hook. Run setup again to retry.")
-        started = delegation.activate_launch_agent(delegation.launch_agent_path(home), apply=True)
-        if (started.get("status") not in {"already_active", "activated"}
-                or delegation.launch_agent_status(home).get("status") != "active"):
+        # Without these two, the service's first look raises an alert.
+        settings = onboard._paths(home)["delegation_config"]
+        with contextlib.suppress(Exception):
+            StageRouter(orchestration_config.load(settings).capacity_db)
+        with contextlib.suppress(Exception):
+            drift.scheduled_baseline(settings, home=home)
+        if not start_background(home):
             raise Stop("The background service couldn't start, so run setup again to retry.")
+    daily_finished = sys.platform != "darwin" or offer_daily_check(home, ask, final_notes, moved)
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""
     print(f"\nDone. Quit and reopen {apps}, then ask Claude:\n"
           f'  "Ask Codex what it thinks of this plan."\n{also}'
           f"Keep this folder where it is: {config.REPO_ROOT}")
-    if moved and os.path.isdir(moved):
+    if moved and daily_finished and os.path.isdir(moved):
         print(f"After that, the earlier folder is no longer needed: {moved}")
     if gemini is False and already_on and installed("gemini"):
         print("If Gemini is open, quit it too. Until then it can still use the bridge.")

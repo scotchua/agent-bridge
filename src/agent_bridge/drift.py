@@ -531,8 +531,11 @@ def _hook_state(home: str) -> dict[str, Any]:
         except (OSError, ValueError, AttributeError):
             pass
         answer[client] = {"path": locations[name], "present": present, "launcher_exists": launcher_exists}
+        if client == "codex" and present:
+            answer[client]["definition"] = hashlib.sha256(json.dumps(ours[0], sort_keys=True).encode()).hexdigest()
     try:
-        answer["codex"]["trust"] = gate.codex_trust_state(locations["codex_toml"], locations["codex_hooks"])
+        answer["codex"]["trust"], answer["codex"]["trusted_hash"] = gate.codex_trust(
+            locations["codex_toml"], locations["codex_hooks"])
     except (OSError, ValueError):
         answer["codex"]["trust"] = "unknown"
     # agy discovers PreToolUse hooks from each workspace's `.agents/hooks.json`;
@@ -546,6 +549,32 @@ def _hook_state(home: str) -> dict[str, Any]:
 def _absolute_paths(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {name: {"path": os.path.expanduser(value), "exists": os.path.exists(os.path.expanduser(value))}
             for name, value in raw.items() if isinstance(value, str) and os.path.isabs(os.path.expanduser(value))}
+
+
+def _missing_paths(current: dict[str, Any]) -> list[str]:
+    """Configured paths a person has to repair. Without a local model, its three are never made."""
+    from .orchestration.delegation import NO_WORKER_SENTINEL
+    worker = current["paths"].get("worker_executable", {}).get("path", "")
+    unused = ({"worker_executable", "worker_state", "local_queue_root"}
+              if os.path.basename(worker) == NO_WORKER_SENTINEL else set())
+    return [name for name, state in current["paths"].items() if not state["exists"] and name not in unused]
+
+
+def _codex_hook_trust(current: dict[str, Any], baseline: dict[str, Any] | None) -> str | None:
+    """Codex keeps its earlier approval after the hook changes, though it then asks again."""
+    hook, before = current["hooks"].get("codex", {}), (baseline or {}).get("hooks", {}).get("codex", {})
+    if (hook.get("trust") == "recorded" and before.get("trust") == "recorded" and before.get("definition")
+            and hook.get("definition") != before["definition"]
+            and hook.get("trusted_hash") == before.get("trusted_hash")):
+        return "needs_review"
+    return hook.get("trust")
+
+
+def _newly_trusted(current: dict[str, Any], baseline: dict[str, Any] | None) -> bool:
+    """Setup's baseline comes before the person accepts the Codex hook, and losing that later must be noticed."""
+    hook = current["hooks"].get("codex", {})
+    return bool(baseline is not None and _codex_hook_trust(current, baseline) == "recorded" and hook.get("present")
+                and hook.get("launcher_exists") and baseline.get("hooks", {}).get("codex") != hook)
 
 
 def _codex_default_model(home: str) -> str | None:
@@ -774,6 +803,8 @@ def _merge_good_baseline(old: dict[str, Any] | None, current: dict[str, Any], pa
     for section in ("paths", "hooks", "config_path"):
         if current[section] == old.get(section):
             merged[section] = current[section]
+    if _newly_trusted(current, old):
+        merged.setdefault("hooks", {})["codex"] = current["hooks"]["codex"]
     merged["codex_default_model"] = current["codex_default_model"]
     for name in TRACKED_PEERS:
         entry = current["executables"].get(name)
@@ -1495,6 +1526,16 @@ def _log_local_model_change(home: str, baseline: dict[str, Any] | None, current:
         pass
 
 
+def _background_off(home: str) -> bool:
+    """Whether easy setup left background building off, so its settings and hooks are not missing."""
+    from . import onboard
+    try:
+        answers = onboard.read_notes(os.path.join(home, ".agent-bridge", "onboarding", onboard.GUIDED_NOTES))["answers"]
+        return answers["automatic_delegation"]["enabled"] is False
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def doctor(config_path: str | None = None, *, home: str | None = None, accept_requalified: bool = False,
            force_checks: bool = False, bridge: Any | None = None, runner: Any = _run,
            prequalified_codex: bool = False, live_components: set[str] | None = None) -> dict[str, Any]:
@@ -1505,24 +1546,36 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     record_failed = python_runtime.record(home=home) is None
     current = inventory(config_path, home=home, bridge=bridge, runner=runner); baseline = _read_baseline(home)
     runtime = runtime_revision_status(config_path, home=home)
+    #: Setup already asked for these, or they pass by themselves. They are shown, but raise no alert.
+    no_alert: list[str] = []
     needs: list[str] = []; checked: dict[str, Any] = {}; passed: set[str] = set(); changed = changes(current, baseline)
     if record_failed:
         needs.append("launcher_python_record_failed")
-    if not current["config_path"]:
+    hooks = current["hooks"]
+    # The nightly schedule names the usual settings file, so naming that one is not a choice of its own.
+    background_off = (current["config_path"] in (None, discover_config(home=home))
+                      and not any(hooks[name]["present"] for name in ("claude", "codex")) and _background_off(home))
+    if background_off:  # An earlier yes can leave its settings behind.
+        current.update(config_path=None, paths={})
+    elif not current["config_path"]:
         needs.append("No installed orchestration config was found; pass --config or install the gate, then run setup_bridge.py doctor.")
     worker_revision = runtime.get("worker")
-    if isinstance(worker_revision, dict) and worker_revision.get("code_stale"):
+    if not background_off and isinstance(worker_revision, dict) and worker_revision.get("code_stale"):
         needs.append("Execution worker is running stale code; run setup_bridge.py restart-worker after it is idle.")
     stale_clients = runtime.get("stale_clients", [])
     if stale_clients:
-        needs.append("Stale client-owned MCP servers: " + ", ".join(stale_clients)
-                     + ". Restart those sessions or run /reload-plugins.")
-    for name, state in current["paths"].items():
-        if not state["exists"]: needs.append(f"Configured path {name} is missing; repair the orchestration config and run setup_bridge.py doctor.")
-    hooks = current["hooks"]
-    if not hooks["claude"]["present"] or not hooks["claude"]["launcher_exists"]: needs.append("Claude gate hook is missing or its launcher is absent; reinstall the gate hook, then run setup_bridge.py doctor.")
-    if not hooks["codex"]["present"] or not hooks["codex"]["launcher_exists"]: needs.append("Codex gate hook is missing or its launcher is absent; reinstall the gate hook, then run setup_bridge.py doctor.")
-    elif hooks["codex"].get("trust") != "recorded": needs.append("Codex gate hook is not trusted; open Codex /hooks and trust it, then run setup_bridge.py doctor.")
+        no_alert.append("Stale client-owned MCP servers: " + ", ".join(stale_clients)
+                        + ". Restart those sessions or run /reload-plugins.")
+    for name in _missing_paths(current):
+        needs.append(f"Configured path {name} is missing; repair the orchestration config and run setup_bridge.py doctor.")
+    if not background_off and (not hooks["claude"]["present"] or not hooks["claude"]["launcher_exists"]): needs.append("Claude gate hook is missing or its launcher is absent; reinstall the gate hook, then run setup_bridge.py doctor.")
+    if background_off:
+        pass
+    elif not hooks["codex"]["present"] or not hooks["codex"]["launcher_exists"]: needs.append("Codex gate hook is missing or its launcher is absent; reinstall the gate hook, then run setup_bridge.py doctor.")
+    elif _codex_hook_trust(current, baseline) != "recorded":
+        before = (baseline or {}).get("hooks", {}).get("codex", {}).get("trust")
+        (needs if before == "recorded" else no_alert).append("Codex gate hook is not trusted; open Codex /hooks and trust it, then run setup_bridge.py doctor.")
+    needs.extend(no_alert)
     selected_live = None if live_components is None else set(live_components)
     to_check = ({"claude", "codex"} if baseline is None or force_checks else set(changed) & {"claude", "codex"})
     if selected_live is not None:
@@ -1610,7 +1663,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
         for name in ("claude", "codex"))
     if "ollama_models" in changed:
         _log_local_model_change(home, baseline, current)
-    if (baseline is None or passed or metadata_refreshed
+    if (baseline is None or passed or metadata_refreshed or _newly_trusted(current, baseline)
             or {"ollama", "ollama_models"} & set(changed)) and not _unavailable_versions(current):
         _write_baseline(home, _merge_good_baseline(baseline, current, passed,
                                                     live_components=selected_live))
@@ -1622,7 +1675,7 @@ def doctor(config_path: str | None = None, *, home: str | None = None, accept_re
     from .rulebook import attach as rulebook_attach
     settings = getattr(bridge, "rulebook", {})
     _, rulebook = rulebook_attach.build(settings if isinstance(settings, dict) else {})
-    return {"ok": not needs, "inventory": current, "consumers": current.get("consumers", []), "changed": changed, "moved": _moved(current, baseline), "requalified": sorted(passed), "needs_you": needs, "checks": checked,
+    return {"ok": not needs, "inventory": current, "consumers": current.get("consumers", []), "changed": changed, "moved": _moved(current, baseline), "requalified": sorted(passed), "needs_you": needs, "no_alert": no_alert, "checks": checked,
             "rulebook": {key: rulebook[key] for key in ("rulebook_status", "manifest_version", "scan_result")},
             "launcher_python": launcher_python, "runtime_revisions": runtime,
             "changed_during_checks": sorted(changed_during_checks)}
@@ -1747,10 +1800,9 @@ def quick_check(config_path: str | None = None, *, home: str | None = None,
     if not resolved:
         names.append("orchestration_config")
         attention.append("No installed orchestration config was found; install the gate, then run setup_bridge.py doctor.")
-    for name, state in current["paths"].items():
-        if not state["exists"]:
-            names.append(name)
-            attention.append(f"Configured path {name} is missing; repair the orchestration config and run setup_bridge.py doctor.")
+    for name in _missing_paths(current):
+        names.append(name)
+        attention.append(f"Configured path {name} is missing; repair the orchestration config and run setup_bridge.py doctor.")
     for name in current["executables"]:
         if name in names and not current["executables"][name].get("path"):
             attention.append(f"{name.capitalize()} is no longer installed where the bridge found it; reinstall it, then run setup_bridge.py doctor.")
@@ -2188,14 +2240,48 @@ def scheduled_baseline(config_path: str | None = None, *, home: str | None = Non
             "inventory": current, "needs_you": [], "checks": checks}
 
 
+SCHEDULE_LABEL = "com.agent-bridge.drift-doctor"
+
+
+class ScheduleBusy(OSError):
+    """Stopping now could leave Codex half installed."""
+
+    def __init__(self) -> None:
+        super().__init__("The nightly check is busy and may be updating Codex, so it was left on. Try again in a few minutes.")
+
+
 def schedule_path(home: str | None = None) -> str:
-    return os.path.join(_home(home), "Library", "LaunchAgents", "com.agent-bridge.drift-doctor.plist")
+    return os.path.join(_home(home), "Library", "LaunchAgents", SCHEDULE_LABEL + ".plist")
 
 
 def _schedule_launchctl(path: str, *, remove: bool = False) -> dict[str, Any]:
     from .orchestration import delegation
     if sys.platform != "darwin": return {"status": "unsupported_platform"}
-    return delegation.deactivate_launch_agent(path, apply=True) if remove else delegation.activate_launch_agent(path, apply=True)
+    if remove:
+        result = delegation.deactivate_launch_agent(path, apply=True, label=SCHEDULE_LABEL, finish=b"--update")
+        if result["status"] == "running":
+            raise ScheduleBusy
+    else:
+        result = delegation.activate_launch_agent(path, apply=True, label=SCHEDULE_LABEL)
+    expected = {"deactivated", "already_inactive"} if remove else {"activated", "already_active"}
+    if result["status"] not in expected:
+        raise OSError(f"Nightly check service: {result['status']}")
+    return result
+
+
+def schedule_contents(python: str, script: str, config_path: str | None, *, update: bool,
+                      legacy: bool = False) -> bytes:
+    program = [python, script, "doctor", "--update" if update else "--requalify-only", "--scheduled", "--quiet"]
+    if config_path:
+        program += ["--config", config_path]
+    content = plistlib.dumps({"Label": SCHEDULE_LABEL, "ProgramArguments": program, "RunAtLoad": True,
+                              "StartCalendarInterval": {"Hour": 3, "Minute": 30}, "ProcessType": "Background"})
+    if legacy:
+        return content
+    # Paths and the update choice vary even in files that doctor wrote. Cover
+    # those fields too, so easy setup can spot hand edits to them.
+    marker = f"\n<!-- Agent Bridge schedule {store.sha256_bytes(content)} -->".encode("ascii")
+    return content.replace(b"\n<plist", marker + b"\n<plist", 1)
 
 
 def install_schedule(config_path: str | None = None, *, home: str | None = None, update: bool = True) -> str:
@@ -2207,23 +2293,58 @@ def install_schedule(config_path: str | None = None, *, home: str | None = None,
     without a person running the doctor by hand. It never installs a newer
     Codex release; version changes stay with the operator.
     """
-    if hasattr(os, "geteuid") and os.geteuid() == 0: raise PermissionError("doctor schedule refuses to run as root")
-    home = _home(home); resolved = discover_config(config_path, home=home)
-    program = [sys.executable, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "setup_bridge.py")), "doctor",
-               *(["--update"] if update else ["--requalify-only"]), "--scheduled", "--quiet"]
-    if resolved: program += ["--config", resolved]
-    data = {"Label": "com.agent-bridge.drift-doctor", "ProgramArguments": program, "RunAtLoad": True,
-            "StartCalendarInterval": {"Hour": 3, "Minute": 30}, "ProcessType": "Background"}
-    path = schedule_path(home); os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    store.atomic_write_bytes(path, plistlib.dumps(data), owner_only=True); _schedule_launchctl(path)
+    from . import onboard
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        raise PermissionError("doctor schedule refuses to run as root")
+    home = _home(home)
+    resolved = discover_config(config_path, home=home)
+    path = schedule_path(home)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    script = os.path.join(bridge_config.REPO_ROOT, "setup_bridge.py")
+    content = schedule_contents(os.path.abspath(sys.executable), script, resolved, update=update)
+    original = onboard._bytes(path)
+    if original == content:
+        _schedule_launchctl(path)
+        return path
+    # One with other settings can still be loaded, even after its file is gone.
+    _schedule_launchctl(path, remove=True)
+    if onboard._bytes(path) != original:
+        raise ValueError("The nightly check schedule changed while setup was running.")
+    try:
+        store.atomic_write_bytes(path, content, owner_only=True)
+        _schedule_launchctl(path)
+    except (Exception, KeyboardInterrupt):
+        current = onboard._bytes(path)
+        if current == content:
+            if original is None:
+                os.unlink(path)
+            else:
+                store.atomic_write_bytes(path, original, owner_only=True)
+        if original is not None and current in {content, original}:
+            try:
+                _schedule_launchctl(path)
+            except OSError:
+                pass
+        raise
     return path
 
 
 def remove_schedule(*, home: str | None = None) -> bool:
-    if hasattr(os, "geteuid") and os.geteuid() == 0: raise PermissionError("doctor schedule refuses to run as root")
-    path = schedule_path(home); _schedule_launchctl(path, remove=True)
-    try: os.unlink(path); return True
-    except FileNotFoundError: return False
+    from . import onboard
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        raise PermissionError("doctor schedule refuses to run as root")
+    path = schedule_path(home)
+    original = onboard._bytes(path)
+    _schedule_launchctl(path, remove=True)
+    current = onboard._bytes(path)
+    if current is None:
+        return False
+    if current != original:
+        raise ValueError("The nightly check schedule changed while setup was running.")
+    os.unlink(path)
+    return True
 
 
 def _npm_for_prefix(prefix: Path, codex: Path) -> Path | None:
@@ -2528,7 +2649,7 @@ def report_attention(home: str | None, report: dict[str, Any]) -> None:
         # already deciding.  The queue-hold decision does not depend on this
         # optional notification state.
         return
-    _desktop_notify("Run setup_bridge.py doctor", "agent-bridge needs attention")
+    _desktop_notify("Ask Claude or Codex to check Agent Bridge.", "Agent Bridge needs attention")
 
 
 def append_attention(home: str | None, item: str) -> None:
@@ -2559,11 +2680,13 @@ def append_attention(home: str | None, item: str) -> None:
             alerts[report["signature"]] = now
             store.atomic_write_json(locations["alerts"], alerts)
     if notify:
-        _desktop_notify("Run setup_bridge.py doctor", "agent-bridge needs attention")
+        _desktop_notify("Ask Claude or Codex to check Agent Bridge.", "Agent Bridge needs attention")
 
 
 def _notify_attention(home: str, report: dict[str, Any]) -> None:
-    report_attention(home, report)
+    quiet = report.get("no_alert", [])
+    needs = [line for line in report.get("needs_you", []) if line not in quiet]
+    report_attention(home, {**report, "needs_you": needs, "ok": not needs} if quiet else report)
 
 
 def _notify_updated(version: str) -> None:

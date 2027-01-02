@@ -10,6 +10,7 @@ import json
 import os
 import plistlib
 import stat
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -670,8 +671,8 @@ class IsolatedDriftTests(unittest.TestCase):
         with mock.patch.object(drift, "_schedule_launchctl") as launcher, mock.patch.object(drift, "discover_config", return_value=str(self.config)):
             path = drift.install_schedule(home=str(self.home)); data = plistlib.loads(Path(path).read_bytes()); drift.remove_schedule(home=str(self.home))
         self.assertEqual(data["StartCalendarInterval"], {"Hour": 3, "Minute": 30})
-        self.assertIn("--update", data["ProgramArguments"]); self.assertIn("--scheduled", data["ProgramArguments"]); self.assertEqual(launcher.call_count, 2)
-        self.assertEqual(launcher.call_args_list[1].kwargs, {"remove": True})
+        self.assertIn("--update", data["ProgramArguments"]); self.assertIn("--scheduled", data["ProgramArguments"])
+        self.assertEqual([call.kwargs for call in launcher.call_args_list], [{"remove": True}, {}, {"remove": True}])
 
     def test_requalify_only_schedule_never_updates(self) -> None:
         with mock.patch.object(drift, "_schedule_launchctl"), mock.patch.object(drift, "discover_config", return_value=str(self.config)):
@@ -689,6 +690,35 @@ class IsolatedDriftTests(unittest.TestCase):
             code = drift.main(["--scheduled", "--requalify-only", "--quiet", "--config", str(self.config)])
         self.assertEqual(code, 0); updater.assert_not_called()
         self.assertEqual(doc.call_args.args, (str(self.config),))
+
+    def test_the_nightly_check_alerts_only_for_what_needs_the_person(self) -> None:
+        current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current["hooks"]["codex"]["trust"] = "needs_review"
+        old_sessions = {"worker": None, "stale_clients": ["consultation (Codex): 0 live, 2 stale sessions"]}
+        for broken in (False, True):
+            current["paths"] = {"state_root": {"path": str(self.home / "gone"), "exists": not broken}}
+            with self.subTest(broken=broken), \
+                 mock.patch.object(drift, "_home", return_value=str(self.home)), \
+                 mock.patch.object(drift, "_read_baseline", return_value=current), \
+                 mock.patch.object(drift, "inventory", return_value=current), \
+                 mock.patch.object(drift, "runtime_revision_status", return_value=old_sessions), \
+                 mock.patch.object(drift, "_help_has_flags", return_value={"ok": True}), \
+                 mock.patch.object(drift, "_claude_help_has_flags", return_value={"ok": True}), \
+                 mock.patch.object(drift, "_model_check", return_value={"ok": True}), \
+                 mock.patch.object(drift, "_codex_version_monitor", return_value=({}, [])), \
+                 mock.patch.object(drift, "_bridge", return_value=self.bridge(self.home / "codex")), \
+                 mock.patch.object(drift, "_desktop_notify") as notify:
+                needs = drift.doctor(str(self.config))["needs_you"]
+                drift.main(["--scheduled", "--requalify-only", "--quiet", "--config", str(self.config)])
+            # Asked by hand, the check still shows both.
+            self.assertTrue(any("not trusted" in line for line in needs), needs)
+            self.assertTrue(any("Restart those sessions" in line for line in needs), needs)
+            self.assertEqual(notify.call_count, int(broken))
+            if broken:
+                notify.assert_called_with("Ask Claude or Codex to check Agent Bridge.", "Agent Bridge needs attention")
+                saved = drift.store.read_json(drift.paths(str(self.home))["attention"])["needs_you"]
+                self.assertEqual(len(saved), 1, saved)
+                self.assertIn("state_root", saved[0])
 
     def test_requalify_only_refuses_to_combine_with_update(self) -> None:
         with mock.patch.object(drift, "update") as updater, mock.patch.object(drift, "doctor") as doc, \
@@ -1802,6 +1832,62 @@ class IsolatedDriftTests(unittest.TestCase):
                 self.assertFalse(report["ok"])
                 self.assertEqual(len(report["attention"]), 1)
                 self.assertIn(message, report["attention"][0])
+
+    def test_a_new_setup_without_a_local_model_has_nothing_missing(self) -> None:
+        baseline = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+        gone = lambda name: {"path": str(self.home / name), "exists": False}
+        current["paths"] = {"local_queue_root": gone("local-queue"), "worker_state": gone("local-worker-state"),
+                            "worker_executable": gone("no-local-worker-configured")}
+        baseline["paths"] = dict(current["paths"])
+        report = self.quick_with_baseline(current, baseline, config=str(self.config))
+        self.assertEqual((report["ok"], report["changed"], report["attention"]), (True, [], []))
+        # Setup makes this one, so it is never missing without a reason.
+        lost = {**current, "paths": {**current["paths"], "capacity_db": gone("capacity.sqlite3")}}
+        report = self.quick_with_baseline(lost, baseline, config=str(self.config))
+        self.assertEqual(len(report["attention"]), 1)
+        self.assertIn("capacity_db is missing", report["attention"][0])
+        current["paths"]["worker_executable"] = gone("local_worker.py")
+        report = self.quick_with_baseline(current, baseline, config=str(self.config))
+        self.assertIn("worker_executable", report["changed"])
+        self.assertEqual(len(report["attention"]), 3)
+
+    def test_losing_the_codex_hooks_trust_is_noticed(self) -> None:
+        def seen(trust: str, definition: str = "one", trusted: str | None = "a") -> dict:
+            found = self.inventory(codex=self.home / "codex", claude=self.home / "claude")
+            found["hooks"]["codex"].update(trust=trust, definition=definition,
+                                           trusted_hash=trusted if trust == "recorded" else None)
+            return found
+
+        def nightly(current: dict) -> list:
+            with mock.patch.object(drift, "_home", return_value=str(self.home)), \
+                 mock.patch.object(drift, "inventory", return_value=current), \
+                 mock.patch.object(drift, "_quality_attention", return_value=[]), \
+                 mock.patch.object(drift, "_help_has_flags", return_value={"ok": True}), \
+                 mock.patch.object(drift, "_claude_help_has_flags", return_value={"ok": True}), \
+                 mock.patch.object(drift, "runtime_revision_status", return_value={"worker": None}), \
+                 mock.patch.object(drift, "_codex_version_monitor", return_value=({}, [])), \
+                 mock.patch.object(drift, "_bridge", return_value=self.bridge(self.home / "codex")), \
+                 mock.patch.object(drift, "_desktop_notify") as notify:
+                drift.main(["--scheduled", "--requalify-only", "--quiet", "--config", str(self.config)])
+            return notify.call_args_list
+
+        # Someone can turn background work on long after the baseline was made.
+        before = seen("needs_review")
+        before.update(hooks={"claude": before["hooks"]["claude"], "codex": {}})
+        for baseline in (seen("needs_review"), before):
+            shutil.rmtree(drift.paths(str(self.home))["root"], ignore_errors=True)
+            with self.subTest(hook=baseline["hooks"]["codex"]):
+                drift._write_baseline(str(self.home), baseline)
+                self.assertEqual(nightly(seen("needs_review")), [])
+                self.assertEqual(nightly(seen("recorded")), [])
+                self.assertEqual(len(nightly(seen("needs_review"))), 1)
+                needs = " ".join(drift.store.read_json(drift.paths(str(self.home))["attention"])["needs_you"])
+                self.assertIn("not trusted", needs)
+        # Codex keeps its earlier approval when the hook changes, but asks for a new one.
+        for definition, trusted, notices in (("one", "a", 0), ("two", "a", 1), ("two", "b", 0), ("three", "b", 1)):
+            Path(drift.paths(str(self.home))["alerts"]).unlink(missing_ok=True)  # Else one notice a day.
+            self.assertEqual(len(nightly(seen("recorded", definition, trusted))), notices, (definition, trusted))
 
     def test_scheduled_baseline_uses_only_free_checks(self) -> None:
         current = self.inventory(codex=self.home / "codex", claude=self.home / "claude")

@@ -19,6 +19,7 @@ refuses to claim one.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from typing import Any
@@ -397,10 +398,12 @@ def launch_agent_status(home: str) -> dict[str, Any]:
         probe = _launchctl(["print", target])
     except (OSError, subprocess.SubprocessError) as exc:
         return {"status": "unknown", "error": type(exc).__name__}
-    return {"status": "active" if probe.returncode == 0 else "inactive", "target": target}
+    # 113 is launchd's own "no such service". Any other failure says nothing about the service.
+    status = {0: "active", 113: "inactive"}.get(probe.returncode, "unknown")
+    return {"status": status, "target": target}
 
 
-def activate_launch_agent(plist_path: str, *, apply: bool = False) -> dict[str, Any]:
+def activate_launch_agent(plist_path: str, *, apply: bool = False, label: str = LAUNCH_AGENT_LABEL) -> dict[str, Any]:
     """Guide, or (with --apply) load, the per-user LaunchAgent. Never as root.
 
     Idempotent: an already-active agent is reported as such and never
@@ -416,7 +419,7 @@ def activate_launch_agent(plist_path: str, *, apply: bool = False) -> dict[str, 
         return {"status": "plist_missing", "plist_path": plist_path}
     uid = os.getuid()
     domain = f"gui/{uid}"
-    target = f"{domain}/{LAUNCH_AGENT_LABEL}"
+    target = f"{domain}/{label}"
     command = ["launchctl", "bootstrap", domain, plist_path]
     try:
         probe = _launchctl(["print", target])
@@ -437,21 +440,27 @@ def activate_launch_agent(plist_path: str, *, apply: bool = False) -> dict[str, 
     return {"status": "activated", "target": target}
 
 
-def deactivate_launch_agent(plist_path: str, *, apply: bool = False) -> dict[str, Any]:
-    """Symmetric removal, used by the existing uninstall path. Never as root."""
+def deactivate_launch_agent(plist_path: str, *, apply: bool = False, label: str = LAUNCH_AGENT_LABEL,
+                            finish: bytes | None = None) -> dict[str, Any]:
+    """Symmetric removal, used by the existing uninstall path. Never as root.
+
+    A run going on now that has the argument ``finish`` is left to finish.
+    """
     if sys.platform != "darwin":
         return {"status": "unsupported_platform"}
     if os.getuid() == 0:
         return {"status": "refused_root"}
     uid = os.getuid()
     domain = f"gui/{uid}"
-    target = f"{domain}/{LAUNCH_AGENT_LABEL}"
+    target = f"{domain}/{label}"
     try:
         probe = _launchctl(["print", target])
     except (OSError, subprocess.SubprocessError) as exc:
         return {"status": "deactivation_failed", "error": type(exc).__name__}
     if probe.returncode != 0:
         return {"status": "already_inactive"}
+    if finish and re.search(rb"^\tpid = ", probe.stdout, re.M) and finish in probe.stdout.split():
+        return {"status": "running"}
     command = ["launchctl", "bootout", target]
     if not apply:
         return {"status": "staged", "command": command}
