@@ -1566,15 +1566,23 @@ def uninstall(answers: dict[str, Any], root: str, home: str | None = None,
         folders = notes.get("approval_card")
         if not folders:
             return []
+        by_hand = ("in Claude, use /plugin to remove the agent-bridge-approvals list if it comes from "
+                   + " or ".join(os.path.join(folder, "approval-card") for folder in folders))
+        if not _same_directory(home, os.path.expanduser("~")):
+            # Claude would answer for the account running this, not for that home.
+            conflicts.append(f"The approval card was left alone because {home} isn't this account's home; {by_hand}")
+            return []
         if apply_changes:
             # This command prints JSON, so what went wrong is told there.
             with contextlib.redirect_stdout(io.StringIO()):
                 removed = easy_setup.approval_card(False, subprocess.run, folders)
             if not removed:
-                conflicts.append("Claude's agent-bridge-approvals add-on couldn't be removed; "
-                                 "remove it in Claude with /plugin")
+                conflicts.append(f"The approval card couldn't be removed; {by_hand}")
                 return []
-            easy_setup.save_record(home, {key: value for key, value in notes.items() if key != "approval_card"})
+            try:
+                easy_setup.save_record(home, {key: value for key, value in notes.items() if key != "approval_card"})
+            except OSError:
+                conflicts.append("The approval card was removed, but setup's notes still list it; nothing more to do")
         return ["Claude's agent-bridge-approvals add-on"]
 
     if apply_changes:
