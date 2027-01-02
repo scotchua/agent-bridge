@@ -76,34 +76,26 @@ Running `python3 -m agent_bridge.peer_mcp --caller codex` directly works only
 with `src` on `PYTHONPATH` (for example `$env:PYTHONPATH='src'` in PowerShell,
 or `PYTHONPATH=src` in a POSIX shell).
 
-Hermes is an optional third-party provider. To add it to the room, pass the
-explicit installed CLI path:
+Hermes and Grok use the same consultation bridge in the Room and in
+`codex-peer`. They answer questions and the Room issues caller tokens only
+to Claude and Codex. A new Room selects Claude and Codex. Saved messages
+from the earlier Room integrations are still readable.
 
-    python start_chat.py --hermes-executable C:\\path\\to\\hermes.exe
+For manual configuration, set `peers.hermes.enabled` or `peers.grok.enabled`
+to `true` in the broker settings. Set `executable` to an installed CLI path
+if it is outside PATH. The bridge shows the service Hermes is set to with
+each answer. Grok uses the installed Grok Build CLI with its saved sign-in.
+A peer with `usage_hold` set to `true` in its broker settings pauses new questions.
 
-This adapter uses Hermes' `default` profile and its existing local login. It
-does not create a new profile, change the login, or alter Hermes' retention
-settings. Hermes may retain prompts and replies under the terms of that
-provider's default profile; review those terms before enabling it. Peer-round
-calls receive only the selected context and use `--ignore-rules`; ordinary
-room chat and discussion calls receive the room transcript and do not use that
-flag. The adapter exposes clarification only, without filesystem or messaging
-tools. The room keeps a temporary job directory until its reply is read and
-deletes unread job directories after 24 hours.
+Client work needs both the `peer` route and a choice in
+`operator-settings.json` under `peer_client_choices`. The Grok value is
+`true`. For Hermes, run easy setup: it saves your yes together with the
+service Hermes is set to. When that setting changes, client questions pause
+until you run setup and say yes again.
 
-Readiness is derived from the supplied executable's expected Hermes source
-layout and the private state directory; there is no hand-written
-`verification.json` gate. The first real call still depends on the default
-profile being signed in. Hermes is a third-party provider, so the offline test
-suite never makes a live provider call.
-
-Grok is a second optional provider, reached through a local queue that a
-Grok Bot works; see [`GROK-ROOM-SETUP.md`](GROK-ROOM-SETUP.md). Grok takes part
-in room chat and discussion only, never in peer rounds, and receives no round
-token.
-
-Optional providers are never selected by default: a new room selects only
-Claude and Codex, and you tick Hermes or Grok yourself.
+Hermes decides which service gets a question. It can switch to a backup, and it
+can use another model to name or shorten a chat. The bridge can't control that,
+so check those settings in Hermes before you allow client work.
 
 If the room uses a custom state directory, pass the same directory with
 --state-dir. Do not expose the stdio service publicly.

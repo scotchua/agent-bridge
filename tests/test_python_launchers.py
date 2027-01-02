@@ -121,6 +121,16 @@ class PythonLauncherTests(unittest.TestCase):
         self.assertEqual(json.loads(completed.stdout)["hookSpecificOutput"]["permissionDecision"], "allow")
         self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["probe-3.14", "3.14"])
 
+    def test_a_windowless_python_is_recorded_as_the_one_beside_it_that_can_print(self) -> None:
+        folder = self.home / "py"
+        folder.mkdir()
+        windowless, console = folder / "pythonw.exe", folder / "python.exe"
+        windowless.touch()
+        self.assertEqual(python_runtime.record(str(windowless), home=str(self.home)), str(windowless))
+        console.touch()
+        self.assertEqual(python_runtime.record(str(windowless), home=str(self.home)), str(console))
+        self.assertEqual(Path(python_runtime.record_path(str(self.home))).read_text(encoding="utf-8").strip(), str(console))
+
     def test_agent_bridge_python_overrides_the_record_and_path(self) -> None:
         recorded = self.fake("recorded", label="recorded")
         override = self.fake("override", label="override")

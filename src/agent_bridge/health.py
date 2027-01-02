@@ -22,6 +22,9 @@ CLAUDE_SUBSCRIPTION_TYPES = claude_task.ALLOWED_SUBSCRIPTIONS
 
 
 def peer_env(cfg: Config, peer: str) -> dict[str, str]:
+    if peer == "gemini":
+        from .backends import gemini_backend
+        return gemini_backend._scrub_gemini_env(cfg)
     extra = cfg.peer_extra_env(peer)
     if peer == "codex":
         extra["CODEX_HOME"] = os.path.expanduser(cfg.peer(peer)["codex_home"])
@@ -85,8 +88,6 @@ def auth_status(peer: str, executable: str, env: dict[str, str]) -> dict[str, An
             report["state"] = "not_signed_in"
         elif result.returncode == 0:
             report.update(state="signed_in", authMethod="agy_login")
-        elif result.returncode == 1:
-            report["state"] = "not_signed_in"
     else:
         text = (result.stdout + result.stderr).decode("utf-8", "replace").lower()
         if "not logged in" in text or "no credentials" in text:

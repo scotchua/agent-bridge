@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from harness import Sandbox
-from agent_bridge import broker, mcp_server, registry, store
+from agent_bridge import broker, config, mcp_server, registry, store
 from agent_bridge.errors import BrokerError, ErrorCategory
 
 
@@ -41,6 +41,9 @@ class BrokerMutationTests(unittest.TestCase):
         sb = Sandbox(enable_gemini=True)
         self.addCleanup(sb.cleanup)
         cfg = sb.cfg
+        for peer in config.ANSWER_ONLY_PEERS:
+            cfg.raw["peers"].setdefault(peer, {})["enabled"] = True
+        store.atomic_write_json(sb.config_path, cfg.raw)
         fields = {"preparation_dir": sb.root, "clearance_sha256": "0" * 64}
         state = Path(sb.state)
 

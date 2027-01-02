@@ -41,6 +41,16 @@ class ErrorCategory(str, enum.Enum):
     STATE_ROOT_INSECURE = "state_root_insecure"
     PEER_HOME_CONFIG_PRESENT = "peer_home_config_present"
     PEER_AUTH_FAILURE = "peer_auth_failure"
+    GROK_API_KEY_CONFIGURED = "grok_api_key_configured"
+    PEER_CLIENT_CHOICE_REQUIRED = "peer_client_choice_required"
+    HERMES_SERVICE_CHANGED = "hermes_service_changed"
+    HERMES_SERVICE_UNKNOWN = "hermes_service_unknown"
+    HERMES_SESSION_SERVICE_CHANGED = "hermes_session_service_changed"
+    PEER_USAGE_HELD = "peer_usage_held"
+    PEER_PLAN_USED_UP = "peer_plan_used_up"
+    PEER_BLANK_ANSWER = "peer_blank_answer"
+    PEER_CLI_UNSUPPORTED = "peer_cli_unsupported"
+    PEER_TEMPORARILY_LIMITED = "peer_temporarily_limited"
     PEER_TURNED_OFF = "peer_turned_off"
 
     # Peer-side, deterministic.  One corrective retry allowed for the schema
@@ -97,6 +107,16 @@ DETERMINISTIC: frozenset[ErrorCategory] = frozenset({
     ErrorCategory.STATE_ROOT_INSECURE,
     ErrorCategory.PEER_HOME_CONFIG_PRESENT,
     ErrorCategory.PEER_AUTH_FAILURE,
+    ErrorCategory.GROK_API_KEY_CONFIGURED,
+    ErrorCategory.PEER_CLIENT_CHOICE_REQUIRED,
+    ErrorCategory.HERMES_SERVICE_CHANGED,
+    ErrorCategory.HERMES_SERVICE_UNKNOWN,
+    ErrorCategory.HERMES_SESSION_SERVICE_CHANGED,
+    ErrorCategory.PEER_USAGE_HELD,
+    ErrorCategory.PEER_PLAN_USED_UP,
+    ErrorCategory.PEER_BLANK_ANSWER,
+    ErrorCategory.PEER_CLI_UNSUPPORTED,
+    ErrorCategory.PEER_TEMPORARILY_LIMITED,
     ErrorCategory.PEER_TURNED_OFF,
     ErrorCategory.PEER_STRUCTURED_OUTPUT_EXHAUSTED,
     ErrorCategory.PEER_TIMEOUT,
@@ -204,6 +224,16 @@ _HINTS: dict[ErrorCategory, str] = {
         "`codex mcp add` writes to, so it is the one path by which this bridge "
         "could be handed back to the peer. Remove it before running."
     ),
+    ErrorCategory.PEER_CLIENT_CHOICE_REQUIRED: "Allow client work for this service in your bridge settings before sending it.",
+    ErrorCategory.HERMES_SERVICE_CHANGED: "Hermes is using a different service or address, so review your client work choice for its current service in your bridge settings.",
+    ErrorCategory.HERMES_SERVICE_UNKNOWN: "The bridge could not tell which service Hermes is using, so check the model and provider in Hermes.",
+    ErrorCategory.HERMES_SESSION_SERVICE_CHANGED: "Hermes is using a different service or address for this conversation, so start a fresh consultation.",
+    ErrorCategory.PEER_USAGE_HELD: "Questions to this service are paused, so review its usage hold in your bridge settings.",
+    ErrorCategory.PEER_PLAN_USED_UP: "The service says its allowance is used up, so check the plan in your account.",
+    ErrorCategory.PEER_BLANK_ANSWER: "The service sent a blank answer, so try a shorter question.",
+    ErrorCategory.PEER_CLI_UNSUPPORTED: "The tool did not follow the expected command or reply format, so check its installed version.",
+    ErrorCategory.GROK_API_KEY_CONFIGURED: "Grok's settings may use an API key, so check the sign-in settings in Grok.",
+    ErrorCategory.PEER_TEMPORARILY_LIMITED: "The service is limiting requests right now, so try again later.",
     ErrorCategory.PEER_TURNED_OFF: (
         "Gemini is turned off in Agent Bridge on this computer, or its settings can't be read. To turn it on, "
         "run Agent Bridge's setup again and answer yes to Gemini."

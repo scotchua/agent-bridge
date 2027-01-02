@@ -336,6 +336,15 @@ def client_derived_routes(home: str | os.PathLike[str] | None = None,
     return resolve(home, environ, legacy=legacy).routes
 
 
+def peer_client_choice(peer: str, home: str | os.PathLike[str] | None = None) -> Any:
+    """Read the current service-specific client choice from trusted settings."""
+    document, _ = _read_document(settings_path(home))
+    if document is None or not _supported_version(document.get("version")):
+        return None
+    choices = document.get("peer_client_choices")
+    return choices.get(peer) if isinstance(choices, dict) else None
+
+
 def existing_allow_client_derived(home: str | os.PathLike[str] | None = None,
                                   environ: Mapping[str, str] | None = None) -> Any:
     """The runner's legacy key as found in a trusted file, or None when unset."""
@@ -392,11 +401,39 @@ def usable_document(home: str | os.PathLike[str] | None = None,
 
 
 def with_routes(routes: Iterable[str], home: str | os.PathLike[str] | None = None,
-                environ: Mapping[str, str] | None = None) -> bytes:
+                environ: Mapping[str, str] | None = None, *,
+                answer_peer_choices: Mapping[str, Any] | None = None) -> bytes:
     """The file's bytes with these routes. Whatever else it holds is kept, so a file that can't be used stops this."""
     document = usable_document(home, environ)
     document = {**document, "version": SETTINGS_VERSION, "client_derived_routes": sorted(set(routes))}
+    if "peer" not in document["client_derived_routes"] or answer_peer_choices is not None:
+        _replace_answer_peer_choices(document, answer_peer_choices if "peer" in document["client_derived_routes"] else None)
     return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _replace_answer_peer_choices(document: dict[str, Any], selected: Mapping[str, Any] | None) -> None:
+    from .config import ANSWER_ONLY_PEERS
+
+    current = document.get("peer_client_choices")
+    if not isinstance(current, dict) and not selected:
+        return
+    choices = dict(current) if isinstance(current, dict) else {}
+    for peer in ANSWER_ONLY_PEERS:
+        choices.pop(peer, None)
+    choices.update(selected or {})
+    if choices:
+        document["peer_client_choices"] = choices
+    else:
+        document.pop("peer_client_choices", None)
+
+
+def without_answer_peer_choices(home: str, environ: Mapping[str, str]) -> bytes | None:
+    document = usable_document(home, environ)
+    updated = dict(document)
+    _replace_answer_peer_choices(updated, None)
+    if updated != document:
+        return (json.dumps(updated, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    return None
 
 
 def create(routes: Iterable[str], home: str | os.PathLike[str] | None = None,

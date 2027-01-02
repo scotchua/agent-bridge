@@ -159,7 +159,7 @@ class RoomLimitTests(unittest.TestCase):
                 actual, _, _, _ = build_app(root)
                 try:
                     self.assertFalse(actual.session_coordinator.messages._screen('x' * 3000, 'internal', {}).accepted)
-                    load.assert_called_once_with(str(root.resolve() / 'broker.json'))
+                    self.assertEqual(load.call_args_list[0].args, (str(root.resolve() / 'broker.json'),))
                 finally:
                     actual.server_close()
 

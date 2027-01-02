@@ -75,6 +75,7 @@ class Computer:
         self.version, self.installs, self.check_passes, self.durable = "1.0", True, True, True
         self.plan_works = True
         self.ran, self.asked = [], []
+        self.answer_programs, self.answer_replies, self.answer_asked = {}, {}, []
         # The Gemini question is answered and recorded apart, so other replies keep their order.
         self.gemini_reply, self.gemini_asked = "", []
         self.background_reply, self.background_asked = "", []
@@ -89,6 +90,7 @@ class Computer:
                                                           executable=sys.executable)),
             mock.patch.object(setup_cmd, "find_all",
                               side_effect=lambda peer: ["/programs/" + peer] if peer in self.programs else []),
+            mock.patch.object(preflight, "discover_executable", side_effect=self.answer_programs.get),
             mock.patch.object(setup_cmd, "is_durable", side_effect=lambda path: self.durable),
             mock.patch.object(setup_cmd, "version_of", side_effect=lambda path: self.version),
             mock.patch.object(setup_cmd, "claude_signed_in", side_effect=lambda *_: "claude" in self.signed),
@@ -98,6 +100,7 @@ class Computer:
             mock.patch.object(setup_cmd, "uses_plan", side_effect=lambda peer, *_: peer not in self.paid),
             mock.patch.object(config, "local_config_path", return_value=self.local),
             mock.patch.object(drift, "_schedule_launchctl"),
+            mock.patch.object(drift, "_windows_read_task", return_value=(None, False)),
             mock.patch.object(drift, "scheduled_baseline"),
         ):
             patch.start()
@@ -129,8 +132,13 @@ class Computer:
         self.gemini_asked.clear()
         self.background_asked.clear()
         self.daily_asked.clear()
+        self.answer_asked.clear()
 
         def ask(question):
+            for start, reply in self.answer_replies.items():
+                if question.startswith(start):
+                    self.answer_asked.append(question)
+                    return reply
             if question.startswith(QUESTION):
                 self.gemini_asked.append(question)
                 return self.gemini_reply
@@ -763,17 +771,17 @@ class OptionalSetupTests(unittest.TestCase):
     def mac(self):
         pc = Computer(self)
         easy_setup.sys.platform = "darwin"
-        patch = mock.patch.object(onboard, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable))
-        patch.start()
-        self.addCleanup(patch.stop)
+        for module in (onboard, drift):
+            patch = mock.patch.object(module, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable))
+            patch.start()
+            self.addCleanup(patch.stop)
         return pc
 
-    def test_only_a_mac_gets_the_offer(self):
-        for windows in (False, True):
-            pc = Computer(self, windows=windows)
-            pc.go()
-            self.assertEqual(pc.daily_asked, [])
-            drift._schedule_launchctl.assert_not_called()
+    def test_linux_does_not_get_the_offer(self):
+        pc = Computer(self)
+        pc.go()
+        self.assertEqual(pc.daily_asked, [])
+        drift._schedule_launchctl.assert_not_called()
 
     def test_daily_check_defaults_on_then_uses_the_current_choice(self):
         pc = self.mac()
@@ -853,7 +861,7 @@ class OptionalSetupTests(unittest.TestCase):
         own = Path(pc.home, "my-settings.json")
         own.write_text("{}")
         old_script = str(Path(pc.home, "gone", "setup_bridge.py"))
-        path.write_bytes(drift.schedule_contents(sys.executable, old_script, str(own), update=False))
+        path.write_bytes(drift.schedule_contents(sys.executable, old_script, str(own)))
         pc.daily_reply = ""
         pc.go()
         program = plistlib.loads(path.read_bytes())["ProgramArguments"]
@@ -904,7 +912,7 @@ class OptionalSetupTests(unittest.TestCase):
                 mock.patch.object(drift, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)), \
                 mock.patch.object(delegation, "sys", mock.Mock(wraps=sys, platform="darwin")), \
                 mock.patch.object(delegation, "os", commands), mock.patch.object(delegation, "_launchctl", loaded):
-            old = drift.schedule_contents(sys.executable, str(Path(pc.home, "old", "setup_bridge.py")), None, update=True)
+            old = drift.schedule_contents(sys.executable, str(Path(pc.home, "old", "setup_bridge.py")), None, check_flag="--update")
             path.write_bytes(old)
             for pc.daily_reply in ("y", "n"):
                 shown = pc.go()
@@ -920,16 +928,17 @@ class OptionalSetupTests(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertEqual(loaded.call_args.args[0][0], "bootout")
 
-    def test_daily_check_moves_old_schedule_and_keeps_its_update_choice(self):
-        for update, reply in ((False, "y"), (True, "y"), (True, "n")):
-            with self.subTest(update=update, reply=reply):
+    def test_daily_check_replaces_or_removes_legacy_schedules(self):
+        for check_flag, legacy, reply in (("--requalify-only", True, "y"), ("--update", True, "y"),
+                                          ("--update", False, "y"), ("--update", False, "n")):
+            with self.subTest(check_flag=check_flag, legacy=legacy, reply=reply):
                 pc = self.mac()
                 pc.go()
                 path = Path(drift.schedule_path(pc.home))
                 old_script = os.path.join(config.REPO_ROOT, "setup_bridge.py")
                 old_python = str(Path(pc.home, "gone Python"))
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(drift.schedule_contents(old_python, old_script, None, update=update, legacy=True))
+                path.write_bytes(drift.schedule_contents(old_python, old_script, None, check_flag=check_flag, legacy=legacy))
                 drift._schedule_launchctl.reset_mock()
                 pc.daily_reply = reply
                 with newer_copy(pc) as root:
@@ -939,7 +948,7 @@ class OptionalSetupTests(unittest.TestCase):
                         expected.append(mock.call(str(path)))
                         args = plistlib.loads(path.read_bytes())["ProgramArguments"]
                         self.assertEqual(args[:2], [onboard._portable_python(), os.path.join(root, "setup_bridge.py")])
-                        self.assertEqual(args[3], "--update" if update else "--requalify-only")
+                        self.assertEqual(args[3], "--requalify-only")
                     else:
                         self.assertFalse(path.exists())
                 self.assertEqual(drift._schedule_launchctl.call_args_list, expected)
@@ -949,7 +958,7 @@ class OptionalSetupTests(unittest.TestCase):
         path = Path(drift.schedule_path(pc.home))
         path.parent.mkdir(parents=True)
         edited = drift.schedule_contents(sys.executable, os.path.join(config.REPO_ROOT, "setup_bridge.py"),
-                                        None, update=False).replace(b"--requalify-only", b"--update")
+                                        None).replace(b"--requalify-only", b"--update")
         path.write_bytes(edited)
         for pc.daily_reply in ("y", "n"):
             self.assertIn("schedule was left alone", pc.go())
@@ -996,7 +1005,7 @@ class OptionalSetupTests(unittest.TestCase):
         pc.go()
         path = Path(drift.schedule_path(pc.home))
         path.write_bytes(drift.schedule_contents(sys.executable, os.path.join(config.REPO_ROOT, "setup_bridge.py"),
-                                                settings, update=False))
+                                                settings))
         with newer_copy(pc):
             shown = pc.go()
         self.assertIn(settings.encode(), path.read_bytes())
@@ -1052,7 +1061,7 @@ class OptionalSetupTests(unittest.TestCase):
             pc.go()
             path = Path(drift.schedule_path(pc.home))
             path.write_bytes(drift.schedule_contents(sys.executable, os.path.join(config.REPO_ROOT, "setup_bridge.py"),
-                                                    None, update=False))
+                                                    None))
             with newer_copy(pc):
                 shown = pc.go()
         self.assertIn("Keep the earlier folder too.", shown)
@@ -1084,7 +1093,10 @@ class OptionalSetupTests(unittest.TestCase):
 class FirstRunTests(unittest.TestCase):
     def test_new_windows_pc_goes_from_nothing_to_on_by_pressing_enter(self):
         pc = Computer(self, programs=(), signed=(), windows=True)
-        shown = pc.go()
+        with mock.patch.object(drift, "sys", mock.Mock(wraps=sys, platform="win32")), \
+             mock.patch.object(drift, "_windows_schedule_user", return_value="S-1-5-21-1-2-3-1000"):
+            shown = pc.go()
+        self.assertEqual(pc.daily_asked, [f"{easy_setup.DAILY_QUESTION} [Y/n] "])
         self.assertEqual(pc.kinds(), ["install", "install", "login", "login", "check"])
         self.assertIn("Done.", shown)
         self.assertNotIn("{", shown)
@@ -1093,6 +1105,17 @@ class FirstRunTests(unittest.TestCase):
         settings = json.loads(Path(pc.local).read_text())
         self.assertEqual(settings["allowed_source_classifications"], ["internal", "public", "synthetic"])
         self.assertEqual(python_runtime.recorded(pc.home), os.path.abspath(sys.executable))
+
+    def test_windows_still_finishes_when_the_nightly_check_is_refused(self):
+        pc = Computer(self, windows=True)
+        pc.daily_reply = "yes"
+        with mock.patch.object(drift, "sys", mock.Mock(wraps=sys, platform="win32")), \
+             mock.patch.object(drift, "_windows_schedule_user", return_value="S-1-5-21-1-2-3-1000"), \
+             mock.patch.object(drift, "install_schedule", side_effect=PermissionError):
+            shown = pc.go()
+        self.assertIn("Setup couldn't change the nightly check.", shown)
+        self.assertIn("Done.", shown)
+        self.assertEqual(pc.code, 0)
 
     def test_client_work_and_automatic_work_stay_off(self):
         pc = Computer(self)

@@ -1,19 +1,27 @@
 """Bridge adapters for the Agent Room and Review Desk."""
 from pathlib import Path
-from .. import broker, config, health, setup_cmd, store
-from ..errors import ErrorCategory
+from .. import broker, config, health, preflight, setup_cmd, store
+from ..errors import BrokerError, ErrorCategory
 from .desk_rules import TOO_LONG
 
 
 class BridgeAdapter:
     def __init__(self, cfg, target: str, evidence: Path):
-        if target not in ('claude', 'codex'):
+        if target not in ('claude', 'codex', *config.ANSWER_ONLY_PEERS):
             raise ValueError('Unsupported bridge target')
         self.cfg, self.target, self.evidence = cfg, target, evidence
         self.caller = 'codex' if target == 'claude' else 'claude'
         self.timeout = cfg.request_timeout(target) + 15
 
     def status(self) -> dict:
+        if self.target in config.ANSWER_ONLY_PEERS:
+            if not self.cfg.peer_enabled(self.target):
+                category = ErrorCategory.PEER_TURNED_OFF
+            elif not preflight.resolve_executable(self.cfg, self.target):
+                category = ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING
+            else:
+                return {'state': 'ready'}
+            return {'state': 'not_set_up', 'detail': broker.error_response(category, peer=self.target)['error_hint']}
         try:
             setup_cmd.validate_promotion(self.cfg, store.read_json(str(self.evidence)))
         except (OSError, ValueError, KeyError, TypeError):
@@ -38,18 +46,28 @@ class BridgeAdapter:
     def start(self, prompt: str, classification: str) -> dict:
         self._check_local_first(prompt)
         self._admit()
-        return broker.start(self.cfg, self.caller, {'prompt': prompt, 'source_classification': classification})
+        return self._call(broker.start, {'prompt': prompt, 'source_classification': classification})
 
     def continue_(self, conversation_id: str, prompt: str, classification: str) -> dict:
         self._check_local_first(prompt)
         self._admit()
-        return broker.continue_(self.cfg, self.caller, {'conversation_id': conversation_id, 'prompt': prompt, 'source_classification': classification})
+        return self._call(broker.continue_, {'conversation_id': conversation_id, 'prompt': prompt, 'source_classification': classification})
 
     def poll(self, job_id: str) -> dict:
-        return broker.poll(self.cfg, self.caller, {'job_id': job_id})
+        return self._call(broker.poll, {'job_id': job_id})
 
     def read(self, job_id: str) -> dict:
-        return broker.read(self.cfg, self.caller, {'job_id': job_id})
+        return self._call(broker.read, {'job_id': job_id})
+
+    def cancel(self, job_id: str) -> dict:
+        return self._call(broker.cancel, {'job_id': job_id})
+
+    def _call(self, operation, args):
+        options = {'peer': self.target} if self.target in config.ANSWER_ONLY_PEERS else {}
+        try:
+            return operation(self.cfg, self.caller, args, **options)
+        except BrokerError as exc:
+            return broker.error_response(exc.category, peer=self.target, **exc.size_details())
 
 
 _SETUP = 'Open "Set up Agent Bridge" in the Agent Bridge folder.'

@@ -184,7 +184,9 @@ class BindTests(StateCase):
         self.release(binding, legacy=[{"peer"}])
 
     def test_unknown_destination(self):
-        self.refused(sb.REFUSED_DESTINATION, self.bind, provider="grok")
+        self.refused(sb.REFUSED_DESTINATION, self.bind, provider="unknown")
+        for provider in ("hermes", "grok"):
+            self.refused(sb.REFUSED_DESTINATION, self.bind, provider=provider, route="execution")
         self.refused(sb.REFUSED_DESTINATION, self.bind, route="email")
 
     def test_parity_claude_and_codex(self):

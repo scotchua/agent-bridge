@@ -37,11 +37,9 @@ their providers through your own accounts.
 An optional experimental **Agent Room** ([peer rounds](docs/PEER-ROUNDS.md))
 adds a local, human-approved place to put a selected question to several
 assistants at once and keep their replies side by side. It reuses the existing
-Claude/Codex bridge and is off unless you start it. Two optional third-party
-providers can join the room if you opt in: **Hermes**, through its installed
-CLI, and **Grok**, through a manually approved local queue that the Grok Bot
-desktop app works ([setup](docs/GROK-ROOM-SETUP.md)). Neither is ever selected
-by default, and replies never trigger another round automatically.
+consultation bridge. The Room can also send questions to Hermes and Grok
+when they are enabled in the bridge settings. A new Room selects Claude and
+Codex, and replies wait for a person to start the next round.
 
 ## Why you might want this
 
@@ -81,11 +79,10 @@ what is missing and where to get it, and asks before a short live check that
 uses your subscriptions. Then quit and reopen your apps and say, for example,
 "Ask Codex what it thinks of this plan."
 
-On a Mac, setup also offers a check at 3:30 each night. If Claude or Codex has
-changed, the check can ask a few small test questions using your plans. A new
-nightly check from easy setup leaves app updates to you. If you already chose
-to have it install Codex updates, that choice carries over when you keep the
-nightly check. Run setup again and say no to turn the check off.
+On a Mac or Windows PC, setup also offers a check at 3:30 each night. If Claude, Codex, or an
+enabled Gemini, Hermes or Grok has changed, the check can ask small made-up
+questions using your existing sign-ins. It also tells you when you need to sign in again. Your
+apps handle their own updates. Run setup again and say no to turn the check off.
 
 On a Mac, setup also asks whether Claude and Codex should do work for each
 other in the background. If you say yes, setup checks both directions with
@@ -208,7 +205,7 @@ portable guided commands, see [SETUP-WITH-AN-AGENT.md](docs/SETUP-WITH-AN-AGENT.
 | Protected-files gate | Stops the editing tools of Claude Code, the Codex CLI and Gemini from changing the bridge's own records and the hook settings. Commands are not checked. An optional stricter mode, `"gate_mode": "routing"`, also refuses an edit until a receipt names the route that owns the work. |
 | Agent Room (optional) | A local, loopback-only room where you approve one selected question to several assistants and read their replies together. |
 | [Review Desk](docs/REVIEW-DESK.md) (optional) | Ask your team for a draft, collect work in workspaces like Newsletter and Client work, and see which local sessions need you. |
-| Optional third-party providers | Hermes (installed CLI, default profile) and Grok (a local queue a Grok Bot works through two approved commands). Off unless you opt in at launch; never pre-selected in a room. |
+| Optional third-party providers | Hermes and Grok, through their installed command-line tools. They only answer questions. Off until you turn them on in the bridge settings, and never pre-selected in a room. Grok is still being tested. |
 | Session messaging (optional) | One Claude Code session on this computer can message another that is closed. The message wakes it in a contained run that can read only the folders you allow and can only reply. Works on Mac, Windows 11 and Linux, in the terminal and the desktop app (Linux: terminal). Codex sessions cannot be woken yet. Off until you set it up ([setup and limits](docs/session-messaging-setup.md)). |
 | Exchange records | Prompts, replies, job status and available model/version/effort provenance. |
 | Guided installation and removal | Staged settings, verification, backups, conflict checks and an uninstall preview. |
@@ -336,12 +333,14 @@ the launcher-Python record, runs the CLIs' help to check their flags, and
 probes the Ollama endpoint (`OLLAMA_HOST`, default `http://127.0.0.1:11434`)
 whether or not you use a local model. Doctor records a changed dependency as
 accepted only when its own checks pass. `--accept-requalified` is accepted by
-the command line but currently changes nothing. `--requalify-only` (with
-`--scheduled` or `--install-schedule`) re-runs those checks and records a new
-baseline but never installs a Codex update.
+the command line but currently changes nothing. Doctor checks sign-in status
+without spending a model turn. It also tests a configured Gemini installation
+on its first check and after a change, using the same sign-in and model as a
+consultation. If Gemini reaches its usage limit or cannot be reached, the
+nightly check tries again the next night.
 
 During the upgrade guide you can opt in to automatic requalification. Once
-enabled, the worker that notices a changed Claude, Codex, or certified Gemma
+enabled, the worker that notices a changed Claude, Codex, Gemini, or certified Gemma
 identity starts one detached `doctor --requalify-only` run right away.
 Execution jobs continue after compatible CLI updates. They are held if the
 executable, version probe, or required isolation flags fail. Consultation
@@ -361,24 +360,14 @@ day by default. `~/.agent-bridge/drift/settings.json` can set
 final attempt gives one attention item with the next step, `setup_bridge.py doctor`.
 The doctor output lists automatic-requalification attempts and today's budget.
 
-Easy setup on a Mac offers the nightly recheck. For a manual installation, you
-can install one per-user LaunchAgent with
-`python3 setup_bridge.py doctor --install-schedule` (macOS only; elsewhere it
-writes the plist but nothing loads it). Add `--requalify-only` for the same
-check easy setup offers. Remove it with `--remove-schedule`.
-Installing that schedule is consent for automatic requalification only when
-`auto_requalify` is absent; `auto_requalify: false` overrides it and `true`
-enables it. It checks at login and each night at 03:30 local time. When Codex
-updates are enabled, the nightly run waits
-72 hours after a Codex release before considering it (change this with
-`--quarantine-hours` or `~/.agent-bridge/drift/settings.json`), installs that
-exact version in a private staging prefix, and runs the free flag and model
-checks plus the synthetic checks there. Only then does it switch each writable
-npm-managed Codex installation. A failed post-switch free check restores that
-prefix's recorded version. Claude Code and Ollama are only inspected, never
-updated. If an installed job-runner plugin pins the Codex version, doctor
-reports the pin and the nightly run leaves Codex in place until that pin is
-updated. Doctor inventories the configured executables,
+Easy setup on macOS and Windows offers the nightly recheck. For a manual
+installation, use `python3 setup_bridge.py doctor --install-schedule` or
+`--remove-schedule`. It runs at 3:30 local time. On Windows it runs while
+you are signed in. On macOS it also runs at login, and the schedule enables
+automatic requalification when `auto_requalify` is absent. If an
+installed job-runner plugin requires a particular Codex version, doctor reports
+the required and installed versions when they are incompatible. Doctor
+inventories the configured executables,
 Ollama runtime, certified Gemma files, configured absolute paths, gate hooks,
 hook trust, and the Codex default model. When a Codex model is pinned, its
 model check ignores the config-file default; without a pin, it checks that
@@ -670,17 +659,13 @@ validation as `not_checked` and `approval_granted` as false.
   tool under `--permission-mode auto`, so no file changed. Treat Claude
   execution-lane output as unverified until a real job writes a patch.
 - **Hermes and Grok are third-party providers.** What you send them is
-  processed under their own terms: Hermes through its default profile and
-  login, Grok through the Grok Bot app and your xAI account. Labels are policy
-  metadata, not content scanning. The Grok queue relies on the person running
-  the Bot approving each of its two commands; this repository cannot see or
-  limit the Bot's other capabilities. Grok is added to the participant list
-  only if its Bot checked in within the 90 seconds before Agent Room was
-  launched (a later check-in needs a relaunch), and it takes no part in peer
-  rounds. Both have only offline tests here; no live provider call is made in
-  CI. A bundled harness proves the lane can be constructed and its
-  offline contract tested; it is not a substitute for the live synthetic
-  verification this machine's signed-in CLIs still have to pass.
+  processed under their own terms. Hermes decides which service gets each
+  question. The bridge shows the one Hermes is set to, but Hermes can also
+  switch to a backup or use another model to name a chat.
+  Labels are policy metadata, not content scanning. Grok has only been tested
+  with a stand-in so far, so treat it as being tested. The automatic tests
+  never make a live call to either one.
+
 ## Checking it yourself
 
 `python3 setup_bridge.py local-status` reads the configured local queue and
@@ -758,11 +743,10 @@ confirmation.
 | `docs/DATA-RETENTION.md` | Local storage, cleanup and provider-history boundaries. |
 | `docs/orchestration-mcp.md` | Manual advanced orchestration, local routing and external execution-worker setup. |
 | `docs/DELEGATION-GATE.md` | Host-enforced delegation-first gate, automatic routing, the audit report, and their stated limits. |
-| `docs/PEER-ROUNDS.md` | Agent Room, human-approved peer rounds, and the optional Hermes provider. |
+| `docs/PEER-ROUNDS.md` | Agent Room and human-approved peer rounds. |
 | `docs/session-messaging-setup.md` | Optional messages that wake a closed Claude Code session: setup, safety check, limits and removal. |
-| `docs/GROK-ROOM-SETUP.md` | The optional Grok Bot local queue and its two-command boundary. |
-| `start_chat.py` / `grok_room.py` | Agent Room launcher; the Grok Bot's queue helper. |
-| `src/agent_bridge/chat/` | Agent Room server, storage, peer rounds and the Hermes and Grok adapters. |
+| `start_chat.py` | Agent Room launcher. |
+| `src/agent_bridge/chat/` | Agent Room server, storage and peer rounds. |
 | `docs/audits/automatic-delegation-2026-09-15.md` | What the automatic component was live-tested against, and what remains unproven. |
 | `docs/audits/` | Dated audit and investigation records, kept as history (see its README). |
 | `setup_bridge.py` | Portable launcher. Subcommands: `setup` (plugin), `onboard`, `upgrade`, `doctor`, `local-status`, `local-quality`, `restart-worker`, `serve-peer`, `serve-local`, `serve-orchestration`. |
@@ -823,3 +807,12 @@ Gemini (via Google Antigravity `agy`) participates in three-way consultation alo
 - **Known limit (agy 1.6.0):** agy keeps `manage_task` (this conversation's own background tasks) declared even under a no-tools agent, and it fails open on a workspace hook that cannot start, times out or prints unparseable output. If the gate fails that way, `manage_task` could run before the stdout check stops the peer. This residual is accepted by the operator; it closes when agy offers fail-closed workspace hooks or a way to remove the tool. Research mode is not available for the Gemini peer.
 - **Canaries:** `canaries/run_canaries.py` supports `--direction claude-to-gemini` and `--direction codex-to-gemini` in addition to `gemini-to-claude`, `gemini-to-codex`, `claude-to-codex`, and `codex-to-claude`.
 
+## Hermes and Grok (optional)
+
+Hermes and Grok only answer questions. Setup offers each one if its program is
+already on your computer. Once it is on, tell Claude or Codex “Ask Hermes what
+it thinks of this plan” or “Ask Grok what it thinks of this plan.” To turn
+either one off, open setup again and answer no.
+
+Hermes passes questions to the services you set up in Hermes. Grok is being tested and uses
+your own plan. We don't know what Grok does when your plan runs out.

@@ -16,7 +16,7 @@ validator holds all local work until the Gemma check passes. A stale configured
 executable path
 is checked against PATH without changing the configuration. If you
 accepted automatic requalification in the upgrade guide, or installed the
-nightly doctor schedule, it starts one detached requalification using the
+nightly doctor schedule on macOS, it starts one detached requalification using the
 normal doctor checks. `auto_requalify: false` overrides an installed schedule;
 `true` enables it, and an absent setting uses schedule consent. It does not
 install an update, change an account, or use an API-key or paid fallback.
@@ -27,11 +27,17 @@ identity, with a 15 minute backoff, and three automatic runs per provider per
 local day. Other providers continue normally. A final failure produces one
 attention item. Run `python3 setup_bridge.py doctor` as the single next step.
 
+Easy setup on macOS and Windows offers a nightly doctor check at 3:30 local
+time. Doctor checks the local sign-in status of each enabled, installed assistant
+before sending any test questions. Gemini uses its configured consultation
+model and must return one exact word. Gemini usage limits and connection
+failures are reported without an alert, and the nightly check tries again.
+
 Use `python3 setup_bridge.py doctor` to see the keys, attempts, and today's
 automatic budget. The consent and limits are in
 `~/.agent-bridge/drift/settings.json`; `auto_requalify: true` enables it.
-`auto_requalify: false` disables it even when a schedule remains installed;
-when the key is absent, the schedule is consent. Removing the doctor schedule
+`auto_requalify: false` disables it even when a schedule remains installed.
+On macOS, when the key is absent, the schedule is consent. Removing the doctor schedule
 only removes schedule-based consent. The upgrade guide's `--undo` reverts the
 consent it recorded. Set `AGENT_BRIDGE_NO_AUTO_REQUALIFY=1` to disable
 automatic requalification for that process without reading or writing its

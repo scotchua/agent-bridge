@@ -195,7 +195,8 @@ class GateAndUninstallMutationTests(unittest.TestCase):
             self.assertIs(report["policy_created"], False)
             self.assertEqual(store.read_json(policy), [])
 
-    def test_uninstall_defaults_to_isolated_home(self):
+    @mock.patch("agent_bridge.drift._windows_read_task", return_value=(None, False))
+    def test_uninstall_defaults_to_isolated_home(self, _):
         with tempfile.TemporaryDirectory() as tmp:
             original_expanduser = os.path.expanduser
             def expanduser(path):

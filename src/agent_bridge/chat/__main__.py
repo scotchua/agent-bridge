@@ -9,14 +9,12 @@ import threading
 import urllib.request
 import webbrowser
 from .. import config, store as bridge_store
-from .storage import RoomStore
+from .storage import PARTICIPANTS, RoomStore
 from .dispatch import Dispatcher
 from .adapters import BridgeAdapter, DeskAdapter
 from .desk_api import DeskAPI
 from .desk_run import DeskRunner
 from .desk_store import DeskStore, desk_enabled
-from .hermes import HermesAdapter
-from .grok import GrokAdapter
 from .rounds import PeerRounds
 from .policy import RoomPolicy, room_config
 from .server import create_server
@@ -31,7 +29,7 @@ def _local_opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
-def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | None = None, grok_state_dir: Path | None = None):
+def build_app(root: Path, allow_client: bool = False):
     bridge_store.set_umask()
     root = Path(root).resolve()
     prepare_private_directory(root)
@@ -42,42 +40,28 @@ def build_app(root: Path, allow_client: bool = False, hermes_executable: Path | 
         cfg = config.load(str(candidate))
         if Path(cfg.state_root).resolve() != state:
             raise ValueError('Room bridge state must stay inside its dedicated private directory')
+        # Older Room configs did not have entries for these consultation peers.
+        active = config.load()
+        for peer in config.ANSWER_ONLY_PEERS:
+            if peer in active.raw["peers"]:
+                cfg.raw["peers"].setdefault(peer, active.peer(peer))
     else:
         raw = copy.deepcopy(config.load().raw)
         raw['state_root'] = str(state)
         cfg = config.Config(raw, str(candidate))
     policy = RoomPolicy(cfg, allow_client)
     cfg = room_config(cfg, policy)
-    participants = [p for p in ("claude", "codex") if p in config.PEERS]
+    participants = (*PARTICIPANTS, *(p for p in config.ANSWER_ONLY_PEERS if cfg.peer_enabled(p)))
     verify_private_directory(root)
     adapters = {p: BridgeAdapter(cfg, p, root / 'canary-results.json') for p in participants}
-    if hermes_executable is not None:
-        hermes_executable = Path(hermes_executable).resolve(strict=True)
-        if not hermes_executable.is_file():
-            raise ValueError('Hermes executable must be a file')
-        adapters['hermes'] = HermesAdapter(hermes_executable, root / 'hermes', policy)
-        if adapters['hermes'].status().get('state') == 'ready':
-            participants.append('hermes')
-    if grok_state_dir is not None:
-        grok_root = Path(grok_state_dir).resolve()
-        if grok_root == root or grok_root in root.parents or root in grok_root.parents:
-            raise ValueError('Grok queue directory must be separate from the room state directory')
-        adapters['grok'] = GrokAdapter(grok_root, policy)
-        if adapters['grok'].status().get('state') == 'ready':
-            participants.append('grok')
-    elif 'grok' in adapters:
-        del adapters['grok']
     room_store = RoomStore(root / 'chat.sqlite', max_chars=min(12000, cfg.prompt_budget('start') - 2000), participants=tuple(participants))
     if not room_store.rooms():
         room_store.create_room('My agents')
     room_store.recover_interrupted()
     dispatcher = Dispatcher(room_store, adapters)
     token = secrets.token_urlsafe(32)
-    # Grok communicates only through its local queue helper; it has no MCP peer client.
-    peer_participants = [p for p in participants if p != 'grok']
-    round_adapters = {p: adapters[p] for p in peer_participants}
-    rounds = PeerRounds(room_store, round_adapters, policy)
-    rounds_token = {caller: secrets.token_urlsafe(32) for caller in peer_participants}
+    rounds = PeerRounds(room_store, adapters, policy)
+    rounds_token = {caller: secrets.token_urlsafe(32) for caller in PARTICIPANTS}
     messaging = cfg.raw.get('session_messaging', {})
     messaging = messaging if isinstance(messaging, dict) else {}
     enabled = messaging.get('enabled') is True
@@ -172,8 +156,9 @@ def main(argv=None):
     desk_flags.add_argument('--no-desk', dest='desk', action='store_false', help='Turn off Review Desk and keep its data')
     parser.set_defaults(desk=None)
     parser.add_argument('--state-dir', type=Path, default=Path.home() / '.agent-bridge' / 'chat')
-    parser.add_argument('--hermes-executable', type=Path, help='Optional installed Hermes CLI; always uses its default profile')
-    parser.add_argument('--grok-state-dir', type=Path, help='Opt in to the existing Grok Bot queue at this private state directory')
+    # Old launchers still open their Rooms; provider settings now come from the bridge.
+    parser.add_argument('--hermes-executable', help=argparse.SUPPRESS)
+    parser.add_argument('--grok-state-dir', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     root = args.state_dir.resolve()
     prepare_private_directory(root)
@@ -201,7 +186,7 @@ def main(argv=None):
     try:
         if args.desk is not None:
             desk_enabled(root, args.desk)
-        server, _, dispatcher, token = build_app(root, hermes_executable=args.hermes_executable, grok_state_dir=args.grok_state_dir)
+        server, _, dispatcher, token = build_app(root)
         bridge_store.atomic_write_json(str(runtime_path), {'port': server.server_port, 'token': token})
         bridge_store.atomic_write_json(str(root / 'peer-runtime.json'), {'port': server.server_port, 'tokens': server.rounds_token, 'participants': list(server.peer_rounds.participants)})
         thread = threading.Thread(target=dispatcher.loop, daemon=True)

@@ -14,11 +14,10 @@ from typing import Any, Callable
 
 from . import config, drift, onboard, python_runtime, store
 from . import restart_worker
-from .chat.grok import ALLOWED_COMMANDS, REQUIRED_MANIFEST_KEYS
 from .chat.windows_security import prepare_private_directory
 from .orchestration import delegation, gate
 
-FEATURES = ("agent_room", "hermes", "grok", "gemma", "delegation_gate")
+FEATURES = ("agent_room", "gemma", "delegation_gate")
 
 
 def _base(home: str) -> str:
@@ -48,18 +47,6 @@ def _state(state: str, reason: str) -> dict[str, str]:
     return {"state": state, "reason": reason}
 
 
-def _valid_manifest(path: str) -> bool:
-    """Apply the manifest part of GrokAdapter.status without queue side effects."""
-    manifest = _read_json(path)
-    return (isinstance(manifest, dict) and set(manifest) >= REQUIRED_MANIFEST_KEYS
-            and manifest.get("product") == "Grok Bot"
-            and isinstance(manifest.get("version"), str)
-            and isinstance(manifest.get("tools"), list)
-            and isinstance(manifest.get("allowlist"), list)
-            and set(manifest["allowlist"]) == ALLOWED_COMMANDS
-            and set(manifest["tools"]) == ALLOWED_COMMANDS)
-
-
 def _delegation_document(home: str) -> tuple[dict[str, Any] | None, str | None]:
     path = delegation.paths_for(home, config.REPO_ROOT)["config"]
     present, problem = _exists(path)
@@ -79,44 +66,6 @@ def _delegation_document(home: str) -> tuple[dict[str, Any] | None, str | None]:
 def launcher_path(home: str, platform: str) -> str:
     suffix = ".command" if platform == "darwin" else ".cmd" if platform.startswith("win") else ".sh"
     return os.path.join(_base(home), "start-agent-room" + suffix)
-
-
-def _launcher_args(path: str, platform: str) -> list[str] | None:
-    """Read the generated launcher without executing any part of it."""
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return None
-    if platform.startswith("win"):
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
-        if len(lines) != 2 or lines[0].lower() != "@echo off":
-            return None
-        # launchers only use quoted tokens, and paths with quote or percent are
-        # refused when they are created, so this is a sufficient parser here.
-        import re
-        tokens = re.findall(r'"([^\"]*)"', lines[1])
-        return tokens if tokens and " ".join(f'"{token}"' for token in tokens) == lines[1] else None
-    lines = text.splitlines()
-    if len(lines) != 2 or lines[0] != "#!/bin/sh" or not lines[1].startswith("exec "):
-        return None
-    try:
-        return shlex.split(lines[1][5:])
-    except ValueError:
-        return None
-
-
-def _launcher_companions(home: str, platform: str) -> tuple[str | None, bool]:
-    args = _launcher_args(launcher_path(home, platform), platform)
-    if not args:
-        return None, False
-    hermes_path: str | None = None
-    grok = False
-    for index, arg in enumerate(args[:-1]):
-        if arg == "--hermes-executable":
-            hermes_path = args[index + 1]
-        elif arg == "--grok-state-dir":
-            grok = True
-    return hermes_path, grok
 
 
 def detect(home: str, *, platform: str | None = None) -> dict[str, dict[str, str]]:
@@ -140,33 +89,6 @@ def detect(home: str, *, platform: str | None = None) -> dict[str, dict[str, str
                             if room_problem else _state(
                                 "on" if room_present else "available",
                                 "Agent Room storage is present." if room_present else "Agent Room can be added without installing software."))
-
-    existing_hermes, _ = _launcher_companions(home, platform or sys.platform)
-    hermes = existing_hermes or shutil.which("hermes")
-    result["hermes"] = _state(
-        "on" if existing_hermes else "available" if hermes else "needs_something",
-        "The Agent Room launcher already includes Hermes." if existing_hermes else
-        "The Hermes command is available." if hermes else "Install and sign in to the Hermes command first.")
-
-    grok_dir = os.path.join(_base(home), "grok")
-    manifest = os.path.join(grok_dir, "bot-manifest.json")
-    manifest_present, manifest_problem = _exists(manifest)
-    grok_present, grok_problem = _exists(grok_dir)
-    if manifest_problem or grok_problem:
-        result["grok"] = _state("uncertain", f"Grok storage cannot be read safely: {manifest_problem or grok_problem}.")
-    elif manifest_present:
-        try:
-            ok = _valid_manifest(manifest)
-        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-            result["grok"] = _state("uncertain", f"The Grok manifest cannot be read safely: {exc}.")
-        else:
-            result["grok"] = _state("on" if ok else "uncertain",
-                                    "The approved Grok Bot manifest is present." if ok else
-                                    "The Grok manifest is not an approved Grok Bot manifest.")
-    elif grok_present:
-        result["grok"] = _state("uncertain", "The Grok folder exists but has no approved manifest.")
-    else:
-        result["grok"] = _state("available", "Grok can be connected after its desktop app is ready.")
 
     delegation_doc, delegation_problem = _delegation_document(home)
     if delegation_problem:
@@ -218,9 +140,7 @@ def _card(out: Callable[[str], None], name: str, lines: tuple[str, str, str, str
 
 
 CARDS = {
-    "agent_room": ("A local page to ask Claude and Codex, optionally Hermes or Grok, one question side by side.", "It stays on this computer, except for assistants you choose.", "Nothing extra.", "A private launcher is added to .agent-bridge."),
-    "hermes": ("Adds Hermes as an optional Agent Room participant.", "Text goes to Hermes under your own account.", "The Hermes command and your account.", "Only the Agent Room launcher changes."),
-    "grok": ("Adds your approved Grok Bot as an optional Agent Room participant.", "Text goes to Grok under your own account.", "The Grok Bot desktop app; you approve its two commands every time.", "A private manifest and the Agent Room launcher change."),
+    "agent_room": ("A local page to ask your assistants one question side by side.", "It stays on this computer, except for assistants you choose.", "Nothing extra.", "A private launcher is added to .agent-bridge."),
     "gemma": ("Runs Gemma locally through Ollama after certification.", "Text stays on this computer for that local route.", "Ollama and a certification run.", "This wizard only shows the next steps."),
     "delegation_gate": ("Makes Claude and Codex record a routing decision before editing code.", "Routing records stay in your local bridge state.", "Automatic delegation enabled through onboarding.", "This wizard only shows the next steps."),
 }
@@ -232,12 +152,8 @@ def _cmd_quote(value: str) -> str:
     return f'"{value}"'
 
 
-def launcher_bytes(home: str, platform: str, *, hermes_path: str | None, grok: bool) -> bytes:
+def launcher_bytes(platform: str) -> bytes:
     args = [sys.executable, os.path.join(config.REPO_ROOT, "start_chat.py"), "--open"]
-    if hermes_path:
-        args.extend(("--hermes-executable", os.path.abspath(hermes_path)))
-    if grok:
-        args.extend(("--grok-state-dir", os.path.join(_base(home), "grok")))
     if platform.startswith("win"):
         return ("@echo off\r\n" + " ".join(_cmd_quote(arg) for arg in args) + "\r\n").encode()
     return ("#!/bin/sh\nexec " + " ".join(shlex.quote(arg) for arg in args) + "\n").encode()
@@ -389,14 +305,10 @@ def run(*, home: str, ask: Callable[[str], str] = input, out: Callable[[str], No
         return 1
 
     previous = _previous_decisions(home)
-    existing_hermes, launcher_grok = _launcher_companions(home, platform)
     already = [name for name in FEATURES if states[name]["state"] == "on"]
     if already:
         out("You already have: " + ", ".join(already) + ".")
     decisions: dict[str, str] = {name: "yes" for name in already}
-    chosen_hermes: str | None = None
-    chosen_grok = False
-    create_manifest: bytes | None = None
     record_baseline = False
     install_nightly = False
 
@@ -421,30 +333,12 @@ def run(*, home: str, ask: Callable[[str], str] = input, out: Callable[[str], No
         if not _yes(ask("Turn this on? [y/N] ")):
             decisions[feature] = "not_now"
             continue
-        if feature in {"hermes", "grok"} and decisions.get("agent_room") != "yes" and states["agent_room"]["state"] != "on":
-            out("This needs Agent Room. Not now.")
-            decisions[feature] = "not_now"
-            continue
-        if feature == "hermes":
-            chosen_hermes = shutil.which("hermes")
-            decisions[feature] = "yes"
-        elif feature == "grok":
-            version = ask("Which Grok Bot version are you running? (shown in its About box) ").strip()
-            if not version:
-                out("Not now.")
-                decisions[feature] = "not_now"
-            else:
-                create_manifest = (json.dumps({"product": "Grok Bot", "version": version,
-                    "tools": sorted(ALLOWED_COMMANDS), "allowlist": sorted(ALLOWED_COMMANDS)}, indent=2, sort_keys=True) + "\n").encode()
-                chosen_grok = True
-                decisions[feature] = "yes"
-        else:
-            decisions[feature] = "yes"
+        decisions[feature] = "yes"
 
     # Doctor cannot make a useful comparison record until an orchestration
     # config has been installed.  Keep this separate from feature choices so
     # an operator can accept the one-off baseline but decline the nightly
-    # updater independently.
+    # check independently.
     config_path = drift.discover_config(home=home)
     baseline_missing = config_path is not None and drift._read_baseline(home) is None
     settings_path = os.path.join(_base(home), "drift", "settings.json")
@@ -456,37 +350,26 @@ def run(*, home: str, ask: Callable[[str], str] = input, out: Callable[[str], No
         record_baseline = _yes_default(ask("Run doctor once to record a baseline? [Y/n] "))
         decisions["doctor_baseline"] = "yes" if record_baseline else "not_now"
         if platform == "darwin":
-            out("Nightly doctor: checks for a quarantined Codex update each night. It is optional.")
+            out("Nightly doctor checks sign-in and tests assistants after they change.")
             install_nightly = _yes_default(ask("Install the nightly doctor schedule? [Y/n] "))
             decisions["doctor_schedule"] = "yes" if install_nightly else "not_now"
     if config_path is not None and "auto_requalify" not in existing_settings:
         automatic_requalify = _yes_default(ask(
-            "Automatically recheck the bridge after a Claude, Codex, or Ollama update? This can use a small number of Claude or Codex subscription turns; it never installs anything or uses paid fallback. [Y/n] "))
+            "Automatically recheck the bridge after an assistant or certified local model changes? "
+            "This can use a small number of Claude or Codex subscription turns, or a Gemini check using your sign-in. "
+            "It never installs anything or uses paid fallback. [Y/n] "))
         decisions["auto_requalify"] = "yes" if automatic_requalify else "not_now"
 
-    include_hermes = ((shutil.which("hermes") if (existing_hermes or chosen_hermes) else None)
-                      or chosen_hermes or existing_hermes)
-    include_grok = launcher_grok or states["grok"]["state"] == "on" or chosen_grok
     updates: dict[str, bytes] = {}
     created: list[str] = []
-    if (decisions.get("agent_room") == "yes" or
-            (states["agent_room"]["state"] == "on" and (chosen_hermes or chosen_grok))):
-        path = launcher_path(home, platform)
+    path = launcher_path(home, platform)
+    if decisions.get("agent_room") == "yes" and not os.path.lexists(path):
         try:
-            updates[path] = launcher_bytes(home, platform, hermes_path=include_hermes, grok=include_grok)
+            updates[path] = launcher_bytes(platform)
         except ValueError as exc:
             out(f"Upgrade could not prepare the launcher: {exc}.")
             return 1
-        if not os.path.exists(path):
-            created.append(path)
-    if create_manifest is not None:
-        path = os.path.join(_base(home), "grok", "bot-manifest.json")
-        if os.path.exists(path):
-            out("The existing Grok manifest was left alone.")
-            decisions["grok"] = "skipped"
-        else:
-            updates[path] = create_manifest
-            created.append(path)
+        created.append(path)
     record_path = _upgrade_path(home)
     record = {"version": 1, "decisions": decisions, "created": [], "updated_at": datetime.now(UTC).isoformat()}
     if automatic_requalify is not None:
@@ -504,8 +387,7 @@ def run(*, home: str, ask: Callable[[str], str] = input, out: Callable[[str], No
     preview_paths = list(updates)
     preview_paths.extend(f"{path}.bak-upgrade-{timestamp}" for path in updates if os.path.exists(path))
     if launcher_path(home, platform) in updates:
-        companions = [name for name, enabled in (("Hermes", bool(include_hermes)), ("Grok", include_grok)) if enabled]
-        out("Preview: launcher will include " + (", ".join(companions) if companions else "no optional companions") + ".")
+        out("Preview: an Agent Room launcher will be added.")
     else:
         out("Preview: no Agent Room launcher will be changed.")
     out("Preview: files that would be created or replaced:")
@@ -516,7 +398,7 @@ def run(*, home: str, ask: Callable[[str], str] = input, out: Callable[[str], No
         out("No changes were made.")
         return 0
     try:
-        _commit(home, updates, created, platform=platform, refuse_replace={os.path.join(_base(home), "grok", "bot-manifest.json")} if create_manifest else set(), timestamp=timestamp)
+        _commit(home, updates, created, platform=platform, refuse_replace=set(), timestamp=timestamp)
     except (OSError, ValueError) as exc:
         out(f"Upgrade could not be applied; changes were rolled back: {exc}.")
         return 1

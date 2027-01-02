@@ -6,6 +6,8 @@ import sqlite3
 import time
 import uuid
 
+from ..config import ANSWER_ONLY_PEERS
+
 PARTICIPANTS = ('claude', 'codex')
 LABELS = ('public', 'synthetic', 'internal', 'client-derived')
 
@@ -14,12 +16,13 @@ class RoomStore:
     def __init__(self, path: Path, max_chars: int = 12000, participants=None):
         self.path, self.max_chars = Path(path), max_chars
         # Optional providers are added by the launcher only when explicitly enabled.
-        self.participants = tuple(participants or ('claude', 'codex'))
+        self.participants = tuple(participants or PARTICIPANTS)
         if not self.participants or len(set(self.participants)) != len(self.participants):
             raise ValueError('At least one distinct participant is required')
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
-            if db.execute('PRAGMA user_version').fetchone()[0] not in (0, 1):
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version not in (0, 1, 2):
                 raise ValueError('Unsupported chat database version')
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, title TEXT, created REAL);
@@ -32,8 +35,13 @@ class RoomStore:
                     cursor INTEGER DEFAULT 0, PRIMARY KEY(room,target));
                 CREATE TABLE IF NOT EXISTS room_preferences(room TEXT PRIMARY KEY, lead TEXT, participants TEXT);
                 CREATE TABLE IF NOT EXISTS discussion_jobs(job TEXT PRIMARY KEY, round_id TEXT, turn INTEGER, role TEXT);
-                PRAGMA user_version=1;
             ''')
+            if version < 2:
+                # The retired adapters stored CLI or queue IDs here. The
+                # bridge uses its own IDs and can start from the saved messages.
+                marks = ','.join('?' for _ in ANSWER_ONLY_PEERS)
+                db.execute(f'DELETE FROM sessions WHERE target IN ({marks})', ANSWER_ONLY_PEERS)
+                db.execute('PRAGMA user_version=2')
 
     @contextmanager
     def db(self):
@@ -187,7 +195,8 @@ class RoomStore:
                 db.execute('INSERT INTO room_preferences VALUES(?,?,?) ON CONFLICT(room) DO UPDATE SET lead=excluded.lead,participants=excluded.participants', (room_id, lead, json.dumps(sorted(set(participants)))))
             row = db.execute('SELECT * FROM room_preferences WHERE room=?', (room_id,)).fetchone()
             if row:
-                return {'lead': row['lead'], 'participants': [p for p in json.loads(row['participants']) if p in self.participants]}
+                return {'lead': row['lead'] if row['lead'] in self.participants else self.participants[0],
+                        'participants': [p for p in json.loads(row['participants']) if p in self.participants]}
             return {'lead': self.participants[0], 'participants': [p for p in self.participants if p in PARTICIPANTS]}
     def rename_room(self, room_id, title):
         if not isinstance(title,str) or not title.strip() or len(title)>100:

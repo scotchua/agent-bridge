@@ -26,6 +26,9 @@ class AttentionTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.home = self._tmp.name
         self.addCleanup(self._tmp.cleanup)
+        platform = mock.patch.object(drift, "sys", mock.Mock(wraps=sys, platform="darwin"))
+        platform.start()
+        self.addCleanup(platform.stop)
         patcher = mock.patch.object(drift.subprocess, "run")
         self.run_mock = patcher.start()
         self.addCleanup(patcher.stop)
@@ -48,7 +51,6 @@ class AttentionTests(unittest.TestCase):
     def test_opt_out_env_suppresses_desktop_alerts(self) -> None:
         os.environ[drift.NO_DESKTOP_ALERTS_ENV] = "1"
         drift.report_attention(self.home, DRIFTED)
-        drift._notify_updated("1.2.3")
         self.assertEqual(self.alerts(), 0)
 
     def test_state_is_rewritten_only_when_the_signature_changes(self) -> None:

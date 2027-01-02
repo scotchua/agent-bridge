@@ -8,6 +8,7 @@ import sys
 from typing import Any
 
 from . import store
+from .platform.base import windowless_child_flags
 
 RECORD_NAME = "launcher-python"
 LAUNCHERS = (
@@ -34,6 +35,10 @@ def record(executable: str | None = None, *, home: str | None = None) -> str | N
     or a diagnostic command after its substantive work has completed.
     """
     path = os.path.abspath(executable or sys.executable)
+    folder, name = os.path.split(path)
+    console = os.path.join(folder, "python.exe")
+    if name.lower() == "pythonw.exe" and os.path.isfile(console):
+        path = console  # The nightly check has no window, but launchers need one that can print.
     try:
         store.atomic_write_bytes(record_path(home), (path + "\n").encode("utf-8"))
     except OSError:
@@ -96,7 +101,7 @@ def _probe(path: str) -> tuple[bool, str | None]:
         result = subprocess.run(
             [path, "-P", "-c", "import sys; print('.'.join(map(str, sys.version_info[:3])))"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=5, check=False, shell=False,
+            timeout=5, check=False, shell=False, creationflags=windowless_child_flags(),
         )
     except (OSError, subprocess.SubprocessError):
         return False, None

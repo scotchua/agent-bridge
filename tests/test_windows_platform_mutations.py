@@ -80,10 +80,12 @@ class JobAndProcessTests(unittest.TestCase):
         popen = mock.Mock(return_value=proc)
         fake_subprocess = SimpleNamespace(Popen=popen, CREATE_NEW_PROCESS_GROUP=512,
                                           PIPE=-1)
+        base = SimpleNamespace(windowless_child_flags=lambda: 0x08000000)
         subject = SimpleNamespace(_process_creation_time=lambda pid: "")
         with self.assertRaisesRegex(OSError, "identity"):
-            method("spawn_isolated", subprocess=fake_subprocess)(subject,
+            method("spawn_isolated", subprocess=fake_subprocess, base=base)(subject,
                          ["invented.exe"], cwd="C:\\invented", env={})
+        self.assertEqual(popen.call_args.kwargs["creationflags"], 0x08000000 | 512)
         proc.kill.assert_called_once()
 
     def test_isolated_process_group_reports_only_registered_pid(self):

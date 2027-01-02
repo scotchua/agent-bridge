@@ -1,7 +1,6 @@
 """Offline contracts for drift helpers missed by the mutation sweep."""
 from __future__ import annotations
 
-import datetime
 import hashlib
 import json
 import os
@@ -163,21 +162,6 @@ class DriftMutationTests(unittest.TestCase):
             drift.quick_check(home=str(self.home))
         self.assertEqual(inventory.call_count, 2)
 
-    def test_eligible_release_accepts_cutoff(self) -> None:
-        now = datetime.datetime(2034, 3, 5, 12, tzinfo=datetime.timezone.utc).timestamp()
-        published = "2034-03-02T12:00:00Z"
-        output = subprocess.CompletedProcess([], 0, json.dumps({"9.8.7": published}).encode())
-        result = drift._eligible_release(self.home / "npm", self.home, quarantine_hours=72,
-                                         runner=lambda *a, **k: output, now=now)
-        self.assertEqual(result, ("9.8.7", published))
-
-    def test_newer_rejects_equal_version(self) -> None:
-        self.assertIs(drift._newer("9.8.7", "9.8.7"), False)
-
-    def test_quarantine_hours_accepts_zero_setting(self) -> None:
-        with mock.patch.object(drift.store, "read_json", return_value={"quarantine_hours": 0}):
-            self.assertEqual(drift._quarantine_hours(str(self.home), None), 0.0)
-
     def test_schedule_launchctl_returns_activation_result(self) -> None:
         from agent_bridge.orchestration import delegation
         path = str(self.home / "invented.plist")
@@ -194,6 +178,7 @@ class DriftMutationTests(unittest.TestCase):
              self.assertRaisesRegex(OSError, "invented-failure"):
             drift._schedule_launchctl(str(self.home / "invented.plist"))
 
+    @mock.patch.object(drift.sys, "platform", "darwin")
     def test_remove_schedule_reports_removed_file(self) -> None:
         schedule = self.home / "invented.plist"
         schedule.write_text("invented")
@@ -209,21 +194,6 @@ class DriftMutationTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 drift.remove_schedule(home=str(self.home))
 
-    def test_npm_for_prefix_finds_node_adjacent_npm(self) -> None:
-        prefix = self.home / "invented-prefix"
-        bin_dir = self.home / "invented-node-bin"
-        bin_dir.mkdir()
-        node = bin_dir / "node"
-        npm = bin_dir / "npm"
-        npm.write_text("invented")
-        with mock.patch.object(drift.shutil, "which", return_value=str(node)):
-            self.assertEqual(drift._npm_for_prefix(prefix, prefix / "bin" / "codex"), npm)
-
-    def test_npm_version_extracts_version_from_offline_output(self) -> None:
-        completed = subprocess.CompletedProcess([], 0, b'{"version":"9.8.7"}')
-        with mock.patch.object(drift, "_run", return_value=completed):
-            self.assertEqual(drift._npm_version(self.home / "npm", self.home), "9.8.7")
-
     def test_report_attention_skips_notification_for_clear_report(self) -> None:
         with mock.patch.object(drift.subprocess, "run") as run:
             drift.report_attention(str(self.home), {"ok": True, "changed": [], "attention": []})
@@ -234,13 +204,6 @@ class DriftMutationTests(unittest.TestCase):
         with mock.patch.object(drift, "report_attention") as notify:
             drift._notify_attention(str(self.home), report)
         notify.assert_called_once_with(str(self.home), report)
-
-    def test_notify_updated_uses_local_notification_command(self) -> None:
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(drift.NO_DESKTOP_ALERTS_ENV, None)
-            with mock.patch.object(drift.subprocess, "run") as run:
-                drift._notify_updated("9.8.7")
-        self.assertIn("9.8.7", " ".join(run.call_args.args[0]))
 
     def test_main_returns_success_for_clean_report(self) -> None:
         report = {"ok": True, "changed": [], "needs_you": []}

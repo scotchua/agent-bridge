@@ -12,7 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge import onboard, python_runtime, store, upgrade  # noqa: E402
-from agent_bridge.chat.grok import ALLOWED_COMMANDS  # noqa: E402
 
 
 class UpgradeTests(unittest.TestCase):
@@ -28,13 +27,6 @@ class UpgradeTests(unittest.TestCase):
         with mock.patch.object(upgrade.os, "geteuid", return_value=501, create=True):
             result = upgrade.run(home=home, platform=platform, ask=lambda _prompt: next(iterator), out=messages.append)
         return result, messages
-
-    def _manifest(self, home: str, version: str = "1") -> str:
-        path = os.path.join(home, ".agent-bridge", "grok", "bot-manifest.json")
-        store.atomic_write_json(path, {"product": "Grok Bot", "version": version,
-                                       "tools": sorted(ALLOWED_COMMANDS),
-                                       "allowlist": sorted(ALLOWED_COMMANDS)})
-        return path
 
     def test_first_install_records_only_the_launcher_interpreter(self):
         with tempfile.TemporaryDirectory() as home:
@@ -62,13 +54,9 @@ class UpgradeTests(unittest.TestCase):
                 states = upgrade.detect(home, platform="linux")
             self.assertEqual(states["bridge_base"]["state"], "on")
             self.assertEqual(states["agent_room"]["state"], "on")
-            self.assertEqual(states["hermes"]["state"], "available")
-            self.assertEqual(states["grok"]["state"], "uncertain")
-
-    def test_valid_manifest_accepts_exact_required_keys(self):
-        with tempfile.TemporaryDirectory() as home:
-            path = self._manifest(home)
-            self.assertTrue(upgrade._valid_manifest(path))
+            self.assertNotIn("hermes", states)
+            self.assertNotIn("grok", states)
+            self.assertEqual(Path(bad).read_bytes(), b"not json")
 
     def test_detect_certified_gemma_backend(self):
         with tempfile.TemporaryDirectory() as home:
@@ -87,33 +75,25 @@ class UpgradeTests(unittest.TestCase):
             self.assertFalse(os.path.exists(upgrade._upgrade_path(home)))
             self.assertFalse(os.path.exists(upgrade.launcher_path(home, "linux")))
 
-    def test_hermes_without_agent_room_is_not_enabled(self):
+    def test_launcher_uses_shared_settings_and_leaves_legacy_files_alone(self):
         with tempfile.TemporaryDirectory() as home:
             self._receipt(home)
-            with mock.patch.object(upgrade.shutil, "which", side_effect=lambda name: "/opt/hermes" if name == "hermes" else None):
-                result, messages = self._run(home, ["n", "y", "n", "y"])
-            self.assertEqual(result, 0)
-            self.assertIn("This needs Agent Room. Not now.", messages)
-            self.assertFalse(os.path.exists(upgrade.launcher_path(home, "linux")))
-
-    def test_launcher_and_manifest_contents(self):
-        with tempfile.TemporaryDirectory() as home:
-            self._receipt(home)
+            old = Path(home, ".agent-bridge", "grok", "bot-manifest.json")
+            store.atomic_write_bytes(str(old), b"legacy")
             with mock.patch.object(upgrade.shutil, "which", return_value=None):
-                result, _ = self._run(home, ["y", "y", "1.2.3", "y"])
+                result, _ = self._run(home, ["y", "y"])
             self.assertEqual(result, 0)
             launcher = Path(upgrade.launcher_path(home, "linux")).read_text()
-            self.assertIn("--grok-state-dir", launcher)
-            self.assertIn(os.path.join(home, ".agent-bridge", "grok"), launcher)
-            manifest = store.read_json(os.path.join(home, ".agent-bridge", "grok", "bot-manifest.json"))
-            self.assertEqual(manifest["version"], "1.2.3")
-            self.assertEqual(set(manifest["tools"]), ALLOWED_COMMANDS)
+            self.assertIn("start_chat.py --open", launcher)
+            self.assertNotIn("--grok-state-dir", launcher)
+            self.assertNotIn("--hermes-executable", launcher)
+            self.assertEqual(old.read_bytes(), b"legacy")
 
     def test_preview_no_writes_nothing(self):
         with tempfile.TemporaryDirectory() as home:
             self._receipt(home)
             with mock.patch.object(upgrade.shutil, "which", return_value=None):
-                result, messages = self._run(home, ["y", "n", "n"])
+                result, messages = self._run(home, ["y", "n"])
             self.assertEqual(result, 0)
             self.assertIn("Preview: files that would be created or replaced:", messages)
             self.assertFalse(os.path.exists(upgrade.launcher_path(home, "linux")))
@@ -180,14 +160,13 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(upgrade.undo(home), 0)
             self.assertNotIn("auto_requalify", store.read_json(settings))
 
-    def test_manifest_is_never_overwritten(self):
+    def test_commit_can_refuse_to_replace_existing_files(self):
         with tempfile.TemporaryDirectory() as home:
-            self._receipt(home)
-            path = self._manifest(home, "old")
-            original = Path(path).read_bytes()
+            path = os.path.join(home, ".agent-bridge", "existing")
+            store.atomic_write_bytes(path, b"old")
             with self.assertRaisesRegex(ValueError, "will not be overwritten"):
                 upgrade._commit(home, {path: b"new"}, [path], platform="linux", refuse_replace={path})
-            self.assertEqual(Path(path).read_bytes(), original)
+            self.assertEqual(Path(path).read_bytes(), b"old")
 
     def test_failed_write_rolls_back_everything(self):
         with tempfile.TemporaryDirectory() as home:
@@ -268,66 +247,16 @@ class UpgradeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             self._receipt(home)
             with mock.patch.object(upgrade.shutil, "which", side_effect=lambda name: "/bin/ollama" if name == "ollama" else None):
-                result, messages = self._run(home, ["n", "n", "y"], platform="darwin")
+                result, messages = self._run(home, ["n", "y"], platform="darwin")
             self.assertEqual(result, 0)
             self.assertIn("Next step: docs/orchestration-mcp.md#certified-gemma-local-backend", messages)
             self.assertFalse(os.path.exists(upgrade.launcher_path(home, "linux")))
             self.assertFalse(os.path.exists(os.path.join(home, ".agent-bridge", "grok", "bot-manifest.json")))
 
-    def test_existing_hermes_is_reported_not_asked_and_preserved(self):
-        with tempfile.TemporaryDirectory() as home:
-            self._receipt(home)
-            launcher = upgrade.launcher_path(home, "linux")
-            with mock.patch.object(upgrade.shutil, "which", side_effect=lambda name: "/old/hermes" if name == "hermes" else None):
-                first_result, _ = self._run(home, ["y", "y", "n", "y"])
-            self.assertEqual(first_result, 0)
-            self._chat(home)
-            with mock.patch.object(upgrade.shutil, "which", side_effect=lambda name: "/new/hermes" if name == "hermes" else None):
-                result, messages = self._run(home, ["y", "2", "y"])
-            self.assertEqual(result, 0)
-            self.assertIn("You already have: agent_room, hermes.", messages)
-            text = Path(launcher).read_text()
-            self.assertIn("--hermes-executable", text)
-            self.assertIn("/new/hermes", text)
-            self.assertIn("--grok-state-dir", text)
-            self.assertIn("Preview: launcher will include Hermes, Grok.", messages)
-
-    def test_windows_launcher_detects_existing_hermes_from_quoted_tokens(self):
-        with tempfile.TemporaryDirectory() as home:
-            self._receipt(home)
-            launcher = upgrade.launcher_path(home, "win32")
-            store.atomic_write_bytes(launcher, upgrade.launcher_bytes(home, "win32", hermes_path="C:\\Program Files\\Hermes\\hermes.exe", grok=False))
-            with mock.patch.object(upgrade.shutil, "which", return_value=None):
-                states = upgrade.detect(home, platform="win32")
-            self.assertEqual(states["hermes"]["state"], "on")
-
     def test_launcher_path_uses_mac_suffix(self):
         with tempfile.TemporaryDirectory() as home:
             self.assertEqual(upgrade.launcher_path(home, "darwin"),
                              os.path.join(home, ".agent-bridge", "start-agent-room.command"))
-
-    def test_launcher_companions_extracts_exact_hermes_path(self):
-        with tempfile.TemporaryDirectory() as home:
-            launcher = upgrade.launcher_path(home, "linux")
-            store.atomic_write_bytes(launcher, upgrade.launcher_bytes(
-                home, "linux", hermes_path=os.path.join(home, "tools", "hermes"), grok=True))
-            self.assertEqual(upgrade._launcher_companions(home, "linux"),
-                             (os.path.join(home, "tools", "hermes"), True))
-
-    def test_existing_grok_is_preserved_when_adding_hermes(self):
-        with tempfile.TemporaryDirectory() as home:
-            self._receipt(home)
-            self._chat(home)
-            self._manifest(home)
-            launcher = upgrade.launcher_path(home, "linux")
-            store.atomic_write_bytes(launcher, upgrade.launcher_bytes(home, "linux", hermes_path=None, grok=True))
-            with mock.patch.object(upgrade.shutil, "which", side_effect=lambda name: "/new/hermes" if name == "hermes" else None):
-                result, messages = self._run(home, ["y", "y"])
-            self.assertEqual(result, 0)
-            text = Path(launcher).read_text()
-            self.assertIn("--hermes-executable", text)
-            self.assertIn("--grok-state-dir", text)
-            self.assertIn("Preview: launcher will include Hermes, Grok.", messages)
 
     def _outside_snapshot(self, home: str) -> dict[str, bytes | None]:
         result: dict[str, bytes | None] = {}
@@ -346,7 +275,7 @@ class UpgradeTests(unittest.TestCase):
             Path(home, "user-dir", "nested").write_bytes(b"also do not touch")
             before = self._outside_snapshot(home)
             with mock.patch.object(upgrade.shutil, "which", return_value=None):
-                result, _ = self._run(home, ["n", "n", "y"])
+                result, _ = self._run(home, ["n", "y"])
             self.assertEqual(result, 0)
             self.assertEqual(self._outside_snapshot(home), before)
 

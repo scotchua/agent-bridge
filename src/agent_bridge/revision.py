@@ -9,6 +9,7 @@ from typing import Any
 
 from . import config, store
 from .execution import hostenv
+from .platform.base import windowless_child_flags
 
 _REVISION = re.compile(r"^[0-9a-f]{40,64}$")
 _HEAD_CACHE_SECONDS = 3.0
@@ -58,7 +59,7 @@ def current_code_revision(checkout: str | None = None) -> str | None:
             [str(hostenv.resolve_git(env)), "--no-optional-locks", "-C", root,
              "rev-parse", "HEAD"], stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
-            check=False, shell=False, env=env)
+            check=False, shell=False, env=env, creationflags=windowless_child_flags())
     except (OSError, subprocess.SubprocessError, hostenv.HostCapabilityError):
         value = None
     else:

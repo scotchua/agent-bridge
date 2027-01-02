@@ -73,12 +73,15 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Mapping
 
 from . import operator_settings, store
+from .config import ANSWER_ONLY_PEERS, CALLER_PEERS
 from .platform import platform
 
 SCHEMA_VERSION = 1
 DEFAULT_TTL_SECONDS = 300
 CLIENT_DERIVED = frozenset({"client_derived", "client-derived"})
-PROVIDERS = frozenset({"claude", "codex", "gemini"})
+
+PROVIDERS = frozenset(CALLER_PEERS)
+PEER_PROVIDERS = PROVIDERS.union(ANSWER_ONLY_PEERS)
 EXCEPTIONS_DIR = "identifier-exceptions"
 
 # Fixed refusal reasons, safe to log.
@@ -534,7 +537,8 @@ def _policy(home, environ, legacy) -> tuple[frozenset[str], str, bool]:
 
 
 def _check_destination(route: str, provider: str) -> None:
-    if route not in operator_settings.ROUTES or provider not in PROVIDERS:
+    if (route not in operator_settings.ROUTES
+            or provider not in (PEER_PROVIDERS if route == "peer" else PROVIDERS)):
         raise SendRefused(REFUSED_DESTINATION)
 
 
