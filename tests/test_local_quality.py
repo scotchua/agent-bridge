@@ -21,7 +21,7 @@ from agent_bridge.capacity_router import StageRouter
 from agent_bridge.localq import quality
 from agent_bridge.localq.intake import AutomaticIntake, IntakePolicy, CLOSED_REFUSAL_REASONS, accepted_values
 from agent_bridge.localq.spool import AdmissionError, FakeBackend, LocalQueue, MECHANICAL_TASKS, ResourceSnapshot
-from agent_bridge.orchestration import autoroute, gate, localfirst, mcp, server as server_module
+from agent_bridge.orchestration import mcp, server as server_module
 from agent_bridge.orchestration.server import Server
 
 
@@ -385,18 +385,7 @@ class QualityTests(unittest.TestCase):
         self.queue.run_once("runner")
         self.assertEqual(self.queue.status(job["job_id"])["status"], "complete")
 
-    def gate_fixture(self):
-        repo = self.home / "repo"
-        (repo / ".git").mkdir(parents=True)
-        artifact = repo / "data.log"
-        artifact.write_text("synthetic\n" * 1000)
-        policy = autoroute.parse_policy({"version": 1, "local_first": {"enabled": True},
-            "repos": {str(repo): {"classification": "synthetic", "mechanical_ok": True,
-                "allowed_routes": ["local"], "mechanical_globs": ["*.log"], "extract_globs": ["*.log"]}}})
-        return repo, artifact, policy
-
-    def test_corrupt_and_unreadable_state_fail_closed_and_gate_waives(self):
-        repo, artifact, policy = self.gate_fixture()
+    def test_corrupt_and_unreadable_state_fail_closed(self):
         path = quality.state_path(self.state)
         path.parent.mkdir(parents=True)
         for content in ("{broken", "[]", '{"private_worker":{"summarize":{}}}'):
@@ -406,39 +395,13 @@ class QualityTests(unittest.TestCase):
                 with self.assertRaisesRegex(AdmissionError, "quality_disabled"):
                     self.queue.submit(task_type="summarize", input=content, params={}, priority="interactive",
                         classification="synthetic", caller="codex", purpose="test")
-                decision = gate._judge_read_path(str(artifact), "codex", policy=policy,
-                    state_root=str(self.state), local_queue_root=str(self.queue.root),
-                    worker_executable="", protected=(), clock=lambda: self.now, allowed_pilot_tasks=frozenset())
-                self.assertTrue(decision.allowed)
-                self.assertEqual(decision.code, "local_first_waived")
-                self.assertEqual(decision.extra["waiver_reason"], "quality_disabled:summarize")
         with mock.patch.object(quality, "read_state", side_effect=PermissionError):
             self.assertEqual(quality.disabled_types(self.state, "private_worker"), MECHANICAL_TASKS)
 
-    def test_disabled_pilot_falls_back_and_inline_output_does_not_rewrite(self):
-        repo, artifact, policy = self.gate_fixture()
-        selected = localfirst.file_task_for_path(str(artifact), str(repo), policy.for_repo(str(repo)),
-            policy.local_first, allowed_pilot_tasks=frozenset({"extract"}), disabled_tasks=frozenset({"extract"}))
-        self.assertEqual(selected[0], "summarize")
-        self.disable()
-        self.assertEqual(gate.quality_disabled_tasks_from_config(str(self.config)), {"summarize"})
-        policy_path = self.state / "routing" / "routing-policy.json"
-        policy_path.write_text(json.dumps({"version": 1, "local_first": {"inline_output_router": True},
-            "repos": {str(repo): {"classification": "synthetic", "allowed_routes": ["local"], "mechanical_ok": True}}}))
-        self.assertIsNone(gate.inline_output_update("codex", {"tool_name": "Bash", "cwd": str(repo),
-            "tool_input": {"command": "git status"}}, gate.Decision("allow", "ok", "ok"),
-            state_root=str(self.state), config_path=str(self.config)))
-
-    def test_file_tools_status_attention_and_operator_cli(self):
+    def test_status_attention_and_operator_cli(self):
         self.disable()
         router = StageRouter(self.home / "stages.db")
         tools = mcp.build_tools("codex", router, self.queue, self.intake, state_root=str(self.state))
-        # A drive-qualified temp path: Python 3.13 on Windows no longer treats
-        # a root-relative "/x" as absolute, which would refuse it as invalid input.
-        synthetic = str(self.home / "synthetic.log")
-        for name, args in (("work_digest_file", {"path": synthetic, "task_type": "summarize"}),):
-            result = tools[name]["handler"](args)
-            self.assertEqual(result["reason"], "quality_disabled")
         self.assertEqual(tools["orchestration_status"]["handler"]({})["disabled_for_quality"], ["summarize"])
         message = "Local summarize jobs are below the quality bar (5/20 used); stopped routing them. Re-enable with setup_bridge.py local-quality --enable summarize"
         self.assertEqual(quality.attention(self.state, "private_worker"), [message])
@@ -451,35 +414,18 @@ class QualityTests(unittest.TestCase):
             self.assertEqual(local_quality.main(["--config", str(self.config), "--enable", "summarize"]), 0)
         self.assertFalse(self.queue.quality_disabled("summarize"))
 
-    def test_certified_file_refusals_and_satisfiable_summarize_fallback(self):
+    def test_certified_file_refusals_during_quality_pause(self):
         self.queue.backend_id = "gemma_certified"
         self.seed(self.rows(task="extract", backend="gemma_certified")
                   + self.rows(task="classify", backend="gemma_certified"))
         self.update()
-        repo, artifact, policy = self.gate_fixture()
-        # The pilot path does not match the legacy summarize glob.
-        artifact = artifact.rename(repo / "records.txt")
-        document = {"version": 1, "local_first": {"enabled": True},
-            "repos": {str(repo): {"classification": "synthetic", "allowed_routes": ["local"],
-                "mechanical_ok": True, "extract_globs": ["*.txt"]}}}
-        (self.state / "routing" / "routing-policy.json").write_text(json.dumps(document))
-        policy = autoroute.parse_policy(document)
-        with mock.patch.object(localfirst, "readiness", return_value=localfirst.Readiness(True, "ready", "ready")):
-            decision = gate._judge_read_path(str(artifact), "codex", policy=policy,
-                state_root=str(self.state), local_queue_root=str(self.queue.root), worker_executable="",
-                protected=(), clock=lambda: self.now, allowed_pilot_tasks=frozenset({"extract"}),
-                disabled_tasks=quality.disabled_types(self.state, "gemma_certified"))
-        self.assertEqual(decision.code, "local_digest_required")
-        self.assertEqual(decision.extra["task_type"], "summarize")
+        artifact = self.home / "records.txt"
+        artifact.write_text("synthetic records\n")
         tools = mcp.build_tools("codex", StageRouter(self.home / "stages.db"), self.queue,
                                 self.intake, state_root=str(self.state))
         for name in ("work_extract_file", "work_classify_file"):
             refused = tools[name]["handler"]({"path": str(artifact)})
             self.assertEqual(refused["reason"], "quality_disabled")
-        digest = tools["work_digest_file"]["handler"]({"path": str(artifact), "task_type": "summarize"})
-        self.assertTrue(digest["ok"], digest)
-        self.assertIsNotNone(digest["job_id"])
-
     def test_local_status_quality_is_readonly_and_content_free(self):
         self.disable()
         before = quality.state_path(self.state).read_bytes()

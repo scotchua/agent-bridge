@@ -287,28 +287,14 @@ class Config:
         return raw
 
     def local_first_enabled(self) -> bool:
-        """Consultation accountability (design section 2.8), off by default.
-
-        A separate, optional switch from the orchestration read gate's own
-        `local_first.enabled` (routing-policy.json): this bridge and the
-        orchestration subsystem are different packages with different
-        config files, and this flag only says whether a large `*_start`/
-        `*_continue` prompt must carry a `local_first` declaration. Turning
-        it on is the operator's decision, same as the read gate's.
-        """
+        """Whether large peer prompts require a local-first declaration."""
         value = self._local_first().get("enabled", False)
         if not isinstance(value, bool):
             raise ValueError("local_first.enabled must be a boolean")
         return value
 
     def local_first_min_bytes(self) -> int:
-        """The prompt-size floor above which local_first is required.
-
-        Defaults to 8,000, the same `read_gate_min_bytes` default the
-        orchestration read gate uses and for the same reason (design
-        section 4): a prompt no larger than the largest possible local
-        draft cannot be shortened by digesting it first.
-        """
+        """The size in UTF-8 bytes at which a declaration is required."""
         value = self._local_first().get("read_gate_min_bytes", 8000)
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise ValueError("local_first.read_gate_min_bytes must be a non-negative integer")
@@ -342,7 +328,7 @@ class Config:
 
     def local_first_receipt_max_age_seconds(self) -> int:
         """How fresh a `digest_receipt_id` must be to satisfy `local_first`
-        (design section 2.8, hardened after adversarial review).
+        (design, hardened after adversarial review).
 
         Existence and `decision == "local"` alone are not enough: nothing
         would otherwise bind a receipt to the call declaring it, so one
@@ -354,9 +340,7 @@ class Config:
         age closes most of that; broker._consume_receipt_once closes the
         rest (reusing one receipt twice within the window).
 
-        Defaults to 900 seconds, the same value and reasoning
-        `digest_grace_seconds` already uses elsewhere in this project (the
-        `CLIENT_PRESENCE_SECONDS` definition of "recent").
+        Defaults to 900 seconds.
         """
         value = self._local_first().get("receipt_max_age_seconds", 900)
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:

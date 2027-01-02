@@ -24,7 +24,7 @@ from agent_bridge.localq.intake import AutomaticIntake, IntakePolicy
 from agent_bridge.localq.spool import (AdmissionError, FakeBackend, LocalQueue,
                                        QueueCaps, ResourceSnapshot)
 from agent_bridge.capacity_router import StageRouter
-from agent_bridge.orchestration import autoroute, mcp
+from agent_bridge.orchestration import mcp
 from agent_bridge.orchestration.config import OrchestrationConfigError, load as load_config
 
 
@@ -310,35 +310,18 @@ class ClientDataHealthTests(unittest.TestCase):
         self.assertEqual(recovered.status(job["job_id"])["status"], "unknown")
         self.assertEqual(backend.calls, [])
 
-    # 9. Both production MCP paths report the same gate refusal; digest's
-    # classification comes from protected repo policy, never the request.
-    def test_09_both_mcp_entry_points_refuse_and_digest_uses_policy(self):
+    def test_09_work_route_local_enforces_client_data_health(self):
         queue = self.queue(ToggleGate("client_data_health_unverified",
                                       "client_data_health_unverified"))
         intake = AutomaticIntake(queue, policy=IntakePolicy(min_input_chars=1, min_nonblank_lines=1))
         state = self.root / "state"
-        repo = self.root / "repo"
-        (repo / ".git").mkdir(parents=True)
-        target = repo / "client.log"
-        target.write_text("client-derived log line\n" * 100, encoding="utf-8")
-        policy = Path(autoroute.policy_path(str(state)))
-        policy.parent.mkdir(parents=True, exist_ok=True)
-        policy.write_text(json.dumps({"version": 1, "declared_available": ["local"],
-            "local_first": {"enabled": True}, "repos": {str(repo): {
-                "classification": "client_derived", "allowed_routes": ["local"],
-                "mechanical_ok": True, "mechanical_globs": ["**/*.log"]}}}), encoding="utf-8")
         tools = mcp.build_tools("codex", StageRouter(str(self.root / "router.sqlite3")), queue, intake,
                                 state_root=str(state))
         routed = tools["work_route_local"]["handler"]({"task_type": "summarize",
             "input": "client derived text", "priority": "interactive", "classification": "client_derived"})
         self.assertEqual(routed, {"ok": False, "error": "client_data_health_unverified"})
-        digested = tools["work_digest_file"]["handler"]({"path": str(target), "task_type": "summarize",
-            "classification": "internal_nonclient"})
-        self.assertFalse(digested["ok"])
-        self.assertEqual(digested["error"], "client_data_health_unverified")
-        self.assertEqual(digested.get("classification"), None)
-        for tool in ("work_route_local", "work_digest_file"):
-            self.assertFalse(any("health" in key for key in tools[tool]["inputSchema"]["properties"]))
+        self.assertFalse(any("health" in key for key in
+                             tools["work_route_local"]["inputSchema"]["properties"]))
 
     # 10. The subprocess sees only the configured argv/env and no stdin.
     def test_10_status_subprocess_is_isolated_from_request(self):

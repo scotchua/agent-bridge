@@ -54,8 +54,9 @@ not an operating-system privilege boundary.
 The per-peer policy is evaluated before a round is written. Each target gets
 its own `allowed_source_classifications` setting from the bridge config. When
 `local_first.enabled` is on, a selected question plus context at or above
-`local_first.read_gate_min_bytes` is refused by the peer-round layer; prepare a
-local digest first. There is no bypass flag in the room API.
+`local_first.read_gate_min_bytes` is refused by the peer-round layer. Keep
+the selected question and context below the configured limit. The room API
+has no bypass flag.
 
 
 ## Setup

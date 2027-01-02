@@ -26,8 +26,7 @@ SERVER_VERSION = "0.2.0"
 MAX_FRAME_CHARS = 2 * 1024 * 1024
 INSTRUCTIONS = (
     "Durable work orchestration and local mechanical processing. This is separate "
-    "from peer consultation. If the gate asks for a local digest, make the one call it "
-    "names. Otherwise use the local model only when the user asks for local work, through "
+    "from peer consultation. Use the local model only when the user asks for local work, through "
     "work_checkpoint and work_route_local with "
     "the true classification: {log_triage}summarize for a short factual summary. The on-device "
     "lane accepts client_derived. Peer and execution routes refuse client-derived input "
@@ -252,10 +251,6 @@ def main(argv: list[str] | None = None) -> int:
             model_catalog=drift.admission_model_catalog(),
             client_derived_routes=cfg.legacy_client_derived_routes,
             stage_router=router, jobs_per_provider=cfg.execution_jobs_per_provider)
-    # The same protected list the delegation-first hook computes, so
-    # work_digest_file refuses a target the hook would also refuse to write:
-    # the gate's own state, the stage router's database, the local queue's
-    # own database and heartbeat, and the hook installation files.
     protected = gate.protected_paths(str(cfg.state_root), args.config, os.path.expanduser("~"),
                                      str(cfg.capacity_db), str(cfg.local_queue_root))
     def dependency_check() -> str | None:

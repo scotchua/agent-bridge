@@ -162,7 +162,6 @@ def inspect_peer(cfg: Config, peer: str) -> dict[str, Any]:
             "because two homes holding one refresh grant can invalidate each other."
         )
         if report["credential_source"] == "setup_token" and report["auth"]["state"] == "not_signed_in":
-            # A rejected/revoked token is distinct from the calendar warning.
             report["recovery"] = "The Claude bridge token was rejected or expired. Run `claude setup-token` and store the new token (see docs/bridge-health.md)."
     elif peer == "gemini":
         report["recovery"] = (

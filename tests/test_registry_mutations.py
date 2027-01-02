@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import datetime
+import io
+import json
 import os
 import unittest
 import uuid
+from contextlib import redirect_stdout
+from pathlib import Path
 from unittest import mock
 
-from harness import Sandbox
-from agent_bridge import registry, store
+from harness import SYNTHETIC_ANSWER, Sandbox
+from agent_bridge import admin, broker, registry, store, worker
 from agent_bridge.errors import BrokerError, ErrorCategory
 
 
@@ -45,6 +49,60 @@ class RegistryMutationTests(unittest.TestCase):
         cid = self.identifier()
         store.atomic_write_json(self.cfg.conversation_path(cid), {"conversation_id": cid})
         self.assertEqual(registry.load_conversation(self.cfg, cid), {"conversation_id": cid})
+
+    def test_worker_refuses_an_admitted_job_with_a_legacy_pin(self) -> None:
+        for filename in ("request.json", "status.json"):
+            with self.subTest(pin_in=filename):
+                with mock.patch.object(broker.preflight, "check_peer", return_value={}), \
+                     mock.patch.object(broker, "_spawn_worker", return_value=os.getpid()):
+                    job = self.sandbox.consult("codex")
+                job_id = job["job_id"]
+                directory = Path(self.cfg.job_dir(job_id))
+                path = directory / filename
+                store.atomic_write_json(path, {
+                    **store.read_json_atomic(path),
+                    "redaction_handoff": {"clearance_sha256": "0" * 64},
+                })
+                with mock.patch.object(worker.preflight, "check_peer") as preflight, \
+                     mock.patch.object(worker, "_run_peer") as send:
+                    self.assertEqual(worker.execute(str(directory)), 1)
+                preflight.assert_not_called()
+                send.assert_not_called()
+                status = broker.poll(self.cfg, "codex", {"job_id": job_id})
+                self.assertEqual(status["status"], "failed")
+                self.assertEqual(status["attempts"], 0)
+                self.assertEqual(status["error_category"], ErrorCategory.INPUT_UNKNOWN_FIELD.value)
+                self.assertIsNone(registry.load_conversation(
+                    self.cfg, job["conversation_id"])["active_job_id"])
+
+    def test_completed_legacy_records_still_load_list_and_read(self) -> None:
+        pin = {"clearance_sha256": "0" * 64}
+        cid = self.conversation(peer="claude", turns=1, redaction_handoff=pin)
+        job_id = self.identifier()
+        job_dir = Path(store.secure_mkdir(self.cfg.job_dir(job_id)))
+        store.atomic_write_json(job_dir / "request.json", {
+            "job_id": job_id, "conversation_id": cid, "caller": "codex", "peer": "claude",
+            "redaction_handoff": pin,
+            "preparation_dir": self.sandbox.root, "clearance_sha256": pin["clearance_sha256"],
+        })
+        store.atomic_write_json(job_dir / "status.json", {
+            "job_id": job_id, "conversation_id": cid, "status": "complete",
+            "caller": "codex", "peer": "claude", "attempts": 1, "redaction_handoff": pin,
+        })
+        store.atomic_write_json(job_dir / "result.json", {
+            "conversation_id": cid, "peer": "claude", "response": SYNTHETIC_ANSWER,
+        })
+        self.assertEqual(registry.load_conversation(self.cfg, cid)["redaction_handoff"], pin)
+        self.assertEqual(registry.read_status(self.cfg, job_id)["redaction_handoff"], pin)
+        status = io.StringIO()
+        with redirect_stdout(status):
+            self.assertEqual(admin.main(["--config", self.sandbox.config_path, "status"]), 0)
+        listing = json.loads(status.getvalue())
+        self.assertEqual(listing["jobs_by_status"], {"complete": 1})
+        self.assertEqual(listing["conversations_total"], 1)
+        result = broker.read(self.cfg, "codex", {"job_id": job_id})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["peer_response"], SYNTHETIC_ANSWER)
 
     def test_claim_conversation_slot_refuses_exact_turn_limit(self) -> None:
         cid = self.conversation(turns=2)

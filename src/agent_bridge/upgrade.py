@@ -15,9 +15,9 @@ from typing import Any, Callable
 from . import config, drift, onboard, python_runtime, store
 from . import restart_worker
 from .chat.windows_security import prepare_private_directory
-from .orchestration import autoroute, delegation, gate
+from .orchestration import delegation, gate
 
-FEATURES = ("agent_room", "gemma", "output_router", "delegation_gate")
+FEATURES = ("agent_room", "gemma", "delegation_gate")
 
 
 def _base(home: str) -> str:
@@ -100,32 +100,6 @@ def detect(home: str, *, platform: str | None = None) -> dict[str, dict[str, str
     else:
         result["gemma"] = _state("available", "Ollama is available for a later Gemma certification run.")
 
-    if delegation_problem:
-        result["output_router"] = _state("uncertain", delegation_problem)
-    elif delegation_doc is None:
-        result["output_router"] = _state("needs_something", "Set up delegation before choosing an output routing policy.")
-    else:
-        state_root = delegation_doc.get("state_root")
-        if not isinstance(state_root, str) or not state_root:
-            result["output_router"] = _state("uncertain", "The delegation configuration has no usable state_root.")
-        else:
-            policy = autoroute.policy_path(state_root)
-            policy_present, policy_problem = _exists(policy)
-            if policy_problem:
-                result["output_router"] = _state("uncertain", f"The routing policy cannot be read safely: {policy_problem}.")
-            elif not policy_present:
-                result["output_router"] = _state("needs_something", "Create your routing policy before choosing its output router setting.")
-            else:
-                try:
-                    raw_policy = _read_json(policy)
-                    autoroute.parse_policy(raw_policy)
-                    enabled = raw_policy.get("local_first", {}).get("inline_output_router") is True
-                    result["output_router"] = _state("on" if enabled else "available",
-                        "Your routing policy enables the local inline output router." if enabled else
-                        "Your routing policy is present and leaves this choice to you.")
-                except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
-                    result["output_router"] = _state("uncertain", f"The routing policy cannot be read safely: {exc}.")
-
     gate_receipt = gate.install_paths(home)["receipt"]
     gate_present, gate_problem = _exists(gate_receipt)
     if gate_problem:
@@ -168,7 +142,6 @@ def _card(out: Callable[[str], None], name: str, lines: tuple[str, str, str, str
 CARDS = {
     "agent_room": ("A local page to ask your assistants one question side by side.", "It stays on this computer, except for assistants you choose.", "Nothing extra.", "A private launcher is added to .agent-bridge."),
     "gemma": ("Runs Gemma locally through Ollama after certification.", "Text stays on this computer for that local route.", "Ollama and a certification run.", "This wizard only shows the next steps."),
-    "output_router": ("Keeps long command output local and gives a short local summary.", "The full output stays on this computer.", "Your own routing-policy decision.", "This wizard only shows the policy setting."),
     "delegation_gate": ("Makes Claude and Codex record a routing decision before editing code.", "Routing records stay in your local bridge state.", "Automatic delegation enabled through onboarding.", "This wizard only shows the next steps."),
 }
 
@@ -348,13 +321,9 @@ def run(*, home: str, ask: Callable[[str], str] = input, out: Callable[[str], No
             out(item["reason"])
             decisions[feature] = "skipped"
             continue
-        if feature in {"gemma", "output_router", "delegation_gate"}:
+        if feature in {"gemma", "delegation_gate"}:
             if feature == "gemma":
                 out("Next step: docs/orchestration-mcp.md#certified-gemma-local-backend")
-            elif feature == "output_router":
-                doc, _ = _delegation_document(home)
-                policy = autoroute.policy_path(str(doc.get("state_root"))) if doc else "your routing policy file"
-                out(f'Next step: in {policy}, set "inline_output_router": true under local_first. The repository also needs mechanical_ok, the local route and a local classification.')
             else:
                 out("Next step: re-run `onboard questionnaire`, answer yes to automatic delegation, then stage and apply as INSTALL.md says.")
             decisions[feature] = "guided"

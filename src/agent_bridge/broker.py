@@ -8,23 +8,18 @@ is ever placed in a response.
 from __future__ import annotations
 
 import contextlib
-import json
-import math
 import os
-import re
 import sqlite3
 import subprocess
 import sys
 import time
 import uuid
-from pathlib import Path
 from typing import Any
 
-from . import claude_token, consultation_hold, consultation_model, envelope, preflight, provenance, receipts, registry, send_binding, store
+from . import claude_token, consultation_hold, consultation_model, preflight, provenance, receipts, registry, send_binding, store
 from .backends.answer_only import require_client_choice
 from .config import ANSWER_ONLY_PEERS, CALLER_PEERS, Config, PEERS, canonical_uuid
 from .errors import BrokerError, ErrorCategory, hint, is_retryable, category_from_status
-from .platform.base import windowless_child_flags
 
 CALLERS = CALLER_PEERS
 PEERS_OF = {caller: tuple(peer for peer in PEERS if peer != caller) for caller in CALLERS}
@@ -54,12 +49,11 @@ def _record_peer(record: dict[str, Any]) -> str | None:
     return record.get("peer") if "peer" in record else PEER_OF.get(record.get("caller"))
 
 
-HANDOFF_FIELDS = {"preparation_dir", "clearance_sha256"}
 START_FIELDS = {"prompt", "source_classification", "label", "local_first", "exception_id",
-                "research", "named_risk"} | HANDOFF_FIELDS
+                "research", "named_risk"}
 CONTINUE_FIELDS = START_FIELDS | {"conversation_id"}
 
-#: local_first.bypass's closed vocabulary (design section 2.8).
+#: local_first.bypass's closed vocabulary.
 LOCAL_FIRST_BYPASS_REASONS = frozenset({"needs_judgment", "not_mechanical", "local_unavailable"})
 
 
@@ -165,7 +159,7 @@ def _validate_common(cfg: Config, args: dict[str, Any], allowed: set[str],
         raise BrokerError(ErrorCategory.SOURCE_CLASSIFICATION_REFUSED)
 
     if peer in ANSWER_ONLY_PEERS:
-        if args.get("research") or ({"named_risk"} | HANDOFF_FIELDS) & args.keys():
+        if args.get("research") or "named_risk" in args:
             raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
         if client_derived:
             require_client_choice(peer)
@@ -194,282 +188,6 @@ def _validate_common(cfg: Config, args: dict[str, Any], allowed: set[str],
     # checks it against the exact bytes it sends.
     if "exception_id" in args and not send_binding.valid_exception_id(args["exception_id"]):
         raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
-
-    if HANDOFF_FIELDS & set(args):
-        if (not HANDOFF_FIELDS <= set(args)
-                or not isinstance(args["preparation_dir"], str)
-                or not os.path.isabs(args["preparation_dir"])
-                or not _receipt_hash(args["clearance_sha256"])
-                or label is not None):
-            raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
-
-
-# Local copy of the local-delegate/v2 receipt validator; no plugin runtime dependency.
-RECEIPT_VERSION = 2
-RECEIPT_CONTRACT = "local-delegate/v2"
-RECEIPT_STATUSES = {
-    "success", "unavailable", "digest_missing", "digest_mismatch", "timeout",
-    "invalid_envelope", "parse_failure", "invalid_result", "incomplete",
-    "review_required", "invalid_input", "internal_error", "interrupted",
-    "receipt_failure",
-}
-RECEIPT_STATES = ("pending", "running", "complete", "failed")
-RECEIPT_HASH_FIELDS = {"model_digest", "prompt_version", "config_version", "input_sha256",
-                       "canonical_input_sha256", "output_sha256", "validator_version",
-                       "parent_task_id", "attempt_id"}
-RECEIPT_FIELDS = RECEIPT_HASH_FIELDS | {"version", "contract", "invocation_id", "task", "chunk_counts",
-                                       "chunks", "passes", "parser_repairs", "triage_repairs",
-                                       "duration_seconds", "result_status", "output_hash_kind",
-                                       "parser_status", "effective_options", "request_options",
-                                       "input_count", "output_count", "human_review_required",
-                                       "semantic_coverage"}
-RECEIPT_OPTION_FIELDS = {"chunk_chars", "job_timeout", "think", "schema", "second_pass",
-                         "repair_retries", "map_scope", "roster_sha256"}
-
-
-def _receipt_count(value):
-    return type(value) is int and value >= 0
-
-
-def _receipt_duration(value):
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0
-
-
-def _receipt_think(value):
-    """Off or on, or the level a model was asked to reason at."""
-    return type(value) is bool or value in ("low", "medium", "high")
-
-
-def _receipt_hash(value):
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
-
-
-def _receipt_chunk_counts(chunks):
-    return {**{state: sum(c["status"] == state for c in chunks) for state in RECEIPT_STATES},
-            "total": len(chunks)}
-
-
-def _receipt_pass_states(chunks):
-    result = []
-    for number in sorted({c["pass"] for c in chunks}):
-        group = [c for c in chunks if c["pass"] == number]
-        states = {c["status"] for c in group}
-        status = ("complete" if states == {"complete"} else "failed" if "failed" in states
-                  else "pending" if states == {"pending"} else "running")
-        result.append({"pass": number, "status": status, "chunk_counts": _receipt_chunk_counts(group)})
-    return result
-
-
-def _validate_delegation_receipt(record):
-    """Closed metadata schema shared by the writer and automated consumers."""
-    if (not isinstance(record, dict) or set(record) != RECEIPT_FIELDS
-            or type(record["version"]) is not int or record["version"] != RECEIPT_VERSION
-            or record["contract"] != RECEIPT_CONTRACT):
-        raise ValueError("invalid delegation receipt fields")
-    if not isinstance(record["invocation_id"], str) or not re.fullmatch(r"[0-9a-f]{32}", record["invocation_id"]):
-        raise ValueError("invalid invocation identity")
-    for key in RECEIPT_HASH_FIELDS:
-        if record[key] is not None and not _receipt_hash(record[key]):
-            raise ValueError("invalid receipt hash")
-    if record["task"] not in (None, "summarize", "triage", "redact", "classify", "extract"):
-        raise ValueError("invalid receipt task")
-    if not isinstance(record["result_status"], str) or record["result_status"] not in RECEIPT_STATUSES:
-        raise ValueError("invalid receipt status")
-    if record["output_hash_kind"] not in ("stdout", "response_bodies"):
-        raise ValueError("invalid output hash kind")
-    if record["parser_status"] not in ("not_run", "complete", "parse_failure", "invalid_result", "incomplete"):
-        raise ValueError("invalid parser status")
-    if record["human_review_required"] is not True or record["semantic_coverage"] != "unproven":
-        raise ValueError("invalid review metadata")
-    for key in ("parser_repairs", "triage_repairs", "input_count", "output_count"):
-        if not _receipt_count(record[key]):
-            raise ValueError("invalid count")
-    if not _receipt_duration(record["duration_seconds"]):
-        raise ValueError("invalid duration")
-    options = record["effective_options"]
-    if options is not None:
-        if (not isinstance(options, dict) or set(options) != RECEIPT_OPTION_FIELDS
-                or not _receipt_count(options["chunk_chars"]) or options["chunk_chars"] < 500
-                or not _receipt_duration(options["job_timeout"]) or options["job_timeout"] == 0
-                or any(type(options[k]) is not bool for k in ("schema", "second_pass"))
-                or not _receipt_think(options["think"])
-                or type(options["repair_retries"]) is not int or options["repair_retries"] not in (0, 2)
-                or options["map_scope"] not in ("run", "file")
-                or (options["roster_sha256"] is not None and not _receipt_hash(options["roster_sha256"]))):
-            raise ValueError("invalid effective options")
-    requests = record["request_options"]
-    if not isinstance(requests, list):
-        raise ValueError("invalid request options")
-    for request in requests:
-        if (not isinstance(request, dict) or set(request) != {"num_ctx", "think", "schema", "prompt_version"}
-                or not _receipt_count(request["num_ctx"]) or request["num_ctx"] == 0
-                or not _receipt_think(request["think"]) or type(request["schema"]) is not bool
-                or not _receipt_hash(request["prompt_version"])):
-            raise ValueError("invalid request options")
-    chunks = record["chunks"]
-    if not isinstance(chunks, list):
-        raise ValueError("invalid chunks")
-    for index, chunk in enumerate(chunks, 1):
-        if (not isinstance(chunk, dict) or set(chunk) != {"index", "pass", "status", "parser_status", "duration_seconds"}
-                or type(chunk["index"]) is not int or chunk["index"] != index
-                or type(chunk["pass"]) is not int or chunk["pass"] not in (1, 2)
-                or chunk["status"] not in RECEIPT_STATES
-                or chunk["parser_status"] not in ("not_run", "complete", "parse_failure", "invalid_result", "incomplete")
-                or not _receipt_duration(chunk["duration_seconds"])
-                or (chunk["status"] == "complete" and chunk["parser_status"] != "complete")):
-            raise ValueError("invalid chunk metadata")
-    counts = _receipt_chunk_counts(chunks)
-    if record["chunk_counts"] != counts or record["passes"] != _receipt_pass_states(chunks):
-        raise ValueError("inconsistent completion metadata")
-    if record["result_status"] == "success":
-        required = RECEIPT_HASH_FIELDS - {"parent_task_id", "attempt_id"}
-        if (not chunks or counts["complete"] != counts["total"] or options is None
-                or any(record[k] is None for k in required)
-                or record["task"] is None or record["parser_status"] != "complete"
-                or record["output_hash_kind"] != "stdout" or record["parser_repairs"]
-                or len(requests) != len(chunks) + record["triage_repairs"]
-                or any(r["think"] != options["think"] or r["schema"] != options["schema"] for r in requests)
-                or {c["pass"] for c in chunks} != ({1, 2} if options["second_pass"] else {1})
-                or (record["task"] != "triage" and record["triage_repairs"] != 0)
-                or (record["task"] in ("classify", "triage")
-                    and record["input_count"] != record["output_count"])):
-            raise ValueError("incomplete success receipt")
-    elif record["output_hash_kind"] != "response_bodies":
-        raise ValueError("non-success cannot bind published stdout")
-    return record
-
-
-HANDOFF_CONTRACT = "redaction-handoff/v1"
-PEER_HANDOFF_CONTRACT = "redaction-peer-handoff/v1"
-HANDOFF_ARTIFACTS = {"output.txt", "candidates.txt", "prompt.txt", "receipt.json", "certificate.json"}
-RECEIPT_BINDINGS = {"invocation_id", "input_sha256", "canonical_input_sha256", "effective_options",
-                    "parent_task_id", "attempt_id"}
-
-
-def _handoff_json(raw: bytes) -> Any:
-    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate handoff key")
-            result[key] = value
-        return result
-
-    def invalid_constant(value: str) -> Any:
-        raise ValueError("invalid handoff constant")
-
-    return json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
-
-
-def _read_clearance(args: dict[str, Any]) -> dict[str, Any]:
-    raw = (Path(args["preparation_dir"]) / "clearance.json").read_bytes()
-    if not _receipt_hash(args["clearance_sha256"]) or store.sha256_bytes(raw) != args["clearance_sha256"]:
-        raise ValueError("clearance changed")
-    clearance = _handoff_json(raw)
-    if (set(clearance) != {"contract", "preparation_sha256", "output_sha256",
-                          "candidate_review_sha256", "prompt_sha256", "human_reviewed", "assembly"}
-            or clearance["contract"] != PEER_HANDOFF_CONTRACT
-            or clearance["human_reviewed"] is not True):
-        raise ValueError("peer clearance required")
-    return clearance
-
-
-def _initial_handoff_identity(args: dict[str, Any]) -> str:
-    """Use the fresh conversation UUID the human reviewed, before creating state."""
-    try:
-        identity = _read_clearance(args)["assembly"]["conversation_id"]
-        if not isinstance(identity, str) or str(uuid.UUID(identity)) != identity:
-            raise ValueError("invalid conversation identity")
-        return identity
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
-        raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID) from exc
-
-
-def validate_handoff(
-    cfg: Config, args: dict[str, Any], peer: str, conversation_id: str,
-    peer_session_id: str | None, *, resume: bool, prompt_bytes: bytes | None = None,
-    caller: str | None = None,
-) -> dict[str, Any]:
-    """Re-read all pinned snapshots; return only hashes safe to persist."""
-    if caller not in PEERS_OF or peer not in PEERS_OF[caller]:
-        raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
-    _validate_common(cfg, args, CONTINUE_FIELDS if resume else START_FIELDS,
-                     peer, "continue" if resume else "start", caller=caller)
-    try:
-        clearance = _read_clearance(args)
-        root = Path(args["preparation_dir"])
-        raw = (root / "preparation.json").read_bytes()
-        record = _handoff_json(raw)
-        if (set(record) != {"contract", "source_classification", "artifacts", "receipt_bindings"}
-                or record["contract"] != HANDOFF_CONTRACT
-                or set(record["artifacts"]) != HANDOFF_ARTIFACTS
-                or set(record["receipt_bindings"]) != RECEIPT_BINDINGS
-                or clearance["preparation_sha256"] != store.sha256_bytes(raw)):
-            raise ValueError("invalid preparation")
-        artifacts = {name: (root / name).read_bytes() for name in HANDOFF_ARTIFACTS}
-        if any(store.sha256_bytes(content) != record["artifacts"][name]
-               for name, content in artifacts.items()):
-            raise ValueError("changed artifact")
-        output = artifacts["output.txt"]
-        labels = re.findall(
-            r"(?im)^Source classification:\s*(internal|synthetic|public|client-derived)\s*$",
-            output.decode("utf-8"),
-        )
-        if (len(labels) != 1 or labels[0].lower() != record["source_classification"]
-                or args["source_classification"] != record["source_classification"]
-                or args["prompt"].encode("utf-8") != output
-                or not artifacts["candidates.txt"].strip()):
-            raise ValueError("payload or classification changed")
-        receipt = _validate_delegation_receipt(_handoff_json(artifacts["receipt.json"]))
-        if (receipt["result_status"] != "success" or receipt["task"] != "redact"
-                or receipt["output_sha256"] != store.sha256_bytes(output)
-                or any(receipt[key] != value for key, value in record["receipt_bindings"].items())):
-            raise ValueError("receipt binding changed")
-        options = receipt["effective_options"]
-        certificate = _handoff_json(artifacts["certificate.json"])
-        route = certificate["binding"]
-        route_key = store.sha256_bytes(json.dumps(
-            route, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-        if (not options["second_pass"] or not options["schema"]
-                or certificate["contract"] != "local-delegate-certification/v2"
-                or certificate["route_key"] != route_key
-                or certificate["result"]["eligible"] is not True
-                or certificate["result"]["complete"] is not True
-                or certificate["result"]["failed_metrics"] != []
-                or route["task"] != "redact" or route["contract"] != certificate["contract"]
-                or route["effective_options"] != options
-                or route["digest"] != receipt["model_digest"]
-                or route["prompt_sha256"] != receipt["prompt_version"]
-                or route["validator_sha256"] != receipt["validator_version"]
-                or any(r["prompt_version"] != receipt["prompt_version"] for r in receipt["request_options"])
-                or certificate["evidence_kind"] not in ("fake", "model")
-                or (certificate["evidence_kind"] == "fake" and not (
-                    route["endpoint"] == "http://certification.invalid"
-                    and route["runtime_version"].startswith("synthetic-")))):
-            raise ValueError("invalid redaction route")
-        schema, schema_sha = cfg.load_schema()
-        assembled = (envelope.build_continuation(args["prompt"], cfg.contract_version) if resume
-                     else envelope.build_initial(args["prompt"], schema, cfg.contract_version))
-        actual_bytes = assembled.encode("utf-8") if prompt_bytes is None else prompt_bytes
-        assembly = {
-            "caller": caller, "peer": peer, "contract_version": cfg.contract_version,
-            "contract_schema_sha256": schema_sha, "mode": "continuation" if resume else "initial",
-            "conversation_id": conversation_id, "peer_session_id": peer_session_id,
-        }
-        if (clearance["assembly"] != assembly
-                or clearance["output_sha256"] != record["artifacts"]["output.txt"]
-                or clearance["candidate_review_sha256"] != record["artifacts"]["candidates.txt"]
-                or clearance["prompt_sha256"] != record["artifacts"]["prompt.txt"]
-                or store.sha256_bytes(actual_bytes) != clearance["prompt_sha256"]
-                or assembled.encode("utf-8") != artifacts["prompt.txt"]
-                or (prompt_bytes is not None and prompt_bytes != artifacts["prompt.txt"])):
-            raise ValueError("cleared assembly changed")
-        return {"contract": PEER_HANDOFF_CONTRACT,
-                "preparation_sha256": store.sha256_bytes(raw),
-                "clearance_sha256": args["clearance_sha256"], "artifacts": record["artifacts"]}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
-        raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID) from exc
-
 
 def _sqlite_uri_path(path: str) -> str:
     """A filesystem path as the path part of a SQLite ``file:`` URI. Percent
@@ -567,7 +285,7 @@ def _digest_receipt_routed_locally(cfg: Config, receipt_id: str) -> bool:
 
 
 def _validate_local_first(cfg: Config, prompt: str, local_first: Any) -> None:
-    """Consultation accountability (design section 2.8), not enforcement.
+    """Consultation accountability, not enforcement.
 
     When the operator has configured local-first accountability and this
     prompt is at or above its byte threshold, the call must carry
@@ -739,13 +457,9 @@ def start(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = 
         raise BrokerError(ErrorCategory.PEER_TURNED_OFF if peer in ANSWER_ONLY_PEERS
                           else ErrorCategory.PREFLIGHT_EXECUTABLE_MISSING)
     _validate_common(cfg, args, START_FIELDS, peer, caller=caller)
-    # Consume local-first receipts once at admission, not on handoff rechecks.
+    # Consume local-first receipts once at admission.
     _validate_local_first(cfg, args["prompt"], args.get("local_first"))
-    handoff = bool(HANDOFF_FIELDS & set(args))
-    conversation_id = _initial_handoff_identity(args) if handoff else str(uuid.uuid4())
-    peer_session_id = conversation_id if handoff and peer == "claude" else None
-    if handoff:
-        validate_handoff(cfg, args, peer, conversation_id, peer_session_id, resume=False, caller=caller)
+    conversation_id = str(uuid.uuid4())
     failure = _request_preflight(cfg, peer, args["prompt"], budget_started)
     if failure is not None and not failure.get("hold"):
         return failure
@@ -766,8 +480,6 @@ def start(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = 
     deadline = budget_started + cfg.request_timeout(peer)
     try:
         with _admission(cfg, deadline):
-            if handoff and os.path.exists(cfg.conversation_path(conversation_id)):
-                raise BrokerError(ErrorCategory.INPUT_SCHEMA_INVALID)
             if _concurrency_full(cfg, caller, peer):
                 raise BrokerError(ErrorCategory.CONCURRENCY_LIMIT)
             registry.create_conversation(cfg, {
@@ -779,7 +491,7 @@ def start(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | None = 
                 # Sticky: once any turn is client-derived, research stays off
                 # for the rest of the conversation.
                 "client_derived_seen": _client_derived(args),
-                "peer_session_id": peer_session_id,
+                "peer_session_id": None,
                 "workspace": workspace,
                 "turns": 0,
                 "closed": False,
@@ -831,9 +543,6 @@ def continue_(cfg: Config, caller: str, args: dict[str, Any], *, peer: str | Non
     # Early refusal before preflight; the claim below re-checks under lock.
     if research and registry.research_refused(conversation):
         raise BrokerError(ErrorCategory.SOURCE_CLASSIFICATION_REFUSED)
-    if HANDOFF_FIELDS & set(args):
-        validate_handoff(cfg, args, peer, conversation_id,
-                         conversation.get("peer_session_id"), resume=True, caller=caller)
     failure = _request_preflight(cfg, peer, args["prompt"], budget_started)
     if failure is not None and not failure.get("hold"):
         return failure
@@ -952,11 +661,6 @@ def _prepare_job(
     choice: dict[str, str] | None = None,
 ) -> str:
     """Write the request and the first status. Runs inside the admission gate."""
-    handoff = None
-    if HANDOFF_FIELDS & set(args):
-        conversation = registry.load_conversation(cfg, conversation_id)
-        handoff = validate_handoff(cfg, args, peer, conversation_id,
-                                   conversation.get("peer_session_id"), resume=resume, caller=caller)
     job_dir = store.secure_mkdir(cfg.job_dir(job_id))
     if budget_started is None:
         budget_started = time.monotonic()
@@ -1000,14 +704,10 @@ def _prepare_job(
         request["named_risk"] = args["named_risk"].strip()
     if choice:
         request["model_choice"] = choice
-    if handoff is not None:
-        request.update({key: args[key] for key in HANDOFF_FIELDS})
-        request["redaction_handoff"] = handoff
     store.atomic_write_json(os.path.join(job_dir, "request.json"), request)
     registry.write_status(
         cfg, job_id, "queued", conversation_id=conversation_id,
         peer=peer, caller=caller, label=args.get("label"), attempts=0,
-        **({"redaction_handoff": handoff} if handoff is not None else {}),
     )
     return job_dir
 

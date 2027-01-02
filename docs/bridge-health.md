@@ -110,15 +110,12 @@ do not put an API key or `CLAUDE_CODE_OAUTH_TOKEN` in bridge configuration.
 
 1. In a normal Terminal, run `claude setup-token` and finish browser sign-in.
 2. Store the printed value without shell history: `security add-generic-password -U -s agent-bridge-claude-oauth-token -a "$USER" -w` (leave the value off `-w`, so Keychain prompts).
-3. Immediately record its mint date: `agent-bridge-admin claude-token mark-set`.
 
 The bridge reads the Keychain item only when launching a Claude child and
 passes it only to that child. It never falls back to an API key. To rotate,
-repeat those three steps (the `-U` replaces the old Keychain value). To remove
+repeat those two steps (the `-U` replaces the old Keychain value). To remove
 the token and return to the isolated refreshable login, run
-`security delete-generic-password -s agent-bridge-claude-oauth-token` and,
-optionally, `agent-bridge-admin claude-token clear-date`. `agent-bridge-admin
-claude-token status` shows only the source, date, and days remaining.
+`security delete-generic-password -s agent-bridge-claude-oauth-token`.
 
 Test runners set `AGENT_BRIDGE_DISABLE_CLAUDE_TOKEN=1` so bridge child
 processes skip this token lookup. The switch only disables the setup token; it

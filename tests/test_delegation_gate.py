@@ -30,10 +30,9 @@ def tearDownModule():
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from agent_bridge import store  # noqa: E402
 from agent_bridge.capacity_router import CapacityObservation, RoutingError, StageRouter  # noqa: E402
 from agent_bridge.localq.spool import FakeBackend, LocalQueue, ResourceSnapshot  # noqa: E402
-from agent_bridge.orchestration import autoroute, gate, localfirst  # noqa: E402
+from agent_bridge.orchestration import gate  # noqa: E402
 from agent_bridge.orchestration.server import Server  # noqa: E402
 import building_host  # noqa: E402
 
@@ -189,10 +188,8 @@ class ClassificationTests(GateCase):
         self.assertEqual(paths, [absolute])
         kind, paths = gate.classify("claude", "NotebookEdit", {"notebook_path": "n.ipynb"}, cwd)
         self.assertEqual(paths, [os.path.join(cwd, "n.ipynb")])
-        # Read is not an edit tool: it is the read gate's own kind (see
-        # ReadClassificationTests), never classified as an implementation write.
         kind, paths = gate.classify("claude", "Read", {"file_path": "x"}, cwd)
-        self.assertEqual(kind, "read")
+        self.assertEqual((kind, paths), ("other", []))
 
     def test_codex_apply_patch_names_every_file_in_the_patch(self):
         patch = ("*** Begin Patch\n*** Update File: src/a.py\n@@\n-x\n+y\n"
@@ -440,6 +437,14 @@ class ShellWordTests(unittest.TestCase):
 
 
 class JudgmentTests(GateCase):
+    def test_retired_script_names_use_ordinary_shell_rules(self):
+        command = "python3 {} > result.txt"
+        ordinary = self.judge("claude", "Bash", {"command": command.format("script.py")})
+        for name in ("release_install.py", "close_publish.py"):
+            with self.subTest(name=name):
+                self.assertEqual(self.judge("claude", "Bash", {"command": command.format(name)}),
+                                 ordinary)
+
     def test_no_receipt_is_a_deny_that_says_how_to_proceed(self):
         decision = self.judge("claude", "Edit", {"file_path": str(self.repo / "src" / "a.py")})
         self.assertFalse(decision.allowed)
@@ -508,6 +513,25 @@ class JudgmentTests(GateCase):
             {"file_path": str(self.repo / "a")}, {"file_path": str(self.other / "b")}]})
         self.assertEqual(decision.code, "no_routing_receipt")
         self.assertIn(os.path.realpath(self.other), decision.reason)
+
+    def test_redirecting_a_read_still_requires_write_ownership(self):
+        command = {"command": "cat large.log > out.log"}
+        self.assertEqual(self.judge("codex", "Bash", command).code, "no_routing_receipt")
+        self.receipt(owner_route="codex")
+        self.assertEqual(self.judge("codex", "Bash", command).code, "routing_receipt_valid")
+
+    def test_large_file_reads_are_allowed(self):
+        target = self.repo / "large.log"
+        target.write_text("large log\n" * 10_000, encoding="utf-8")
+        for client, tool, args, code in (
+            ("claude", "Read", {"file_path": str(target)}, "not_gated"),
+            ("codex", "Bash", {"command": "cat large.log"}, "shell_read_only_heuristic"),
+        ):
+            with self.subTest(client=client):
+                decision = gate.judge(client, tool, args, str(self.repo), state_root=str(self.state))
+                self.assertTrue(decision.allowed)
+                self.assertFalse(decision.logged)
+                self.assertEqual(decision.code, code)
 
     def test_outside_any_repository_and_reads_are_not_gated(self):
         loose = self.base / "notes.txt"
@@ -881,6 +905,22 @@ class InstallTests(GateCase):
         again = self.install(apply=True)
         self.assertEqual(again["planned_files"], [])
         self.assertIn("Claude Desktop", " ".join(report["not_covered"]))
+
+    def test_install_and_uninstall_remove_retired_hook_and_keep_other_commands(self):
+        self.install(apply=True)
+        settings = json.loads(self.settings.read_text(encoding="utf-8"))
+        command = gate.hook_command(str(ROOT), "claude", str(self.config))
+        old = {"type": "command", "command": command.replace("PreToolUse", "PostToolUse")}
+        other = {"type": "command", "command": "/other/tool"}
+        group = {"matcher": "Bash", "hooks": [other]}
+        for uninstall in (False, True):
+            with self.subTest(uninstall=uninstall):
+                settings["hooks"]["PostToolUse"] = [{**group, "hooks": [old, other]}]
+                self.settings.write_text(json.dumps(settings), encoding="utf-8")
+                self.install(apply=True, remove=uninstall)
+                actual = json.loads(self.settings.read_text(encoding="utf-8"))["hooks"]
+                self.assertEqual(actual["PostToolUse"], [group])
+                self.assertEqual("PreToolUse" in actual, not uninstall)
 
     def test_install_keeps_applied_hooks_when_the_python_record_cannot_be_written(self):
         with mock.patch.object(gate.python_runtime, "record", return_value=None):
@@ -1394,13 +1434,16 @@ class TheLauncherNeverFailsOpen(unittest.TestCase):
         self.assertTrue(reason.endswith("[gate_launcher_failed]"), reason)
         self.assertEqual(payload["hookSpecificOutput"]["permissionDecision"], "deny")
 
-    def test_an_interpreter_that_cannot_start_answers_empty_for_posttooluse(self):
-        completed = self.run_launcher("--client", "claude", "--state-root",
-                                      "/nonexistent-state-root", "--event", "PostToolUse",
-                                      python="definitely-not-an-interpreter")
-        self.assertEqual(completed.returncode, 0,
-                         f"a launch failure must still exit 0: {completed.stderr[-500:]}")
-        self.assertEqual(completed.stdout.strip(), "{}")
+    def test_retired_post_hook_succeeds_silently_without_python(self):
+        state = self.routing.with_name("state")
+        self.routing.write_text(json.dumps({"state_root": str(state), "gate_mode": "routing",
+                                            "capacity_db": str(state / "capacity.sqlite3")}), encoding="utf-8")
+        completed = self.run_launcher("--client", "claude", "--config", str(self.routing),
+                                      "--event", "PostToolUse", python="definitely-not-an-interpreter")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout, "")
+        self.assertEqual(completed.stderr, "")
+        self.assertFalse(state.exists())
 
     def test_a_config_path_spelling_the_marker_does_not_spoof_posttooluse(self):
         # A confirmed adversarial-review finding: an earlier version of this
@@ -1766,722 +1809,22 @@ class TheTrustStateKeyMatchesCodexsOwnCodexHomeResolution(unittest.TestCase):
                              "needs_review")
 
 
-# ---------------------------------------------------------------- read gate
-
-
-class ReadClassificationTests(unittest.TestCase):
-    """classify's fourth kind (design section 2.1). Claude's Read tool is
-    matched by name, deterministically; Codex has no such tool, so its
-    whole-file readers (cat, type, Get-Content, more, less, bat) are
-    recognised from the shell command text instead, scoped to Codex only --
-    Claude's Bash tool is judged exactly as it was before this phase."""
-
-    def setUp(self):
-        self.cwd = os.path.abspath(os.sep + "w")
-
-    def test_claude_read_tool_is_classified_as_a_read(self):
-        kind, paths = gate.classify("claude", "Read", {"file_path": "a.log"}, self.cwd)
-        self.assertEqual((kind, paths), ("read", [os.path.join(self.cwd, "a.log")]))
-
-    def test_claude_read_with_an_absolute_path_is_unchanged(self):
-        absolute = os.path.abspath(os.sep + "abs" + os.sep + "a.log")
-        kind, paths = gate.classify("claude", "Read", {"file_path": absolute}, self.cwd)
-        self.assertEqual((kind, paths), ("read", [absolute]))
-
-    def test_claude_read_offset_and_limit_do_not_change_the_classification(self):
-        kind, paths = gate.classify(
-            "claude", "Read", {"file_path": "a.log", "offset": 100, "limit": 20}, self.cwd)
-        self.assertEqual((kind, paths), ("read", [os.path.join(self.cwd, "a.log")]))
-
-    def test_codex_cat_is_classified_as_a_read(self):
-        kind, paths = gate.classify("codex", "Bash", {"command": "cat a.log b.log"}, self.cwd)
-        self.assertEqual(kind, "read")
-        # _command_paths joins with a forward slash always, never
-        # os.path.join, on every platform (its own documented contract);
-        # matched here the same way this file's other _command_paths tests
-        # already do, rather than a platform-native join that only agrees
-        # with it on POSIX.
-        cwd = self.cwd.rstrip("/")
-        self.assertEqual(paths, [f"{cwd}/a.log", f"{cwd}/b.log"])
-
-    def test_codex_windows_whole_file_readers_are_classified_as_reads(self):
-        for command in ("type a.log", "Get-Content a.log", "more a.log", "less a.log", "bat a.log"):
-            with self.subTest(command=command):
-                kind, _ = gate.classify("codex", "Bash", {"command": command}, self.cwd)
-                self.assertEqual(kind, "read")
-
-    def test_codex_get_content_with_tail_or_totalcount_is_a_bounded_read(self):
-        """A caller-scoped exception matching design section 2.1's own
-        example ("Get-Content without -TotalCount or -Tail")."""
-        for command in ("Get-Content a.log -Tail 5", "Get-Content a.log -TotalCount 10"):
-            with self.subTest(command=command):
-                kind, _ = gate.classify("codex", "Bash", {"command": command}, self.cwd)
-                self.assertEqual(kind, "shell_read")
-
-    def test_codex_head_tail_sed_grep_rg_are_exact_reads_not_gated(self):
-        for command in ("head -n 40 a.log", "tail -n 40 a.log", "sed -n 1,5p a.log",
-                        "grep ERROR a.log", "rg ERROR a.log"):
-            with self.subTest(command=command):
-                kind, _ = gate.classify("codex", "Bash", {"command": command}, self.cwd)
-                self.assertEqual(kind, "shell_read")
-
-    def test_claude_bash_cat_is_not_classified_as_a_read(self):
-        """The whole-file-read heuristic is Codex-only (design section 2.1):
-        Claude's own read gate is its Read tool, matched by name."""
-        kind, _ = gate.classify("claude", "Bash", {"command": "cat a.log"}, self.cwd)
-        self.assertEqual(kind, "shell_read")
-
-    def test_a_write_shaped_command_is_classified_as_a_write_not_a_read(self):
-        """shell_writes wins first: cat piped into a file still writes.
-
-        This is classify's own contract, unchanged and still tested here on
-        its own terms. It does NOT mean the read gate is skipped for a
-        command like this: judge (not classify) independently checks
-        _shell_whole_file_read for a Codex shell call regardless of which
-        kind classify returned, specifically because shell_writes winning
-        here used to make it look, wrongly, like the read never needed
-        judging at all. See ReadGateWriteShapedOverlayTests for judge's own
-        behavior on this exact command.
-        """
-        kind, _ = gate.classify("codex", "Bash", {"command": "cat a.log > b.log"}, self.cwd)
-        self.assertEqual(kind, "shell")
-
-    def test_a_redirection_before_the_command_name_is_still_recognized_as_a_read(self):
-        """A previous version excluded the reader's own name by list
-        position (dropping _command_paths()[0]), which assumed the program
-        name always comes first. ``< a.log cat`` is ordinary POSIX syntax
-        that puts the redirect target first instead: the old code kept
-        ``cat`` and silently discarded ``a.log``, the real read target, a
-        complete read-gate bypass for this construction."""
-        kind, paths = gate.classify("codex", "Bash", {"command": "< a.log cat"}, self.cwd)
-        self.assertEqual(kind, "read")
-        cwd = self.cwd.rstrip("/")
-        self.assertEqual(paths, [f"{cwd}/a.log"])
-
-    def test_a_glued_redirection_before_the_command_name_is_still_a_read(self):
-        kind, paths = gate.classify("codex", "Bash", {"command": "<a.log cat"}, self.cwd)
-        self.assertEqual(kind, "read")
-        cwd = self.cwd.rstrip("/")
-        self.assertEqual(paths, [f"{cwd}/a.log"])
-
-    def test_chained_reader_commands_each_lose_only_their_own_name(self):
-        """Excluding _command_paths()[0] only ever removed the first
-        command's name in a chain: cat a.log; cat b.log kept a bogus ``cat``
-        path in the middle for every command after the first."""
-        kind, paths = gate.classify(
-            "codex", "Bash", {"command": "cat a.log ; cat b.log"}, self.cwd)
-        self.assertEqual(kind, "read")
-        cwd = self.cwd.rstrip("/")
-        self.assertEqual(paths, [f"{cwd}/a.log", f"{cwd}/b.log"])
-
-    def test_a_file_literally_named_like_a_reader_is_still_read(self):
-        """Excluding a reader's name by VALUE, not by position, must still
-        remove only the one occurrence that is the program name: ``cat
-        cat`` reads a file that happens to be called ``cat``."""
-        kind, paths = gate.classify("codex", "Bash", {"command": "cat cat"}, self.cwd)
-        self.assertEqual(kind, "read")
-        cwd = self.cwd.rstrip("/")
-        self.assertEqual(paths, [f"{cwd}/cat"])
-
-    def test_an_executable_suffixed_reader_is_recognized(self):
-        """cat.exe/type.exe/more.com are how Git-for-Windows and MSYS2
-        command captures spell these programs; a bare whitespace-bounded
-        regex never matched the suffixed form."""
-        for command in ("cat.exe a.log", "type.exe a.log", "more.com a.log"):
-            with self.subTest(command=command):
-                kind, _ = gate.classify("codex", "Bash", {"command": command}, self.cwd)
-                self.assertEqual(kind, "read")
-
-    def test_get_content_with_a_colon_bound_tail_or_totalcount_is_a_bounded_read(self):
-        """PowerShell also colon-binds a flag's value (-Tail:5); missing it
-        under-recognized the bounded form, gating a command that a
-        space-separated spelling already exempts."""
-        for command in ("Get-Content a.log -Tail:5", "Get-Content a.log -TotalCount:10"):
-            with self.subTest(command=command):
-                kind, _ = gate.classify("codex", "Bash", {"command": command}, self.cwd)
-                self.assertEqual(kind, "shell_read")
-
-    def test_a_reader_name_used_as_a_plain_argument_is_not_a_read(self):
-        """echo cat prints the word "cat"; it does not read a file. A raw
-        substring regex bounded only by whitespace matched this as a whole-
-        file read, over-gating a command that reads nothing at all."""
-        kind, _ = gate.classify("codex", "Bash", {"command": "echo cat"}, self.cwd)
-        self.assertEqual(kind, "shell_read")
-
-    def test_an_env_assignment_prefix_does_not_hide_the_reader_that_follows(self):
-        kind, paths = gate.classify(
-            "codex", "Bash", {"command": "LANG=C cat a.log"}, self.cwd)
-        self.assertEqual(kind, "read")
-        cwd = self.cwd.rstrip("/")
-        self.assertIn(f"{cwd}/a.log", paths)
-        self.assertNotIn(f"{cwd}/cat", paths)
+# ------------------------------------------------------------ path identity
 
 
 class ReceiptPathCaseFoldingTests(unittest.TestCase):
-    """_judge_read_path's two ``receipt.get("path") == real_path`` checks
-    used to be bare string equality, unlike _under's established pattern for
-    the same kind of comparison. Never a bypass -- a false mismatch only
-    means "no receipt yet", so the strict-side outcome is an extra digest --
-    but needless churn on every case-insensitive-but-preserving filesystem,
-    which is Windows (and, though os.path.normcase cannot help there, also
-    macOS's own default volume)."""
-
-    def test_the_receipt_path_comparisons_fold_case_and_separators(self):
-        """Source-inspection, the same style test_the_protected_path_check_
-        resolves_and_folds_both_sides already uses for _under: the actual
-        cross-platform behavior is verified by the platform-gated tests
-        below, run for real by the Windows/POSIX CI runners rather than
-        mocked."""
-        import inspect
-        source = inspect.getsource(gate._judge_read_path)
-        self.assertEqual(source.count("_same_path(receipt["), 2)
-
     @unittest.skipUnless(os.name == "posix", "POSIX case semantics")
     def test_case_is_significant_on_posix(self):
         self.assertFalse(gate._same_path("/tmp/App.log", "/tmp/app.log"))
 
     @unittest.skipUnless(os.name == "nt", "Windows case semantics")
     def test_case_is_not_significant_on_windows(self):
-        """The actual fix, verified by the Windows runners rather than
-        mocked: a digest receipt written for a path spelled in one case must
-        still match the identical file read back in another, or on the
-        other slash direction."""
         self.assertTrue(gate._same_path(r"C:\repo\App.log", r"C:\repo\app.log"))
         self.assertTrue(gate._same_path("C:/repo/App.log", r"C:\repo\App.log"))
 
 
-class ReadGateCase(unittest.TestCase):
-    """_judge_read_path/judge_read (design section 2.1, steps 3-9; step 1-2
-    are the fast-path repo/enabled checks judge_read itself makes). In-process
-    rather than through the installed launcher: several fixtures here (a
-    corrupt calibration record, an aged heartbeat, a mocked load probe) are
-    most reliably produced by writing the exact file or patching the exact
-    seam, which a subprocess boundary would only obscure. The full loop
-    through a real digest and a real installed hook is
-    test_automatic_delegation_e2e.py's ReadGate class."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
-        self.state = self.base / "state"
-        (self.state / "routing").mkdir(parents=True)
-        os.chmod(self.state, 0o700)
-        self.repo = self.base / "repo"
-        (self.repo / ".git").mkdir(parents=True)
-        self.local_root = self.base / "local-queue"
-        self.local_root.mkdir()
-        self.worker = self.base / "worker"
-        self.worker.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
-        os.chmod(self.worker, 0o755)
-        self.now = 2_000_000.0
-        self.clock = lambda: self.now
-        # autoroute.probe_load() reads the real host's load average via
-        # os.getloadavg(), which does not exist on Windows -- Load(known=
-        # False) there, always -- and can vary on Linux/macOS too;
-        # readiness() already exists to defer local work on an unknown
-        # reading (load_unknown), so any fixture here that assumes the lane
-        # IS ready must not depend on the real host's own load. Patched to a
-        # known, comfortably-under-ceiling reading by default; the two
-        # tests that specifically exercise a load-based waiver override
-        # this locally for their own assertion (the nested patch wins for
-        # its own duration and this default resumes after it exits).
-        load_patcher = mock.patch("agent_bridge.orchestration.autoroute.probe_load",
-                                  return_value=autoroute.Load(ratio=0.1, known=True))
-        load_patcher.start()
-        self.addCleanup(load_patcher.stop)
-
-    # ---------------------------------------------------------------- fixtures
-
-    def write_policy(self, *, globs=("**/*.log",), enabled=True,
-                     classification="internal_nonclient", mechanical_ok=True,
-                     read_gate_min_bytes=None, digest_grace_seconds=None,
-                     latency_budget_seconds=None, declared=("local",)):
-        entry = {"classification": classification, "allowed_routes": ["claude", "codex"],
-                "mechanical_ok": mechanical_ok, "mechanical_globs": list(globs)}
-        local_first = {"enabled": enabled}
-        for key, value in (("read_gate_min_bytes", read_gate_min_bytes),
-                          ("digest_grace_seconds", digest_grace_seconds),
-                          ("latency_budget_seconds", latency_budget_seconds)):
-            if value is not None:
-                local_first[key] = value
-        document = {"version": 1, "declared_available": list(declared), "local_first": local_first,
-                   "repos": {str(self.repo): entry}}
-        path = Path(autoroute.policy_path(str(self.state)))
-        path.write_text(json.dumps(document), encoding="utf-8")
-        os.chmod(path, 0o600)
-
-    def write_calibration(self, *, sha=None, created_at=None, sizes=None):
-        sha = sha if sha is not None else store.sha256_file(str(self.worker))
-        created_at = created_at if created_at is not None else self.now
-        sizes = sizes if sizes is not None else {
-            "16000": {"median_s": 2.0, "outcomes": ["complete"] * 3},
-        }
-        store.atomic_write_json(localfirst.calibration_path(str(self.state)), {
-            "version": 1, "created_at": created_at, "worker_sha256": sha, "sizes": sizes})
-
-    def write_heartbeat(self, *, updated_at=None, verdict="admissible", hold=None):
-        updated_at = updated_at if updated_at is not None else self.now
-        if verdict == "admissible":
-            resource = {"verdict": {"interactive": "admissible", "bulk": "deferred"}}
-        else:
-            resource = {"verdict": {"interactive": "deferred", "bulk": "deferred"}}
-        store.atomic_write_json(localfirst.heartbeat_path(str(self.local_root)), {
-            "version": 1, "updated_at": updated_at,
-            "queue": {"resource": resource, "dependency_hold": hold}})
-
-    def make_ready(self):
-        """Every readiness() condition passing: the ordinary case."""
-        self.write_calibration()
-        self.write_heartbeat()
-
-    def write_log(self, name="app.log", *, size=8_500):
-        target = self.repo / name
-        target.write_text("x" * size, encoding="utf-8")
-        return target
-
-    def submit_job(self, *, status="queued", error=None):
-        queue = LocalQueue(str(self.local_root), sampler=Sampler(), backend=FakeBackend(), clock=self.clock)
-        result = queue.submit(task_type="log_triage", input="x" * 100,
-                              params={"instruction": "i"}, priority="interactive",
-                              classification="internal_nonclient", caller="codex", purpose="work")
-        job_id = result["job_id"]
-        if status != "queued" or error is not None:
-            # sqlite3.Connection's own context manager only commits/rolls
-            # back; it does not close the connection. On Windows a file
-            # cannot be deleted while any handle to it is still open, so an
-            # unclosed connection here made this fixture's own tempdir
-            # cleanup fail with PermissionError on every CI Windows job.
-            db = sqlite3.connect(str(self.local_root / "localq.sqlite3"))
-            try:
-                db.execute("UPDATE jobs SET status=?, error=? WHERE job_id=?",
-                          (status, error, job_id))
-                db.commit()
-            finally:
-                db.close()
-        return job_id
-
-    def write_receipt(self, target, *, job_id="job-1", created_at=None):
-        info = os.stat(target)
-        return localfirst.write_digest_receipt(
-            str(self.state), path=str(target), repo=str(self.repo), size=info.st_size,
-            mtime_ns=info.st_mtime_ns, offset=0, window_bytes=info.st_size,
-            window_sha256="deadbeef", decode_replacements=0, task_type="log_triage",
-            classification="internal_nonclient", caller="codex", job_id=job_id,
-            intake_receipt_id="r1", clock=created_at or self.clock)
-
-    def read(self, client, path, *, cwd=None, command=None):
-        cwd = cwd or str(self.repo)
-        if client == "claude":
-            tool_name, tool_input = "Read", {"file_path": str(path)}
-        else:
-            tool_name, tool_input = "Bash", {"command": command or f"cat {path}"}
-        return gate.judge(client, tool_name, tool_input, cwd, state_root=str(self.state),
-                          clock=self.clock, local_queue_root=str(self.local_root),
-                          worker_executable=str(self.worker))
-
-
-class ReadGateFastPathTests(ReadGateCase):
-    """Steps 1-5: allowed with nothing logged. No calibration or heartbeat
-    fixture is written for these -- the fast path must never need them."""
-
-    def test_outside_any_repository_is_allowed_and_unlogged(self):
-        outside = self.base / "outside.log"
-        outside.write_text("x" * 8_500, encoding="utf-8")
-        self.write_policy()
-        decision = self.read("claude", outside, cwd=str(self.base))
-        self.assertTrue(decision.allowed)
-        self.assertFalse(decision.logged)
-
-    def test_local_first_disabled_allows_a_matching_large_file(self):
-        self.write_policy(enabled=False)
-        target = self.write_log()
-        decision = self.read("claude", target)
-        self.assertTrue(decision.allowed)
-        self.assertFalse(decision.logged)
-
-    def test_a_repository_without_mechanical_ok_allows_a_matching_large_file(self):
-        self.write_policy(mechanical_ok=False)
-        target = self.write_log()
-        decision = self.read("claude", target)
-        self.assertTrue(decision.allowed)
-        self.assertFalse(decision.logged)
-
-    def test_a_non_matching_extension_is_allowed_even_when_large(self):
-        self.write_policy(globs=("**/*.log",))
-        target = self.repo / "app.py"
-        target.write_text("x" * 8_500, encoding="utf-8")
-        decision = self.read("claude", target)
-        self.assertTrue(decision.allowed)
-        self.assertFalse(decision.logged)
-
-    def test_a_file_under_the_size_threshold_is_allowed(self):
-        self.write_policy()
-        target = self.write_log(size=100)
-        decision = self.read("codex", target)
-        self.assertTrue(decision.allowed)
-        self.assertFalse(decision.logged)
-
-    def test_a_protected_or_state_path_is_never_gated(self):
-        """A digest could never satisfy an intent for the gate's own state
-        (work_digest_file refuses it by the same rule): compelling one here
-        would be a deny nothing could ever answer."""
-        (self.state / ".git").mkdir(parents=True, exist_ok=True)
-        self.write_policy(globs=("**/*",))
-        target = self.state / "routing" / "leak.log"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("x" * 8_500, encoding="utf-8")
-        decision = self.read("claude", target, cwd=str(self.state))
-        self.assertTrue(decision.allowed)
-        self.assertFalse(decision.logged)
-
-
-class ReadGateReadinessWaiverTests(ReadGateCase):
-    """Step 6: every readiness() reason waives rather than blocks (design
-    section 2.1); each is its own fixture, matching Phase 1's own
-    ReadinessTests style."""
-
-    def assert_waived(self, decision, code):
-        self.assertTrue(decision.allowed, decision)
-        self.assertTrue(decision.logged)
-        self.assertEqual(decision.code, "local_first_waived")
-        self.assertEqual(decision.extra.get("waiver_reason"), code)
-        self.assertEqual(decision.extra.get("bytes_estimate"), 8_500)
-
-    def test_waived_when_calibration_is_missing(self):
-        self.write_policy()
-        self.write_heartbeat()
-        target = self.write_log()
-        self.assert_waived(self.read("claude", target), "calibration_missing")
-
-    def test_waived_when_calibration_is_stale(self):
-        self.write_policy()
-        self.write_calibration(created_at=self.now - 40 * 86400)
-        self.write_heartbeat()
-        target = self.write_log()
-        self.assert_waived(self.read("claude", target), "calibration_stale")
-
-    def test_waived_when_the_worker_no_longer_matches_the_calibration(self):
-        self.write_policy()
-        self.write_calibration(sha="not-the-real-hash")
-        self.write_heartbeat()
-        target = self.write_log()
-        self.assert_waived(self.read("claude", target), "calibration_worker_changed")
-
-    def test_waived_when_the_heartbeat_is_missing(self):
-        self.write_policy()
-        self.write_calibration()
-        target = self.write_log()
-        self.assert_waived(self.read("claude", target), "executor_not_running")
-
-    def test_waived_when_the_heartbeat_is_aged(self):
-        self.write_policy()
-        self.write_calibration()
-        self.write_heartbeat(updated_at=self.now - 120)
-        target = self.write_log()
-        self.assert_waived(self.read("claude", target), "executor_not_running")
-
-    def test_waived_when_the_heartbeat_carries_a_deferred_verdict(self):
-        self.write_policy()
-        self.write_calibration()
-        self.write_heartbeat(verdict="deferred")
-        target = self.write_log()
-        self.assert_waived(self.read("claude", target), "resource_deferred")
-
-    def test_a_hold_waives_only_the_reads_it_covers(self):
-        self.write_calibration()
-        target = self.write_log()
-        for dependency, client_only, classification, waived in (
-                ("gemma_model", True, "client_derived", True),
-                ("gemma_model", True, "internal_nonclient", False),
-                ("gemma_delegate", False, "internal_nonclient", True)):
-            with self.subTest(dependency=dependency, classification=classification), \
-                    mock.patch("agent_bridge.orchestration.autoroute.probe_load",
-                               return_value=autoroute.Load(ratio=0.1, known=True)):
-                self.write_policy(classification=classification)
-                self.write_heartbeat(hold={"dependency": dependency, "client_derived_only": client_only})
-                decision = self.read("claude", target)
-                if waived:
-                    self.assert_waived(decision, "dependency_held")
-                else:
-                    self.assertEqual(decision.code, "local_digest_required")
-
-    def test_waived_when_load_is_unknown(self):
-        self.write_policy()
-        self.make_ready()
-        target = self.write_log()
-        with mock.patch("agent_bridge.orchestration.autoroute.probe_load",
-                        return_value=autoroute.Load(known=False)):
-            self.assert_waived(self.read("claude", target), "load_unknown")
-
-    def test_waived_when_load_is_high(self):
-        self.write_policy()
-        self.make_ready()
-        target = self.write_log()
-        with mock.patch("agent_bridge.orchestration.autoroute.probe_load",
-                        return_value=autoroute.Load(ratio=5.0, known=True)):
-            self.assert_waived(self.read("claude", target), "load_high")
-
-    def test_waived_when_over_the_latency_budget(self):
-        self.write_policy(latency_budget_seconds=1.0)
-        self.write_calibration(sizes={"16000": {"median_s": 30.0, "outcomes": ["complete"] * 3}})
-        self.write_heartbeat()
-        target = self.write_log()
-        with mock.patch("agent_bridge.orchestration.autoroute.probe_load",
-                        return_value=autoroute.Load(ratio=0.1, known=True)):
-            self.assert_waived(self.read("claude", target), "over_latency_budget")
-
-
-class ReadGateReceiptTests(ReadGateCase):
-    """Steps 7-9: a digest receipt's job status, the grace window, and
-    writing a fresh intent."""
-
-    def setUp(self):
-        super().setUp()
-        self.write_policy()
-        self.make_ready()
-        self.target = self.write_log()
-
-    def test_allowed_with_digest_present_when_the_job_is_complete(self):
-        job_id = self.submit_job(status="complete")
-        self.write_receipt(self.target, job_id=job_id)
-        decision = self.read("claude", self.target)
-        self.assertTrue(decision.allowed)
-        self.assertEqual(decision.code, "local_digest_present")
-        self.assertEqual(decision.extra.get("job_id"), job_id)
-
-    def test_the_other_client_is_also_allowed_on_the_shared_receipt(self):
-        """The receipt is shared by both clients (design section 2.5)."""
-        job_id = self.submit_job(status="complete")
-        self.write_receipt(self.target, job_id=job_id)
-        self.assertEqual(self.read("claude", self.target).code, "local_digest_present")
-        self.assertEqual(self.read("codex", self.target).code, "local_digest_present")
-
-    def test_denied_pending_when_the_job_is_queued(self):
-        job_id = self.submit_job(status="queued")
-        self.write_receipt(self.target, job_id=job_id)
-        decision = self.read("codex", self.target)
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.code, "local_digest_pending")
-        self.assertIn(job_id, decision.reason)
-        self.assertIn("work_result", decision.reason)
-
-    def test_denied_pending_when_the_job_is_running(self):
-        job_id = self.submit_job(status="running")
-        self.write_receipt(self.target, job_id=job_id)
-        self.assertEqual(self.read("codex", self.target).code, "local_digest_pending")
-
-    def test_denied_pending_when_the_job_state_cannot_be_confirmed(self):
-        """The receipt names a job the queue database does not have (or the
-        database itself is unreadable): treated as not yet confirmed
-        complete, the same fail-closed posture stage_db_unavailable already
-        carries for the write gate, never a silent allow."""
-        self.write_receipt(self.target, job_id="no-such-job")
-        decision = self.read("codex", self.target)
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.code, "local_digest_pending")
-
-    def test_waived_when_the_job_ended_failed_unknown_cancelled_or_expired(self):
-        for state in ("failed", "unknown", "cancelled", "expired"):
-            with self.subTest(state=state):
-                target = self.write_log(name=f"{state}.log")
-                job_id = self.submit_job(status=state)
-                self.write_receipt(target, job_id=job_id)
-                decision = self.read("claude", target)
-                self.assertTrue(decision.allowed, decision)
-                self.assertEqual(decision.code, "local_first_waived")
-                self.assertEqual(decision.extra.get("waiver_reason"), f"digest_{state}")
-
-    def test_waived_when_the_job_is_queued_and_deferred(self):
-        job_id = self.submit_job(status="queued", error="deferred:resource_pressure")
-        self.write_receipt(self.target, job_id=job_id)
-        decision = self.read("claude", self.target)
-        self.assertTrue(decision.allowed, decision)
-        self.assertEqual(decision.code, "local_first_waived")
-        self.assertEqual(decision.extra.get("waiver_reason"), "digest_deferred:resource_pressure")
-
-    def test_waived_when_the_job_waits_for_a_check(self):
-        job_id = self.submit_job(status="queued", error="waiting_on_dependency:gemma_model")
-        self.write_receipt(self.target, job_id=job_id)
-        decision = self.read("claude", self.target)
-        self.assertEqual((decision.allowed, decision.code), (True, "local_first_waived"))
-        self.assertEqual(decision.extra.get("waiver_reason"), "digest_held:gemma_model")
-
-    def test_waived_recent_digest_changed_file_within_the_grace_window(self):
-        job_id = self.submit_job(status="complete")
-        self.write_receipt(self.target, job_id=job_id)
-        # Changes the file's identity, so the receipt no longer matches.
-        self.target.write_text("y" * 9_000, encoding="utf-8")
-        self.now += 60  # well within the default 900s grace window
-        decision = self.read("claude", self.target)
-        self.assertTrue(decision.allowed, decision)
-        self.assertEqual(decision.code, "local_first_waived")
-        self.assertEqual(decision.extra.get("waiver_reason"), "recent_digest_changed_file")
-
-    def test_required_again_once_the_grace_window_has_passed(self):
-        job_id = self.submit_job(status="complete")
-        self.write_receipt(self.target, job_id=job_id)
-        self.target.write_text("y" * 9_000, encoding="utf-8")
-        self.now += 901  # past the default 900s digest_grace_seconds
-        self.write_heartbeat()  # keeps the lane itself ready; isolates the grace check
-        decision = self.read("claude", self.target)
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.code, "local_digest_required")
-
-    def test_required_when_there_is_no_receipt_at_all(self):
-        decision = self.read("claude", self.target)
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.code, "local_digest_required")
-        self.assertIn("work_digest_file", decision.reason)
-        # realpath, not the fixture's own raw path: on a Windows runner
-        # whose account name has a short 8.3 alias (RUNNER~1 for
-        # runneradmin), tempfile's own path and os.path.realpath's
-        # normalization of it are two different strings for the identical
-        # file, and _judge_read_path builds its reason from the resolved
-        # one.
-        self.assertIn(os.path.realpath(str(self.target)), decision.reason)
-
-    def test_a_fresh_intent_is_written_and_matches_the_binding_fields(self):
-        self.read("claude", self.target)
-        intent = localfirst.read_digest_intent(str(self.state), str(self.target))
-        self.assertIsNotNone(intent)
-        info = os.stat(self.target)
-        self.assertEqual(intent["path"], os.path.realpath(str(self.target)))
-        self.assertEqual(intent["size"], info.st_size)
-        self.assertEqual(intent["mtime_ns"], info.st_mtime_ns)
-        self.assertEqual(intent["matched_glob"], "**/*.log")
-        self.assertEqual(intent["classification"], "internal_nonclient")
-        self.assertEqual(intent["client"], "claude")
-        self.assertEqual(intent["next_call"], "work_digest_file")
-
-    def test_a_digest_naming_a_different_file_does_not_retire_this_intent(self):
-        """DIGEST_INTENT_BINDING: a receipt for a different size/mtime must
-        not be mistaken for having satisfied this file's intent."""
-        self.read("claude", self.target)
-        other = self.write_log(name="other.log")
-        localfirst.retire_digest_intent(
-            str(self.state), str(self.target),
-            binding={"path": os.path.realpath(str(self.target)),
-                    "size": os.stat(other).st_size, "mtime_ns": os.stat(other).st_mtime_ns})
-        self.assertIsNotNone(localfirst.read_digest_intent(str(self.state), str(self.target)))
-
-
-class ReadGatePolicyAndMultiPathTests(ReadGateCase):
-    def test_unreadable_policy_denies_a_gated_shape_read_inside_a_repository(self):
-        path = Path(autoroute.policy_path(str(self.state)))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{not json", encoding="utf-8")
-        target = self.write_log()
-        decision = self.read("claude", target)
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.code, "gate_auto_decision_failed")
-        self.assertIn("policy_unreadable", decision.reason)
-        self.assertEqual(decision.extra["failure_code"], "PolicyError")
-        gate.record_event(str(self.state), "claude", "Read", decision)
-        event = json.loads((self.state / "routing" / gate.EVENT_LEDGER).read_text().splitlines()[-1])
-        self.assertEqual(event["failure_code"], "PolicyError")
-        self.assertNotIn("{not json", json.dumps(event))
-
-    def test_unreadable_policy_still_allows_a_read_outside_any_repository(self):
-        path = Path(autoroute.policy_path(str(self.state)))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{not json", encoding="utf-8")
-        outside = self.base / "outside.log"
-        outside.write_text("x" * 8_500, encoding="utf-8")
-        decision = self.read("claude", outside, cwd=str(self.base))
-        self.assertTrue(decision.allowed)
-        self.assertFalse(decision.logged)
-
-    def test_two_files_named_in_one_call_denies_on_the_first_gated_one(self):
-        self.write_policy()
-        self.make_ready()
-        small = self.write_log(name="small.log", size=100)     # fast-path allow
-        large = self.write_log(name="large.log", size=8_500)   # gated, no receipt
-        decision = self.read("codex", None, command=f"cat {small} {large}")
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.code, "local_digest_required")
-        self.assertIn(os.path.realpath(str(large)), decision.reason)
-
-
-class ReadGateWriteShapedOverlayTests(ReadGateCase):
-    """judge's overlay of judge_read onto a Codex "shell" classification
-    (design section 2.1 combined with classify's own, unchanged,
-    tested-elsewhere write-precedence contract). Before this overlay
-    existed, a command shaped like both a write and a whole-file read (``cat
-    a.log > b.log``) never reached judge_read at all: classify picks the
-    write shape, judge trusted that kind alone, and the read gate's entire
-    purpose was defeated for any ordinary Codex command whose text happened
-    to also carry a write-shaped suffix -- not an edge case, since a
-    trailing redirect or a piped ``tee`` is ordinary shell usage."""
-
-    def grant_write_access(self, client="codex"):
-        """A valid, unexpired routing receipt naming ``client`` as owner, so
-        the write side of a "shell" classification allows on its own --
-        exactly the condition under which the read gate previously went
-        unchecked entirely."""
-        gate.record_decision(
-            str(self.state), caller=client,
-            stage_record=owned_stage(owner_route=client, lease_until=self.now + 3600),
-            repo=str(self.repo), reason="test fixture",
-            ttl_seconds=3600, clock=self.clock)
-
-    def test_a_write_shaped_command_that_also_reads_a_file_whole_still_requires_a_digest(self):
-        self.write_policy()
-        self.make_ready()
-        self.grant_write_access()
-        target = self.write_log()
-        decision = self.read("codex", None, command=f"cat {target} > {self.repo / 'out.log'}")
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.code, "local_digest_required")
-        self.assertIn(os.path.realpath(str(target)), decision.reason)
-
-    def test_the_write_side_deny_still_wins_when_there_is_no_routing_receipt_at_all(self):
-        """Without grant_write_access, the write side denies first on its
-        own, pre-existing grounds; a command that cannot proceed at all
-        gains nothing from also being judged as a read (and judge_read would
-        otherwise record a fresh digest intent for a call going nowhere)."""
-        self.write_policy()
-        self.make_ready()
-        target = self.write_log()
-        decision = self.read("codex", None, command=f"cat {target} > {self.repo / 'out.log'}")
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.code, "no_routing_receipt")
-
-    def test_a_write_shaped_read_is_allowed_once_the_digest_is_present(self):
-        self.write_policy()
-        self.make_ready()
-        self.grant_write_access()
-        target = self.write_log()
-        job_id = self.submit_job(status="complete")
-        self.write_receipt(target, job_id=job_id)
-        decision = self.read("codex", None, command=f"cat {target} > {self.repo / 'out.log'}")
-        self.assertTrue(decision.allowed)
-        self.assertEqual(decision.code, "local_digest_present")
-
-    def test_claude_bash_is_not_subject_to_the_overlay(self):
-        """The whole-file-read heuristic stays Codex-only (design section
-        2.1): the identical write-shaped, reads-a-big-file command from
-        Claude's Bash tool is judged as a write only, exactly as before this
-        overlay existed."""
-        self.write_policy()
-        self.make_ready()
-        self.grant_write_access(client="claude")
-        target = self.write_log()
-        decision = gate.judge(
-            "claude", "Bash", {"command": f"cat {target} > {self.repo / 'out.log'}"},
-            str(self.repo), state_root=str(self.state), clock=self.clock,
-            local_queue_root=str(self.local_root), worker_executable=str(self.worker))
-        self.assertTrue(decision.allowed)
-        self.assertEqual(decision.code, "routing_receipt_valid")
-
-
 class RecordEventReservedFieldTests(unittest.TestCase):
-    """Decision.extra is a plain dict merged straight into the ledger
-    record. Nothing in this codebase populates a key that collides with one
-    record_event already sets itself (a read decision's own extra keys --
-    waiver_reason, bytes_estimate, job_id, matched_glob -- are all distinct
-    from them), but nothing stopped a future Decision from doing so either;
-    this is the guard, not a reachable-today exploit."""
+    """Reserved ledger fields cannot be overwritten by decision metadata."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -2496,302 +1839,25 @@ class RecordEventReservedFieldTests(unittest.TestCase):
 
     def test_a_colliding_extra_key_does_not_overwrite_the_reserved_field(self):
         decision = gate.Decision(
-            "deny", "local_digest_required", "test", ("repo",), logged=True,
+            "deny", "gate_auto_decision_failed", "test", ("repo",), logged=True,
             extra={"code": "hijacked", "at": 999, "client": "hijacked-client",
-                  "bytes_estimate": 8_500})
+                  "elapsed_ms": 85})
         gate.record_event(str(self.state), "codex", "Bash", decision, clock=lambda: 12345.0)
         event = self._events()[0]
-        self.assertEqual(event["code"], "local_digest_required")
+        self.assertEqual(event["code"], "gate_auto_decision_failed")
         self.assertEqual(event["client"], "codex")
         self.assertEqual(event["at"], 12345.0)
-        self.assertEqual(event["bytes_estimate"], 8_500)
+        self.assertEqual(event["elapsed_ms"], 85)
 
 
-class RunHookReadEventTests(ReadGateCase):
-    """run_hook, not judge: only run_hook writes the event ledger, so this is
-    where "that reason in the event" (design section 2.1/2.5) is actually
-    checked against the persisted record rather than just the return value."""
-
-    def _events(self):
-        ledger = os.path.join(gate.receipt_dir(str(self.state)), gate.EVENT_LEDGER)
-        with open(ledger, encoding="utf-8") as handle:
-            return [json.loads(line) for line in handle if line.strip()]
-
-    def test_a_waiver_reason_and_bytes_estimate_reach_the_event_ledger(self):
-        self.write_policy()
-        self.write_heartbeat()  # calibration missing -> waived
-        target = self.write_log()
-        payload = {"tool_name": "Read", "tool_input": {"file_path": str(target)},
-                  "cwd": str(self.repo)}
-        decision = gate.run_hook("claude", str(self.state), payload, clock=self.clock,
-                                 local_queue_root=str(self.local_root),
-                                 worker_executable=str(self.worker))
-        self.assertEqual(decision.code, "local_first_waived")
-        events = self._events()
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0]["code"], "local_first_waived")
-        self.assertEqual(events[0]["waiver_reason"], "calibration_missing")
-        self.assertEqual(events[0]["bytes_estimate"], 8_500)
-
-    def test_local_digest_required_reaches_the_event_ledger_with_the_matched_glob(self):
-        self.write_policy()
-        self.make_ready()
-        target = self.write_log()
-        payload = {"tool_name": "Read", "tool_input": {"file_path": str(target)},
-                  "cwd": str(self.repo)}
-        decision = gate.run_hook("claude", str(self.state), payload, clock=self.clock,
-                                 local_queue_root=str(self.local_root),
-                                 worker_executable=str(self.worker))
-        self.assertEqual(decision.code, "local_digest_required")
-        events = self._events()
-        self.assertEqual(events[-1]["code"], "local_digest_required")
-        self.assertEqual(events[-1]["matched_glob"], "**/*.log")
-        self.assertEqual(events[-1]["bytes_estimate"], 8_500)
-
-    def test_a_fast_path_allow_writes_no_event_at_all(self):
-        self.write_policy(enabled=False)
-        target = self.write_log()
-        payload = {"tool_name": "Read", "tool_input": {"file_path": str(target)},
-                  "cwd": str(self.repo)}
-        gate.run_hook("claude", str(self.state), payload, clock=self.clock,
-                      local_queue_root=str(self.local_root), worker_executable=str(self.worker))
-        ledger = os.path.join(gate.receipt_dir(str(self.state)), gate.EVENT_LEDGER)
-        self.assertFalse(os.path.exists(ledger))
-
-    def test_two_files_both_requiring_a_digest_each_log_their_own_event(self):
-        """judge_read returns only one Decision as the call's overall
-        outcome (the first deny), but a call naming two gated-shape files
-        must not silently drop the second one's own event: its
-        digest_intent audit-ledger row is written regardless (a per-path
-        side effect inside _judge_read_path), and before also_log existed,
-        only the first path's outcome ever became a gate event -- so the
-        audit's own adds-up invariant broke the moment the second file's
-        intent later expired with nothing counting it."""
-        self.write_policy()
-        self.make_ready()
-        small_gated = self.write_log(name="a.log", size=8_500)
-        large_gated = self.write_log(name="b.log", size=9_500)
-        payload = {"tool_name": "Bash",
-                  "tool_input": {"command": f"cat {small_gated} {large_gated}"},
-                  "cwd": str(self.repo)}
-        decision = gate.run_hook("codex", str(self.state), payload, clock=self.clock,
-                                 local_queue_root=str(self.local_root),
-                                 worker_executable=str(self.worker))
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.code, "local_digest_required")
-        events = self._events()
-        required = [event for event in events if event["code"] == "local_digest_required"]
-        self.assertEqual(len(required), 2)
-        self.assertEqual({event["bytes_estimate"] for event in required}, {8_500, 9_500})
-
-    def test_two_files_already_digested_both_log_their_own_event(self):
-        """The all-allow side of the same gap: two gated-shape files that
-        both already have a complete digest used to log only the first
-        (decisions[0]), silently under-counting compelled/digested for the
-        second even though nothing was denied."""
-        self.write_policy()
-        self.make_ready()
-        first = self.write_log(name="a.log", size=8_500)
-        second = self.write_log(name="b.log", size=9_500)
-        job_id = self.submit_job(status="complete")
-        self.write_receipt(first, job_id=job_id)
-        self.write_receipt(second, job_id=job_id)
-        payload = {"tool_name": "Bash", "tool_input": {"command": f"cat {first} {second}"},
-                  "cwd": str(self.repo)}
-        decision = gate.run_hook("codex", str(self.state), payload, clock=self.clock,
-                                 local_queue_root=str(self.local_root),
-                                 worker_executable=str(self.worker))
-        self.assertTrue(decision.allowed)
-        self.assertEqual(decision.code, "local_digest_present")
-        events = self._events()
-        present = [event for event in events if event["code"] == "local_digest_present"]
-        self.assertEqual(len(present), 2)
-        self.assertEqual({event["bytes_estimate"] for event in present}, {8_500, 9_500})
-
-    def test_the_audit_adds_up_after_a_multi_path_call_requires_two_digests(self):
-        """The acceptance criterion the design's own build plan names,
-        exercised through the real judge_read/record_event code path rather
-        than hand-constructed ledger rows -- the only way the multi-path
-        under-logging gap this class's other two tests target could actually
-        have been caught."""
-        from agent_bridge.orchestration import audit
-
-        self.write_policy()
-        self.make_ready()
-        small_gated = self.write_log(name="a.log", size=8_500)
-        large_gated = self.write_log(name="b.log", size=9_500)
-        payload = {"tool_name": "Bash",
-                  "tool_input": {"command": f"cat {small_gated} {large_gated}"},
-                  "cwd": str(self.repo)}
-        gate.run_hook("codex", str(self.state), payload, clock=self.clock,
-                      local_queue_root=str(self.local_root), worker_executable=str(self.worker))
-        document = audit.report(str(self.state), home=str(self.base),
-                                since_hours=0.0, clock=self.clock)
-        lf = document["local_first"]
-        self.assertEqual(lf["compelled"]["count"], 2)
-        self.assertEqual(lf["outstanding"]["count"], 2)
-        self.assertTrue(lf["adds_up"])
-
-
-class TestBuildRunnerMatchTests(unittest.TestCase):
-    """Phase 5's own matcher (design section 2.9): narrow, by-name, reusing
-    the same tokenizer the read gate's whole-file-read heuristic already
-    trusts rather than a second parser."""
-
-    def matched(self, command):
-        return gate._shell_reader_words(command, gate._TEST_BUILD_RUNNERS)
-
-    def test_a_bare_runner_is_matched(self):
-        self.assertEqual(self.matched("pytest -q"), ["pytest"])
-
-    def test_the_default_names_are_unchanged(self):
-        # Passing no `names` argument at all still matches the whole-file
-        # readers, not the test/build runners: the generalization did not
-        # change any existing caller's behaviour.
-        self.assertEqual(gate._shell_reader_words("cat a.log"), ["cat"])
-        self.assertEqual(gate._shell_reader_words("pytest -q"), [])
-
-    def test_chained_after_a_cd_is_matched(self):
-        self.assertEqual(self.matched("cd /repo && pytest -q"), ["pytest"])
-
-    def test_used_as_a_plain_argument_is_not_matched(self):
-        # The same "echo cat" negative the whole-file-read heuristic already
-        # guards against: a runner name is only a match in command-name
-        # position, not anywhere in the text.
-        self.assertEqual(self.matched("echo pytest"), [])
-
-    def test_a_windows_executable_suffix_does_not_hide_it(self):
-        self.assertEqual(self.matched("rake.bat test"), ["rake.bat"])
-
-    def test_a_general_purpose_wrapper_is_not_matched(self):
-        # The documented, deliberate gap (NOT_COVERED): npm/make/cargo/etc.
-        # run many non-test/build subcommands too, so a name-only match
-        # would mislabel most of what they actually do.
-        for command in ("npm test", "npm install", "make test", "make clean",
-                        "cargo test", "cargo build", "go test ./...", "go vet ./...",
-                        "python -m pytest", "python3 -m unittest discover"):
-            self.assertEqual(self.matched(command), [], command)
-
-
-class ResponseByteLengthTests(unittest.TestCase):
-    def test_stdout_and_stderr_are_summed(self):
-        self.assertEqual(gate._response_byte_length({"stdout": "abc", "stderr": "de"}), 5)
-
-    def test_missing_fields_count_as_nothing(self):
-        self.assertEqual(gate._response_byte_length({}), 0)
-
-    def test_a_non_dict_response_is_zero_not_a_crash(self):
-        self.assertEqual(gate._response_byte_length(None), 0)
-        self.assertEqual(gate._response_byte_length("not a dict"), 0)
-        self.assertEqual(gate._response_byte_length(["stdout"]), 0)
-
-    def test_a_non_string_field_is_ignored_not_a_crash(self):
-        self.assertEqual(gate._response_byte_length({"stdout": 123, "stderr": "ok"}), 2)
-
-    def test_multibyte_text_counts_encoded_bytes_not_characters(self):
-        self.assertEqual(gate._response_byte_length({"stdout": "café", "stderr": ""}),
-                         len("café".encode("utf-8")))
-
-
-class RecordInlineMeasurementTests(GateCase):
-    """gate.record_inline_measurement and run_post_hook (design section 2.9):
-    measurement only, and only for a Claude Bash call matched by
-    _TEST_BUILD_RUNNERS."""
-
-    def ledger_rows(self):
-        path = os.path.join(gate.receipt_dir(str(self.state)), gate.INLINE_LEDGER)
-        if not os.path.exists(path):
-            return []
-        with open(path, encoding="utf-8") as handle:
-            return [json.loads(line) for line in handle if line.strip()]
-
-    def test_a_matching_claude_bash_call_is_recorded(self):
-        gate.record_inline_measurement(str(self.state), "claude", "Bash",
-                                       {"command": "pytest -q"},
-                                       {"stdout": "1 passed", "stderr": ""}, clock=self.clock)
-        rows = self.ledger_rows()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["matched_runner"], "pytest")
-        self.assertEqual(rows[0]["bytes"], len(b"1 passed"))
-        self.assertEqual(rows[0]["client"], "claude")
-        self.assertEqual(rows[0]["at"], self.clock())
-
-    def test_a_non_matching_command_is_not_recorded(self):
-        gate.record_inline_measurement(str(self.state), "claude", "Bash",
-                                       {"command": "ls -la"}, {"stdout": "x"}, clock=self.clock)
-        self.assertEqual(self.ledger_rows(), [])
-
-    def test_a_non_bash_tool_is_not_recorded_even_if_the_input_matches(self):
-        gate.record_inline_measurement(str(self.state), "claude", "Read",
-                                       {"command": "pytest -q"}, {"stdout": "x"}, clock=self.clock)
-        self.assertEqual(self.ledger_rows(), [])
-
-    def test_codex_is_never_recorded(self):
-        # Phase 5 installs no PostToolUse entry for Codex at all (Phase 0
-        # could not confirm the event exists there); this function's own
-        # client check is a second, independent line of defense, not
-        # something that relies solely on the installer keeping it out.
-        gate.record_inline_measurement(str(self.state), "codex", "Bash",
-                                       {"command": "pytest -q"}, {"stdout": "x"}, clock=self.clock)
-        self.assertEqual(self.ledger_rows(), [])
-
-    def test_run_post_hook_never_raises_on_a_garbage_payload(self):
-        for payload in ({}, {"tool_name": 123}, {"tool_name": "Bash", "tool_input": None},
-                        {"tool_name": "Bash", "tool_input": {"command": "pytest"}, "tool_response": None}):
-            gate.run_post_hook("claude", str(self.state), payload, clock=self.clock)
-        # The one payload above with a real match still gets recorded: a
-        # broad except in run_post_hook must not swallow the normal path.
-        self.assertEqual(len(self.ledger_rows()), 1)
-
-    def test_run_post_hook_survives_an_unwritable_state_root(self):
-        gate.run_post_hook("claude", "/nonexistent/does/not/exist", {
-            "tool_name": "Bash", "tool_input": {"command": "pytest -q"},
-            "tool_response": {"stdout": "x"}}, clock=self.clock)   # must not raise
-
-
-class PostToolUseHookModeTests(GateCase):
-    """main()'s --event PostToolUse branch, through the module's own argv
-    entry point (subprocess, not the installed launcher script -- that is
-    exercised separately in test_automatic_delegation_e2e.py)."""
-
+class HookArgumentsTests(GateCase):
     def write_config(self):
         config = self.base / "orchestration.json"
-        config.write_text(json.dumps({"state_root": str(self.state),
-                                      "gate_mode": "routing", "capacity_db": str(self.state / "capacity.sqlite3")}), encoding="utf-8")
+        config.write_text(json.dumps({"state_root": str(self.state), "gate_mode": "routing",
+                                      "capacity_db": str(self.state / "capacity.sqlite3")}), encoding="utf-8")
         return config
 
-    def run_post(self, payload):
-        config = self.write_config()
-        return subprocess.run(
-            [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "claude",
-             "--config", str(config), "--event", "PostToolUse"],
-            input=json.dumps(payload).encode(), capture_output=True, timeout=60,
-            env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
-
-    def test_a_matching_call_is_measured_and_the_reply_is_empty(self):
-        completed = self.run_post({"tool_name": "Bash", "tool_input": {"command": "pytest -q"},
-                                   "tool_response": {"stdout": "1 passed", "stderr": ""}})
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(completed.stdout.strip(), b"{}")
-        path = os.path.join(gate.receipt_dir(str(self.state)), gate.INLINE_LEDGER)
-        with open(path, encoding="utf-8") as handle:
-            rows = [json.loads(line) for line in handle if line.strip()]
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["bytes"], len(b"1 passed"))
-
-    def test_garbage_input_still_answers_empty_not_a_crash(self):
-        completed = subprocess.run(
-            [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "claude",
-             "--config", str(self.write_config()), "--event", "PostToolUse"],
-            input=b"not json", capture_output=True, timeout=60,
-            env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(completed.stdout.strip(), b"{}")
-        self.assertNotIn(b"Traceback", completed.stdout)
-
     def test_no_event_flag_still_defaults_to_pretooluse(self):
-        # Backward compatibility: a hook command installed before Phase 5
-        # existed never passes --event at all.
         config = self.write_config()
         completed = subprocess.run(
             [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "claude",
@@ -2801,23 +1867,7 @@ class PostToolUseHookModeTests(GateCase):
             capture_output=True, timeout=60, env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(completed.returncode, 0, completed.stderr)
         out = json.loads(completed.stdout)
-        # A PreToolUse judgment happened (some hookSpecificOutput-shaped
-        # decision or an unlogged allow), not Phase 5's bare {} reply.
         self.assertIsInstance(out, dict)
-
-    def test_an_argparse_failure_still_answers_empty_for_posttooluse(self):
-        # A confirmed adversarial-review finding: main()'s except SystemExit
-        # handler (reached when argparse itself rejects the arguments, e.g.
-        # an invalid --client, before args.event even exists) used to print
-        # a PreToolUse-shaped deny unconditionally, regardless of --event --
-        # violating "PostToolUse never denies" for a call this malformed.
-        completed = subprocess.run(
-            [sys.executable, "-P", "-m", "agent_bridge.orchestration.gate", "--client", "nobody",
-             "--config", str(self.write_config()), "--event", "PostToolUse"],
-            input=b"{}", capture_output=True, timeout=60,
-            env={**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ENTRYPOINT", "AGENT_BRIDGE_UNATTENDED")}, "PYTHONPATH": str(ROOT / "src")})
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(completed.stdout.strip(), b"{}")
 
     def test_an_argparse_failure_without_the_event_flag_still_denies(self):
         # The companion case: the same malformed call with no --event at all
@@ -2830,129 +1880,6 @@ class PostToolUseHookModeTests(GateCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         out = json.loads(completed.stdout)
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
-
-
-class PostToolUseInstallTests(unittest.TestCase):
-    """plan_install/install's Phase 5 additions: a second, independently
-    tracked PostToolUse entry, opt-in via include_post."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
-        self.home = self.base / "home"
-        (self.home / ".claude").mkdir(parents=True)
-        (self.home / ".codex").mkdir()
-        self.config = self.base / "orchestration.json"
-        self.config.write_text(json.dumps({"state_root": str(self.base / "state"),
-                                           "gate_mode": "routing", "capacity_db": str(self.base / "state" / "capacity.sqlite3")}),
-                               encoding="utf-8")
-        self.settings = self.home / ".claude" / "settings.json"
-        self.receipt_path = self.home / ".agent-bridge" / "onboarding" / "gate-installation.json"
-
-    def install(self, clients=("claude",), **kwargs):
-        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex")}):
-            return gate.install(str(self.home), str(ROOT), str(self.config), clients, **kwargs)
-
-    def settings_hooks(self):
-        return json.loads(self.settings.read_text(encoding="utf-8"))["hooks"]
-
-    def test_include_post_adds_a_bash_only_post_entry(self):
-        report = self.install(apply=True, include_post=True)
-        self.assertTrue(report["applied"])
-        self.assertEqual(report["post_clients"], ["claude"])
-        hooks = self.settings_hooks()
-        self.assertIn("PreToolUse", hooks)
-        self.assertIn("PostToolUse", hooks)
-        post = hooks["PostToolUse"]
-        self.assertEqual(len(post), 1)
-        self.assertEqual(post[0]["matcher"], "Bash")
-        self.assertIn("--event PostToolUse", post[0]["hooks"][0]["command"])
-        pre_command = hooks["PreToolUse"][0]["hooks"][0]["command"]
-        self.assertNotIn("--event PostToolUse", pre_command)
-        receipt = json.loads(self.receipt_path.read_text(encoding="utf-8"))
-        self.assertEqual(sorted(receipt["post_entries"]), ["claude"])
-
-    def test_without_include_post_no_post_entry_is_added(self):
-        self.install(apply=True, include_post=False)
-        hooks = self.settings_hooks()
-        self.assertIn("PreToolUse", hooks)
-        self.assertNotIn("PostToolUse", hooks)
-        receipt = json.loads(self.receipt_path.read_text(encoding="utf-8"))
-        self.assertNotIn("post_entries", receipt)
-
-    def test_a_plain_reinstall_does_not_remove_an_existing_post_entry(self):
-        self.install(apply=True, include_post=True)
-        report = self.install(apply=True, include_post=False)
-        # Nothing changed at all: neither the Pre nor the Post entry needed
-        # a rewrite, so a plain re-install is a true no-op.
-        self.assertEqual(report["planned_files"], [])
-        hooks = self.settings_hooks()
-        self.assertIn("PostToolUse", hooks)
-        receipt = json.loads(self.receipt_path.read_text(encoding="utf-8"))
-        self.assertEqual(sorted(receipt["post_entries"]), ["claude"])
-
-    def test_include_post_is_idempotent(self):
-        self.install(apply=True, include_post=True)
-        report = self.install(apply=True, include_post=True)
-        self.assertEqual(report["planned_files"], [])
-
-    def test_remove_takes_out_both_entries_together(self):
-        self.install(apply=True, include_post=True)
-        report = self.install(apply=True, remove=True)
-        self.assertTrue(report["applied"])
-        settings = json.loads(self.settings.read_text(encoding="utf-8"))
-        self.assertNotIn("hooks", settings)
-        self.assertFalse(self.receipt_path.exists())
-
-    def test_pre_side_removal_is_not_lost_when_the_post_side_is_already_gone(self):
-        # CRITICAL regression (confirmed by adversarial review): plan_install's
-        # composition used to let a real Pre-side change vanish whenever the
-        # Post-side call was itself a no-op, because that call's return value
-        # unconditionally overwrote the Pre-side call's already-computed
-        # bytes. Reproduced via drift: the receipt still records a Post entry
-        # for claude, but the live settings.json has already lost it (a hand
-        # edit, or an earlier run of this very bug) -- exactly the state
-        # where the Post-side hooks_file_update call, on --remove, finds
-        # nothing left to do and returns None.
-        self.install(apply=True, include_post=True)
-        settings = json.loads(self.settings.read_text(encoding="utf-8"))
-        del settings["hooks"]["PostToolUse"]
-        self.settings.write_text(json.dumps(settings), encoding="utf-8")
-
-        report = self.install(apply=True, remove=True)
-
-        self.assertTrue(report["applied"])
-        after = json.loads(self.settings.read_text(encoding="utf-8"))
-        # The live PreToolUse entry must actually be gone: the bug left it
-        # installed and active while the receipt below claimed removal
-        # had succeeded.
-        self.assertNotIn("PreToolUse", after.get("hooks", {}))
-        self.assertFalse(self.receipt_path.exists())
-
-    def test_codex_is_never_given_a_post_entry_even_when_asked(self):
-        report = self.install(clients=("claude", "codex"), apply=True, include_post=True)
-        self.assertEqual(report["post_clients"], ["claude"])
-        hooks_json = json.loads((self.home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
-        self.assertNotIn("PostToolUse", hooks_json.get("hooks", {}))
-
-    def test_an_edited_post_entry_is_preserved_not_overwritten(self):
-        self.install(apply=True, include_post=True)
-        settings = json.loads(self.settings.read_text(encoding="utf-8"))
-        settings["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"] = 99
-        self.settings.write_text(json.dumps(settings), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "was edited"):
-            self.install(apply=True, include_post=True)
-
-    def test_report_shows_post_installation_state(self):
-        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex")}):
-            before = gate.report(str(self.home), str(self.base / "state"))
-        self.assertEqual(before["installed_post"], {"claude": False, "codex": False})
-        self.assertEqual(before["inline_measurement"], {"claude": "counted", "codex": "not_countable"})
-        self.install(apply=True, include_post=True)
-        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex")}):
-            after = gate.report(str(self.home), str(self.base / "state"))
-        self.assertEqual(after["installed_post"], {"claude": True, "codex": False})
 
 
 class ProtectedDenialExplainsItself(unittest.TestCase):

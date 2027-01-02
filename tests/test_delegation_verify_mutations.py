@@ -82,18 +82,6 @@ class LocalModelCheckInTests(unittest.TestCase):
         self.assertEqual(result, {"status": "complete", "source_classification": "synthetic"})
 
 
-class SyntheticCalibrationInputTests(unittest.TestCase):
-    def test_final_run_index_is_accepted(self):
-        self.assertIn("run 99", dv._synthetic_calibration_input(8000, 99))
-
-    def test_requested_byte_length_is_exact(self):
-        self.assertEqual(len(dv._synthetic_calibration_input(8000, 1).encode("ascii")), 8000)
-
-    def test_negative_run_index_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "calibration_input_invalid"):
-            dv._synthetic_calibration_input(8000, -1)
-
-
 class RunTests(unittest.TestCase):
     def test_report_affirms_no_client_data(self):
         with mock.patch.object(dv, "load_orchestration_config", return_value=SimpleNamespace()), \
