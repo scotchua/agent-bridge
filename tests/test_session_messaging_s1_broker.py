@@ -48,7 +48,10 @@ class EarlierProcessTests(unittest.TestCase):
                   and (table.executable(pid) or not table.may_be_local(pid))]
         broker = IdentityBroker(SimpleNamespace(), {'claude': Provider(lambda p: p.endswith('/claude'), None, None)}, {}, table)
         for pid in others[:40]:
-            self.assertTrue(broker._moved(SessionRecord('claude', 'one', pid, 2, '/claude', '/work', '5')), pid)
+            moved = broker._moved(SessionRecord('claude', 'one', pid, 2, '/claude', '/work', '5'))
+            # These are the computer's own programs, so one may end at any moment.
+            if pid in enumerate_pids():
+                self.assertTrue(moved, pid)
 
     def test_this_run_of_the_computer_has_one_name(self):
         name = broker_module.computer_run()

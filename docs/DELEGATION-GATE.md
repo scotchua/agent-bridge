@@ -268,7 +268,7 @@ one plain branch name. Bare pushes, refspecs containing a colon, leading
 `+`, names starting with `refs`, the symbolic `HEAD`, and pushes to `main`,
 `master` or the remote's default branch (when its local
 `refs/remotes/REMOTE/HEAD` is readable)
-do not qualify. Merging remains with Scott. Commands may use `git -C` and `&&`
+do not qualify. Merging remains with the operator. Commands may use `git -C` and `&&`
 sequencing with literal `cd`. A landing can start with
 `git worktree add [-b BRANCH] PATH [START]` outside protected state.
 The new or selected branch cannot be `main`, `master` or a locally recorded

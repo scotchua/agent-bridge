@@ -20,7 +20,7 @@ REGISTRY_LOCK = "gemini-sessions.lock"
 MAX_REGISTRY_BYTES = 2 * 1024 * 1024
 MAX_BRAIN_DIRS = 500
 # When the Antigravity GUI run state cannot be read, a repo-matching chat whose
-# transcript changed this recently is treated as possibly active (Scott,
+# transcript changed this recently is treated as possibly active (owner,
 # 2026-12-18: shortened from one hour to 10 minutes).
 DEFAULT_RECENT_GUI_SECONDS = 600.0
 

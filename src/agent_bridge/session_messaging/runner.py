@@ -30,7 +30,7 @@ POLL_INTERVAL = 0.01
 def _claude_prompt(prompt, shared):
     """Return the wake's stdin.
 
-    Scott, 2026-12-22: a wake gets none of its session's conversation. The
+    Owner, 2026-12-22: a wake gets none of its session's conversation. The
     model decides what a reply says, so whatever it is given the sender may
     learn. It is given only the message and the operator's folder list, which
     covers both reading and sharing.
