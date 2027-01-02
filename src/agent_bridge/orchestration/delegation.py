@@ -398,9 +398,9 @@ def launch_agent_status(home: str) -> dict[str, Any]:
         probe = _launchctl(["print", target])
     except (OSError, subprocess.SubprocessError) as exc:
         return {"status": "unknown", "error": type(exc).__name__}
-    if probe.returncode < 0:  # Cut off by a signal: no answer either way.
-        return {"status": "unknown", "error": "interrupted"}
-    return {"status": "active" if probe.returncode == 0 else "inactive", "target": target}
+    # 113 is launchd's own "no such service". Any other failure says nothing about the service.
+    status = {0: "active", 113: "inactive"}.get(probe.returncode, "unknown")
+    return {"status": status, "target": target}
 
 
 def activate_launch_agent(plist_path: str, *, apply: bool = False, label: str = LAUNCH_AGENT_LABEL) -> dict[str, Any]:

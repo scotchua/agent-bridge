@@ -137,8 +137,11 @@ class LaunchAgentStatusMutationTests(unittest.TestCase):
              mock.patch.object(delegation, "_launchctl") as launchctl:
             launchctl.return_value.returncode = 0
             self.assertEqual(delegation.launch_agent_status("/invented/home")["status"], "active")
-            launchctl.return_value.returncode = 1
+            launchctl.return_value.returncode = 113
             self.assertEqual(delegation.launch_agent_status("/invented/home")["status"], "inactive")
+            for other in (-15, 1, 125):  # Cut off or refused: no answer either way.
+                launchctl.return_value.returncode = other
+                self.assertEqual(delegation.launch_agent_status("/invented/home")["status"], "unknown")
 
 
 class ActivateLaunchAgentMutationTests(unittest.TestCase):

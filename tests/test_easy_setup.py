@@ -300,7 +300,7 @@ class BackgroundTests(unittest.TestCase):
             self.events.append("stop")
             self.assertTrue(self.restart_request.is_file() or not self.reloading)  # It takes no more jobs by now.
             self.active = False
-        return mock.Mock(returncode=int(args[0] == "print" and not self.active))
+        return mock.Mock(returncode=113 if args[0] == "print" and not self.active else 0)
 
     @property
     def restart_request(self):
@@ -574,18 +574,18 @@ class BackgroundTests(unittest.TestCase):
     def test_a_service_that_never_closes_is_not_called_off(self):
         self.pc.go()
         self.pc.background_reply = "n"
-        for cut_off in (False, True):  # A status check that is cut off says nothing about the service.
+        for unclear in (None, -15, 125):  # A status check that is cut off or refused says nothing about the service.
             refused = []
 
             def launchctl(args):
                 if args[0] == "bootout":
                     refused.append(args)
                     return mock.Mock(returncode=5, stderr=b"")
-                if cut_off and len(refused) == 1:
+                if unclear and len(refused) == 1:
                     refused.append(args)
-                    return mock.Mock(returncode=-15)
+                    return mock.Mock(returncode=unclear)
                 return self.launchctl(args)
-            with self.subTest(cut_off=cut_off), mock.patch.object(delegation, "_launchctl", side_effect=launchctl), \
+            with self.subTest(unclear=unclear), mock.patch.object(delegation, "_launchctl", side_effect=launchctl), \
                     self.assertRaisesRegex(easy_setup.Stop, "couldn't stop"):
                 self.pc.go()
             self.assertTrue(Path(self.paths["launch_agent"]).exists())
