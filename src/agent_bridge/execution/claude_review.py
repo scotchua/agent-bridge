@@ -138,7 +138,10 @@ def _finished_answer(raw: bytes, session: str) -> dict[str, Any] | None:
         _check_finished(envelope, session)
     except TaskError:
         return None
-    return {key: envelope[key] for key in ("result", "structured_output") if envelope.get(key)} or None
+    # A sign-in message can arrive in the same place as an answer. Only a review has a verdict.
+    return {key: envelope[key] for key in ("result", "structured_output")
+            if '"verdict"' in (envelope[key] if isinstance(envelope.get(key), str)
+                               else json.dumps(envelope.get(key)))} or None
 
 
 def _reason(stdout: bytes, stderr: bytes, *, answered: bool) -> str:
@@ -150,7 +153,7 @@ def _reason(stdout: bytes, stderr: bytes, *, answered: bool) -> str:
     text = text.decode("utf-8", "replace").lower()
     status = r"(?:http(?:/[\d.]+)?|status|error)\W{0,4}(?:code\W{0,4})?"
     if looks_like_auth_failure(text) or re.search(
-            status + r"401\b|\b401 unauthorized|token has expired|log ?in again|sign in", text):
+            status + r"401\b|\b401 unauthorized|token has expired|authentication_error|invalid bearer token|log ?in again|sign in", text):
         return ". Sign in to Claude again, then retry"
     if re.search(status + r"429\b|hit your (?:[\w-]+ )?limit|(?:usage|session|weekly)[ _-]limit|"
                  r"\brate[ _-]limit(?:s|ed|_error)?\b|too many requests", text):
@@ -269,7 +272,10 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD",
         if version.returncode or not raw_version or len(raw_version) > 200 or not raw_version.isprintable():
             raise TaskError("could not identify Claude executable")
         receipt["claude_cli_version"] = raw_version
-        receipt["auth"] = claude_task._auth(claude_bin, env)
+        try:
+            receipt["auth"] = claude_task._auth(claude_bin, env)
+        except TaskError as exc:
+            raise TaskError(f"{exc}. Sign in to Claude with your plan, then retry") from exc
         release()
         result = claude_task._run(command, cwd=workspace, env=env, timeout=timeout, input_bytes=prompt)
         rejection = model_rejection.claude(result.stdout, result.stderr, result.returncode, model)

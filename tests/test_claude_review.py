@@ -41,6 +41,9 @@ if argv == ["--version"]:
     print("2.1.358 (Claude Code)")
     sys.exit(0)
 if "auth" in argv and "status" in argv:
+    if mode == "already_signed_out":
+        print(json.dumps({"loggedIn": False}))
+        sys.exit(1)
     auth = "api" if mode == "api_auth" else "claude.ai"
     print(json.dumps({"loggedIn": True, "authMethod": auth, "subscriptionType": "pro"}))
     sys.exit(0)
@@ -93,6 +96,9 @@ if mode == "true_beside_one":
     low = {**__FINDING__[0], "severity": "low", "line": 1}
     envelope["structured_output"] = {"verdict": "approve", "findings": [low]}
     envelope["result"] = json.dumps({"verdict": "approve", "findings": [{**low, "line": True}]})
+if mode == "login_as_answer":
+    envelope.pop("structured_output")
+    envelope["result"] = "Invalid bearer token. Open https://example.invalid/?code=secret-fixture"
 if mode == "status_429":
     envelope.update(is_error=True, api_error_status=429, result="Request failed")
 if mode == "nested_login":
@@ -126,7 +132,7 @@ Path(__file__).with_name("provider.json").write_text(json.dumps({
 }), encoding="utf-8")
 Path(__file__).with_name("output.bin").write_bytes((line + "\n").encode("utf-8"))
 print(line)
-sys.exit(7 if mode in ("nonzero", "limit", "chatty_nonzero", "status_429", "answer_then_login") else 0)
+sys.exit(7 if mode in ("nonzero", "limit", "chatty_nonzero", "status_429", "answer_then_login", "login_as_answer") else 0)
 '''
 
 
@@ -335,6 +341,8 @@ class ClaudeReviewTests(unittest.TestCase):
         for mode, reason in (("limit", "reached its usage limit"), ("signed_out", "Sign in to Claude again"),
                              ("plain_login", "Sign in to Claude again"), ("stderr_login", "Sign in to Claude again"),
                              ("status_429", "reached its usage limit"), ("nested_login", "Sign in to Claude again"),
+                             ("already_signed_out", "Sign in to Claude with your plan"),
+                             ("login_as_answer", "Sign in to Claude again"),
                              ("login_exit_zero", "Sign in to Claude again"), ("answer_then_login", "Sign in to Claude again")):
             with self.subTest(mode=mode):
                 rc, result = self.review(mode)
