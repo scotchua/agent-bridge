@@ -37,6 +37,7 @@ DEFAULT_CODEX_HOME = codex_task.DEFAULT_CODEX_HOME
 DEFAULT_TASK_ROOT = codex_task.DEFAULT_TASK_ROOT
 SCHEMA_PATH = Path(__file__).with_name("review_findings.schema.json")
 EVIDENCE_CLASS = "full repository at head, read-only"
+CLAUDE_EVIDENCE_CLASS = "exact commit diff, tools disabled"
 _REQUIRED_RECEIPT = frozenset({
     "repo", "base", "head", "merge_base", "tree", "paths", "diff_sha256",
     "brief_sha256", "prompt_sha256", "model_requested",
@@ -321,7 +322,7 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD", classi
                codex_home: Path = DEFAULT_CODEX_HOME, dispatch_record: Path | Mapping[str, Any] | None = None,
                timeout: int = 900, promotion_dir: Path | None = None,
                client_derived_routes: tuple[str, ...] = ()) -> dict[str, Any]:
-    if reviewer_provider not in {"codex", "claude", "gemini"} or author_provider not in {"codex", "claude", "gemini", "local"}:
+    if reviewer_provider != "codex" or author_provider not in {"codex", "claude", "gemini", "local"}:
         raise TaskError("review provider is invalid")
     if author_provider == reviewer_provider:
         raise TaskError("review refused: author and reviewer providers are the same")
@@ -479,10 +480,16 @@ def _load_json(value: Path | Mapping[str, Any] | list[Any]) -> Any:
 def validate_receipt(receipt: object) -> dict[str, Any]:
     if not isinstance(receipt, dict) or receipt.get("status") != "complete" or not _REQUIRED_RECEIPT <= set(receipt):
         raise TaskError("review receipt is invalid")
-    if "codex_cli_version" not in receipt and not (
-            receipt["reviewer_provider"] == "gemini" and "gemini_cli_version" in receipt):
+    provider = receipt["reviewer_provider"]
+    if provider not in ("codex", "gemini", "claude") or provider == receipt["author_provider"]:
         raise TaskError("review receipt is invalid")
-    if receipt.get("evidence_class") != EVIDENCE_CLASS or not isinstance(receipt.get("paths"), list):
+    version = receipt.get(f"{provider}_cli_version")
+    if not isinstance(version, str) or not version.strip():
+        raise TaskError("review receipt is invalid")
+    expected = CLAUDE_EVIDENCE_CLASS if provider == "claude" else EVIDENCE_CLASS
+    if provider == "claude" and receipt["classification"] not in ALLOWED_CLASSIFICATIONS:
+        raise TaskError("review receipt is invalid")
+    if receipt.get("evidence_class") != expected or not isinstance(receipt.get("paths"), list):
         raise TaskError("review receipt is invalid")
     paths = {item.get("path") for item in receipt["paths"] if isinstance(item, dict)}
     if len(paths) != len(receipt["paths"]) or not all(isinstance(path, str) for path in paths):

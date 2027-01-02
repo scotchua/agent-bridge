@@ -66,6 +66,7 @@ PROVIDERS_FOR_CALLER = {
     "gemini": ("claude", "codex"),
 }
 EXECUTION_PROVIDERS = ("claude", "codex", "gemini", "aider")
+REVIEW_PROVIDERS = ("claude", "codex", "gemini")
 BRIEF_SNAPSHOT = "brief.snapshot"
 MAX_BRIEF_BYTES = 100_000
 WAIT_AT_LAUNCH = frozenset({"execution_stage_ledger_unavailable", "active_session_conflict",
@@ -158,6 +159,7 @@ class Harnesses:
     gemini_review: Path | None = None
     gemini_allowed_account_domains: tuple[str, ...] = ()
     codex_home: Path | None = None
+    claude_review: Path | None = None
 
 
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
@@ -562,8 +564,15 @@ class SubprocessHarnessExecutor:
         total_timeout = request.get("total_timeout_seconds")
         provider = request["provider"]
         is_review = request.get("kind") == "review"
-        if is_review and provider not in {"codex", "gemini"}:
+        if is_review and provider not in REVIEW_PROVIDERS:
             raise ExecutionAdmissionError("review_provider_unsupported")
+        if is_review and provider == "claude":
+            if request["classification"] not in ALLOWED_CLASSIFICATIONS:
+                raise ExecutionAdmissionError("claude_review_classification_not_eligible")
+            if request.get("author_provider") == provider:
+                raise ExecutionAdmissionError("review_direction_invalid")
+            if request.get("verify_argv") != []:
+                raise ExecutionAdmissionError("review_verify_argv_forbidden")
         if provider == "aider":
             if request["classification"] not in AIDER_CLASSIFICATIONS or is_review:
                 raise ExecutionAdmissionError("aider_classification_or_kind_refused")
@@ -599,7 +608,7 @@ class SubprocessHarnessExecutor:
         base = request["base_commit"] if "base_commit" in request else request["base"]
         pinned_job_source = not is_review and "base_commit" in request
         if is_review:
-            harness = self.harnesses.gemini_review if provider == "gemini" else self.harnesses.codex_review
+            harness = getattr(self.harnesses, f"{provider}_review")
             if harness is None or not harness.is_absolute() or not harness.is_file():
                 raise ExecutionAdmissionError("review_harness_unavailable")
             argv = [str(self.harnesses.python), "-P", str(harness), "run", request["brief"],
@@ -656,10 +665,11 @@ class SubprocessHarnessExecutor:
             directory = self.harnesses.claude_config_dir
             if not claude_config.is_ready(directory, home=home):
                 raise ExecutionAdmissionError("claude_config_dir_unavailable")
-            argv += ["--classification", request["classification"],
-                     "--model", request["model"], "--effort", request["effort"],
-                     "--task-root", str(job_dir / "harness"),
-                     "--claude-config-dir", str(directory)]
+            argv += ["--claude-config-dir", str(directory)]
+            if not is_review:
+                argv += ["--classification", request["classification"],
+                         "--model", request["model"], "--effort", request["effort"],
+                         "--task-root", str(job_dir / "harness")]
         if provider == "gemini":
             for domain in self.harnesses.gemini_allowed_account_domains:
                 argv += ["--allowed-account-domain", domain]
@@ -1880,10 +1890,13 @@ class ExecutionQueue:
         if kind not in {"execution", "review"}:
             raise ExecutionAdmissionError("job_kind_invalid")
         if kind == "review":
-            if provider not in {"codex", "gemini"} or not isinstance(head, str) or not head or author_provider not in {"claude", "codex", "gemini", "local"}:
+            if (provider not in REVIEW_PROVIDERS or not isinstance(head, str) or not head
+                    or author_provider not in {*REVIEW_PROVIDERS, "local"}):
                 raise ExecutionAdmissionError("review_request_invalid")
             if author_provider == provider:
                 raise ExecutionAdmissionError("review_direction_invalid")
+            if provider == "claude" and classification not in ALLOWED_CLASSIFICATIONS:
+                raise ExecutionAdmissionError("claude_review_classification_not_eligible")
         repo_path, brief_path = Path(repo), Path(brief)
         if not repo_path.is_absolute() or not brief_path.is_absolute():
             raise ExecutionAdmissionError("repo_and_brief_must_be_absolute")
@@ -2029,7 +2042,7 @@ class ExecutionQueue:
         verification_default = "explicit" if checks else "none"
         if kind == "review" and checks:
             raise ExecutionAdmissionError("review_verify_argv_forbidden")
-        if provider == "claude" and not checks:
+        if kind == "execution" and provider == "claude" and not checks:
             raise ExecutionAdmissionError("claude_verification_required")
         if target_branch is not None:
             target_branch = self._clean_text(target_branch, "target_branch")
@@ -2609,9 +2622,10 @@ class ExecutionQueue:
         return {provider for provider in providers
                 if running[provider] < self.jobs_per_provider.get(provider, 1)}
 
-    def cancel(self, job_id: str, *, caller: str, owner_id: str) -> dict[str, Any]:
+    def cancel(self, job_id: str, *, caller: str, owner_id: str | None = None) -> dict[str, Any]:
         """Take a waiting job out of line. It must be the caller's own and not started.
 
+        A job sent without a stage has no owner_id, so the caller alone owns it.
         The worker claims a job under the same lock, so a job is either
         cancelled or started, never both. Nothing is deleted.
         """

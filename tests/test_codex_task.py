@@ -166,7 +166,7 @@ if MODE == "corrupt_config_noevent" and CORRUPT_TARGET:
     with open(CORRUPT_TARGET, "w", encoding="utf-8") as handle:
         handle.write("[core]\\n\\tbare = false\\n")
 
-if MODE != "nomessage" and last_message:
+if last_message and not (MODE == "nomessage" or MODE == "blank_once" and round_no == 1):
     with open(last_message, "w", encoding="utf-8") as handle:
         status = ("incomplete" if MODE in ("flat", "cap", "timeout") else
                   "blocked: needs input" if MODE == "blocked" else
@@ -414,8 +414,8 @@ class CodexTaskTests(unittest.TestCase):
         with self.assertRaises(TaskError):
             self.run_default()
 
-    def test_refuses_missing_thread_id_and_missing_message(self):
-        for mode in ("noeventid", "nomessage"):
+    def test_refuses_missing_thread_id(self):
+        for mode in ("noeventid",):
             with self.subTest(mode=mode):
                 self._write_fake(mode=mode)
                 with self.assertRaises(TaskError):

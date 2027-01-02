@@ -373,6 +373,7 @@ def select_executor(cfg, *, os_name: str | None = None):
         claude_config_dir=cfg.claude_config_dir,
         codex_home=_codex_home(),
         codex_review=exec_dir / "codex_review.py",
+        claude_review=exec_dir / "claude_review.py",
         aider=exec_dir / "aider_task.py",
         aider_config=getattr(cfg, "aider_config", None),
         gemini=gemini_task,
