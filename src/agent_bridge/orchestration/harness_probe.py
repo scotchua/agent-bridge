@@ -15,8 +15,8 @@ import time
 from pathlib import Path
 from typing import Callable, Mapping
 
-from .. import claude_token, runner
-from ..execution import claude_config
+from .. import claude_token, config, runner
+from ..execution import claude_config, claude_task, codex_task
 
 PROBE_TIMEOUT_SECONDS = 4.0
 PROBE_OUTPUT_BYTES = 16 * 1024
@@ -25,6 +25,7 @@ PROBE_OUTPUT_BYTES = 16 * 1024
 class HarnessReadinessProbe:
     def __init__(self, executables: Mapping[str, Path], *, home: Path,
                  env: Mapping[str, str], claude_config_dir: Path | None,
+                 codex_home: Path | None = None,
                  run: Callable = runner.run,
                  monotonic: Callable[[], float] = time.monotonic):
         self.executables = dict(executables)
@@ -36,6 +37,7 @@ class HarnessReadinessProbe:
                     if key in env}
         self.env.update(HOME=str(home), LANG="C.UTF-8")
         self.claude_config_dir = claude_config_dir
+        self.codex_home = codex_home or codex_task.configured_codex_home(None, home=home)
         self.run = run
         self.monotonic = monotonic
 
@@ -74,8 +76,15 @@ class HarnessReadinessProbe:
                     resolved = shutil.which(provider)
                     if resolved:
                         executables[provider] = Path(resolved).resolve()
-        return cls(executables, home=Path.home(), env=os.environ,
-                   claude_config_dir=cfg.claude_config_dir)
+        home = Path.home()
+        try:
+            codex = config.load().peer("codex")
+            codex_home = codex_task.configured_codex_home(codex.get("codex_home"), home=home)
+        except (OSError, ValueError, TypeError):
+            executables.pop("codex", None)
+            codex_home = None
+        return cls(executables, home=home, env=os.environ, claude_config_dir=cfg.claude_config_dir,
+                   codex_home=codex_home)
 
     def __call__(self, provider: str) -> bool:
         binary = self.executables.get(provider)
@@ -89,7 +98,7 @@ class HarnessReadinessProbe:
             return platform.system() == "Darwin"
         env = dict(self.env)
         if provider == "codex":
-            directory = self.home / ".agent-bridge" / "codex-home"
+            directory = self.codex_home
             env["CODEX_HOME"] = str(directory)
             auth = ["login", "status"]
         elif provider == "claude":
@@ -143,8 +152,6 @@ class HarnessReadinessProbe:
                 )
             status = json.loads(result.stdout)
             return (isinstance(status, dict) and status.get("loggedIn") is True
-                    and status.get("authMethod") == "claude.ai"
-                    and status.get("subscriptionType") in
-                    ("pro", "max", "team", "enterprise", "business"))
+                    and claude_task.subscription_auth(status, setup_token=bool(env.get("CLAUDE_CODE_OAUTH_TOKEN"))))
         except (OSError, TimeoutError, ValueError, subprocess.SubprocessError):
             return False

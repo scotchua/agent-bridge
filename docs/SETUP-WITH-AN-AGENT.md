@@ -218,6 +218,12 @@ prerequisites for Claude and Codex to talk through the bridge.
 
 ## Optional advanced orchestration: automatic delegation
 
+On macOS, [easy setup](../README.md#easy-setup) offers this as background
+building. It runs the checks, installs the hook, and starts the background
+service after both test jobs pass. Easy setup shares the bridge's private
+Claude sign-in across questions and background jobs. The steps below are for
+manual setup.
+
 > **Platform gate:** do not offer automatic cross-provider execution on native
 > Windows or Linux. The bridge itself is cross-platform, but the persistent
 > automatic execution worker is currently implemented and live-tested only on
@@ -227,9 +233,8 @@ prerequisites for Claude and Codex to talk through the bridge.
 > `onboard questionnaire` does not ask the question off macOS, and `plan` and
 > `apply` both refuse.
 
-The repository also contains an additive orchestration MCP server. The
-guided commands above never turn it on by themselves; `onboard questionnaire`
-asks a separate, explicit "Enable automatic delegation?" question, and every
+The manual path enables an additional MCP server when you say yes.
+`onboard questionnaire` asks a separate "Enable automatic delegation?" question, and every
 existing answers file without that key stays disabled. Only proceed here when
 the user explicitly wants this advanced path, and explain what it adds before
 asking: durable stage ownership, time-bounded capacity routing, automatic

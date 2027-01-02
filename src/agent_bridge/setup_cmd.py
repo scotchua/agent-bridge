@@ -165,11 +165,11 @@ def version_of(path: str) -> str:
     return text.splitlines()[0].strip() if text else ""
 
 
-def claude_signed_in(path: str) -> bool | None:
+def claude_signed_in(path: str, active: config.Config | None = None) -> bool | None:
     """True, False, or None when the CLI does not report it."""
     from .health import auth_status
     from .runner import scrubbed_env
-    state = auth_status("claude", path, scrubbed_env())["state"]
+    state = auth_status("claude", path, scrubbed_env(active.peer_extra_env("claude") if active else None))["state"]
     return {"signed_in": True, "not_signed_in": False}.get(state)
 
 
@@ -182,19 +182,18 @@ def codex_signed_in(path: str, codex_home: str) -> bool | None:
     return {"signed_in": True, "not_signed_in": False}.get(state)
 
 
-def uses_plan(peer: str, path: str, codex_home: str) -> bool:
+def uses_plan(peer: str, path: str, codex_home: str, active: config.Config | None = None) -> bool:
     """Whether the CLI reports a plan sign-in. Anything unclear is not a plan."""
+    from .execution.claude_task import subscription_auth
     from .health import auth_status
     from .runner import scrubbed_env
-    extra = {"CODEX_HOME": os.path.expanduser(codex_home)} if peer == "codex" else None
+    extra = {"CODEX_HOME": os.path.expanduser(codex_home)} if peer == "codex" else (
+        active.peer_extra_env("claude") if active else None)
     status = auth_status(peer, path, scrubbed_env(extra))
     if peer == "codex":
         return status.get("authMethod") == "chatgpt"
-    if (status.get("state") != "signed_in" or status.get("apiProvider") != "firstParty"
-            or status.get("authMethod") == "api_key"):
-        return False  # A stored plan token does not help while Claude itself reports a paid route.
-    return status.get("credential_source") == "setup_token" or (
-        status.get("authMethod") == "claude.ai" and "subscriptionType" in status)
+    return (status.get("state") == "signed_in" and status.get("apiProvider") == "firstParty"
+            and subscription_auth(status, setup_token=status.get("credential_source") == "setup_token"))
 
 
 def gemini_signed_in(path: str, cfg: config.Config) -> bool | None:
@@ -522,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
         for path in candidates:
             version = version_of(path)
             if peer == "claude":
-                signed = claude_signed_in(path)
+                signed = claude_signed_in(path, active)
             elif peer == "codex":
                 signed = codex_signed_in(path, codex_home)
             else:

@@ -276,7 +276,7 @@ def timeout_canary(cfg: config.Config, caller: str, *, peer: str | None = None) 
                 break
         else:
             return {"direction": f"{caller}->{peer}", "status": "not_started",
-                    "error_category": started.get("error_category"), "orphans": 0, "cleanup_errors": []}
+                    "error_category": started.get("error_category"), "orphans": 0, "cleanup_errors": cleanup_errors}
         deadline = now() + 90
         status: dict[str, Any] = {}
         while now() < deadline:

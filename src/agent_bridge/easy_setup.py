@@ -8,6 +8,7 @@ it stopped.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -15,13 +16,16 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 from typing import Any, Callable, Iterator
 
-from . import (config, onboard, operator_settings, packaged, packaged_setup, preflight, python_runtime, runner,
-               setup_cmd, store)
+from . import (config, onboard, operator_settings, packaged, packaged_setup, preflight, python_runtime,
+               restart_worker, runner, setup_cmd, store)
 from .errors import BrokerError
+from .execution import claude_config, verify_policy
 from .onboard import together
+from .orchestration import delegation, delegation_verify, gate
 
 NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini"}
 #: Settings like these could make a sign-in use a paid key, or save it where the
@@ -64,7 +68,7 @@ def on_a_plan(peer: str, codex_home: str, active: config.Config) -> tuple[str | 
         path = onboard._peer_pin(peer, active)["executable"]
     except ValueError:
         return None, False
-    return path, peer == "gemini" or setup_cmd.uses_plan(peer, path, codex_home)
+    return path, peer == "gemini" or setup_cmd.uses_plan(peer, path, codex_home, active)
 
 
 def record_path(home: str) -> str:
@@ -113,6 +117,8 @@ def existing_setup(home: str, record: dict[str, Any]) -> dict[str, Any] | None:
         raise Stop("Agent Bridge is already set up another way on this computer, so nothing was changed. "
                    "Ask Claude or Codex to update the Agent Bridge plugin.")
     if record.get("settings"):
+        if other_folder(record) and record["answers"].get("automatic_delegation", {}).get("enabled"):
+            raise cannot_move_delegation()
         # In another folder these are the settings of the copy the apps start now.
         if settings_now(other_folder(record)) in {None, *record["settings"]}:
             return None  # None: a new copy took the folder's place, so its settings must be made again.
@@ -282,6 +288,100 @@ def wants_gemini(record: dict[str, Any], ask: Callable[[str], str]) -> bool | No
                last["enabled"] if last else not saved and bool(installed("gemini")))
 
 
+def wants_background(record: dict[str, Any], ask: Callable[[str], str]) -> bool:
+    if sys.platform != "darwin":
+        return False
+    saved = record.get("answers", {})
+    last = saved.get("automatic_delegation", {}).get("enabled", False)
+    work = {"codex_to_claude": "Claude to do work for Codex",
+            "claude_to_codex": "Codex to do work for Claude"}.get(
+                saved.get("directions"), "Claude and Codex to do work for each other")
+    return yes(f"Do you also want {work} in the background? "
+               "Background jobs make changes in a separate copy of a project you allow "
+               "and return those changes for review.", ask, record.get("background_choice", last))
+
+
+def developer_tools(ask: Callable[[str], str], run: Callable[..., Any]) -> bool:
+    """Background jobs use Git, and a new Mac has only a stand-in that opens Apple's installer."""
+    if verify_policy.macos_developer_dir():
+        return True
+    if not yes("Background work needs Apple's free developer tools, which this Mac doesn't have yet. "
+               "Open Apple's installer now?", ask):
+        print("Background work stays off. The rest of setup goes on.")
+        return False
+    run(["/usr/bin/xcode-select", "--install"], check=False)
+    # Its window can open behind the others. Once it is there, this brings it to the front.
+    time.sleep(2)
+    run(["/usr/bin/open", "/System/Library/CoreServices/Install Command Line Developer Tools.app"],
+        check=False, stderr=subprocess.DEVNULL)
+    raise Stop("Click Install in Apple's window. It can take a while. When it says the software was installed, "
+               "run this again.")
+
+
+def background_claude(active: config.Config, home: str, building: bool, was_building: bool) -> None:
+    """Point the consultation candidate at the same sign-in as build jobs."""
+    if not building and not was_building:
+        return
+    spec = active.raw["peers"]["claude"]
+    extra = dict(spec.get("extra_env") or {})
+    directory = claude_config.canonical_config_path(home)
+    if building:
+        try:
+            if not os.path.lexists(directory):
+                store.secure_mkdir(directory)
+            claude_config.checked_config_dir(directory, home=home)
+        except (OSError, claude_config.ConfigDirError):
+            raise Stop("Setup couldn't open a private Claude sign-in folder. "
+                       "Ask Claude or Codex to check the bridge's Claude sign-in folder, then run setup again.") from None
+        extra.pop("CLAUDE_SECURESTORAGE_CONFIG_DIR", None)
+        extra["CLAUDE_CONFIG_DIR"] = directory
+    elif extra.get("CLAUDE_CONFIG_DIR") == directory:
+        extra.pop("CLAUDE_CONFIG_DIR")
+    if extra:
+        spec["extra_env"] = extra
+    else:
+        spec.pop("extra_env", None)
+
+
+def stop_background(home: str, answers: dict[str, Any]) -> None:
+    root = config.REPO_ROOT
+    paths = onboard._paths(home, root=root)
+    answers = {**answers, "automatic_delegation": {"enabled": True}}
+    report = onboard.uninstall(answers, root, home=home, delegation_only=True)
+    receipt = store.read_json_or_none(paths["delegation_receipt"]) or {}
+    installed_config = onboard._bytes(paths["delegation_config"])
+    owns_service = (receipt.get("launch_agent_plist_path") == paths["launch_agent"]
+                    and installed_config is not None
+                    and receipt.get("config_sha256") == store.sha256_bytes(installed_config))
+    if report["launch_agent_deactivation"] is not None or owns_service:
+        if delegation.launch_agent_status(home)["status"] == "active":
+            running = restart_worker._running_jobs(delegation.paths_for(home, root)["execution_queue_root"])
+            if running is None:
+                raise Stop("Setup couldn't tell whether a background job is running, so background work is still on. "
+                           "Ask Claude or Codex to check Agent Bridge.")
+            if running:
+                raise Stop("A background job is still running, so background work is still on. "
+                           "Run setup again when that job has finished.")
+        status = delegation.deactivate_launch_agent(paths["launch_agent"], apply=True)["status"]
+        if (status not in {"already_inactive", "deactivated"}
+                or delegation.launch_agent_status(home)["status"] != "inactive"):
+            raise Stop("The background service couldn't stop. Ask Claude or Codex to check Agent Bridge.")
+    elif delegation.launch_agent_status(home)["status"] not in {"inactive", "unsupported_platform"}:
+        raise Stop("Setup couldn't confirm it owns the background service. Ask Claude or Codex to check Agent Bridge.")
+    report = onboard.uninstall(answers, root, home=home, apply_changes=True, delegation_only=True)
+    if paths["launch_agent"] in report["would_change"] and os.path.lexists(paths["launch_agent"]):
+        raise Stop("Setup couldn't remove the file that starts background building. Run setup again to retry.")
+    gate_receipt = store.read_json_or_none(gate.install_paths(home)["receipt"]) or {}
+    if gate_receipt.get("config") == os.path.realpath(paths["delegation_config"]):
+        for client in ("claude", "codex"):
+            try:
+                gate.install(home, root, paths["delegation_config"], (client,), apply=True, remove=True)
+            except ValueError:
+                print(f"Setup kept a {client.title()} hook that it couldn't match to the earlier setup.")
+    if report["preserved_conflicts"]:
+        print("Setup kept background building settings that had been changed.")
+
+
 def refuse_other_gemini_entry(home: str, first_time: bool, earlier: onboard.Earlier | None = None) -> None:
     """Only after a yes to Gemini. Its own list is of no concern to anyone who doesn't use it."""
     ours = onboard._command("gemini", config.REPO_ROOT)
@@ -325,7 +425,7 @@ def keep_private(*folders: str) -> None:
 
 
 def sign_in(peers: tuple[str, ...], codex_home: str, ask: Callable[[str], str],
-            run: Callable[..., Any], active: config.Config) -> None:
+            run: Callable[..., Any], active: config.Config, *, building: bool = False) -> None:
     for peer in peers:
         name = NAMES[peer]
         plan_words = "" if peer == "gemini" else " with a plan"
@@ -336,6 +436,8 @@ def sign_in(peers: tuple[str, ...], codex_home: str, ask: Callable[[str], str],
             if path:
                 extra = (" It is signed in now, but not clearly with a plan, so questions could cost extra. "
                          "This replaces that sign-in.")
+            if peer == "claude" and building:
+                extra = " The bridge keeps one private Claude sign-in for both questions and background work."
             yours = "" if peer == "gemini" else " with your plan"
             if not yes(f"\nNext, sign in to {name}{yours}. A web page will open.{extra} Open it now?", ask):
                 raise Stop(f"{name} is not signed in{plan_words} yet. Run this again when you are ready.")
@@ -344,6 +446,8 @@ def sign_in(peers: tuple[str, ...], codex_home: str, ask: Callable[[str], str],
             words = ["auth", "login", "--claudeai"] if peer == "claude" else ["login"]
             if peer == "codex":
                 env["CODEX_HOME"] = codex_home
+            elif peer == "claude" and building:
+                env["CLAUDE_CONFIG_DIR"] = active.peer_extra_env(peer)["CLAUDE_CONFIG_DIR"]
             program = path or installed(peer)[0]
             run([program, *words], check=False, env=runner.env_with_script_runtime(program, env))
             if not on_a_plan(peer, codex_home, active)[1]:
@@ -425,7 +529,8 @@ def client_data_answer(home: str, answers: dict[str, Any], before: bytes | None)
 
 
 def live_check(candidate_path: str, results_path: str, already_on: bool,
-               ask: Callable[[str], str], run: Callable[..., Any]) -> None:
+               ask: Callable[[str], str], run: Callable[..., Any], *, jobs: int = 0,
+               confirmed: bool = False) -> None:
     candidate = config.load_effective(candidate_path)
     state = "Your earlier setup is still on." if already_on else "Setup is not finished yet."
 
@@ -436,7 +541,8 @@ def live_check(candidate_path: str, results_path: str, already_on: bool,
             return False
         return True
 
-    if passed():
+    ready = passed()
+    if ready and not jobs:
         print("The live check already passed.")
         return
     peers = list(setup_cmd._configured_versions(candidate))  # What the check itself will ask.
@@ -445,13 +551,43 @@ def live_check(candidate_path: str, results_path: str, already_on: bool,
                                               "three_turn_calls", "schema_pressure_calls"))
     uses = ("your Claude and Codex plans and your Gemini sign-in, and takes several minutes"
             if "gemini" in peers else "your Claude and Codex plans and takes a few minutes")
-    if not yes(f"\nLast step: a live check with {questions} short made-up questions. It uses {uses}.\n"
-               "Run it, then turn the bridge on?", ask):
+    work = f"{0 if ready else questions} short made-up questions"
+    if jobs:
+        work += f" and {jobs} small made-up test jobs"
+    if not confirmed and not yes(f"\nLast step: a live check with {work}. It uses {uses}.\n"
+                                "Run it, then finish setup?", ask):
         raise Stop(f"{state} Run this again to finish.")
+    if ready:
+        return
     run([sys.executable, "-I", os.path.join(config.REPO_ROOT, "canaries", "run_canaries.py"),
          "--config", candidate_path, "--direction", "both", "--short", "--out", results_path], check=False)
     if not passed():
         raise Stop(f"The live check did not pass. {state} The lines above say why. Run this again to retry.")
+
+
+def building_passed(results: Any, staged: dict[str, Any], directions: tuple[str, ...]) -> bool:
+    try:
+        return delegation.validate_evidence(results, staged, required_directions=directions,
+                                            local_worker_required=False)["overall"] == "enabled"
+    except ValueError:
+        return False
+
+
+def building_check(path: str, staged: dict[str, Any], callers: tuple[str, ...],
+                   candidate: config.Config, evidence_path: str) -> str | None:
+    directions = delegation.required_directions_for(callers)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            results = delegation_verify.run(path, callers=callers, peer_config=candidate)
+        if building_passed(results, staged, directions):
+            store.atomic_write_json(evidence_path, results)
+            return None
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return "Setup couldn't finish the background test."
+    failed = [direction.split("->")[1] for direction in directions
+              if not building_passed(results, staged, (direction,))]
+    names = together([name.title() for name in failed])
+    return f"The small background test for {names} didn't pass."
 
 
 def setup(home: str, ask: Callable[[str], str] = input, run: Callable[..., Any] = subprocess.run) -> int:
@@ -514,6 +650,7 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         print("The earlier Agent Bridge settings file is missing, so its settings can't be kept.")
     earlier = earlier_start(record)
     gemini = wants_gemini(record, ask)
+    building = wants_background(record, ask)
     if gemini:
         refuse_other_gemini_entry(home, first_time=not record.get("settings"), earlier=earlier)
     elif gemini is False and already_on and config.load(config.local_config_path(moved)).peer_enabled("gemini"):
@@ -524,28 +661,87 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     source = config.local_config_path(moved)
     active = config.load(source) if source_before is not None else config.load()
     saved_settings = store.read_json(source) if source_before is not None else None
+    saved_hashes = record.get("settings") or []
+    was_building = bool(saved_hashes and record["answers"].get("automatic_delegation", {}).get("enabled"))
+    if len(saved_hashes) > 1 and source_before != saved_hashes[-1]:
+        # The window can close after removing the service but before the switch back to ordinary sign-in.
+        was_building |= active.peer_extra_env("claude").get("CLAUDE_CONFIG_DIR") == (
+            claude_config.canonical_config_path(home))
+    if sys.platform == "darwin":
+        record = {**record, "background_choice": building}
+        save_record(home, record)
+        if building and not developer_tools(ask, run):
+            building = False
+            record = {**record, "background_choice": False}
+            save_record(home, record)
+        if was_building and not building:
+            stop_background(home, record["answers"])
+    earlier_active = copy.deepcopy(active) if building else active
+    background_claude(active, home, building, was_building)
     operator_settings.usable_document(home)  # Before any sign-in: no answer could be saved there.
     peers = onboard.chosen_peers({"gemini": {"enabled": bool(gemini)}})
     install_missing(peers, ask, run)
     codex_home = os.path.expanduser(str(active.peer("codex").get("codex_home", "~/.agent-bridge/codex-home")))
     keep_private(active.state_root, codex_home)
-    sign_in(peers, codex_home, ask, run, active)
+    sign_in(peers, codex_home, ask, run, active, building=building)
     client_saved = client_file(home)
     answers = choices(home, record, gemini, ask, active)
     client_saved = client_data_answer(home, answers, client_saved)
     # That answer is in its own file now. An older copy kept in these settings could count again later.
-    active.raw["client_derived_routes"] = []
     (saved_settings or {}).pop("client_derived_routes", None)
-    if not already_on:
-        record = {**record, "answers": answers}
+    fallback = False
+    while True:
+        answers["automatic_delegation"] = {"enabled": building}
+        active.raw["client_derived_routes"] = []
+        if not already_on:
+            record = {**record, "answers": answers}
+            save_record(home, record)
+        try:
+            plan = onboard.stage(answers, candidate_path, config.REPO_ROOT, home=home,
+                                 follow_updates=True, active=active)
+            candidate = config.load_effective(candidate_path)
+            results_path = os.path.join(folder, "canary-results", f"guided-{plan['effective_config_sha256']}.json")
+            onboard.check_apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home, earlier=earlier,
+                                keep_disabled_background_entries=sys.platform == "darwin" and not building)
+        except (OSError, ValueError):
+            if building or was_building:
+                raise Stop("Setup couldn't prepare the bridge's settings for background building. "
+                           "Ask Claude or Codex to check the Agent Bridge settings.") from None
+            raise
+        building_results = None
+        jobs = 0
+        if building:
+            callers = onboard.CALLERS[answers["directions"]]
+            directions = delegation.required_directions_for(callers)
+            building_path = plan["delegation_config_path"]
+            staged = store.read_json(building_path)
+            building_results = results_path.removesuffix(".json") + f"-{plan['delegation_config_sha256']}.json"
+            try:
+                cached = store.read_json(building_results)
+            except (OSError, ValueError):
+                cached = None
+            if not building_passed(cached, staged, directions):
+                jobs = len(directions)
+        if building or fallback:
+            live_check(candidate_path, results_path, already_on, ask, run, jobs=jobs, confirmed=fallback)
+        else:
+            live_check(candidate_path, results_path, already_on, ask, run)
+        if not jobs:
+            break
+        problem = building_check(building_path, staged, callers, candidate, building_results)
+        if not problem:
+            break
+        if not yes(f"{problem} Finish with background building off? "
+                   "The ordinary Claude sign-in may need another check with the same made-up questions.", ask, False):
+            raise Stop("Setup stopped. Run it again to retry the background test.")
+        building, fallback = False, True
+        record = {**record, "background_choice": False}
         save_record(home, record)
-    onboard.stage(answers, candidate_path, home=home, follow_updates=True, active=active)
-    # Each set of settings keeps its own result, so trying another one never costs the first its pass.
-    fingerprint = config.effective_config_sha256(config.load_effective(candidate_path).raw)
-    results_path = os.path.join(folder, "canary-results", f"guided-{fingerprint}.json")
-    # Everything that could refuse at the end is asked now, before the live check is paid for.
-    onboard.check_apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home, earlier=earlier)
-    live_check(candidate_path, results_path, already_on, ask, run)
+        if was_building:
+            stop_background(home, record["answers"])
+        active = earlier_active
+        background_claude(active, home, False, was_building)
+        sign_in(("claude",), codex_home, ask, run, active)
     planned = onboard.settings_bytes(setup_cmd.candidate_overlay(
         config.load_effective(candidate_path), preserve=saved_settings))
     notes = {"answers": answers, "folder": config.REPO_ROOT, "python": onboard._portable_python()}
@@ -564,12 +760,16 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         sha for sha in (before, hashlib.sha256(planned).hexdigest()) if sha]})
     try:
         with contextlib.redirect_stdout(io.StringIO()):  # its report is for the manual route
-            onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home,
-                          accept_short=True, earlier=earlier,
-                          operator_settings_before=client_saved, preserve_settings=saved_settings)
+            background = onboard.apply(answers, candidate_path, results_path, config.REPO_ROOT, home=home,
+                                       accept_short=True, earlier=earlier, delegation_results=building_results,
+                                       operator_settings_before=client_saved, preserve_settings=saved_settings,
+                                       keep_disabled_background_entries=sys.platform == "darwin" and not building)
     except Exception:
         if settings_now() == before:  # Else it could not all be undone, and running this again finishes it.
             save_record(home, record)
+        if building:
+            raise Stop("Setup couldn't save the settings for background building. "
+                       "Ask Claude or Codex to check the Agent Bridge settings.") from None
         raise
     save_record(home, {**notes, "settings": [settings_now()]})
     python_runtime.record(home=home)
@@ -579,6 +779,14 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
     if (setting.fail_closed or setting.source != operator_settings.SOURCE_OPERATOR
             or setting.routes != frozenset(answers["client_derived_routes"])):
         raise Stop(CLIENT_DATA_CHANGED)
+    if building:
+        hook = (background or {}).get("gate") or {}
+        if not hook.get("installed") or hook.get("policy_error"):
+            raise Stop("Setup couldn't finish installing the background building hook. Run setup again to retry.")
+        started = delegation.activate_launch_agent(delegation.launch_agent_path(home), apply=True)
+        if (started.get("status") not in {"already_active", "activated"}
+                or delegation.launch_agent_status(home).get("status") != "active"):
+            raise Stop("The background service couldn't start, so run setup again to retry.")
     apps = together([peer.title() for peer in peers])
     also = '  "Ask Gemini what it thinks of this plan."\n' if "gemini" in peers else ""
     print(f"\nDone. Quit and reopen {apps}, then ask Claude:\n"
@@ -588,6 +796,9 @@ def finish(home: str, ask: Callable[[str], str], run: Callable[..., Any]) -> int
         print(f"After that, the earlier folder is no longer needed: {moved}")
     if gemini is False and already_on and installed("gemini"):
         print("If Gemini is open, quit it too. Until then it can still use the bridge.")
+    if building:
+        print("Open Codex once and accept the Agent Bridge hook when it asks.")
+        print("The first time an assistant tries to hand off work in a new project, it will ask you to allow it.")
     return 0
 
 

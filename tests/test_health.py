@@ -146,6 +146,14 @@ class HealthMutationAuthTests(unittest.TestCase):
         with patch.object(runner, 'run', return_value=result(json.dumps(data).encode())):
             self.assertNotIn('subscriptionType',
                              health.auth_status('claude', '/synthetic/claude', {}))
+        for change in ({'subscriptionType': 'free'}, {'apiProvider': 'new-paid-route'}, {'authMethod': 'console'}):
+            claude = {'loggedIn': True, 'authMethod': 'claude.ai', 'apiProvider': 'firstParty',
+                      'subscriptionType': 'pro', **change}
+            with self.subTest(change=change), patch.object(
+                    runner, 'run', return_value=result(json.dumps(claude).encode())):
+                report = health.auth_status('claude', '/synthetic/claude', {})
+                for token in (True, False):
+                    self.assertFalse(claude_task.subscription_auth(report, setup_token=token))
         data['loggedIn'] = True
         with patch.object(runner, 'run', return_value=result(json.dumps(data).encode(), code=1)):
             self.assertEqual(health.auth_status('claude', '/synthetic/claude', {})['state'],

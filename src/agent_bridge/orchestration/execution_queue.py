@@ -157,6 +157,7 @@ class Harnesses:
     gemini: Path | None = None
     gemini_review: Path | None = None
     gemini_allowed_account_domains: tuple[str, ...] = ()
+    codex_home: Path | None = None
 
 
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
@@ -627,6 +628,8 @@ class SubprocessHarnessExecutor:
             except (ValueError, OSError) as exc:
                 raise ExecutionAdmissionError("execution_slot_home_unavailable") from exc
         if provider == "codex":
+            if self.harnesses.codex_home is not None:
+                argv += ["--codex-home", str(self.harnesses.codex_home)]
             if not is_review:
                 argv += ["--classification", request["classification"],
                          "--model", request["model"], "--reasoning-effort", request["effort"],

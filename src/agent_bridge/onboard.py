@@ -364,7 +364,7 @@ def _peer_pin(peer: str, active: config.Config) -> dict[str, Any]:
     codex_home = active.peer("codex").get("codex_home", "~/.agent-bridge/codex-home")
     for path in candidates:
         version = setup_cmd.version_of(path)
-        signed = (setup_cmd.claude_signed_in(path) if peer == "claude"
+        signed = (setup_cmd.claude_signed_in(path, active) if peer == "claude"
                   else setup_cmd.gemini_signed_in(path, active) if peer == "gemini"
                   else setup_cmd.codex_signed_in(path, str(codex_home)))
         if version and signed is True:
@@ -914,10 +914,12 @@ def gemini_servers(home: str) -> dict[str, Any]:
     return _servers_in(_gemini_list(home))
 
 
-def _refuse_stale_registrations(paths: dict[str, str], desired: dict[str, set[str]]) -> None:
+def _refuse_stale_registrations(paths: dict[str, str], desired: dict[str, set[str]], *,
+                               keep_disabled_background_entries: bool = False) -> None:
+    background = () if keep_disabled_background_entries else ("agent-bridge-orchestration",)
     for path, names in ((paths["codex_toml"], desired["codex_toml"]),):
         text = _read_text(path)
-        for name in ("claude-peer", "local-peer", "agent-bridge-orchestration"):
+        for name in ("claude-peer", "local-peer", *background):
             if BEGIN.format(name=name) in text and name not in names:
                 raise ValueError("existing managed registrations use different choices; run onboarding uninstall --apply before changing directions or targets")
     for path, key in ((paths["claude_json"], "claude_json"), (paths["desktop_json"], "desktop_json")):
@@ -926,7 +928,7 @@ def _refuse_stale_registrations(paths: dict[str, str], desired: dict[str, set[st
         raw = store.read_json(path)
         servers = raw.get("mcpServers", {}) if isinstance(raw, dict) else {}
         if isinstance(servers, dict):
-            for name in ("codex-peer", "local-peer", "agent-bridge-orchestration"):
+            for name in ("codex-peer", "local-peer", *background):
                 if name not in desired[key] and _looks_managed_command(servers.get(name)):
                     raise ValueError("existing managed registrations use different choices; run onboarding uninstall --apply before changing directions or targets")
 
@@ -937,7 +939,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
            check_only: bool = False, accept_short: bool = False,
            earlier: Earlier | None = None,
            operator_settings_before: bytes | None | Literal[False] = False,
-           preserve_settings: dict[str, Any] | None = None) -> None:
+           preserve_settings: dict[str, Any] | None = None,
+           keep_disabled_background_entries: bool = False) -> dict[str, Any] | None:
     """``earlier`` says how the bridge was started before: entries that still say so are ours to update.
 
     ``operator_settings_before`` is what that file held when the person
@@ -1022,19 +1025,21 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
         worker_executable = delegation_choice.get("local_worker_executable")
         delegation_cfg = delegation.build_config(
             home, root, local_worker_executable=worker_executable)
-        if not delegation_results:
-            raise ValueError("automatic_delegation is enabled but no --delegation-results evidence was supplied")
-        if not setup_cmd.is_durable(delegation_results):
-            raise ValueError("delegation results must be stored outside temporary directories")
-        delegation_evidence = store.read_json(delegation_results)
-        delegation_status = delegation.validate_evidence(
-            delegation_evidence, delegation_cfg,
-            required_directions=delegation.required_directions_for(callers),
-            local_worker_required=bool(worker_executable))
-        if delegation_status["overall"] == "blocked":
-            raise ValueError(
-                "delegation evidence proves nothing for the requested direction(s); "
-                "run agent-bridge-orchestration-verify and resolve the blocking reason first")
+        if not check_only:
+            if not delegation_results:
+                raise ValueError("automatic_delegation is enabled but no --delegation-results evidence was supplied")
+            if not setup_cmd.is_durable(delegation_results):
+                raise ValueError("delegation results must be stored outside temporary directories")
+            delegation_status = delegation.validate_evidence(
+                store.read_json(delegation_results), delegation_cfg,
+                required_directions=delegation.required_directions_for(callers),
+                local_worker_required=bool(worker_executable))
+            if delegation_status["overall"] == "blocked":
+                raise ValueError(
+                    "delegation evidence proves nothing for the requested direction(s); "
+                    "run agent-bridge-orchestration-verify and resolve the blocking reason first")
+            if accept_short and delegation_status["overall"] != "enabled":
+                raise ValueError("background building did not pass both test jobs")
 
     if answers["targets"]["codex"] and os.path.exists(os.path.join(os.path.dirname(paths["agents"]), "AGENTS.override.md")):
         raise ValueError("AGENTS.override.md shadows the generated Codex pointer; resolve explicitly first")
@@ -1081,7 +1086,8 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
                 desired["claude_json"].add("agent-bridge-orchestration")
             if answers["targets"]["claude_desktop"]:
                 desired["desktop_json"].add("agent-bridge-orchestration")
-    _refuse_stale_registrations(paths, desired)
+    _refuse_stale_registrations(paths, desired,
+                                keep_disabled_background_entries=keep_disabled_background_entries)
     for target, key in (("codex", "agents"), ("claude_code", "claude_md")):
         if not answers["targets"][target] and BEGIN.format(name="instructions") in _read_text(paths[key]):
             raise ValueError("stale managed instruction pointer for an omitted target; uninstall using the original answers first")
@@ -1148,7 +1154,7 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
         raise ValueError("unrecognized delegation installation receipt; preserve it for review")
     boundary = delegation.platform_boundary_report()
     if delegation_choice["enabled"]:
-        assert delegation_cfg is not None and delegation_status is not None
+        assert delegation_cfg is not None
         delegation_bytes = delegation.render_config_bytes(delegation_cfg)
         add(paths["delegation_config"], _owned_file_update(
             paths["delegation_config"], delegation_bytes, delegation_receipt.get("config_sha256")))
@@ -1187,7 +1193,9 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
         updates[paths["operator_settings"]] = operator_bytes
 
     if check_only:
-        return
+        if delegation_choice["enabled"]:
+            delegation_gate.plan_install(home, root, paths["delegation_config"], ("claude", "codex"))
+        return None
     # From the candidate checked above, never read again: another setup may
     # have replaced the file since.
     active_bytes = settings_bytes(setup_cmd.candidate_overlay(candidate, preserve=preserve_settings))
@@ -1251,6 +1259,7 @@ def _apply(answers: dict[str, Any], candidate_path: str, results_path: str, root
                           "path": paths["operator_settings"],
                           "client_derived_routes": sorted(set(answers["client_derived_routes"]))},
                       "automatic_delegation": delegation_report}, indent=2))
+    return delegation_report
 
 
 #: What a fresh routing policy says: nothing is classified, so nothing is
@@ -1360,18 +1369,22 @@ def apply(answers: dict[str, Any], candidate_path: str, results_path: str, root:
           delegation_results: str | None = None, earlier_sha: str | None = None, *,
           accept_short: bool = False, earlier: Earlier | None = None,
           operator_settings_before: bytes | None | Literal[False] = False,
-          preserve_settings: dict[str, Any] | None = None) -> None:
+          preserve_settings: dict[str, Any] | None = None,
+          keep_disabled_background_entries: bool = False) -> dict[str, Any] | None:
     lock = os.path.join(home or os.path.expanduser("~"), ".agent-bridge", "onboarding", "install.lock")
     with store.file_lock(lock):
-        _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results,
-               earlier_sha, accept_short=accept_short, earlier=earlier,
-               operator_settings_before=operator_settings_before, preserve_settings=preserve_settings)
+        return _apply(answers, candidate_path, results_path, root, home, desktop_path, delegation_results,
+                      earlier_sha, accept_short=accept_short, earlier=earlier,
+                      operator_settings_before=operator_settings_before, preserve_settings=preserve_settings,
+                      keep_disabled_background_entries=keep_disabled_background_entries)
 
 
 def check_apply(answers: dict[str, Any], candidate_path: str, results_path: str, root: str,
-                home: str | None = None, *, earlier: Earlier | None = None) -> None:
+                home: str | None = None, *, earlier: Earlier | None = None,
+                keep_disabled_background_entries: bool = False) -> None:
     """Raise what apply would refuse, before a live check is paid for. Writes nothing."""
-    _apply(answers, candidate_path, results_path, root, home, check_only=True, earlier=earlier)
+    _apply(answers, candidate_path, results_path, root, home, check_only=True, earlier=earlier,
+           keep_disabled_background_entries=keep_disabled_background_entries)
 
 
 def _remove_json_registration(path: str, name: str, command: dict[str, Any],

@@ -16,18 +16,23 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bridge.errors import BrokerError, ErrorCategory  # noqa: E402
-from agent_bridge import (broker, config, easy_setup, mcp_server, onboard, operator_settings, packaged,  # noqa: E402
-                          preflight, python_runtime, send_binding, setup_cmd, store)
-from agent_bridge.backends import gemini_backend  # noqa: E402
+from agent_bridge import (broker, config, easy_setup, health, mcp_server, onboard, operator_settings, packaged,  # noqa: E402
+                          preflight, python_runtime, restart_worker, send_binding, setup_cmd, store)
+from agent_bridge.backends import claude_backend, gemini_backend  # noqa: E402
+from agent_bridge.execution import claude_config, claude_task, codex_task, verify_policy  # noqa: E402
+from agent_bridge.orchestration import delegation, delegation_verify, execution_worker, gate  # noqa: E402
 from agent_bridge.orchestration import server as orchestration_server  # noqa: E402
 
 QUESTION = "Do you also want to use Google's Gemini?"
+BACKGROUND_QUESTION = "Do you also want Claude and Codex to do work for each other in the background?"
+USES_PLAN = setup_cmd.uses_plan
 
 
 def evidence(candidate, profile=setup_cmd.SHORT_CANARY_PROFILE):
@@ -69,6 +74,7 @@ class Computer:
         self.ran, self.asked = [], []
         # The Gemini question is answered and recorded apart, so other replies keep their order.
         self.gemini_reply, self.gemini_asked = "", []
+        self.background_reply, self.background_asked = "", []
         env = {"HOME": self.home, "USERPROFILE": self.home, "APPDATA": os.path.join(self.home, "roaming"),
                "OPENAI_API_KEY": "made-up", "ANTHROPIC_API_KEY": "made-up",
                **{name: "made-up" for name in gemini_backend.BANNED_GEMINI_ENV_KEYS}}
@@ -81,7 +87,7 @@ class Computer:
                               side_effect=lambda peer: ["/programs/" + peer] if peer in self.programs else []),
             mock.patch.object(setup_cmd, "is_durable", side_effect=lambda path: self.durable),
             mock.patch.object(setup_cmd, "version_of", side_effect=lambda path: self.version),
-            mock.patch.object(setup_cmd, "claude_signed_in", side_effect=lambda path: "claude" in self.signed),
+            mock.patch.object(setup_cmd, "claude_signed_in", side_effect=lambda *_: "claude" in self.signed),
             mock.patch.object(setup_cmd, "codex_signed_in", side_effect=lambda path, home: "codex" in self.signed),
             mock.patch.object(setup_cmd, "gemini_signed_in",
                               side_effect=lambda path, cfg: "gemini" in self.signed),
@@ -115,11 +121,15 @@ class Computer:
         self.ran.clear(), self.asked.clear()
 
         self.gemini_asked.clear()
+        self.background_asked.clear()
 
         def ask(question):
             if question.startswith(QUESTION):
                 self.gemini_asked.append(question)
                 return self.gemini_reply
+            if question.startswith(BACKGROUND_QUESTION):
+                self.background_asked.append(question)
+                return self.background_reply
             self.asked.append(question)
             return waiting.pop(0) if waiting else ""
 
@@ -160,6 +170,358 @@ def newer_copy(pc):
                 config, "local_config_path",
                 side_effect=lambda folder=None: pc.local if folder == first else settings):
             yield other
+
+
+class BackgroundOffTheMacTests(unittest.TestCase):
+    def test_background_work_is_never_asked_about(self):
+        for system in ("linux", "win32"):
+            with self.subTest(system=system):
+                pc = Computer(self)
+                easy_setup.sys.platform = system
+                pc.background_reply = "y"
+                pc.go()
+                self.assertEqual(pc.background_asked, [])
+                paths = onboard._paths(pc.home)
+                for key in ("delegation_config", "launch_agent"):
+                    self.assertFalse(os.path.lexists(paths[key]))
+
+
+@unittest.skipIf(os.name == "nt", "background work is only on the Mac")
+class BackgroundTests(unittest.TestCase):
+    def setUp(self):
+        self.pc = pc = Computer(self, signed=())
+        self.claude_home = claude_config.canonical_config_path(pc.home)
+        self.codex_home = Path(pc.home, ".agent-bridge", "codex-home")
+        self.claude_login = self.token = self.active = False
+        self.load_works = True
+        self.tools = Path("/Library/Developer/CommandLineTools")
+        self.failed_directions = set()
+        self.events, self.consultation_homes = [], []
+        self.paths = onboard._paths(pc.home)
+        pc.background_reply = "y"
+        easy_setup.sys.platform = "darwin"
+        for patch in (
+            mock.patch.object(onboard, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)),
+            mock.patch.object(delegation, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)),
+            mock.patch.object(delegation, "os", SimpleNamespace(**{**vars(os), "getuid": lambda: 1000})),
+            mock.patch.object(delegation, "_launchctl", side_effect=self.launchctl),
+            mock.patch.object(delegation_verify, "run", side_effect=self.verify),
+            mock.patch.object(verify_policy, "macos_developer_dir", side_effect=lambda: self.tools),
+            mock.patch.object(codex_task, "DEFAULT_CODEX_HOME", self.codex_home),
+            mock.patch.object(setup_cmd, "uses_plan", USES_PLAN),
+            mock.patch.object(setup_cmd, "claude_signed_in",
+                              side_effect=lambda _, active: self.token or (
+                                  self.claude_login if active.peer_extra_env("claude").get("CLAUDE_CONFIG_DIR")
+                                  else "claude" in self.pc.signed)),
+            mock.patch.object(health, "auth_status", side_effect=self.auth_status),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.real_run = pc.run
+        pc.run = self.run_program
+
+    def auth_status(self, peer, executable, env):
+        self.assertFalse({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"} & set(env))
+        if peer == "claude":
+            if self.token:
+                return {"state": "signed_in", "apiProvider": "firstParty", "authMethod": "oauth_token",
+                        "credential_source": "setup_token"}
+            home = env.get("CLAUDE_CONFIG_DIR")
+            self.assertIn(home, (None, self.claude_home))
+            signed = self.claude_login if home else peer in self.pc.signed
+            return {"state": "signed_in" if signed else "not_signed_in", "apiProvider": "firstParty",
+                    "authMethod": "claude.ai", "subscriptionType": "pro",
+                    "credential_source": "login"}
+        self.assertEqual(Path(env["CODEX_HOME"]), self.codex_home)
+        return {"authMethod": "chatgpt"} if peer in self.pc.signed else {}
+
+    def run_program(self, command, **kwargs):
+        if "login" in command and command[0].endswith("/claude"):
+            env = kwargs["env"]
+            self.assertFalse({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"} & set(env))
+            if env.get("CLAUDE_CONFIG_DIR") == self.claude_home:
+                self.pc.ran.append((command, kwargs))
+                self.claude_login = True
+                return mock.Mock(returncode=0)
+            self.assertNotIn("CLAUDE_CONFIG_DIR", env)
+        if "--out" in command:
+            self.events.append("questions")
+            cfg = config.load_effective(command[command.index("--config") + 1])
+            self.consultation_homes.append(health.peer_env(cfg, "claude").get("CLAUDE_CONFIG_DIR"))
+        return self.real_run(command, **kwargs)
+
+    def verify(self, path, *, callers, peer_config):
+        self.events.append("jobs")
+        cfg = delegation_verify.load_orchestration_config(path)
+        executor, error = delegation_verify.select_executor(cfg, peer_config=peer_config)
+        self.assertEqual(error, "")
+        self.assertEqual(executor.harnesses.claude_config_dir, Path(self.claude_home))
+        self.assertEqual(executor.harnesses.codex_home, self.codex_home)
+        self.assertEqual(health.peer_env(peer_config, "claude")["CLAUDE_CONFIG_DIR"], self.claude_home)
+        good = {"attempted": True, "reason": None, "state": "complete", "returncode": 0,
+                "harness_ok": True, "harness_status": "complete", "harness_verdict": None,
+                "source_classification": "synthetic", "worktree_removed": True,
+                **{f"permission_to_{word}": False for word in ("apply", "commit", "push", "merge")}}
+        return {"verification_profile": delegation.VERIFICATION_PROFILE, "created_at": store.utc_now(),
+                "effective_config_sha256": delegation.config_sha256(store.read_json(path)),
+                "directions": {direction: delegation_verify._empty_row("test_job_unavailable")
+                               if direction in self.failed_directions else good
+                               for direction in delegation.required_directions_for(callers)},
+                "local_model": {"status": "not_configured"},
+                **dict.fromkeys(delegation.REQUIRED_SAFETY_FLAGS, True)}
+
+    def launchctl(self, args):
+        if args[0] == "bootstrap":
+            self.events.append("start")
+            self.assertTrue(Path(self.pc.local).is_file())
+            self.assertTrue(Path(self.paths["delegation_config"]).is_file())
+            self.assertTrue(Path(gate.install_paths(self.pc.home)["receipt"]).is_file())
+            self.active = self.load_works
+        if args[0] == "bootout":
+            self.events.append("stop")
+            self.active = False
+        return mock.Mock(returncode=int(args[0] == "print" and not self.active))
+
+    def assert_not_installed(self):
+        self.assertFalse(self.active)
+        self.assertFalse(Path(self.paths["delegation_config"]).exists())
+        self.assertFalse(Path(self.paths["launch_agent"]).exists())
+        self.assertNotIn("agent-bridge-orchestration", self.pc.codex_settings().get("mcp_servers", {}))
+
+    def test_first_yes_uses_one_sign_in_per_service_and_checks_before_loading(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/elsewhere",
+                                          "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/elsewhere"}):
+            shown = self.pc.go()
+        self.assertEqual(self.pc.kinds(), ["login", "login", "check"])
+        self.assertEqual(self.events, ["questions", "jobs", "start"])
+        self.assertEqual(self.consultation_homes, [self.claude_home])
+        self.assertTrue(self.active)
+        self.assertIn("Done.", shown)
+        self.assertIn("accept the Agent Bridge hook", shown)
+        words = shown.replace(REPO, "").lower()
+        self.assertFalse(any(word in words for word in ("delegation", "orchestration", "worker", "launchagent")))
+        self.assertEqual(len(self.pc.background_asked), 1)
+        questions = [q for q in self.pc.asked if "live check" in q]
+        self.assertEqual(len(questions), 1)
+        self.assertIn("12 short made-up questions and 2 small made-up test jobs", questions[0])
+
+        cfg = config.load(self.pc.local)
+        with mock.patch.object(claude_backend.runner, "run", side_effect=RuntimeError("child captured")) as child:
+            with self.assertRaisesRegex(RuntimeError, "child captured"):
+                claude_backend.run_consultation(cfg, prompt="test", schema={}, session_id="test",
+                                                resume=False, workspace=self.pc.home)
+        self.assertEqual(child.call_args.kwargs["env"]["CLAUDE_CONFIG_DIR"], self.claude_home)
+
+    def test_a_mac_without_developer_tools_is_told_before_any_sign_in(self):
+        self.tools = None
+        with mock.patch.object(easy_setup.time, "sleep"), \
+                self.assertRaisesRegex(easy_setup.Stop, "Click Install in Apple's window"):
+            self.pc.go("y")
+        self.assertEqual([command[0] for command, _ in self.pc.ran], ["/usr/bin/xcode-select", "/usr/bin/open"])
+        self.assertEqual(self.pc.signed, set())
+        self.assert_not_installed()
+        self.tools = Path("/Library/Developer/CommandLineTools")
+        self.pc.background_reply = ""  # The earlier yes is remembered.
+        self.pc.go()
+        self.assertTrue(self.active)
+
+    def test_no_to_developer_tools_finishes_without_background_work(self):
+        self.tools = None
+        shown = self.pc.go("n")
+        self.assertIn("Background work stays off.", shown)
+        self.assertEqual(self.pc.kinds(), ["login", "login", "check"])
+        self.assertEqual(self.events, ["questions"])
+        self.assertIn("Done.", shown)
+        self.assert_not_installed()
+        self.pc.background_reply = ""  # And isn't asked about the tools again.
+        self.pc.go()
+        self.assertFalse(any("developer tools" in question for question in self.pc.asked))
+
+    def test_the_ordinary_claude_sign_in_does_not_count_for_building(self):
+        self.pc.signed.add("claude")
+        self.pc.go()
+        self.assertEqual(self.pc.kinds(), ["login", "login", "check"])
+        self.assertTrue(self.claude_login)
+        self.assertIn("claude", self.pc.signed)
+
+    def test_claude_token_needs_no_browser_sign_in(self):
+        self.token = True
+        self.pc.go()
+        self.assertEqual(self.pc.kinds(), ["login", "check"])
+        self.assertFalse(self.claude_login)
+        self.assertTrue(self.active)
+        cfg = delegation_verify.load_orchestration_config(self.paths["delegation_config"])
+        with mock.patch.object(execution_worker, "_provider_executable", return_value="/programs/claude"):
+            self.assertTrue(execution_worker._claude_ready(cfg))
+        result = mock.Mock(returncode=0, stdout=json.dumps({
+            "loggedIn": True, "authMethod": "oauth_token", "apiProvider": "firstParty"}).encode())
+        with mock.patch.object(claude_task, "_run", return_value=result):
+            self.assertEqual(claude_task._auth(Path("/programs/claude"),
+                                               {"CLAUDE_CODE_OAUTH_TOKEN": "stand-in"})["auth_method"], "oauth_token")
+            with self.assertRaises(claude_task.TaskError):
+                claude_task._auth(Path("/programs/claude"), {})
+
+    def test_enter_means_no_on_a_first_mac_setup(self):
+        self.pc.background_reply = ""
+        self.assertIn("Done.", self.pc.go())
+        self.assertIn("[y/N]", self.pc.background_asked[0])
+        self.assertEqual(self.consultation_homes, [None])
+        self.assert_not_installed()
+
+    def test_failed_questions_do_not_send_jobs_or_install(self):
+        self.pc.check_passes = False
+        with self.assertRaisesRegex(easy_setup.Stop, "The live check did not pass"):
+            self.pc.go()
+        self.assertEqual(self.events, ["questions"])
+        self.assert_not_installed()
+
+    def test_failed_jobs_can_stop_setup(self):
+        self.failed_directions.update(delegation.DIRECTIONS)
+        with self.assertRaisesRegex(easy_setup.Stop, "Run it again to retry"):
+            self.pc.go("", "", "", "", "", "n")
+        self.assertIn("Claude and Codex", self.pc.asked[-1])
+        self.assert_not_installed()
+
+    def test_failed_jobs_can_finish_with_ordinary_consultations(self):
+        self.pc.signed.add("claude")
+        self.failed_directions.update(delegation.DIRECTIONS)
+        shown = self.pc.go("", "", "", "", "", "y")
+        self.assertIn("Done.", shown)
+        self.assertEqual(self.events, ["questions", "jobs", "questions"])
+        self.assertEqual(self.consultation_homes, [self.claude_home, None])
+        self.assertIn("claude-peer", self.pc.codex_settings()["mcp_servers"])
+        self.assert_not_installed()
+
+    def test_one_passing_job_is_insufficient(self):
+        self.failed_directions.add("codex->claude")
+        with self.assertRaises(easy_setup.Stop):
+            self.pc.go()
+        self.assertIn("test for Claude didn't pass", self.pc.asked[-1])
+        self.assert_not_installed()
+
+    def test_loading_requires_a_read_back(self):
+        self.load_works = False
+        with self.assertRaisesRegex(easy_setup.Stop, "service couldn't start"):
+            self.pc.go()
+        self.assertTrue(Path(self.paths["launch_agent"]).exists())
+        self.assertFalse(self.active)
+        self.load_works = True
+        self.pc.background_reply = ""
+        self.assertIn("Done.", self.pc.go())
+        self.assertEqual(self.events, ["questions", "jobs", "start", "start"])
+
+    def test_repeat_keeps_a_running_service_and_reuses_the_pass(self):
+        self.pc.go()
+        self.pc.background_reply = ""
+        self.assertIn("The live check already passed", self.pc.go())
+        self.assertIn("[Y/n]", self.pc.background_asked[0])
+        self.assertEqual(self.pc.ran, [])
+        self.assertEqual(self.events, ["questions", "jobs", "start"])
+        self.assertTrue(self.active)
+
+    def test_building_uses_an_existing_custom_codex_sign_in(self):
+        self.pc.signed.update(("claude", "codex"))
+        self.pc.background_reply = "n"
+        self.pc.go()
+        self.codex_home = Path(self.pc.home, "existing-codex-home")
+        self.codex_home.mkdir(mode=0o700)
+        credential = self.codex_home / "auth.json"
+        credential.write_text("stand-in credential")
+        settings = self.pc.settings()
+        settings["peers"]["codex"]["codex_home"] = str(self.codex_home)
+        store.atomic_write_json(self.pc.local, settings)
+        record = easy_setup.load_record(self.pc.home)
+        easy_setup.save_record(self.pc.home, {**record, "settings": [easy_setup.settings_now()]})
+
+        self.pc.background_reply = "y"
+        self.pc.go()
+        cfg = delegation_verify.load_orchestration_config(self.paths["delegation_config"])
+        self.assertEqual(execution_worker.select_executor(cfg).harnesses.codex_home, self.codex_home)
+        self.assertEqual(self.pc.kinds(), ["login", "check"])
+        self.assertEqual(credential.read_text(), "stand-in credential")
+
+    def test_a_later_no_stops_building_and_keeps_consultations(self):
+        self.pc.signed.add("claude")
+        self.pc.go()
+        self.pc.background_reply = "n"
+        shown = self.pc.go()
+        self.assertEqual(self.events, ["questions", "jobs", "start", "stop", "questions"])
+        self.assertFalse(self.active)
+        self.assertFalse(Path(self.paths["launch_agent"]).exists())
+        self.assertFalse(Path(gate.install_paths(self.pc.home)["receipt"]).exists())
+        self.assertEqual(set(self.pc.codex_settings()["mcp_servers"]), {"claude-peer"})
+        self.assertIsNone(health.peer_env(config.load(self.pc.local), "claude").get("CLAUDE_CONFIG_DIR"))
+        self.assertTrue(self.claude_login)
+        self.assertNotIn("accept the Agent Bridge hook", shown)
+
+    def test_a_closed_window_before_and_after_apply_can_continue(self):
+        apply = onboard.apply
+        for after in (False, True):
+            with self.subTest(after=after):
+                def closed(*args, **kwargs):
+                    if after:
+                        apply(*args, **kwargs)
+                    raise KeyboardInterrupt
+
+                with mock.patch.object(onboard, "apply", closed), self.assertRaises(KeyboardInterrupt):
+                    self.pc.go()
+                self.assertFalse(self.active)
+                self.assertEqual(Path(self.paths["launch_agent"]).exists(), after)
+                self.pc.background_reply = ""
+        self.assertIn("Done.", self.pc.go())
+        self.assertEqual(self.events, ["questions", "jobs", "start"])
+
+    def test_a_guided_install_with_building_on_cannot_move(self):
+        self.pc.go()
+        with newer_copy(self.pc), self.assertRaisesRegex(easy_setup.Stop, "can't move background building yet"):
+            self.pc.go()
+
+    def test_a_closed_window_turning_building_off_can_finish_with_ordinary_claude(self):
+        self.pc.signed.add("claude")
+        self.pc.go()
+        self.pc.background_reply = "n"
+        with mock.patch.object(onboard, "apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.pc.go()
+        self.assertFalse(self.active)
+        self.pc.background_reply = ""
+        self.assertIn("Done.", self.pc.go())
+        self.assertIsNone(health.peer_env(config.load(self.pc.local), "claude").get("CLAUDE_CONFIG_DIR"))
+
+    def test_no_waits_for_a_running_job(self):
+        self.pc.go()
+        before = self.pc.files()
+        self.pc.background_reply = "n"
+        for running, words in ((1, "still running"), (None, "couldn't tell")):
+            with mock.patch.object(restart_worker, "_running_jobs", return_value=running), \
+                    self.assertRaisesRegex(easy_setup.Stop, words):
+                self.pc.go()
+            self.assertTrue(self.active)
+            self.assertNotIn("stop", self.events)
+        after = self.pc.files()
+        changed = {name for name in before | after if before.get(name) != after.get(name)}
+        self.assertEqual({os.path.basename(name) for name in changed},
+                         {"guided-setup.json", "guided-setup.json.copy"})  # Only the answer.
+        self.pc.background_reply = ""
+        self.assertIn("Done.", self.pc.go())
+        self.assertFalse(self.active)
+
+    def test_turning_off_preserves_entries_that_were_edited(self):
+        self.pc.signed.add("claude")
+        self.pc.go()
+        settings = store.read_json(self.paths["claude_json"])
+        entry = settings["mcpServers"]["agent-bridge-orchestration"]
+        entry["env"] = {"EXAMPLE": "edited"}
+        store.atomic_write_json(self.paths["claude_json"], settings)
+        with open(self.paths["launch_agent"], "ab") as service:
+            service.write(b"\n<!-- edited -->\n")
+        self.pc.background_reply = "n"
+        self.assertIn("Done.", self.pc.go())
+        self.assertFalse(self.active)
+        self.assertTrue(Path(self.paths["launch_agent"]).exists())
+        remaining = store.read_json(self.paths["claude_json"])["mcpServers"]
+        self.assertEqual(remaining["agent-bridge-orchestration"], entry)
+        self.assertIn("codex-peer", remaining)
+        self.assertNotIn("agent-bridge-orchestration", self.pc.codex_settings()["mcp_servers"])
 
 
 class FirstRunTests(unittest.TestCase):
@@ -2046,13 +2408,14 @@ class OtherSetupTests(unittest.TestCase):
 class PlanTests(unittest.TestCase):
     def test_only_a_reported_plan_counts(self):
         known = {"state": "signed_in", "apiProvider": "firstParty"}
-        token = {**known, "credential_source": "setup_token"}
+        token = {**known, "authMethod": "oauth_token", "credential_source": "setup_token"}
         for peer, status, plan in (
                 ("claude", {**known, "authMethod": "claude.ai", "subscriptionType": "pro"}, True),
                 ("claude", token, True), ("claude", {}, False),
                 ("claude", {**known, "authMethod": "claude.ai"}, False),
                 ("claude", {**known, "authMethod": "api_key"}, False),
                 ("claude", {**token, "authMethod": "api_key"}, False),
+                ("claude", {**token, "credential_source": "login"}, False),
                 ("claude", {**token, "apiProvider": "bedrock"}, False),
                 ("claude", {**token, "state": "unknown"}, False),
                 ("claude", {"state": "signed_in", "credential_source": "setup_token"}, False),

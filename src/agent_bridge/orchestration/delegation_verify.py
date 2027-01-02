@@ -36,7 +36,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .. import setup_cmd, store
+from .. import config as bridge_config, preflight, setup_cmd, store
+from ..execution import codex_task
 from . import autoroute, delegation, localfirst
 from .config import load as load_orchestration_config
 from .execution_queue import (
@@ -116,7 +117,8 @@ def _remove_tree(path: Path, *, ignore_errors: bool = False) -> bool:
     return not path.exists()
 
 
-def select_executor(cfg: Any, *, platform_name: str | None = None) -> tuple[Any, str]:
+def select_executor(cfg: Any, *, platform_name: str | None = None,
+                    peer_config: bridge_config.Config | None = None) -> tuple[Any, str]:
     """The executor this machine actually dispatches through.
 
     Windows has none, so every direction is reported with the refusal rather
@@ -128,11 +130,15 @@ def select_executor(cfg: Any, *, platform_name: str | None = None) -> tuple[Any,
 
     if cfg.execution_queue_root is None:
         return None, "execution_configuration_missing"
+    codex = (peer_config or bridge_config.load()).peer("codex")
     try:
         return SubprocessHarnessExecutor(Harnesses(
             codex=cfg.codex_task_executable, claude=cfg.claude_task_executable,
             python=cfg.python_executable,
-            claude_config_dir=cfg.claude_config_dir)), ""
+            claude_config_dir=cfg.claude_config_dir,
+            codex_home=codex_task.configured_codex_home(codex.get("codex_home")),
+            provider_executable=(None if peer_config is None else
+                                 lambda peer: preflight.resolve_executable(peer_config, peer)))), ""
     except ExecutionAdmissionError as exc:
         return None, str(exc) or type(exc).__name__
 
@@ -500,13 +506,14 @@ def calibrate(config_path: str, *, clock: Any = time.time,
     return result
 
 
-def run(config_path: str, *, callers: tuple[str, ...]) -> dict[str, Any]:
+def run(config_path: str, *, callers: tuple[str, ...],
+        peer_config: bridge_config.Config | None = None) -> dict[str, Any]:
     cfg = load_orchestration_config(config_path)
     cfg_doc = store.read_json(config_path)
     required = delegation.required_directions_for(callers)
     directions: dict[str, Any] = {d: _empty_row("not_requested") for d in delegation.DIRECTIONS}
 
-    executor, executor_error = select_executor(cfg)
+    executor, executor_error = select_executor(cfg, peer_config=peer_config)
 
     for direction in required:
         caller, provider = direction.split("->")

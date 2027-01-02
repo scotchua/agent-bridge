@@ -64,6 +64,23 @@ class AuthTests(unittest.TestCase):
             with self.assertRaisesRegex(claude_task.TaskError, "supported claude.ai subscription"):
                 claude_task._auth(Path("/invented/claude"), {})
 
+    def test_the_one_year_token_counts_only_when_the_bridge_supplied_it(self):
+        # What Claude reports for that token.
+        payload = {"loggedIn": True, "authMethod": "oauth_token", "apiProvider": "firstParty"}
+        for change, env, accepted in (
+                ({}, {"CLAUDE_CODE_OAUTH_TOKEN": "made-up"}, True), ({}, {}, False),
+                ({"apiProvider": "bedrock"}, {"CLAUDE_CODE_OAUTH_TOKEN": "made-up"}, False),
+                ({"authMethod": "api_key"}, {"CLAUDE_CODE_OAUTH_TOKEN": "made-up"}, False),
+                ({"authMethod": "claude.ai"}, {"CLAUDE_CODE_OAUTH_TOKEN": "made-up"}, False)):
+            result = SimpleNamespace(returncode=0, stdout=json.dumps({**payload, **change}).encode())
+            with self.subTest(change=change, env=bool(env)), \
+                    mock.patch.object(claude_task, "_run", return_value=result):
+                if accepted:
+                    self.assertEqual(claude_task._auth(Path("/invented/claude"), env)["auth_method"], "oauth_token")
+                else:
+                    with self.assertRaisesRegex(claude_task.TaskError, "supported claude.ai subscription"):
+                        claude_task._auth(Path("/invented/claude"), env)
+
     def test_nonzero_status_refuses_even_a_valid_auth_envelope(self):
         payload = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "team"}
         result = SimpleNamespace(returncode=9, stdout=json.dumps(payload).encode())
