@@ -20,11 +20,13 @@ from pathlib import Path
 from typing import Any, Mapping
 
 try:
-    from .. import model_rejection, model_rejection_memory, preflight, runner
+    from .. import model_rejection, model_rejection_memory, preflight, runner, store
+    from ..backends.base import strip_fences
     from . import claude_task, codex_review, codex_task
 except ImportError:  # Direct invocation by the execution worker.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from agent_bridge import model_rejection, model_rejection_memory, preflight, runner
+    from agent_bridge import model_rejection, model_rejection_memory, preflight, runner, store
+    from agent_bridge.backends.base import strip_fences
     from agent_bridge.execution import claude_task, codex_review, codex_task
 
 from agent_bridge.orchestration import delegation
@@ -114,7 +116,8 @@ def _read_result(raw: bytes, session: str) -> tuple[dict[str, Any], dict[str, An
     if (not isinstance(envelope, dict) or envelope.get("type") != "result"
             or envelope.get("subtype") != "success" or envelope.get("is_error") is not False
             or envelope.get("session_id") != session):
-        raise TaskError("Claude review output failed the success and session contract")
+        raise TaskError(claude_task._with_result_detail(
+            "Claude review output failed the success and session contract", raw))
     if (any(envelope.get(key) for key in ("permission_denials", "tool_calls", "tool_use"))
             or envelope.get("stop_reason") in ("tool_use", "pause_turn")):
         raise TaskError("Claude review reported a tool attempt")
@@ -130,7 +133,7 @@ def _read_result(raw: bytes, session: str) -> tuple[dict[str, Any], dict[str, An
     structured = envelope.get("structured_output")
     plain = envelope.get("result")
     if isinstance(plain, str) and plain.strip():
-        plain = _review_json(plain)
+        plain = _review_json(strip_fences(plain))
     elif plain == "":
         plain = None
     if structured is not None and plain is not None and structured != plain:
@@ -237,12 +240,16 @@ def run_review(*, brief: Path, repo: Path, base: str, head: str = "HEAD",
             model_rejection_memory.record(rejection)
             raise claude_task.ModelUnavailable(claude_task.MODEL_UNAVAILABLE_DETAIL, rejection)
         if result.returncode:
-            raise TaskError("Claude review process did not complete successfully")
+            raise TaskError(claude_task._with_result_detail(
+                "Claude review process did not complete successfully",
+                runner.redact_child_output(result.stdout, env)))
         # The raw provider response can include CLI metadata and credentials.
         # Validate exactly the review payload we will retain and fail on a token echo.
         raw = runner.redact_child_output(result.stdout, env)
         if raw != result.stdout:
             raise TaskError("Claude review output contained authentication data")
+        # Kept so an answer in an unexpected form can still be read by a person.
+        store.atomic_write_bytes(job / "answer.json", raw, owner_only=True)
         payload, metadata = _read_result(raw, session)
         receipt["response_metadata"] = metadata
         models = metadata["observed_models"]

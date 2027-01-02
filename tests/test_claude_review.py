@@ -62,7 +62,7 @@ if mode == "invalid":
     result = {"verdict": "maybe", "findings": []}
 if mode == "empty":
     sys.exit(0)
-envelope = {"type": "result", "subtype": "success", "is_error": mode == "error",
+envelope = {"type": "result", "subtype": "success", "is_error": mode in ("error", "limit", "signed_out"),
             "session_id": flag("--session-id"),
             "modelUsage": {"claude-sonnet-test": {"inputTokens": 500, "outputTokens": 16}},
             "num_turns": 1, "terminal_reason": "completed", "stop_reason": "end_turn"}
@@ -81,6 +81,14 @@ if mode == "tool_attempt":
 if mode == "fallback":
     envelope.pop("structured_output")
     envelope["result"] = json.dumps(result)
+if mode in ("fenced", "chatty"):
+    envelope.pop("structured_output")
+    text = json.dumps(result)
+    envelope["result"] = "```json\n" + text + "\n```" if mode == "fenced" else "Here is my review: " + text
+if mode in ("limit", "signed_out"):
+    envelope.pop("structured_output")
+    envelope["result"] = ("You've hit your limit, resets 3pm" if mode == "limit"
+                          else "OAuth token has expired. Please run /login")
 line = json.dumps(envelope)
 if mode == "ambiguous":
     line += "\n" + line
@@ -98,7 +106,7 @@ Path(__file__).with_name("provider.json").write_text(json.dumps({
 }), encoding="utf-8")
 Path(__file__).with_name("output.bin").write_bytes((line + "\n").encode("utf-8"))
 print(line)
-sys.exit(7 if mode == "nonzero" else 0)
+sys.exit(7 if mode in ("nonzero", "limit") else 0)
 '''
 
 
@@ -273,6 +281,27 @@ class ClaudeReviewTests(unittest.TestCase):
         self.assertEqual(rc, 0, result)
         self.assertEqual(result["validated_findings"], APPROVAL)
         self.assertEqual(self.verify(Path(result["receipt_path"]))[0], 0)
+
+    def test_a_review_wrapped_in_a_code_fence_is_kept(self) -> None:
+        rc, result = self.review("fenced")
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(result["validated_findings"], APPROVAL)
+        self.assertEqual(self.verify(Path(result["receipt_path"]))[0], 0)
+
+    def test_an_answer_in_another_form_is_saved_but_never_approves(self) -> None:
+        rc, result = self.review("chatty")
+        self.assertEqual(rc, 1, result)
+        self.assertNotIn("validated_findings", result)
+        saved, = self.tasks.rglob("answer.json")
+        self.assertIn("Here is my review", json.loads(saved.read_text(encoding="utf-8"))["result"])
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+
+    def test_a_limit_or_expired_sign_in_says_so(self) -> None:
+        for mode, reason in (("limit", "hit your limit"), ("signed_out", "has expired")):
+            with self.subTest(mode=mode):
+                rc, result = self.review(mode)
+                self.assertEqual(rc, 1, result)
+                self.assertIn(reason, result["error_detail"])
 
     def test_finding_survives_receipt_and_requires_disposition(self) -> None:
         rc, result = self.review("finding")
